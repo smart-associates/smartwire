@@ -60,16 +60,47 @@ static const struct q_case { const char *name, *key; const char *params[13];
       NULL },
     { "an unknown key", "no_such_key", { NULL },
       NULL },
+    { "table_sizes: the defaults", "table_sizes", { NULL },
+      "SELECT schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid FROM _v_table_storage_stat WHERE schema LIKE '%' AND tablename LIKE '%' AND objid > 200000 ORDER BY schema, tablename" },
+    { "table_sizes: patterns", "table_sizes", { "schema_pattern", "ADMIN", "table_pattern", "I948%", NULL },
+      "SELECT schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid FROM _v_table_storage_stat WHERE schema LIKE 'ADMIN' AND tablename LIKE 'I948%' AND objid > 200000 ORDER BY schema, tablename" },
+    { "sessions: patterns", "sessions", { "user_pattern", "A%", "database_pattern", "SW%", NULL },
+      "SELECT id, pid, username, dbname, type, conntime, status, command, priority, ipaddr, client_os_username FROM _v_session WHERE COALESCE(username, '') LIKE 'A%' AND COALESCE(dbname, '') LIKE 'SW%' ORDER BY id" },
+    { "running_queries", "running_queries", { NULL },
+      "SELECT qs_sessionid, qs_planid, qs_clientid, qs_cliipaddr, qs_sql, qs_state, qs_tsubmit, qs_tstart, qs_priority, qs_estcost, qs_snippets, qs_cursnipt, qs_resrows, qs_resbytes FROM _v_qrystat ORDER BY qs_tsubmit, qs_sessionid, qs_planid" },
+    { "query_history", "query_history", { "user_pattern", "A%", NULL },
+      "SELECT qh_sessionid, qh_planid, qh_database, qh_user, qh_sql, qh_tsubmit, qh_tstart, qh_tend, qh_priority, qh_estcost, qh_snippets, qh_resrows, qh_resbytes, qh_client_application_name FROM _v_qryhist WHERE COALESCE(qh_user, '') LIKE 'A%' AND COALESCE(qh_database, '') LIKE '%' ORDER BY qh_tsubmit DESC, qh_sessionid, qh_planid" },
+    { "users", "users", { "user_pattern", "A%", NULL },
+      "SELECT username, owner, createdate, validuntil, rowlimit, acct_locked, sessiontimeout, querytimeout, def_priority, max_priority, useresourcegrpname, useauth, objid FROM _v_user WHERE username LIKE 'A%' ORDER BY username" },
+    { "groups", "groups", { "group_pattern", "G%", NULL },
+      "SELECT groupname, owner, createdate, rowlimit, sessiontimeout, querytimeout, def_priority, max_priority, grorsgpercent, rsgmaxpercent, collecthistory, concurrentsess, objid FROM _v_group WHERE groupname LIKE 'G%' ORDER BY groupname" },
+    { "group_members", "group_members", { "group_pattern", "G%", "user_pattern", "U%", NULL },
+      "SELECT groupname, username FROM _v_groupusers WHERE groupname LIKE 'G%' AND username LIKE 'U%' ORDER BY groupname, username" },
+    { "functions", "functions", { "function_pattern", "F%", NULL },
+      "SELECT database, schema, function, owner, createdate, description, returns, arguments, functionsignature, deterministic, fenced, externalname, objid FROM _v_function WHERE schema LIKE '%' AND function LIKE 'F%' AND objid > 200000 ORDER BY database, schema, function, functionsignature" },
+    { "aggregates", "aggregates", { "aggregate_pattern", "A%", NULL },
+      "SELECT database, schema, aggregate, owner, createdate, description, returns, arguments, aggregatesignature, objid FROM _v_aggregate WHERE schema LIKE '%' AND aggregate LIKE 'A%' AND objid > 200000 ORDER BY database, schema, aggregate, aggregatesignature" },
+    { "objects", "objects", { "object_pattern", "O%", "objtype_pattern", "EXTERNAL TABLE", NULL },
+      "SELECT schema, objname, objtype, objclass, owner, createdate, description, objid FROM _v_objects WHERE schema LIKE '%' AND objname LIKE 'O%' AND objtype LIKE 'EXTERNAL TABLE' AND objid > 200000 ORDER BY schema, objname, objtype" },
+    { "plain_views", "plain_views", { "database", "D2", "view_pattern", "V%", NULL },
+      "SELECT database, schema, viewname, objtype, owner, description, objid FROM \"D2\".._v_view WHERE schema LIKE '%' AND viewname LIKE 'V%' AND objtype = 'VIEW' AND objid > 200000 ORDER BY database, schema, viewname" },
+    { "external_table", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL },
+      "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'" },
+    { "external_table: no relation", "external_table", { "schema", "ADMIN", NULL },
+      NULL },
 };
 
 #define CASE_MAX_SRC 8
-#define CASE_MAX_COLS 20
+#define CASE_MAX_COLS 48
 #define CASE_MAX_ROWS 6
+#define CASE_MAX_EXP_SRC 32
+/* One answer of the fake server, and the SQL that the client must send for it. */
+typedef struct { const char *sql; int ncols; const char *names[CASE_MAX_COLS]; int nrows;
+                 const char *vals[CASE_MAX_ROWS][CASE_MAX_COLS]; } case_src;
 static const struct ddl_case {
     const char *name, *object; const char *params[9];
     int nsrc;                       /* the answers that the fake server has ready */
-    struct { const char *sql; int ncols; const char *names[CASE_MAX_COLS]; int nrows;
-             const char *vals[CASE_MAX_ROWS][CASE_MAX_COLS]; } src[CASE_MAX_SRC];
+    case_src src[CASE_MAX_SRC];
     int nstmts;                     /* 0 = the reference reader refuses */
     const char *stmts[8];
 } ddl_cases[] = {
@@ -289,4 +320,339 @@ static const struct ddl_case {
       }, 0, { NULL } },
     { "an unknown object kind", "index", { "schema", "ADMIN", NULL }, 0, {
       }, 0, { NULL } },
+    { "external_table: every option, a comment", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", "the external table", "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "FALSE", "NONE", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 2, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", NULL, "the name", "23", "4" },
+        } },
+      }, 3, { "CREATE EXTERNAL TABLE \"ADMIN\".\"I948_E\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(20)\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i948 data.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    TRUNCSTRING TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ''\n    BOOLSTYLE '1_0'\n    ENCODING 'INTERNAL'\n    LOGDIR '/tmp'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);", "COMMENT ON TABLE \"ADMIN\".\"I948_E\" IS 'the external table';", "COMMENT ON COLUMN \"ADMIN\".\"I948_E\".\"NAME\" IS 'the name';" } },
+    { "external_table: another database", "external_table", { "schema", "ADMIN", "relation", "I948_E", "database", "D2", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM \"D2\".._v_external e JOIN \"D2\".._v_extobject o ON o.objid = e.relid JOIN \"D2\".._v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "FALSE", "NONE", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"D2\".._v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+        } },
+      }, 1, { "CREATE EXTERNAL TABLE \"ADMIN\".\"I948_E\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i948 data.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    TRUNCSTRING TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ''\n    BOOLSTYLE '1_0'\n    ENCODING 'INTERNAL'\n    LOGDIR '/tmp'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);" } },
+    { "external_table: a fixed-length table is refused", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "FIXED", "FALSE", "NONE", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 2, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", NULL, "the name", "23", "4" },
+        } },
+      }, 0, { NULL } },
+    { "external_table: a compressed table is refused", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "TRUE", "NONE", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 2, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", NULL, "the name", "23", "4" },
+        } },
+      }, 0, { NULL } },
+    { "external_table: an option that the rule does not render is refused", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "FALSE", "SET", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 2, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", NULL, "the name", "23", "4" },
+        } },
+      }, 0, { NULL } },
+    { "external_table: a DATAOBJECT path with a quote is refused", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "FALSE", "NONE", "YES" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 2, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", NULL, "the name", "23", "4" },
+        } },
+      }, 0, { NULL } },
+    { "external_table: a NULL DATAOBJECT is an error, not an empty literal", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 2, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, NULL, "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "FALSE", "NONE", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM _v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 2, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "1", "ID", "INTEGER", "t", NULL, NULL, "23", "4" },
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "2", "NAME", "CHARACTER VARYING(20)", "f", NULL, "the name", "23", "4" },
+        } },
+      }, 0, { NULL } },
+    { "external_table: no such external table", "external_table", { "schema", "ADMIN", "relation", "I948_E", NULL }, 1, {
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 0, {
+        } },
+      }, 0, { NULL } },
+};
+
+static const struct exp_case {
+    const char *name, *database, *schema;
+    const char *objects[8];         /* NULL-ended; used only when has_objects */
+    int has_objects;
+    const char *icase;              /* the identifier_case that the server answers; NULL: the call is
+                                       fully quoted and sends no identifier_case query */
+    int nsrc;
+    case_src src[CASE_MAX_EXP_SRC];
+    int nstmts;                     /* -1 = the reference reader refuses */
+    const char *stmts[16];
+    const char *err_has;            /* a text in the error, when it refuses */
+} exp_cases[] = {
+    { "every kind, in the order of the file", NULL, "ADMIN",
+      { NULL }, 0, "UPPERCASE", 27, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE 'ADMIN' AND seqname LIKE '%' AND objid > 200000 ORDER BY database, schema, seqname",
+          5, { "DATABASE", "SCHEMA", "SEQNAME", "OWNER", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "S1", "ADMIN", "300005" },
+        } },
+        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S1\"",
+          11, { "SEQUENCE_NAME", "DATA_TYPE", "DATATYPE", "LAST_VALUE", "INCREMENT_BY", "MIN_VALUE", "MAX_VALUE", "IS_CYCLED", "IS_CALLED", "CACHE_VALUE", "START_WITH" }, 1, {
+            { "S1", "BIGINT", "20", "7", "2", "1", "100", "f", "t", "1", "9" },
+        } },
+        { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE '%' AND objtype LIKE 'TABLE' AND objid > 200000 ORDER BY database, schema, tablename",
+          7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 2, {
+            { "TESTDB", "ADMIN", "I948_B", "TABLE", "ADMIN", NULL, "300020" },
+            { "TESTDB", "ADMIN", "I948_A", "TABLE", "ADMIN", NULL, "300010" },
+        } },
+        { "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"TESTDB\".._v_table WHERE schema = 'ADMIN' AND tablename = 'I948_A' AND objid > 200000",
+          7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_A", "TABLE", "ADMIN", NULL, "300001" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"TESTDB\".._v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_A' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+        } },
+        { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"TESTDB\".._v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_A' ORDER BY conseq",
+          8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
+        } },
+        { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"TESTDB\".._v_relation_keydata WHERE contype = 'u' AND schema = 'ADMIN' AND relation = 'I948_A' ORDER BY constraintname, conseq",
+          8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
+        } },
+        { "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"TESTDB\".._v_relation_keydata WHERE contype = 'f' AND schema = 'ADMIN' AND relation = 'I948_A' ORDER BY constraintname, conseq",
+          17, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "PKDATABASE", "PKSCHEMA", "PKRELATION", "PKATTNAME", "PKCONSEQ", "UPDT_TYPE", "DEL_TYPE", "MATCH_TYPE", "DEFERRABLE", "DEFERRED", "REFCONSTRNAME" }, 0, {
+        } },
+        { "SELECT database, schema, tablename, distseqno, attname FROM \"TESTDB\".._v_table_dist_map WHERE schema = 'ADMIN' AND tablename = 'I948_A' ORDER BY distseqno",
+          5, { "DATABASE", "SCHEMA", "TABLENAME", "DISTSEQNO", "ATTNAME" }, 0, {
+        } },
+        { "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"TESTDB\".._v_table_organize_column o JOIN \"TESTDB\".._v_table t ON t.objid = o.objid WHERE o.schema = 'ADMIN' AND o.tablename = 'I948_A' ORDER BY o.orgseqno",
+          5, { "DATABASE", "SCHEMA", "TABLENAME", "ORGSEQNO", "ATTNAME" }, 0, {
+        } },
+        { "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"TESTDB\".._v_table WHERE schema = 'ADMIN' AND tablename = 'I948_B' AND objid > 200000",
+          7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_B", "TABLE", "ADMIN", NULL, "300001" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"TESTDB\".._v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_B' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+        } },
+        { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"TESTDB\".._v_relation_keydata WHERE contype = 'p' AND schema = 'ADMIN' AND relation = 'I948_B' ORDER BY conseq",
+          8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
+        } },
+        { "SELECT database, schema, relation, constraintname, conseq, attname, deferrable, deferred FROM \"TESTDB\".._v_relation_keydata WHERE contype = 'u' AND schema = 'ADMIN' AND relation = 'I948_B' ORDER BY constraintname, conseq",
+          8, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "DEFERRABLE", "DEFERRED" }, 0, {
+        } },
+        { "SELECT database, schema, relation, constraintname, conseq, attname, pkdatabase, pkschema, pkrelation, pkattname, pkconseq, updt_type, del_type, match_type, deferrable, deferred, refconstrname FROM \"TESTDB\".._v_relation_keydata WHERE contype = 'f' AND schema = 'ADMIN' AND relation = 'I948_B' ORDER BY constraintname, conseq",
+          17, { "DATABASE", "SCHEMA", "RELATION", "CONSTRAINTNAME", "CONSEQ", "ATTNAME", "PKDATABASE", "PKSCHEMA", "PKRELATION", "PKATTNAME", "PKCONSEQ", "UPDT_TYPE", "DEL_TYPE", "MATCH_TYPE", "DEFERRABLE", "DEFERRED", "REFCONSTRNAME" }, 0, {
+        } },
+        { "SELECT database, schema, tablename, distseqno, attname FROM \"TESTDB\".._v_table_dist_map WHERE schema = 'ADMIN' AND tablename = 'I948_B' ORDER BY distseqno",
+          5, { "DATABASE", "SCHEMA", "TABLENAME", "DISTSEQNO", "ATTNAME" }, 0, {
+        } },
+        { "SELECT t.database, o.schema, o.tablename, o.orgseqno, o.attname FROM \"TESTDB\".._v_table_organize_column o JOIN \"TESTDB\".._v_table t ON t.objid = o.objid WHERE o.schema = 'ADMIN' AND o.tablename = 'I948_B' ORDER BY o.orgseqno",
+          5, { "DATABASE", "SCHEMA", "TABLENAME", "ORGSEQNO", "ATTNAME" }, 0, {
+        } },
+        { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE '%' AND objtype LIKE 'EXTERNAL TABLE' AND objid > 200000 ORDER BY database, schema, tablename",
+          7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", "EXTERNAL TABLE", "ADMIN", NULL, "300030" },
+        } },
+        { "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM \"TESTDB\".._v_external e JOIN \"TESTDB\".._v_extobject o ON o.objid = e.relid JOIN \"TESTDB\".._v_table t ON t.objid = e.relid WHERE e.schema = 'ADMIN' AND e.tablename = 'I948_E'",
+          44, { "DATABASE", "SCHEMA", "TABLENAME", "DESCRIPTION", "DATAOBJECT", "DELIM", "ESCAPE", "NULLVALUE", "NULLVALUE_GIVEN", "QUOTEDVALUE", "REQUIREQUOTES", "MAXERRORS", "MAXROWS", "SKIPROWS", "FILLRECORD", "TRUNCSTRING", "CRINSTRING", "CTRLCHARS", "LFINSTRING", "IGNOREZERO", "DATESTYLE", "DATEDELIM", "TIMESTYLE", "TIMEDELIM", "DATETIMEDELIM", "MERIDIANDELIM", "DECIMALDELIM", "BOOLSTYLE", "ENCODING", "Y2BASE", "LOGDIR", "REMOTESOURCE", "SOCKETBUFSIZE", "INCLUDEZEROSECONDS", "TIMEEXTRAZEROS", "DISABLENFC", "INCLUDEHEADER", "ADJUSTDISTZEROINT", "RECORDDELIM", "RECORDDELIM_GIVEN", "FORMAT", "COMPRESS", "OTHER_OPTIONS", "DATAOBJECT_QUOTE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_E", NULL, "/tmp/i948 data.csv", "|", NULL, "NULL", "t", "DOUBLE", "t", "5", NULL, "1", "f", "t", "f", "f", "f", "f", "YMD", "-", "24HOUR", ":", " ", "", NULL, "1_0", "INTERNAL", NULL, "/tmp", NULL, NULL, "f", "f", "f", "f", "f", NULL, "f", "TEXT", "FALSE", "NONE", "NO" },
+        } },
+        { "SELECT database, schema, name AS relation, type AS relation_type, attnum, attname, format_type, attnotnull, coldefault, description, atttypid, attcolleng FROM \"TESTDB\".._v_relation_column WHERE schema = 'ADMIN' AND name = 'I948_E' ORDER BY attnum",
+          12, { "DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG" }, 1, {
+            { "TESTDB", "ADMIN", "I948_T", "TABLE", "1", "ID", "INTEGER", "f", NULL, NULL, "23", "4" },
+        } },
+        { "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE 'ADMIN' AND viewname LIKE '%' AND objtype = 'VIEW' AND objid > 200000 ORDER BY database, schema, viewname",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "VIEW", "ADMIN", NULL, "300040" },
+        } },
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"TESTDB\".._v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;", "VIEW" },
+        } },
+        { "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE 'ADMIN' AND procedure LIKE '%' ORDER BY database, schema, procedure, proceduresignature",
+          12, { "DATABASE", "SCHEMA", "PROCEDURE", "PROCEDURESIGNATURE", "ARGUMENTS", "NUMARGS", "RETURNS", "VARARGS", "EXECUTEDASOWNER", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_P", "I948_P(INTEGER)", "(INTEGER)", "1", "INTEGER", "f", "t", "ADMIN", NULL, "300050" },
+        } },
+        { "SELECT database, schema, procedure, proceduresignature, arguments, returns, varargs, executedasowner, owner, description, proceduresource FROM \"TESTDB\".._v_procedure WHERE schema = 'ADMIN' AND procedure = 'I948_P' AND arguments = '(INTEGER)'",
+          11, { "DATABASE", "SCHEMA", "PROCEDURE", "PROCEDURESIGNATURE", "ARGUMENTS", "RETURNS", "VARARGS", "EXECUTEDASOWNER", "OWNER", "DESCRIPTION", "PROCEDURESOURCE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_P", "I948_P(INTEGER)", "(INTEGER)", "INTEGER", "f", "t", "ADMIN", NULL, "\nBEGIN\n  RETURN $1 + 1;\nEND;\n" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE 'ADMIN' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name",
+          9, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL, "300060" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM \"TESTDB\".._v_synonym WHERE schema = 'ADMIN' AND synonym_name = 'I948_S'",
+          8, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION" }, 1, {
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL },
+        } },
+      }, 8, { "CREATE SEQUENCE \"ADMIN\".\"S1\" AS BIGINT START WITH 9 INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 NO CYCLE;", "CREATE TABLE \"ADMIN\".\"I948_A\"\n(\n    \"ID\" INTEGER\n)\nDISTRIBUTE ON RANDOM;", "CREATE TABLE \"ADMIN\".\"I948_B\"\n(\n    \"ID\" INTEGER\n)\nDISTRIBUTE ON RANDOM;", "CREATE EXTERNAL TABLE \"ADMIN\".\"I948_E\"\n(\n    \"ID\" INTEGER\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i948 data.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    TRUNCSTRING TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ''\n    BOOLSTYLE '1_0'\n    ENCODING 'INTERNAL'\n    LOGDIR '/tmp'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);", "CREATE OR REPLACE VIEW \"ADMIN\".\"I948_V\" AS\nSELECT 1 AS ONE;", "COMMENT ON VIEW \"ADMIN\".\"I948_V\" IS 'a view; with ''quotes''';", "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I948_P\"(INTEGER)\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;", "CREATE SYNONYM \"ADMIN\".\"I948_S\" FOR \"TESTDB\".\"ADMIN\".\"I948_T\";" }, NULL },
+    { "a plain lower-case schema folds to the upper-case schema", NULL, "admin",
+      { "sequence", "synonym", NULL }, 1, "UPPERCASE", 5, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE 'ADMIN' AND seqname LIKE '%' AND objid > 200000 ORDER BY database, schema, seqname",
+          5, { "DATABASE", "SCHEMA", "SEQNAME", "OWNER", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "S1", "ADMIN", "300005" },
+        } },
+        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S1\"",
+          11, { "SEQUENCE_NAME", "DATA_TYPE", "DATATYPE", "LAST_VALUE", "INCREMENT_BY", "MIN_VALUE", "MAX_VALUE", "IS_CYCLED", "IS_CALLED", "CACHE_VALUE", "START_WITH" }, 1, {
+            { "S1", "BIGINT", "20", "7", "2", "1", "100", "f", "t", "1", "9" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE 'ADMIN' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name",
+          9, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL, "300060" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM \"TESTDB\".._v_synonym WHERE schema = 'ADMIN' AND synonym_name = 'I948_S'",
+          8, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION" }, 1, {
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL },
+        } },
+      }, 2, { "CREATE SEQUENCE \"ADMIN\".\"S1\" AS BIGINT START WITH 9 INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 NO CYCLE;", "CREATE SYNONYM \"ADMIN\".\"I948_S\" FOR \"TESTDB\".\"ADMIN\".\"I948_T\";" }, NULL },
+    { "a LOWERCASE server folds to lower case", "Db2", "ADMIN",
+      { "synonym", NULL }, 1, "LOWERCASE", 3, {
+        { "SELECT database, schema, owner, schemaid FROM \"db2\".._v_schema WHERE schema LIKE 'admin' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "admin", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM \"db2\".._v_synonym WHERE schema LIKE 'admin' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name",
+          9, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "admin", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL, "300060" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM \"TESTDB\".._v_synonym WHERE schema = 'admin' AND synonym_name = 'I948_S'",
+          8, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION" }, 1, {
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL },
+        } },
+      }, 1, { "CREATE SYNONYM \"ADMIN\".\"I948_S\" FOR \"TESTDB\".\"ADMIN\".\"I948_T\";" }, NULL },
+    { "the kinds fold to lower case; the file order holds", NULL, "\"ADMIN\"",
+      { "VIEW", "Sequence", NULL }, 1, NULL, 5, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE 'ADMIN' AND seqname LIKE '%' AND objid > 200000 ORDER BY database, schema, seqname",
+          5, { "DATABASE", "SCHEMA", "SEQNAME", "OWNER", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "S1", "ADMIN", "300005" },
+        } },
+        { "SELECT sequence_name, CASE datatype WHEN 20 THEN 'BIGINT' WHEN 23 THEN 'INTEGER' WHEN 21 THEN 'SMALLINT' WHEN 2500 THEN 'BYTEINT' END AS data_type, datatype, last_value, increment_by, min_value, max_value, is_cycled, is_called, cache_value, CASE WHEN NOT is_called THEN last_value WHEN is_cycled AND increment_by > 0 AND last_value > max_value - increment_by THEN min_value WHEN is_cycled AND increment_by < 0 AND last_value < min_value - increment_by THEN max_value ELSE last_value + increment_by END AS start_with FROM \"TESTDB\".\"ADMIN\".\"S1\"",
+          11, { "SEQUENCE_NAME", "DATA_TYPE", "DATATYPE", "LAST_VALUE", "INCREMENT_BY", "MIN_VALUE", "MAX_VALUE", "IS_CYCLED", "IS_CALLED", "CACHE_VALUE", "START_WITH" }, 1, {
+            { "S1", "BIGINT", "20", "7", "2", "1", "100", "f", "t", "1", "9" },
+        } },
+        { "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE 'ADMIN' AND viewname LIKE '%' AND objtype = 'VIEW' AND objid > 200000 ORDER BY database, schema, viewname",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "VIEW", "ADMIN", NULL, "300040" },
+        } },
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"TESTDB\".._v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;", "VIEW" },
+        } },
+      }, 3, { "CREATE SEQUENCE \"ADMIN\".\"S1\" AS BIGINT START WITH 9 INCREMENT BY 2 MINVALUE 1 MAXVALUE 100 NO CYCLE;", "CREATE OR REPLACE VIEW \"ADMIN\".\"I948_V\" AS\nSELECT 1 AS ONE;", "COMMENT ON VIEW \"ADMIN\".\"I948_V\" IS 'a view; with ''quotes''';" }, NULL },
+    { "a quoted schema keeps its case: no such schema", NULL, "\"admin\"",
+      { NULL }, 0, NULL, 1, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'admin' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 0, {
+        } },
+      }, -1, { NULL }, "found no schema" },
+    { "an existing schema with no object: an empty list", NULL, "\"ADMIN\"",
+      { NULL }, 0, NULL, 7, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE 'ADMIN' AND seqname LIKE '%' AND objid > 200000 ORDER BY database, schema, seqname",
+          5, { "DATABASE", "SCHEMA", "SEQNAME", "OWNER", "OBJID" }, 0, {
+        } },
+        { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE '%' AND objtype LIKE 'TABLE' AND objid > 200000 ORDER BY database, schema, tablename",
+          7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 0, {
+        } },
+        { "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE '%' AND objtype LIKE 'EXTERNAL TABLE' AND objid > 200000 ORDER BY database, schema, tablename",
+          7, { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 0, {
+        } },
+        { "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE 'ADMIN' AND viewname LIKE '%' AND objtype = 'VIEW' AND objid > 200000 ORDER BY database, schema, viewname",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 0, {
+        } },
+        { "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE 'ADMIN' AND procedure LIKE '%' ORDER BY database, schema, procedure, proceduresignature",
+          12, { "DATABASE", "SCHEMA", "PROCEDURE", "PROCEDURESIGNATURE", "ARGUMENTS", "NUMARGS", "RETURNS", "VARARGS", "EXECUTEDASOWNER", "OWNER", "DESCRIPTION", "OBJID" }, 0, {
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE 'ADMIN' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name",
+          9, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION", "OBJID" }, 0, {
+        } },
+      }, 0, { NULL }, NULL },
+    { "a schema that LIKE finds but that is not the name: not found", NULL, "\"ADMIN\"",
+      { NULL }, 0, NULL, 1, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN2", "ADMIN", "300000" },
+        } },
+      }, -1, { NULL }, "found no schema" },
+    { "a guard refuses a listed view: an error that names it", NULL, "\"ADMIN\"",
+      { "view", NULL }, 1, NULL, 3, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE 'ADMIN' AND viewname LIKE '%' AND objtype = 'VIEW' AND objid > 200000 ORDER BY database, schema, viewname",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "VIEW", "ADMIN", NULL, "300040" },
+        } },
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"TESTDB\".._v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;", "MATERIALIZED VIEW" },
+        } },
+      }, -1, { NULL }, "DDL export of view" },
+    { "a listed object that is gone: an error that names it", NULL, "\"ADMIN\"",
+      { "synonym", NULL }, 1, NULL, 3, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "ADMIN", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE 'ADMIN' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name",
+          9, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION", "OBJID" }, 1, {
+            { "TESTDB", "ADMIN", "I948_S", "TESTDB", "ADMIN", "I948_T", "ADMIN", NULL, "300060" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description FROM \"TESTDB\".._v_synonym WHERE schema = 'ADMIN' AND synonym_name = 'I948_S'",
+          8, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION" }, 0, {
+        } },
+      }, -1, { NULL }, "DDL export of synonym" },
+    { "a schema with an underscore: the list pattern is escaped", NULL, "\"MY_S\"",
+      { "synonym", NULL }, 1, NULL, 2, {
+        { "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE 'MY\\_S' AND schemaid > 0 ORDER BY database, schema",
+          4, { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, 1, {
+            { "TESTDB", "MY_S", "ADMIN", "300000" },
+        } },
+        { "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE 'MY\\_S' AND synonym_name LIKE '%' ORDER BY database, schema, synonym_name",
+          9, { "DATABASE", "SCHEMA", "SYNONYM_NAME", "REFDATABASE", "REFSCHEMA", "REFOBJNAME", "OWNER", "DESCRIPTION", "OBJID" }, 0, {
+        } },
+      }, 0, { NULL }, NULL },
 };
