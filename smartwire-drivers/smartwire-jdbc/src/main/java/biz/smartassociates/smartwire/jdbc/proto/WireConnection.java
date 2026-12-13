@@ -196,8 +196,22 @@ public final class WireConnection {
             skipBytes(skip, until);
             while(true){
                 int t=timedRead(until);
-                if("ZITDCENPLXY".indexOf(t)<0) return false;   // an unframed message (external table): give up
+                if("ZITDCENPLXYxelUu".indexOf(t)<0) return false;   // an unknown message: give up
                 skipBytes(4, until);
+                if(t=='x' || t=='e' || t=='l' || t=='u' || t=='U'){
+                    // 7.5 rules 14, 16, 19: the external-table frames have their
+                    // own layouts, as in drainToReady. Read as [len][body] they
+                    // misframe, and a close in a query restarts NPS 7.2 (#188).
+                    drainUntil=until;
+                    try {
+                        if(t=='x') skipBytes(4, until);
+                        else if(t=='e') skipLogFile();
+                        else if(t=='l') refuseLateLoadRequest();
+                        else if(t=='u') skipUnloadInit();
+                        else skipUnloadData();
+                    } finally { drainUntil=0; }
+                    continue;
+                }
                 byte[] lb=new byte[4];
                 for(int i=0;i<4;i++) lb[i]=(byte)timedRead(until);
                 int len=((lb[0]&0xFF)<<24)|((lb[1]&0xFF)<<16)|((lb[2]&0xFF)<<8)|(lb[3]&0xFF);
@@ -2739,6 +2753,8 @@ public final class WireConnection {
             if(r=='x'){ readN(4); continue; }                // parser abort: one 4-byte field, any value
             if(r=='e'){ skipLogFile(); continue; }           // server log file: read to a null sink
             if(r=='l'){ refuseLateLoadRequest(); continue; } // late file request: the error frame, no file
+            if(r=='u'){ skipUnloadInit(); continue; }        // late unload init: read it, ack, write no file
+            if(r=='U'){ skipUnloadData(); continue; }        // late unload data: read the blocks to nowhere
             readN(readI32());                  // skip body ('I' too has a length: #149)
             if(r=='Z') return;
         }
@@ -2752,7 +2768,50 @@ public final class WireConnection {
         while(true){
             int n=readLen(0, MAX_EXT_BLOCK, "log block length");
             if(n==0) return;
-            readN(n);
+            skipN(n);
+        }
+    }
+
+    /** Deadline (System.nanoTime) of a drain that has one; 0 when none. */
+    private long drainUntil=0;
+
+    /** Reads and drops n bytes with a small buffer (no allocation of n). */
+    private void skipN(long n) throws IOException {
+        byte[] buf=new byte[8192];
+        while(n>0){
+            long until=drainUntil;
+            if(until!=0){
+                long left=(until-System.nanoTime())/1_000_000L;
+                if(left<=0) throw new IOException("the drain deadline passed");
+                sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
+            }
+            int r=in.read(buf,0,(int)Math.min(buf.length,n));
+            if(r<0) throw new EOFException();
+            n-=r;
+        }
+    }
+
+    /**
+     * A late 'u' (unload init) in a drain: the statement is over, so the
+     * driver reads the frame by its layout (see extUnloadInit), creates no
+     * file, and sends the 4-byte ack so the server goes on to its 'U' blocks.
+     */
+    private void skipUnloadInit() throws IOException {
+        readN(10);                       // version / format / buffer size
+        readN(16);                       // reserved
+        skipN(readLen(0, MAX_EXT_NAME, "unload file name length"));
+        out.write(new byte[]{0,0,0,0});
+        out.flush();
+    }
+
+    /** A late 'U' (unload data) in a drain: the layout of extUnloadData, kept nowhere. */
+    private void skipUnloadData() throws IOException {
+        readN(4);                        // leading pad
+        while(true){
+            int status=readI32();
+            if(status==EXTAB_SOCK_DATA) skipN(readLen(0, MAX_EXT_BLOCK, "unload block length"));
+            else if(status==EXTAB_SOCK_ERROR){ skipN(readI16s()); skipN(readI16s()); return; }
+            else return;                 // DONE or an unknown status ends the stream
         }
     }
 
