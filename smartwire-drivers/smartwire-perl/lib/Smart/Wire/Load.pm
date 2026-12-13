@@ -472,7 +472,21 @@ sub _value_text {
         return $t;
     }
     if ($kind eq 'float') {
-        my $f = 0 + (ref $v ? "$v" : $v);
+        # VALUE CHECK FOR EVERY KIND (review of PR #1120): a value made as
+        # a number converts as it is. Any other value (a string, a
+        # { type => 'float' } text, an object) is checked as text first:
+        # Perl reads '1,5' as 1 and '12abc' as 12 and prints the value in a
+        # warning, so the check runs before the conversion.
+        my ($iok, $nok) = ref $v ? (0, 0) : _number_flags($v);
+        my $f;
+        if ($iok || $nok) { $f = 0 + $v }
+        else {
+            my $t = "$v";
+            die "the value is not a float number\n"
+                unless $TEXT_CHECK{float}->($t) || $t =~ /\A[+-]?(?:inf|infinity|nan)\z/i;
+            no warnings 'numeric';
+            $f = 0 + $t;
+        }
         my $nonfinite = $f != $f || $f == 9**9**9 || $f == -9**9**9;
         if ($float_form eq 'positional') {
             die "NaN or infinity cannot load into a NUMERIC column\n" if $nonfinite;

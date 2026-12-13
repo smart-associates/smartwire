@@ -473,6 +473,32 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     check(sql_like($rep, qr/^CREATE TABLE "ADMIN"\."ICX_M" \("V" INTEGER\)/), 'metadata: an added type_rules row changes CREATE TABLE');
 }
 
+# ---- 18a. VALUE CHECK FOR EVERY KIND: a float text is checked before the conversion -------
+for my $bad ('1,5', 'abc', '12abc', '') {
+    my @w;
+    my ($rep, $err, undef, $warns) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'ICX_FLT', [[1, { type => 'float', value => 1.25 }], [2, { type => 'float', value => $bad }]], columns => ['id', 'f']);
+    });
+    check($err && "$err" =~ /row 2, column F: the value is not a float number/, "float text '$bad': a data error names row 2 and column F ($err)");
+    check(length($bad) < 2 || ("$err" !~ /\Q$bad\E/ && !grep({ /\Q$bad\E/ || /isn't numeric/ } @$warns)),
+          "float text '$bad': no value in the error and no numeric warning (" . join(' | ', @$warns) . ')');
+    check(!sql_like($rep, qr/^(?:BEGIN|INSERT)/), "float text '$bad': nothing was sent");
+}
+{
+    my ($rep, $err, $res) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'ICX_FLT2', [[{ type => 'float', value => '1.5e3' }], [{ type => 'float', value => '-inf' }], [2.5]], columns => ['f']);
+    });
+    my $got = rows_of($rep);
+    check($res && $got && join(',', map { $_->[0] } @$got) eq '1500,-inf,2.5', 'float text: 1.5e3, -inf and a number load (' . $J->encode($got // [$err]) . ')');
+}
+{
+    my ($rep, $err) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'ICX_TSN', [[{ type => 'timestamp', value => '2024-01-02 03:04:05.1234567' }]], columns => ['t']);
+    });
+    check($err && "$err" =~ /row 1, column T: the value is not a timestamp/ && "$err" !~ /1234567/,
+          "a timestamp with 7 fraction digits is refused, never cut, no value in the text ($err)");
+}
+
 # ---- 18b. TYPE-RULE MESSAGE: the sizes of the values, never a value -------------------------
 {
     my $big = '9' x 40;
