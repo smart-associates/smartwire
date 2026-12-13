@@ -4351,12 +4351,39 @@ class Connection:
         # and abandoning it mid-message desyncs the connection. Drain to the
         # terminator either way and write nothing.
         asked = _os.path.join(directory, bytes(name).decode() + suffix)
-        with self._open_log_file(asked, res) as f:
+        f = self._open_log_file(asked, res)
+        # CANCEL CLEANUP RULE (review of python-async #1112) and #513: a log
+        # file that cannot be written or closed (a full disk, an I/O error)
+        # is never an error. Before, the OSError left the answer half read:
+        # the driver closed the socket mid-answer (that can restart NPS 7.2),
+        # and a good load failed. Now the rest of the log is discarded, the
+        # read goes on to the end of the stream and to 'Z', and a WARNING
+        # and a notice say so.
+        failed = None
+        try:
             while True:
                 n = await self._read_i32()
                 if n == 0:
                     break                         # zero length = end of stream
-                f.write(await self._read_n(n))
+                block = await self._read_n(n)
+                if failed is None:
+                    try:
+                        f.write(block)
+                    except OSError as exc:
+                        failed = exc
+        finally:
+            try:
+                f.close()
+            except OSError as exc:
+                if failed is None:
+                    failed = exc
+        if failed is not None:
+            note = (f"the driver cannot write the external-table log file {asked!r}:"
+                    f" {failed}; the rest of the log is discarded")
+            _log.warning("smartwire_async: %s", note)
+            if res is not None:
+                _add_notices(res.notices, [note])
+            _add_notices(self.notices, [note])
 
 
 def _literal(v) -> str:

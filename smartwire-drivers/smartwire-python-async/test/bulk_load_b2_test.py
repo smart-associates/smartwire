@@ -797,6 +797,121 @@ async def test_log_file_open_error_is_a_warning(env):
           "WARNING (no local_data_dir)")
 
 
+class _Logs(logging.Handler):
+    """Collects the records of the smartwire_async loggers (main() turns
+    logging off for the other tests)."""
+
+    def __init__(self):
+        logging.Handler.__init__(self, logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+    def __enter__(self):
+        logging.disable(logging.NOTSET)
+        self.logger = logging.getLogger("smartwire_async")
+        self.level = self.logger.level
+        self.logger.setLevel(logging.DEBUG)
+        self.logger.addHandler(self)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self)
+        self.logger.setLevel(self.level)
+        logging.disable(logging.CRITICAL)
+
+    def texts(self, level=None):
+        return [r.getMessage() for r in self.records
+                if level is None or r.levelno == level]
+
+
+class _FailingLog(object):
+    """A log file whose write or close fails as a full disk does."""
+
+    def __init__(self, on):
+        self.on, self.name, self.closed = on, "T.nzlog", False
+
+    def write(self, data):
+        if self.on == "write":
+            raise OSError(28, "No space left on device")
+        return len(data)
+
+    def close(self):
+        self.closed = True
+        if self.on == "close":
+            raise OSError(5, "Input/output error")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+async def test_log_write_error_never_stops_the_read(env):
+    # CANCEL CLEANUP RULE (review of python-async #1112): a log file that
+    # cannot be written (disk full, an I/O error at close) is a WARNING. The
+    # read goes on to 'Z'. Before, the OSError left the answer half read and
+    # the driver closed the socket mid-answer (on NPS 7.2 a close
+    # mid-query can restart the appliance), and a good load failed.
+    before = _leftovers()
+    for on in ("write", "close"):
+        nps, c = await env.conn()
+        nps.add_table("ADMIN", "ICX_LW", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        opened = []
+
+        def failing(asked, res, on=on):
+            opened.append(_FailingLog(on))
+            return opened[-1]
+        c._open_log_file = failing
+        with _Logs() as logs:
+            res = await load.load_rows(c, "ICX_LW", [(1, "a"), (2, "toolong"), (3, "c")],
+                                       max_errors=1)
+        assert opened and opened[0].closed, on
+        assert (res.sent, res.inserted, res.rejected) == (3, 2, 1), (on, res)
+        assert not c._closed, "the connection closed mid-answer: " + on
+        warned = logs.texts(logging.WARNING)
+        assert any("log file" in w and "discarded" in w for w in warned), (on, warned)
+        assert (await c.query("select current_schema")).rows == [["ADMIN"]], on
+        assert sorted(nps.data[("ADMIN", "ICX_LW")]) == [(1, "a"), (3, "c")]
+    assert _leftovers() == before, "a smartwire-load-* directory is left"
+    print("ok   a log write or close error is a WARNING: the read goes on to "
+          "'Z', the load reports the server result")
+
+
+async def test_log_open_error_in_the_work_dir_is_a_warning(env):
+    # The work directory is gone when the log frame comes (with and without
+    # local_data_dir): a WARNING, the log goes to the null device, and the
+    # load gives the server result.
+    tmp = tempfile.mkdtemp()
+    try:
+        for root in (None, tmp):
+            nps, c = await env.conn(root=root)
+            nps.add_table("ADMIN", "ICX_LO", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+            orig = nps._insert
+
+            async def gone(m, reader, writer, orig=orig):
+                out = await orig(m, reader, writer)
+                shutil.rmtree(_unlit(re.search(r"LOGDIR " + LIT, m.group(6)).group(1)))
+                return out
+            nps._insert = gone
+            with _Logs() as logs:
+                res = await load.load_rows(c, "ICX_LO", [(1, "a"), (2, "toolong")],
+                                           max_errors=1)
+            label = "root=%s" % (root is not None)
+            assert (res.inserted, res.rejected) == (1, 1), (label, res)
+            assert not c._closed, label
+            warned = logs.texts(logging.WARNING)
+            assert any("not written" in w for w in warned), (label, warned)
+            assert (await c.query("select current_schema")).rows == [["ADMIN"]], label
+        assert os.listdir(tmp) == [], os.listdir(tmp)
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   a log file that cannot be opened in a removed work directory is "
+          "a WARNING (local_data_dir set or not)")
+
+
 async def test_load_writes_only_into_its_work_directory(env):
     # A log file outside the work directory: refused, nothing written, the
     # own transaction rolls back.
