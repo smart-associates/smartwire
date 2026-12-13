@@ -2321,7 +2321,7 @@ impl Connection {
             return Err(Error::new("[25000] commit: no transaction is open; nothing was sent"));
         }
         if self.tx_failed { return Err(self.roll_back_failed_tx()); }
-        match self.run("COMMIT") {
+        match self.run_own("COMMIT") {
             // (#247) The answer says rolled back (40000), or the link was
             // lost (08007, 08006): the state is known or the socket is dead,
             // so no ROLLBACK follows.
@@ -2329,7 +2329,7 @@ impl Connection {
             Err(e) => {
                 // The state is unknown: end it, so the next statement starts clean.
                 if self.in_tx {
-                    if let Err(re) = self.run("ROLLBACK") {
+                    if let Err(re) = self.run_own("ROLLBACK") {
                         return Err(Error::new(format!("[40000] COMMIT failed: {e}; the ROLLBACK after it failed too: {re}")));
                     }
                 }
@@ -2346,7 +2346,7 @@ impl Connection {
     pub fn rollback(&mut self) -> Result<()> {
         self.notices.clear();   // per call, also when nothing is sent
         if !self.in_tx { return Ok(()); }
-        self.run("ROLLBACK")?;
+        self.run_own("ROLLBACK")?;
         if self.in_tx {
             return Err(Error::new("[25000] ROLLBACK did not end the transaction: the server sent no ROLLBACK tag"));
         }
@@ -2377,6 +2377,20 @@ impl Connection {
         self.begin()?;
         self.tx_guard = true;
         Ok(Transaction { conn: self, done: false })
+    }
+
+    /// (TRANSACTION GUARD RULE, review of go #1113 round 2) Run a COMMIT or
+    /// ROLLBACK of the driver itself: the API commit() and rollback(), the
+    /// end of a transaction() block, the ROLLBACK after a cancel or a
+    /// timeout, and the ROLLBACK of a failed transaction. The text guard of
+    /// transaction() is for the SQL of the caller only. Without this, a
+    /// rollback() inside the block was refused, and a commit() of a failed
+    /// transaction could not send its ROLLBACK.
+    fn run_own(&mut self, sql: &str) -> Result<Vec<StatementResult>> {
+        let guard = std::mem::replace(&mut self.tx_guard, false);
+        let r = self.run(sql);
+        self.tx_guard = guard;
+        r
     }
 
     /// (#158) Run `sql` and follow the transaction state from its tags.
@@ -2552,7 +2566,7 @@ impl Connection {
                 let cap = t.drain_end.unwrap_or_else(|| std::time::Instant::now() + t.drain);
                 t.next_cap = Some(cap);
             }
-            let rb = self.run("ROLLBACK");
+            let rb = self.run_own("ROLLBACK");
             if let Err(e) = result {
                 let e = match &cancel_head { Some(h) => format!("{h}. Server detail: {}", e.message()), None => e.message().to_string() };
                 return Err(Error::new(match rb {
@@ -2657,7 +2671,7 @@ impl Connection {
     /// would answer COMMIT with "COMMIT" and roll back in silence. The
     /// returned error says that nothing was committed.
     fn roll_back_failed_tx(&mut self) -> Error {
-        match self.run("ROLLBACK") {
+        match self.run_own("ROLLBACK") {
             Ok(_) => Error::new("[40000] the transaction was rolled back, not committed: a statement in it failed"),
             Err(e) => Error::new(format!(
                 "[40000] the transaction was not committed (a statement in it failed), and the ROLLBACK failed: {e}")),
@@ -2853,7 +2867,7 @@ impl Connection {
         self.last_update_count = -1;
         if self.in_tx {
             if let Some(t) = &self.timer { t.borrow_mut().cap_next_call(); }
-            if let Err(e) = self.run("ROLLBACK") {
+            if let Err(e) = self.run_own("ROLLBACK") {
                 self.close_stream();
                 return Err(Error::new(format!("the ROLLBACK of the open transaction failed, so the driver closed \
                                                the connection: {}", e.message())));
