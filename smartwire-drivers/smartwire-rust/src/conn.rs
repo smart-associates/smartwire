@@ -1113,6 +1113,26 @@ fn sets_datestyle(sql: &str) -> bool {
     };
     let word = |i: usize| -> (String, usize) {
         let i = skip(i);
+        // (QUOTED SET NAME, review of #1126) NPS takes a double-quoted
+        // parameter name too: SET "DATESTYLE" and SET "datestyle" both
+        // change the DateStyle (proven live on 7.2 and 11.2). So read a
+        // quoted name by its content ("" is one quote) and compare it
+        // without case, as the server does. A name with no closing quote
+        // is no name.
+        if b.get(i) == Some(&b'"') {
+            let mut j = i + 1;
+            let mut name = String::new();
+            while j < b.len() {
+                if b[j] == b'"' {
+                    if b.get(j + 1) == Some(&b'"') { name.push('"'); j += 2; continue; }
+                    return (name.to_ascii_uppercase(), j + 1);
+                }
+                let k = j + sql[j..].chars().next().map_or(1, char::len_utf8);
+                name.push_str(&sql[j..k]);
+                j = k;
+            }
+            return (String::new(), j);
+        }
         let mut j = i;
         while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') { j += 1; }
         (sql[i..j].to_ascii_uppercase(), j)
@@ -9381,6 +9401,8 @@ END_PROC;";
     mod line_end_b2;
     /// The bulk load (CATALOG-AND-LOAD.md section 7).
     mod bulk_load_b2;
+    /// The cross-driver rules of the reviews after the bulk load.
+    mod load_rules_fu;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
