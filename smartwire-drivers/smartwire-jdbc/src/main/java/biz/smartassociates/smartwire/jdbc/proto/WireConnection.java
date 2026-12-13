@@ -3257,6 +3257,8 @@ public final class WireConnection {
     /** Tests: runs after the walk opened the root, so a test can swap a
      *  directory in the race window (#122). */
     static Runnable extTestAfterRoot;
+    /** Tests: act as a platform with no SecureDirectoryStream (Windows, macOS), as on Linux. */
+    public static volatile boolean extTestNoSecureWalk;
     /** Tests (#656 review): runs before each log open, so a test can put a link in the window. */
     public static java.util.function.Consumer<java.io.File> extTestBeforeLogOpen;
 
@@ -3356,7 +3358,7 @@ public final class WireConnection {
         if(rel==null || rel.getNameCount()<2 || rel.startsWith(".."))
             throw new ExtRefusedException("external-table path refused: '"+p+"' does not lie below localDataDir '"+root+"' (GH #122)");
         java.nio.file.DirectoryStream<java.nio.file.Path> top=java.nio.file.Files.newDirectoryStream(root);
-        if(!(top instanceof java.nio.file.SecureDirectoryStream)){
+        if(extTestNoSecureWalk || !(top instanceof java.nio.file.SecureDirectoryStream)){
             top.close();
             throw new ExtRefusedException("external-table path refused: '"+p+"' is below a subdirectory of "
                 +"localDataDir, and this platform has no safe descriptor walk for a write there; "
@@ -3676,7 +3678,30 @@ public final class WireConnection {
             // name NAME.2, NAME.3, ... so no log is lost and no file is changed.
             String base=fn.toString()+suffix;
             java.io.File used=null;
+            // LOCAL_DATA_DIR LOGS OFF LINUX (review of #1117, S1): during a load
+            // the log goes into the private work directory that the driver just
+            // made (inWorkDir above checked the server path). The general open
+            // below needs a SecureDirectoryStream for a directory below
+            // localDataDir, and Windows and macOS have none, so the log was
+            // discarded and the bad rows of the load were lost. The work
+            // directory is a real path with no link (FileLoad), so the log is
+            // created directly in it: CREATE_NEW, no link follow.
+            java.nio.file.Path leaf=fl==null ? null
+                : java.nio.file.Paths.get(stripVerbatim(logDir)).resolve(base).getFileName();
             for(int i=1;i<=MAX_LOG_SUFFIX && sink==null;i++){
+                if(fl!=null){
+                    java.nio.file.Path wp=fl.dir.resolve(i==1?leaf.toString():leaf+"."+i);
+                    if(java.nio.file.Files.exists(wp,java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                    if(extTestBeforeLogOpen!=null) extTestBeforeLogOpen.accept(wp.toFile());
+                    try {
+                        sink=java.nio.channels.Channels.newOutputStream(java.nio.file.Files.newByteChannel(wp,extOpenOptions(OUT_CREATE_NEW)));
+                        used=wp.toFile();
+                        java.util.function.UnaryOperator<java.io.OutputStream> wrap=extTestLogStream;
+                        if(wrap!=null) sink=wrap.apply(sink);
+                    }
+                    catch(java.nio.file.FileAlreadyExistsException race){ /* taken meanwhile: next name */ }
+                    continue;
+                }
                 java.io.File f=checkedExtTabFile(new java.io.File(logDir, i==1?base:base+"."+i));
                 // Skip a taken name (a link too) without an open. CREATE_NEW below
                 // still refuses a name that appears after this check.
@@ -3695,7 +3720,7 @@ public final class WireConnection {
             if(sink==null)
                 throw new IOException("the names '"+base+"' to '"+base+"."+MAX_LOG_SUFFIX
                     +"' all exist (GH #656). Remove old log files or set another LOGDIR.");
-            if(!used.getName().equals(base))
+            if(!used.getName().equals(leaf==null ? base : leaf.toString()))
                 addNotice("WARNING: external table: the server log file '"+base+"' exists; the driver"
                     +" wrote the log to '"+used.getPath()+"' and did not change the existing file (GH #656).");
         } catch (IOException | RuntimeException refuse) {
@@ -3706,7 +3731,7 @@ public final class WireConnection {
             // checks in extLoadFile and extUnloadInit still refuse and fail.
             // A RuntimeException (a path that the OS refuses) is the same case:
             // it must not stop the read before 'Z' (#513, cancel cleanup rule).
-            logDiscarded(fn+suffix, String.valueOf(refuse.getMessage()));
+            logDiscarded(fn+suffix, String.valueOf(refuse.getMessage()), fl!=null);
         }
         // Cancel cleanup rule (#513): a log problem is never an error. After a
         // cancel the server still sends its log, and the directory or the disk
@@ -3722,7 +3747,7 @@ public final class WireConnection {
                 if(fo==null) continue;
                 try { fo.write(blk); }
                 catch(IOException | RuntimeException w){
-                    logDiscarded(fn+suffix, "the write failed: "+w.getMessage());
+                    logDiscarded(fn+suffix, "the write failed: "+w.getMessage(), fl!=null);
                     closeQuietly(fo);
                     fo=null;
                 }
@@ -3730,15 +3755,17 @@ public final class WireConnection {
         } finally {
             if(fo!=null){
                 try { fo.close(); }
-                catch(IOException | RuntimeException c){ logDiscarded(fn+suffix, "the close failed: "+c.getMessage()); }
+                catch(IOException | RuntimeException c){ logDiscarded(fn+suffix, "the close failed: "+c.getMessage(), fl!=null); }
             }
         }
     }
 
     /** A server log that the driver could not keep: a WARNING, never an error. */
-    private void logDiscarded(String name, String why){
+    private void logDiscarded(String name, String why, boolean load){
+        // A load writes its log into its own work directory, so the LOGDIR
+        // hint is wrong there (review of #1117, S1): only the cause is given.
         String m="external table: the driver discarded the server log file '"+name+"': "+why
-            +" Set LOGDIR inside localDataDir to keep the log.";
+            +(load ? "" : " Set LOGDIR inside localDataDir to keep the log.");
         LOG.warning(m);
         addNotice("WARNING: "+m);
     }
