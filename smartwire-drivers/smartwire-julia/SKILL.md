@@ -50,6 +50,19 @@ Cat.ddl(conn, "external_table", "ADMIN", "EXT")
 Cat.export_ddl(conn, "ADMIN"; objects=["table", "view"])   # DDL of a schema, in run order
 ```
 A missing schema or object throws. A refused object throws and is named.
+Names read as in SQL: a plain name folds to the server's identifier_case
+(`export_ddl(conn, "admin")` exports ADMIN), a name in double quotes keeps its
+case (`"\"admin\""`). `Cat.fetch` does not fold. The DDL renderer refuses a `;`
+outside a literal, text that does not end and `END_PROC` in a body.
+
+## Transactions, on_connect, status
+```julia
+SmartWire.transaction(conn) do ... end          # COMMIT, ROLLBACK on an exception
+SmartWire.connect(...; on_connect = c -> SmartWire.query(c, "SET ..."))
+SmartWire.status_message(conn)                  # "INSERT 0 5"
+```
+A nested block, an open transaction and COMMIT or ROLLBACK text in the block
+throw and send nothing. NPS comments nest; a `--` comment ends at CR or LF.
 
 ## Test
 ```bash

@@ -396,6 +396,12 @@ mutable struct Connection
     catalog_db::Union{String,Nothing}
     # (Contract 5.1) The identifier_case of the server, read once.
     catalog_case::Union{String,Nothing}
+    # (Contract 6) true while SmartWire.transaction runs its block: a COMMIT or
+    # ROLLBACK in the SQL text is refused, and a nested block is refused.
+    tx_block::Bool
+    # (Contract 6) The last command tag, for example "INSERT 0 5"
+    # (SmartWire.status_message).
+    status_tag::Union{String,Nothing}
     late_pending::Bool     # a late 'E' can still arrive (in a transaction)
     late_abort::Bool       # a late cancel aborted the transaction
 
@@ -406,7 +412,7 @@ mutable struct Connection
             nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing,
             :latin9, String[], :auto, ReentrantLock(),
             0, 0.0, 0.0, 0, nothing, 0, false, 0, false, 0, false, 0, nothing,
-            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, nothing, false, false)
+            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, nothing, false, nothing, false, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -950,7 +956,11 @@ function connect(; host::String, database::String, user::String,
                  tcp_keepalive_interval::Integer=15, tcp_keepalive_count::Integer=4,
                  drain_timeout=60, char_varchar_encoding::AbstractString="latin9",
                  json_encoding::AbstractString="auto",
-                 session=nothing)
+                 session=nothing, on_connect=nothing)
+    # (Contract 6) A wrong on_connect fails before any I/O.
+    on_connect === nothing || hasmethod(on_connect, Tuple{Connection}) ||
+        throw(SmartWireError("on_connect must be a function that takes the connection, got " *
+            "$(repr(on_connect)); no connection was opened"))
     # (#953) An unknown encoding fails here, before any I/O.
     char_enc = parse_char_encoding(char_varchar_encoding)
     json_enc = parse_json_encoding(json_encoding)
@@ -1025,8 +1035,41 @@ function connect(; host::String, database::String, user::String,
         close_now(c)    # every refusal and error closes the socket (and TLS state)
         rethrow()
     end
+    on_connect === nothing || run_on_connect!(c, on_connect)
     c
 end
+
+# (Contract 6) The callable gets the open connection, after the login and the
+# session settings, before connect returns. A failure closes the connection and
+# the error goes to the caller: a half set-up session must not reach the caller.
+# A transaction left open is refused: the first statement of the caller would
+# join it.
+function run_on_connect!(c::Connection, on_connect)
+    try
+        on_connect(c)
+        c.in_tx && throw(SmartWireError("on_connect left a transaction open: send COMMIT or " *
+            "ROLLBACK in on_connect"))
+    catch
+        try
+            c.closed || close(c)
+        catch ce
+            @warn "on_connect failed, and the close of the connection failed too" exception = ce
+            close_now(c)
+        end
+        rethrow()
+    end
+end
+
+"""
+    SmartWire.status_message(c) -> Union{String,Nothing}
+
+(Contract 6) The command tag of the last statement of the last call that
+completed on the connection, for example "INSERT 0 5" or "SELECT". A statement
+list gives the tag of its last statement that completed. When the first
+statement of a call fails, it is `nothing`. A stream gives its tag after the
+last row has been read.
+"""
+status_message(c::Connection) = c.status_tag
 
 function connect_session!(c::Connection, user, password, security_level, kerberos,
                           ssl_verify, ssl_root_cert, database, require_forward_secrecy)
@@ -2044,6 +2087,18 @@ function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=no
     end
 end
 
+# (Contract 6) True when a statement of the SQL text is COMMIT or ROLLBACK (NPS
+# 7.2 and 11.2 reject END and ABORT). A text that cannot be split counts as a
+# hit when its first keyword is COMMIT or it holds a ROLLBACK word anywhere: the
+# check may refuse a text that only mentions the word, never miss a statement.
+function tx_end_in_text(sql::AbstractString)::Bool
+    occursin(r"commit|rollback"i, sql) || return false
+    heads = statement_heads(sql)
+    heads === nothing && return first_keyword_is(sql, "COMMIT") ||
+        occursin(r"(?<![A-Za-z0-9_])ROLLBACK(?![A-Za-z0-9_])"i, sql)
+    any(h -> h in ("COMMIT", "ROLLBACK"), heads)
+end
+
 function locked_call(c::Connection, sql::String; sink=nothing, timeout::Real=0)::Vector{Result}
     # The state can change while the call waited for the lock.
     c.closed && throw(SmartWireError("connection is closed"))
@@ -2053,6 +2108,12 @@ function locked_call(c::Connection, sql::String; sink=nothing, timeout::Real=0):
     # statement before: read it first, never as the answer of this statement.
     # A short probe (10 ms) lets bytes in the kernel reach the socket buffer.
     c.late_pending && data_within(c, 2 * PROBE_SECONDS) && read_late_error!(c)
+    # (Contract 6) Inside SmartWire.transaction the block ends the transaction.
+    # A COMMIT or ROLLBACK in the SQL text would end it in the middle, and the
+    # rest of the block would run outside the transaction that the caller asked for.
+    c.tx_block && tx_end_in_text(sql) &&
+        throw(SmartWireError("COMMIT or ROLLBACK in the SQL text inside SmartWire.transaction: the " *
+            "block commits or rolls back at its end; nothing was sent"))
     # In a failed transaction the server ignores every statement and still
     # answers with a tag, and it answers COMMIT with "COMMIT" while it rolls
     # back. So refuse the statement here, and make COMMIT a ROLLBACK that
@@ -2258,6 +2319,7 @@ query_msg(sql::String) = vcat(UInt8['P', 0xFF, 0xFF, 0xFF, 0xFF], Vector{UInt8}(
 # so the connection stays in step, and run_call decides what the caller sees.
 function run_query(c::Connection, sql::String; sink=nothing)
     c.tx_tag = nothing
+    c.status_tag = nothing     # a statement that fails first has no tag
     c.server_err = nothing
     # (#266 review) A load failure is recorded for the call that had it. The
     # 'Z' branch and the error path below report and clear it. Clear it here
@@ -2476,6 +2538,7 @@ function run_query(c::Connection, sql::String; sink=nothing)
                 unl_drop!(c)   # (#862) this statement is complete: its file is a result
                 tag = split(String(body), '\0')[1]
                 note_tx_tag!(c, tag)
+                c.status_tag = String(tag)
                 # (#253) Tag k answers statement k of the text. When the
                 # text cannot be split, only the first tag of a text that
                 # starts with COMMIT is known to answer a COMMIT.

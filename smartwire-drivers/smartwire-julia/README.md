@@ -244,6 +244,7 @@ before any network I/O.
 | `char_varchar_encoding` | `AbstractString` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR bytes: `latin9`, `latin1` or `utf8`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-953). |
 | `json_encoding` | `AbstractString` | `"auto"` | Decoder of JSON, JSONB and JSONPATH values: `auto`, `utf8` or `latin9`. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `session` | `Dict`, `NamedTuple`, list of pairs or `nothing` | `nothing` | Session settings of this connection. See [Session settings](#session-settings-986). |
+| `on_connect` | function or `nothing` | `nothing` | `on_connect(conn)` runs after the login and the session settings, before `connect` returns. See [Transactions, on_connect and status message](#transactions-on_connect-and-status-message). |
 
 The three `tcp_keepalive_*` values must be integers from 1 to 2147483647.
 `ssl_verify` or `ssl_root_cert` with `security_level=1` throws.
@@ -273,6 +274,8 @@ conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
 | `SmartWire.query_timeout(c::Connection)` | `Float64` | The default query timeout in seconds; `0` means no limit. |
 | `SmartWire.set_query_timeout!(c::Connection, seconds)` | `Float64` | Set the default query timeout. |
 | `SmartWire.session_settings(c::Connection)` | `Vector` of `(name, value, source)` | The session settings that `connect` applied. |
+| `SmartWire.transaction(f, c::Connection)` | value of `f` | BEGIN, `f()`, COMMIT. ROLLBACK on an exception. See [Transactions, on_connect and status message](#transactions-on_connect-and-status-message). |
+| `SmartWire.status_message(c::Connection)` | `String` or `nothing` | The last command tag, for example `"INSERT 0 5"`. |
 | `SmartWire.Catalog.*` | rows or DDL text | The catalog API. See [Catalog and DDL](#catalog-and-ddl-1041). |
 
 Notes:
@@ -556,6 +559,57 @@ SmartWire.query(conn, "SELECT ..."; timeout=0)          # one call with no limit
   marks the transaction as failed and throws `57014`. A later COMMIT throws
   "rolled back, not committed" (`40000`). The connection stays open.
 
+## Transactions, on_connect and status message
+
+```julia
+SmartWire.transaction(conn) do
+    SmartWire.execute(conn, "INSERT INTO t VALUES (1)")
+end                                             # COMMIT; ROLLBACK on an exception
+
+conn = SmartWire.connect(host="nps-host", database="DEV", user="admin", password="secret",
+                         on_connect = c -> SmartWire.query(c, "SET TIMEZONE TO 'UTC'"))
+SmartWire.status_message(conn)                  # "SET VARIABLE"
+```
+
+- `transaction` refuses a nested block, and a call while a transaction is open
+  or failed. It sends nothing then. NPS has no savepoints.
+- Inside the block, a COMMIT or ROLLBACK in the SQL text throws and sends
+  nothing. The block commits or rolls back at its end. The word inside a
+  literal or a comment is not a statement.
+- When the ROLLBACK after an error fails too, the driver logs a warning and the
+  exception of the block goes on.
+- `on_connect` is checked before any network I/O. When it throws, the driver
+  closes the connection and the error goes to the caller. When it leaves a
+  transaction open, `connect` throws and closes the connection.
+- `status_message(conn)` gives the command tag of the last statement that
+  completed. After a failed first statement it is `nothing`.
+- The driver has no connection pool and no cursor object, so `pool.stats()`,
+  `callproc` and `rownumber` do not exist here.
+
+## Names
+
+One rule reads a name in every named catalog function and in the bulk load of
+a later release. `Cat.fold_name(Cat.DOC, case, text)` is that rule.
+
+```julia
+Cat.export_ddl(conn, "admin")          # the schema ADMIN
+Cat.columns(conn, "admin", "icx_straße")   # the table ICX_STRAßE
+Cat.tables(conn; schema="\"MixedCase\"") # the schema MixedCase
+Cat.fetch(conn, "columns"; schema="ADMIN", relation="T")   # generic call: no fold
+```
+
+- The driver reads `identifier_case` once for each connection. A plain name
+  and a plain LIKE pattern fold with the section `identifier_folds` of the
+  catalog file. An `identifier_case` with no row there is an error.
+- The fold works on each character. A character with no single-character
+  upper case stays: NPS stores `icx_straße` as `ICX_STRAßE`.
+- A name in double quotes keeps its case. A name that starts with a quote must
+  end with one, and every quote inside must be doubled.
+- A call with only quoted names sends no `identifier_case` query.
+- `Cat.fetch` takes the name as NPS stores it. A tool that lists objects and
+  then asks for the DDL of each one passes the stored name in double quotes.
+- `Cat.keys` of a table that does not exist throws (no such object).
+
 ## Catalog and DDL (#1041)
 
 `SmartWire.Catalog` lists the objects of a database and gives the CREATE text
@@ -580,8 +634,10 @@ Cat.ddl(conn, "procedure", "ADMIN", "P"; arguments="(INTEGER, CHARACTER VARYING(
 
 - Each list is a `Vector` of `NamedTuple` rows, which is a Tables.jl table:
   `DataFrame(Cat.tables(conn))` works. The column names come from the file.
-- A name is the name as NPS stores it. An unquoted name is upper case. The
-  functions do not change the case.
+- A name reads as in an SQL statement. A plain name folds to the
+  `identifier_case` of the server (upper case on NPS): `Cat.export_ddl(conn,
+  "admin")` exports ADMIN. A name in double quotes keeps its case
+  (`"\"MixedCase\""`; `""` is one quote). See [Names](#names).
 - `pattern` and `schema` of a list function are LIKE patterns (`%`, `_`).
   `Cat.like_escape(name)` gives the pattern for one exact name.
 - `database` reads the catalog of another database. `system=true` also lists
@@ -594,6 +650,14 @@ Cat.ddl(conn, "procedure", "ADMIN", "P"; arguments="(INTEGER, CHARACTER VARYING(
   never an empty list for an error.
 - Values go through the literal API of the driver. A name that becomes an
   identifier is quoted. A NUL byte is refused.
+- The DDL of an object holds text of its owner: a column default, a view
+  definition, a procedure body. The renderer refuses a `;` outside a literal,
+  a literal, name or comment that does not end, a `--` comment at the end of a
+  field and `END_PROC` in a body. A NULL in a literal or name placeholder of a
+  DDL rule is an error, never an empty text.
+- NPS block comments nest (`/* a /* b */ c */` is one comment) and a `--`
+  comment ends at `\r` or `\n`. Every statement scanner of the driver reads
+  them so.
 
 ### More catalog lists and the schema export (CATALOG-AND-LOAD.md)
 
@@ -624,8 +688,9 @@ stmts = Cat.export_ddl(conn, "ADMIN"; objects=["table", "view"])
   external_table, view, procedure and synonym. It does not export functions,
   aggregates, libraries or materialized views. A schema that holds only those
   gives an empty list.
-- `export_ddl` throws when the schema does not exist. NPS keeps a name in
-  upper case unless it was quoted, so `"admin"` does not find `ADMIN`.
+- `export_ddl` throws when the schema does not exist. The plain name `admin`
+  finds ADMIN. The quoted name `"\"admin\""` looks for the lower-case schema
+  and finds none.
 - `objects` limits the kinds. A kind is case-insensitive. A plain string, an
   empty list and an unknown kind throw.
 - A rule that refuses a listed object, or an object that is gone, throws an
