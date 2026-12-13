@@ -863,6 +863,33 @@ int smartwire_begin(smartwire_conn *c);
 int smartwire_commit(smartwire_conn *c);
 int smartwire_rollback(smartwire_conn *c);
 
+/*
+ * (CATALOG-AND-LOAD.md section 6) Transaction block and procedure call.
+ *
+ * smartwire_transaction() sends BEGIN, calls fn(c, arg), and then sends COMMIT
+ * when fn returned 0 and no statement of the block failed. Else it sends
+ * ROLLBACK and returns -1 with smartwire_error(). It returns 0 only after a
+ * COMMIT that the server confirmed. Rules:
+ *   - NPS has no savepoints. The block refuses to start when a transaction is
+ *     open or failed, and a nested block fails (25001); nothing is sent.
+ *   - Inside fn, smartwire_begin(), smartwire_commit(), smartwire_rollback()
+ *     and SQL text that starts COMMIT, END, ROLLBACK or ABORT fail and send
+ *     nothing. Only the block ends its own transaction.
+ *   - A statement of the block that fails and that fn ignores fails the
+ *     transaction on NPS. The block then rolls back and returns -1 with
+ *     SQLSTATE 40000; it never reports a commit.
+ *   - A failed ROLLBACK after a failed block is a WARNING on stderr. The error
+ *     text is the one of the block.
+ * smartwire_callproc() runs CALL name(?, ...) with the params bound as for
+ * smartwire_query_params(). name is NAME or SCHEMA.NAME; each part is a plain
+ * name or a double-quoted name. Any other text fails and sends nothing. The
+ * result set of the procedure is the result.
+ */
+typedef int (*smartwire_tx_fn)(smartwire_conn *c, void *arg);
+int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg);
+smartwire_result *smartwire_callproc(smartwire_conn *c, const char *name, int nparams,
+                                     const char *const *params);
+
 /* ---- typed accessors (0.2.12, #981) -------------------------------------------
  *
  * Read a value of a result (also the current row of a stream, row 0) as a

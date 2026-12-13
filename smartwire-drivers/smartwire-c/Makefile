@@ -171,6 +171,10 @@ build/load_guard_b2_test: test/load_guard_b2_test.c test/fake_wire_981.h src/sma
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/load_guard_b2_test.c -ldl -lpthread
 
+build/b1_api_test: test/b1_api_test.c test/fake_wire_981.h src/smartwire.c include/smartwire.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ test/b1_api_test.c -ldl -lpthread
+
 build/cr_scan_b2_test: test/cr_scan_b2_test.c test/fake_wire_981.h src/smartwire.c include/smartwire.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -o $@ test/cr_scan_b2_test.c -ldl -lpthread
@@ -425,7 +429,7 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
        build/sqlstate_817_test \
        build/unload_overwrite_656_test build/unload_cleanup_862_test build/auth_code2_786_test \
        build/char_encoding_948_test build/utf8_strict_1005_test build/json_1063_test \
-       build/catalog_948_test build/tx_981_test build/typed_981_test build/stmt_981_test build/load_guard_b2_test build/cr_scan_b2_test \
+       build/catalog_948_test build/tx_981_test build/typed_981_test build/stmt_981_test build/load_guard_b2_test build/cr_scan_b2_test build/b1_api_test \
        build/session_981_test
 	./build/error_frame_test && ./build/decoder_bounds_test && \
 	./build/ssl_negotiate_test && ./build/anon_tls_test && \
@@ -444,7 +448,7 @@ check: sw-env-check build/error_frame_test build/decoder_bounds_test build/ssl_n
 	./build/text_row_types_663_test && ./build/sigpipe_746_test && \
 	./build/stream_816_test && ./build/sqlstate_817_test && ./build/unload_overwrite_656_test && ./build/unload_cleanup_862_test && ./build/auth_code2_786_test && \
 	./build/char_encoding_948_test && ./build/utf8_strict_1005_test && ./build/json_1063_test && \
-	./build/catalog_948_test && ./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && ./build/load_guard_b2_test && ./build/cr_scan_b2_test && \
+	./build/catalog_948_test && ./build/tx_981_test && ./build/typed_981_test && ./build/stmt_981_test && ./build/load_guard_b2_test && ./build/cr_scan_b2_test && ./build/b1_api_test && \
 	./build/session_981_test && $(MAKE) --no-print-directory session-ubsan && \
 	python3 tools/gen_session_catalog.py --check && \
 	python3 tools/gen_catalog_queries.py --check && \
