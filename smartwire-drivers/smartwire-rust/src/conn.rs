@@ -132,6 +132,9 @@ pub(crate) struct LoadExpect {
     pub(crate) file: std::path::PathBuf,
     pub(crate) dir: std::path::PathBuf,
     pub(crate) served: bool,
+    /// Log files that the driver could not write. They are WARNINGS of the
+    /// load, never errors (#513): the helper reports them when the call ends.
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Driver error: the message and, when known, the SQLSTATE.
@@ -3646,21 +3649,30 @@ impl Connection {
             let parent = joined.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
             // Both sides canonical: exp.dir is the plain form that went
             // into the SQL; canonicalize() of it is the form of the parent.
-            let inside = named && std::fs::canonicalize(parent).ok().is_some_and(|d|
-                std::fs::canonicalize(&exp.dir).ok().as_deref() == Some(d.as_path()));
+            let work = std::fs::canonicalize(&exp.dir).ok();
+            let inside = named && work.is_some() && std::fs::canonicalize(parent).ok() == work;
+            // The work directory itself is gone (removed from outside, or a
+            // disk problem). That is a log problem, not a path that leaves the
+            // directory, so it is a WARNING, never a refusal.
+            let work_gone = work.is_none();
             // A refused or failed write goes to a sink that cannot fail:
             // a return before 'Z' closes the connection mid-answer, and a
             // close mid-query restarts NPS 7.2 (#188).
+            let mut warn: Option<String> = None;
             let mut f: Box<dyn Write> = if inside {
                 match self.open_log_unique(&path) {
                     Ok((f, _)) => Box::new(f),
                     Err(e) => {
                         let why = match e { OpenFail::Violation(w) => w, OpenFail::Io(e) => e.to_string() };
-                        self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} \
-                                                 of the load: {why}"));
+                        warn = Some(format!("external table: the driver cannot write the log file {path:?} of the \
+                                             load: {why}"));
                         Box::new(std::io::sink())
                     }
                 }
+            } else if work_gone && named {
+                warn = Some(format!("external table: the driver cannot write the log file {path:?} of the load: \
+                                     the work directory {:?} is gone", exp.dir));
+                Box::new(std::io::sink())
             } else {
                 self.ext_refuse(format!(
                     "external table: the server asked to write the log file {path:?} outside the work directory \
@@ -3672,11 +3684,12 @@ impl Connection {
                 if n == 0 { break; }
                 let block = self.read_n(n as usize)?;
                 if let Err(e) = f.write_all(&block) {
-                    self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} of the \
-                                             load: {e}"));
+                    warn.get_or_insert_with(|| format!("external table: the driver cannot write the log file {path:?} of \
+                                                        the load: {e}"));
                     f = Box::new(std::io::sink());
                 }
             }
+            if let (Some(w), Some(exp)) = (warn, &mut self.load_expect) { exp.warnings.push(w); }
             return Ok(());
         }
         // (#514) With local_data_dir set, the server's log directory (/tmp by
