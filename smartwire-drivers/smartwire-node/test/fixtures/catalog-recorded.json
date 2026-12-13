@@ -1774,6 +1774,46 @@
      "ADMIN",
      "I970C%"
     ]
+   },
+   {
+    "sql": "SELECT identifier_case",
+    "values": [],
+    "columns": [
+     "IDENTIFIER_CASE"
+    ],
+    "rows": [
+     [
+      "UPPERCASE"
+     ]
+    ]
+   },
+   {
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_T",
+     200000
+    ],
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB2",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      "OWNER3",
+      "issue 970 catalog table",
+      "5279897"
+     ]
+    ]
    }
   ],
   "ddl": [
@@ -3600,6 +3640,46 @@
     "values": [
      "ADMIN",
      "I970C%"
+    ]
+   },
+   {
+    "sql": "SELECT identifier_case",
+    "values": [],
+    "columns": [
+     "IDENTIFIER_CASE"
+    ],
+    "rows": [
+     [
+      "UPPERCASE"
+     ]
+    ]
+   },
+   {
+    "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema = ? AND tablename = ? AND objid > ?",
+    "values": [
+     "ADMIN",
+     "I970C_T",
+     200000
+    ],
+    "columns": [
+     "DATABASE",
+     "SCHEMA",
+     "TABLENAME",
+     "OBJTYPE",
+     "OWNER",
+     "DESCRIPTION",
+     "OBJID"
+    ],
+    "rows": [
+     [
+      "DB1",
+      "ADMIN",
+      "I970C_T",
+      "TABLE",
+      "OWNER2",
+      "issue 970 catalog table",
+      "243113792"
+     ]
     ]
    }
   ],

@@ -51,7 +51,7 @@ pool = SmartWire::Pool.new(size: 2, checkout_timeout: 1, **opts)
 a = pool.with { |c| c.query('SELECT 1'); cl.(c) }
 b = pool.with { |c| c.query('SELECT 1'); cl.(c) }
 check(a.equal?(b) && logins.call == 1, "one connection reused: logins #{logins.call}")
-check(pool.stats == { size: 2, open: 1, idle: 1, in_use: 0 }, "stats: #{pool.stats}")
+check(pool.stats.slice(:size, :open, :idle, :in_use) == { size: 2, open: 1, idle: 1, in_use: 0 }, "stats: #{pool.stats}")
 
 # ---- limit and timeout ------------------------------------------------------------
 c1 = pool.checkout
@@ -145,7 +145,7 @@ err = outcomes.find { |o| o.is_a?(Exception) }
 check(err.is_a?(SmartWire::Error) && err.message.include?('not checked out'), "the other raises: #{err.inspect}")
 idle = pool4.instance_variable_get(:@idle)
 check(idle.count { |x| x.equal?(cl.(dc)) } == 1, "the idle list holds it once: #{idle.size}")
-check(pool4.stats == { size: 2, open: 1, idle: 1, in_use: 0 }, "capacity count: #{pool4.stats}")
+check(pool4.stats.slice(:size, :open, :idle, :in_use) == { size: 2, open: 1, idle: 1, in_use: 0 }, "capacity count: #{pool4.stats}")
 x1 = pool4.checkout
 x2 = pool4.checkout
 check(!cl.(x1).equal?(cl.(x2)), 'two checkouts get two different connections')
@@ -218,7 +218,7 @@ rescue SmartWire::Error => e
   check(e.message.include?('not checked out'), "the late checkin raises: #{e.message}")
 end
 check(lb.in_transaction? && fake.seen.size == n, "B's transaction is untouched, nothing was sent: #{fake.seen[n..].inspect}")
-check(pool5.stats == { size: 2, open: 1, idle: 0, in_use: 1 }, "the late checkin changed no count: #{pool5.stats}")
+check(pool5.stats.slice(:size, :open, :idle, :in_use) == { size: 2, open: 1, idle: 0, in_use: 1 }, "the late checkin changed no count: #{pool5.stats}")
 lc = pool5.checkout
 check(!lc.instance_variable_get(:@client).equal?(lb.instance_variable_get(:@client)),
       'C gets another connection, never the one that B holds')

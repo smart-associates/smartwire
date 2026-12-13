@@ -49,5 +49,9 @@
          packaging/tests/test_catalog_queries_943.py and tests/AuthSecurityTest
          (Catalog1015) fail when the two differ. -->
     <EmbeddedResource Include="catalog-queries.json" LogicalName="SmartAssociates.SmartWire.catalog-queries.json" />
+    <!-- Batch B2: exact copy of smartwire-drivers/bulk-load.json (the rules of
+         the bulk load); packaging/bulk_load.py and tests/AuthSecurityTest
+         (LoadB2) fail when the two differ. -->
+    <EmbeddedResource Include="bulk-load.json" LogicalName="SmartAssociates.SmartWire.bulk-load.json" />
   </ItemGroup>
 </Project>

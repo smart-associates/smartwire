@@ -332,6 +332,13 @@ public sealed class SmartWireDataReader : DbDataReader
     public IReadOnlyList<string> Notices =>
         _fixedNotices ?? (_s.Finished.IsSet && _cmd is not null ? _cmd.Notices : Array.Empty<string>());
 
+    /// <summary>The command tag of the last statement of the text, for
+    /// example <c>INSERT 0 5</c> (see <see cref="SmartWireCommand.StatusMessage"/>).
+    /// Null until the answer has ended: it is there when the last row is
+    /// read or the reader is closed.</summary>
+    public string? StatusMessage =>
+        _s.Finished.IsSet && _cmd is not null ? _cmd.StatusMessage : null;
+
     public override int FieldCount => _r.Columns.Count;
     public override bool HasRows
     {

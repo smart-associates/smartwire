@@ -244,6 +244,7 @@ before any network I/O.
 | `char_varchar_encoding` | `AbstractString` | `"latin9"` | Decoder of CHAR, VARCHAR and VARFIXEDCHAR bytes: `latin9`, `latin1` or `utf8`. See [CHAR and VARCHAR encoding](#char-and-varchar-encoding-953). |
 | `json_encoding` | `AbstractString` | `"auto"` | Decoder of JSON, JSONB and JSONPATH values: `auto`, `utf8` or `latin9`. See [JSON encoding](#json-jsonb-and-jsonpath-encoding-1063). |
 | `session` | `Dict`, `NamedTuple`, list of pairs or `nothing` | `nothing` | Session settings of this connection. See [Session settings](#session-settings-986). |
+| `on_connect` | function or `nothing` | `nothing` | `on_connect(conn)` runs after the login and the session settings, before `connect` returns. See [Transactions, on_connect and status message](#transactions-on_connect-and-status-message). |
 
 The three `tcp_keepalive_*` values must be integers from 1 to 2147483647.
 `ssl_verify` or `ssl_root_cert` with `security_level=1` throws.
@@ -273,6 +274,8 @@ conn = SmartWire.connect(host="nps-host", database="DEV", user="admin",
 | `SmartWire.query_timeout(c::Connection)` | `Float64` | The default query timeout in seconds; `0` means no limit. |
 | `SmartWire.set_query_timeout!(c::Connection, seconds)` | `Float64` | Set the default query timeout. |
 | `SmartWire.session_settings(c::Connection)` | `Vector` of `(name, value, source)` | The session settings that `connect` applied. |
+| `SmartWire.transaction(f, c::Connection)` | value of `f` | BEGIN, `f()`, COMMIT. ROLLBACK on an exception. See [Transactions, on_connect and status message](#transactions-on_connect-and-status-message). |
+| `SmartWire.status_message(c::Connection)` | `String` or `nothing` | The last command tag, for example `"INSERT 0 5"`. |
 | `SmartWire.Catalog.*` | rows or DDL text | The catalog API. See [Catalog and DDL](#catalog-and-ddl-1041). |
 
 Notes:
@@ -556,6 +559,110 @@ SmartWire.query(conn, "SELECT ..."; timeout=0)          # one call with no limit
   marks the transaction as failed and throws `57014`. A later COMMIT throws
   "rolled back, not committed" (`40000`). The connection stays open.
 
+## Transactions, on_connect and status message
+
+```julia
+SmartWire.transaction(conn) do
+    SmartWire.execute(conn, "INSERT INTO t VALUES (1)")
+end                                             # COMMIT; ROLLBACK on an exception
+
+conn = SmartWire.connect(host="nps-host", database="DEV", user="admin", password="secret",
+                         on_connect = c -> SmartWire.query(c, "SET TIMEZONE TO 'UTC'"))
+SmartWire.status_message(conn)                  # "SET VARIABLE"
+```
+
+- `transaction` refuses a nested block, and a call while a transaction is open
+  or failed. It sends nothing then. NPS has no savepoints.
+- Inside the block, a COMMIT or ROLLBACK in the SQL text throws and sends
+  nothing. The block commits or rolls back at its end. The word inside a
+  literal or a comment is not a statement.
+- When the ROLLBACK after an error fails too, the driver logs a warning and the
+  exception of the block goes on.
+- `on_connect` is checked before any network I/O. When it throws, the driver
+  closes the connection and the error goes to the caller. When it leaves a
+  transaction open, `connect` throws and closes the connection.
+- `status_message(conn)` gives the command tag of the last statement that
+  completed. After a failed first statement it is `nothing`.
+- The driver has no connection pool and no cursor object, so `pool.stats()`,
+  `callproc` and `rownumber` do not exist here.
+
+## Names
+
+One rule reads a name in every named catalog function and in the bulk load. `Cat.fold_name(Cat.DOC, case, text)` is that rule.
+
+```julia
+Cat.export_ddl(conn, "admin")          # the schema ADMIN
+Cat.columns(conn, "admin", "icx_straße")   # the table ICX_STRAßE
+Cat.tables(conn; schema="\"MixedCase\"") # the schema MixedCase
+Cat.fetch(conn, "columns"; schema="ADMIN", relation="T")   # generic call: no fold
+```
+
+- The driver reads `identifier_case` once for each connection. A plain name
+  and a plain LIKE pattern fold with the section `identifier_folds` of the
+  catalog file. An `identifier_case` with no row there is an error.
+- The fold works on each character. A character with no single-character
+  upper case stays: NPS stores `icx_straße` as `ICX_STRAßE`.
+- A name in double quotes keeps its case. A name that starts with a quote must
+  end with one, and every quote inside must be doubled.
+- A call with only quoted names sends no `identifier_case` query.
+- `Cat.fetch` takes the name as NPS stores it. A tool that lists objects and
+  then asks for the DDL of each one passes the stored name in double quotes.
+- `Cat.keys` of a table that does not exist throws (no such object).
+
+## Bulk load: load_rows and load_csv
+
+`load_rows` and `load_csv` load data with ONE external-table INSERT. The
+driver writes a private temporary file and the server reads that file.
+
+```julia
+r = SmartWire.load_rows(conn, "orders", [(1, "first", 9.5), (2, "second", nothing)];
+                        columns=["id", "name", "amount"])
+r.inserted                                      # 2 (the row count of the server's INSERT)
+
+r = SmartWire.load_csv(conn, "sales", "/data/sales.csv"; header=true, max_errors=5)
+r.rejected, r.bad_rows                          # rows the server refused, by row and CSV line
+```
+
+- A row is a vector or a tuple (in column order), or a NamedTuple or a Dict
+  (by column name). A Tables.jl table goes in as `Tables.rowtable(t)`.
+- A plain name folds to the `identifier_case` of the server (`"orders"`
+  loads ORDERS). A name in double quotes keeps its case. Spaces around a
+  plain name are not part of the name. A plain name with a `.` is refused:
+  pass `schema`, or quote the name.
+- A table that does not exist is created (`create="if_missing"`). The type
+  of each new column comes from the type rules of `src/bulk-load.json`, which
+  read EVERY value. A `name => type` pair in `columns` gives the type. For an
+  existing table, the types of the table decide.
+- `max_errors=0` (the default): one bad row fails the load and nothing is
+  inserted. The error is a `SmartWireError` with `sqlstate` "22000" and the
+  bad rows in `e.bad_rows`. `max_errors=n` leaves out up to n bad rows; the
+  result counts them.
+- With no transaction open, the load runs in its own transaction. Inside
+  `SmartWire.transaction(conn) do ... end` or after your own BEGIN, the load
+  never commits. When the load fails after its INSERT went to the server,
+  the driver marks your transaction failed: COMMIT then throws and only
+  ROLLBACK runs. The ROLLBACK removes the rows and a table that the load
+  created.
+- `load_csv` reads UTF-8. An unquoted empty field is NULL; `""` is the empty
+  string. `quotechar` is the quote character (`quote` is a reserved word in
+  Julia); `quotechar=nothing` turns quoting off.
+- NULL, the empty string, a backslash, the delimiter, CR, LF and the text
+  `\N` all load back exactly. A character that LATIN9 cannot hold in a CHAR
+  or VARCHAR column is an error that names the row and the column.
+- The server may read only the load's own file. It may write its log only
+  into the private work directory of the load. The driver refuses any other
+  file and any unload during the load. The driver always deletes the work
+  directory; a failed delete is a WARNING.
+- Error messages and INFO or WARNING logs name the row, the CSV line and the
+  column, with the fixed text "refused by the server". They hold no part of
+  the server's reason, because that reason can hold the field value. The full
+  reason is in `bad_rows` and in the DEBUG log.
+- `local_data_dir` (a `connect` keyword) puts the work directory under that
+  directory instead of the system temporary directory.
+- On Linux and macOS the work directory has mode 0700 and the file 0600. On
+  Windows the work directory is in the user's temporary directory (or in
+  `local_data_dir`) and takes the ACL of that directory.
+
 ## Catalog and DDL (#1041)
 
 `SmartWire.Catalog` lists the objects of a database and gives the CREATE text
@@ -571,6 +678,7 @@ Cat.tables(conn; schema="ADMIN", pattern="SALES%")
 Cat.views(conn); Cat.procedures(conn); Cat.synonyms(conn); Cat.sequences(conn)
 Cat.columns(conn, "ADMIN", "ORDERS")
 Cat.keys(conn, "ADMIN", "ORDERS")              # primary_key, unique_keys, foreign_keys, referencing_keys
+Cat.ddl(conn, "external_table", "ADMIN", "EXT")  # CREATE EXTERNAL TABLE and its options
 for stmt in Cat.ddl(conn, "table", "ADMIN", "ORDERS")
     println(stmt)
 end
@@ -579,8 +687,10 @@ Cat.ddl(conn, "procedure", "ADMIN", "P"; arguments="(INTEGER, CHARACTER VARYING(
 
 - Each list is a `Vector` of `NamedTuple` rows, which is a Tables.jl table:
   `DataFrame(Cat.tables(conn))` works. The column names come from the file.
-- A name is the name as NPS stores it. An unquoted name is upper case. The
-  functions do not change the case.
+- A name reads as in an SQL statement. A plain name folds to the
+  `identifier_case` of the server (upper case on NPS): `Cat.export_ddl(conn,
+  "admin")` exports ADMIN. A name in double quotes keeps its case
+  (`"\"MixedCase\""`; `""` is one quote). See [Names](#names).
 - `pattern` and `schema` of a list function are LIKE patterns (`%`, `_`).
   `Cat.like_escape(name)` gives the pattern for one exact name.
 - `database` reads the catalog of another database. `system=true` also lists
@@ -593,3 +703,49 @@ Cat.ddl(conn, "procedure", "ADMIN", "P"; arguments="(INTEGER, CHARACTER VARYING(
   never an empty list for an error.
 - Values go through the literal API of the driver. A name that becomes an
   identifier is quoted. A NUL byte is refused.
+- The DDL of an object holds text of its owner: a column default, a view
+  definition, a procedure body. The renderer refuses a `;` outside a literal,
+  a literal, name or comment that does not end, a `--` comment at the end of a
+  field and `END_PROC` in a body. A NULL in a literal or name placeholder of a
+  DDL rule is an error, never an empty text.
+- NPS block comments nest (`/* a /* b */ c */` is one comment) and a `--`
+  comment ends at `\r` or `\n`. Every statement scanner of the driver reads
+  them so.
+
+### More catalog lists and the schema export (CATALOG-AND-LOAD.md)
+
+```julia
+Cat.table_sizes(conn; schema="ADMIN")          # allocated_bytes, used_bytes, skew (missing: no storage)
+Cat.sessions(conn); Cat.running_queries(conn); Cat.query_history(conn; user="ADMIN")
+Cat.users(conn); Cat.groups(conn); Cat.group_members(conn; group="ANALYSTS")
+Cat.functions(conn; schema="ADMIN"); Cat.aggregates(conn; schema="ADMIN")
+Cat.objects(conn; pattern="SALES%", objtype="VIEW")   # a search across all object types
+Cat.plain_views(conn; schema="ADMIN")          # OBJTYPE VIEW only
+Cat.external_table(conn, "ADMIN", "EXT")       # one row: dataobject and each USING option
+stmts = Cat.export_ddl(conn, "ADMIN")          # every object of the schema, in run order
+stmts = Cat.export_ddl(conn, "ADMIN"; objects=["table", "view"])
+```
+
+- `table_sizes`, `functions`, `aggregates` and `objects` hide the system
+  objects. `system=true` lists them too.
+- A user without the ADMIN privilege sees only some rows of `sessions`,
+  `users` and `query_history`. A short list is a valid answer, not an error.
+  `query_history` lists the newest query first.
+- `external_table` throws when the external table does not exist.
+  `Cat.ddl(conn, "external_table", schema, name)` renders its CREATE text.
+  A fixed-length or compressed external table, a table with an option that
+  the rule cannot render, and a DATAOBJECT path with a single quote throw
+  with the reason. The DDL never loses an option in silence.
+- `export_ddl` gives the statements of one schema as a `Vector{String}`. The
+  order comes from the `ddl.export` rows of the catalog file: sequence, table,
+  external_table, view, procedure and synonym. It does not export functions,
+  aggregates, libraries or materialized views. A schema that holds only those
+  gives an empty list.
+- `export_ddl` throws when the schema does not exist. The plain name `admin`
+  finds ADMIN. The quoted name `"\"admin\""` looks for the lower-case schema
+  and finds none.
+- `objects` limits the kinds. A kind is case-insensitive. A plain string, an
+  empty list and an unknown kind throw.
+- A rule that refuses a listed object, or an object that is gone, throws an
+  error that names the object. The export never skips an object and never
+  returns a partial list.

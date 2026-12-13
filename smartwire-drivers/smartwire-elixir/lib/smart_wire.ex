@@ -100,9 +100,13 @@ defmodule SmartWire do
     the appliance's text format. `update_count` carries the affected-row
     count for DML (-1 when the command tag had none). `notices` holds the
     NOTICE texts that the server sent for the statement, oldest first, at
-    most the last 100 (#1073, contract 9.7).
+    most the last 100 (#1073, contract 9.7). `command_tag` is the command
+    tag of the statement, for example `"INSERT 0 5"` or `"SELECT"` (NPS sends
+    no count with SELECT), or `nil` when the server sent none. For the
+    result of `query/2` it is the tag of the last statement of the text
+    (contract section 6, the status message).
     """
-    defstruct columns: [], rows: [], update_count: -1, num_rows: nil, notices: []
+    defstruct columns: [], rows: [], update_count: -1, num_rows: nil, notices: [], command_tag: nil
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
@@ -174,7 +178,7 @@ defmodule SmartWire do
                  :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
                  :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert, :char_varchar_encoding,
-                 :json_encoding, :session, :kerberos]
+                 :json_encoding, :session, :kerberos, :on_connect]
 
   @doc false
   def connect_keys, do: @connect_keys
@@ -297,7 +301,73 @@ defmodule SmartWire do
          {:ok, enc} <- char_varchar_encoding(opts),
          {:ok, jenc} <- json_encoding(opts),
          :ok <- kerberos_error(opts),
-         do: connect_checked(opts |> Keyword.put(:char_varchar_encoding, enc) |> Keyword.put(:json_encoding, jenc))
+         :ok <- on_connect_error(opts),
+         do:
+           opts
+           |> Keyword.put(:char_varchar_encoding, enc)
+           |> Keyword.put(:json_encoding, jenc)
+           |> connect_checked()
+           |> run_on_connect(Keyword.get(opts, :on_connect))
+  end
+
+  # (contract section 6, on_connect) A function of one argument, the new
+  # connection. It is checked before any network I/O.
+  defp on_connect_error(opts) do
+    case Keyword.get(opts, :on_connect) do
+      nil -> :ok
+      f when is_function(f, 1) -> :ok
+      other -> {:error, "on_connect must be a function that takes the connection, got #{inspect(other)}; nothing was sent"}
+    end
+  end
+
+  # The callback runs after the login and before connect/1 returns, for
+  # example to set the session up. WHY the close: a half set-up session must
+  # never reach the caller.
+  #
+  # - It raises, throws or exits: the driver closes the connection and raises
+  #   again.
+  # - It returns {:error, reason}: the driver closes the connection and
+  #   returns {:error, message}. A bare `SmartWire.query/2` as the last
+  #   expression returns that tuple on a failure, and it must not read as
+  #   success.
+  # - It leaves a transaction open: the driver closes the connection and
+  #   returns an error. The first statement of the caller would join that
+  #   transaction, and a pool would roll the set-up back.
+  defp run_on_connect({:ok, conn}, f) when is_function(f, 1) do
+    result =
+      try do
+        f.(conn)
+      catch
+        kind, reason ->
+          stack = __STACKTRACE__
+          close_after_on_connect(conn)
+          :erlang.raise(kind, reason, stack)
+      end
+
+    cond do
+      match?({:error, _}, result) ->
+        close_after_on_connect(conn)
+        {:error, "on_connect failed: " <> error_text(elem(result, 1))}
+
+      tx_open?(conn) or tx_failed?(conn) ->
+        close_after_on_connect(conn)
+        {:error, "on_connect left a transaction open: send COMMIT or ROLLBACK in on_connect"}
+
+      true ->
+        {:ok, conn}
+    end
+  end
+
+  defp run_on_connect(other, _f), do: other
+
+  defp error_text(%{message: m}) when is_binary(m), do: m
+  defp error_text(t) when is_binary(t), do: t
+  defp error_text(other), do: inspect(other)
+
+  defp close_after_on_connect(conn) do
+    close(conn)
+  rescue
+    e -> Logger.warning("smartwire: on_connect failed, and the close of the connection failed too: " <> Exception.message(e))
   end
 
   # (#1063, contract 9.11) auto (default), utf8 or latin9, as a string or an
@@ -469,8 +539,10 @@ defmodule SmartWire do
                          # on the server, 10: the run of a held cancel, 11: the
                          # run whose cancel went out (or minus the run whose
                          # answer is complete), 12: the run that sends an
-                         # external-table file, 13: a late 'E' can still come
-                         state: :atomics.new(13, signed: true)}
+                         # external-table file, 13: a late 'E' can still come,
+                         # 14: a transaction/2 block runs (COMMIT, ROLLBACK and
+                         # BEGIN text is refused, contract section 6)
+                         state: :atomics.new(14, signed: true)}
       try do
         {:ok, do_connect(conn, user, password, level, opts, sess)}
       rescue
@@ -599,7 +671,7 @@ defmodule SmartWire do
   def fetch_peer_certificate(opts) do
     opts =
       opts
-      |> Keyword.drop([:ssl_verify, :ssl_root_cert])
+      |> Keyword.drop([:ssl_verify, :ssl_root_cert, :on_connect])
       |> Keyword.put(:security_level, 2)
 
     with {:ok, conn} <- connect(opts) do
@@ -796,8 +868,128 @@ defmodule SmartWire do
     end
   end
 
+  @doc false
+  # The load module (SmartWire.Load) runs its statements through the user
+  # entry, with every check of query/2, and needs the error struct.
+  def query_struct(conn, sql), do: query_multi_struct(conn, sql)
+
+  @doc false
+  # The load guard (CATALOG-AND-LOAD.md section 7) for the next statements of
+  # this process: the server may read only `file` and write logs only into
+  # `dir` (both in their normal form). load_guard_end/0 ends it and returns
+  # %{served: true when the server read the file to its end, log: the .nzlog
+  # text}.
+  # `expect` is {size, sha256} of the bytes that the load wrote, or nil.
+  def load_guard_start(file, dir, expect \\ nil),
+    do: Process.put({__MODULE__, :load_guard}, %{file: normal_path(file), dir: normal_path(dir), served: false,
+                                                 log: [], log_bytes: 0, log_over: false, expect: expect})
+
+  @doc false
+  # The real path of a directory that exists (for the load work directory).
+  def real_dir(path), do: realpath(path)
+
+  @doc false
+  def load_guard_end do
+    case Process.delete({__MODULE__, :load_guard}) do
+      nil -> %{served: false, log: ""}
+      g -> %{served: g.served, log: IO.iodata_to_binary(g.log)}
+    end
+  end
+
+  @doc """
+  Load rows from memory into a table (CATALOG-AND-LOAD.md section 7).
+  Returns `{:ok, %SmartWire.LoadResult{}}` or `{:error, exception}`
+  (`SmartWire.LoadError`, `SmartWire.Error` from the catalog, or the
+  exception of your own enumerable). It never raises.
+
+      {:ok, r} = SmartWire.load_rows(conn, "orders", [[1, "a"], [2, "b"]], columns: ["id", "name"])
+      r.inserted
+
+  - `rows`: a list (or another enumerable) of lists, tuples or maps. With
+    maps the column names are the keys of the first row, and every row must
+    have exactly these keys.
+  - `columns:` names, or `{name, type}` pairs. For a new table a pair gives
+    the type; a bare name takes the type from the `type_rules` of
+    `bulk-load.json` (every value counts, never a sample). For an existing
+    table the types of the table decide.
+  - `schema:` the schema (default: the current schema of the session).
+  - `create:` `:if_missing` (default) or `:never`.
+  - `max_errors:` the number of bad rows that the load may leave out
+    (default 0: one bad row fails the whole load). The result counts and
+    names every left-out row; a row is never dropped in silence.
+
+  Names follow the SQL rules: a plain name folds to the identifier case of
+  the server (`orders` loads ORDERS), and a name in double quotes keeps its
+  case (`~s("orders")`). A plain name with a `.` is refused: give `schema:`
+  or quote the name. The load sends ONE statement
+  `INSERT INTO t SELECT * FROM EXTERNAL '<file>' ... USING (...)` from a
+  private temporary file (directory mode 0700, file mode 0600, inside
+  `local_data_dir` when it is set), which it always deletes. During that
+  statement the driver serves only that file. Under autocommit the load runs
+  CREATE TABLE and the INSERT in one transaction of its own; in an open
+  transaction it never commits, and a table that it created does not stay
+  after a failure.
+  """
+  def load_rows(conn, table, rows, opts \\ []), do: load_call(fn -> SmartWire.Load.load_rows(conn, table, rows, opts) end)
+
+  @doc "As `load_rows/4`, but it returns the result and raises on failure."
+  def load_rows!(conn, table, rows, opts \\ []), do: SmartWire.Load.load_rows(conn, table, rows, opts)
+
+  @doc """
+  Load a CSV file into a table (CATALOG-AND-LOAD.md section 7). Returns
+  `{:ok, %SmartWire.LoadResult{}}` or `{:error, exception}`.
+
+      {:ok, r} = SmartWire.load_csv(conn, "orders", "/data/orders.csv")
+
+  The file is UTF-8 (a BOM is removed). Options: `header:` (default true:
+  the first record names the columns), `delimiter:` (default ","),
+  `quote:` (default a double quote; nil for none), and `columns:`, `schema:`,
+  `create:`, `max_errors:` as in `load_rows/4` (`columns:` replaces the
+  header names). An unquoted empty field is NULL and a quoted empty field
+  is the empty string. For a new table the type of each column comes from
+  the `text_rules` and `type_rules` of `bulk-load.json`: the load reads
+  EVERY row of the file before it decides. A bad row names its CSV line.
+  """
+  def load_csv(conn, table, path, opts \\ []), do: load_call(fn -> SmartWire.Load.load_csv(conn, table, path, opts) end)
+
+  @doc "As `load_csv/4`, but it returns the result and raises on failure."
+  def load_csv!(conn, table, path, opts \\ []), do: SmartWire.Load.load_csv(conn, table, path, opts)
+
+  # N5 (review of #1119): the non-bang load returns {:error, _} for every
+  # failure, never a raise. A driver error is returned as it is; any other
+  # exception too (for example one from the caller's own enumerable). An exit
+  # or a throw becomes a LoadError with no detail in the message (the detail
+  # can hold a value); the detail goes to DEBUG.
+  defp load_call(fun) do
+    {:ok, fun.()}
+  rescue
+    e -> {:error, e}
+  catch
+    kind, why ->
+      Logger.debug(fn -> "smartwire: load: #{kind}: #{inspect(why)}" end)
+      {:error, SmartWire.LoadError.exception(kind: :operational, message: "load: the load stopped with #{kind}")}
+  end
+
   @doc "As `execute/2`, but it returns the count and raises `SmartWire.Error` on failure (#817)."
   def execute!(conn, sql), do: max(query!(conn, sql).update_count, 0)
+
+  @tx_block_msg "BEGIN, START, COMMIT, END, ROLLBACK and ABORT are refused inside SmartWire.transaction/2: " <>
+                  "the block owns the transaction (nothing was sent)"
+
+  @tx_words ~w(BEGIN START COMMIT END ROLLBACK ABORT)
+
+  # True while a transaction/2 block runs on the connection and the SQL text
+  # holds a transaction control statement. A text that cannot be split is
+  # judged by its words: a refusal of too much is safe, a miss is not.
+  defp tx_control_in_block?(%{state: st}, sql) when st != nil and is_binary(sql) do
+    :atomics.get(st, 14) == 1 and
+      case statement_keywords(sql) do
+        :unknown -> Regex.match?(~r/\b(BEGIN|START|COMMIT|END|ROLLBACK|ABORT)\b/i, sql)
+        kws -> Enum.any?(kws, &(&1 in @tx_words))
+      end
+  end
+
+  defp tx_control_in_block?(_conn, _sql), do: false
 
   defp stream_is_open?(%{state: st}) when st != nil, do: :atomics.get(st, 6) == 1
   defp stream_is_open?(_conn), do: false
@@ -815,6 +1007,11 @@ defmodule SmartWire do
 
       no_key_timeout?(conn) ->
         {:error, error_struct(@no_key_msg <> "; nothing was sent", nil)}
+
+      # (contract section 6) Inside transaction/2 the block owns the
+      # transaction. A COMMIT or ROLLBACK of the caller would end it early.
+      tx_control_in_block?(conn, sql) ->
+        {:error, error_struct(@tx_block_msg, nil)}
 
       true ->
       Process.delete({__MODULE__, :sqlstate})
@@ -980,6 +1177,148 @@ defmodule SmartWire do
   end
 
   @doc """
+  Run `fun.(conn)` in one transaction (contract section 6). The driver sends
+  `BEGIN`, calls the function, and sends `COMMIT` when the function returns.
+  It returns `{:ok, result}` with the value of the function.
+
+  - The function raises, throws or exits: the driver sends `ROLLBACK` and
+    raises again with the same stacktrace. When that `ROLLBACK` fails, the
+    driver logs a warning and the error of the function still goes to the
+    caller (a lost link ends the transaction on the server).
+  - A statement of the block failed and the function caught the error: the
+    transaction is `:failed`, NPS has rolled it back, and the driver raises
+    `SmartWire.Error` (SQLSTATE 40000) at the end. It never sends `COMMIT`
+    for it and never reports a success.
+  - NPS has no savepoints. A nested `transaction/2`, and a call while a
+    transaction is open (`BEGIN` sent as SQL) or failed, raise `SmartWire.Error`
+    and send nothing.
+  - `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK` and `ABORT` as SQL text
+    inside the block return `{:error, message}` (`query!/2` raises) and
+    send nothing.
+
+      {:ok, n} = SmartWire.transaction(conn, fn c ->
+        SmartWire.execute!(c, "INSERT INTO t VALUES (1)")
+        SmartWire.execute!(c, "INSERT INTO t VALUES (2)")
+      end)
+
+  For a pool use `SmartWire.DB.transaction/3`.
+  """
+  def transaction(%__MODULE__{state: st} = conn, fun) when st != nil and is_function(fun, 1) do
+    cond do
+      not open?(conn) ->
+        raise Error, message: "connection is closed"
+
+      :atomics.get(st, 14) == 1 ->
+        raise Error,
+          message: "nested SmartWire.transaction/2: NPS has no savepoints, so a block cannot hold another block"
+
+      transaction_status(conn) != :idle ->
+        raise Error,
+          message:
+            "SmartWire.transaction/2: a transaction is already open (#{transaction_status(conn)}); " <>
+              "send COMMIT or ROLLBACK before the block"
+
+      true ->
+        :ok
+    end
+
+    query!(conn, "BEGIN")
+    :atomics.put(st, 14, 1)
+
+    outcome =
+      try do
+        {:ok, fun.(conn)}
+      catch
+        kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+      end
+
+    :atomics.put(st, 14, 0)
+
+    case outcome do
+      {:ok, result} ->
+        commit_block(conn)
+        {:ok, result}
+
+      {:raised, kind, reason, stack} ->
+        rollback_block(conn, kind, reason)
+        :erlang.raise(kind, reason, stack)
+    end
+  end
+
+  defp commit_block(conn) do
+    cond do
+      not open?(conn) ->
+        raise Error, message: "the connection was closed inside SmartWire.transaction/2: the transaction is not committed"
+
+      tx_failed?(conn) ->
+        # NPS answers COMMIT of an aborted transaction with the tag COMMIT and
+        # rolls it back: end it with ROLLBACK and say so.
+        case query_multi_struct(conn, "ROLLBACK") do
+          {:error, e} ->
+            Logger.warning("smartwire: transaction/2: the ROLLBACK of a failed transaction failed: #{e.message}")
+
+          _ ->
+            :ok
+        end
+
+        raise Error,
+          message:
+            "the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)",
+          sqlstate: "40000"
+
+      not tx_open?(conn) ->
+        raise Error, message: "the transaction ended inside SmartWire.transaction/2: nothing was committed"
+
+      true ->
+        case query_multi_struct(conn, "COMMIT") do
+          {:ok, _} -> :ok
+          {:error, e} -> raise e
+        end
+    end
+  end
+
+  # The error of the block is the one the caller needs: a failed ROLLBACK is a
+  # warning. It closes or breaks the connection, and the server rolls back the
+  # transaction of a closed session.
+  defp rollback_block(conn, kind, reason) do
+    if open?(conn) and transaction_status(conn) != :idle do
+      case query_multi_struct(conn, "ROLLBACK") do
+        {:error, e} ->
+          Logger.warning("smartwire: transaction/2: the ROLLBACK after #{inspect(kind)} #{inspect(reason)} failed: #{e.message}")
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
+  @proc_name ~r/\A(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"\x00]*(?:""[^"\x00]*)*")(?:\.(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"\x00]*(?:""[^"\x00]*)*"))?\z/
+
+  @doc """
+  Run the stored procedure `name` with `CALL name(?, ...)` and the values of
+  `params` bound as in `query_params/3` (contract section 6). `name` is
+  `NAME`, `SCHEMA.NAME`, or a part in double quotes (`"My Proc"`). Another
+  text returns `{:error, message}` and sends nothing. NPS has no OUT
+  parameters: the value that the procedure returns is the result set.
+  """
+  def callproc(conn, name, params \\ []) do
+    cond do
+      not (is_binary(name) and Regex.match?(@proc_name, name)) ->
+        # WHY: the name goes into the SQL text, so it must be a name and
+        # nothing more. "p(); DROP TABLE t" stops here, before the send.
+        {:error,
+         "callproc: #{inspect(name)} is not a procedure name (NAME or SCHEMA.NAME; a quoted part may hold " <>
+           "any character except NUL); nothing was sent"}
+
+      not is_list(params) ->
+        {:error, "callproc: the parameters must be a list, got #{inspect(params)}; nothing was sent"}
+
+      true ->
+        query_params(conn, "CALL " <> name <> "(" <> Enum.map_join(params, ", ", fn _ -> "?" end) <> ")", params)
+    end
+  end
+
+  @doc """
   The transaction state that the driver keeps from the command tags (#237):
   `:idle` (no transaction), `:active` (after `BEGIN`) or `:failed` (a
   statement in the transaction failed; only `ROLLBACK` or `COMMIT` is sent,
@@ -1008,7 +1347,7 @@ defmodule SmartWire do
     pick = results |> Enum.reverse() |> Enum.find(List.last(results), &(&1.columns != []))
     # (#1073) The notices of every statement of the text, at most the last 100.
     notices = results |> Enum.flat_map(& &1.notices) |> Enum.take(-@max_notices)
-    %{pick | update_count: count, notices: notices}
+    %{pick | update_count: count, notices: notices, command_tag: List.last(results).command_tag}
   end
 
   @doc """
@@ -1156,7 +1495,7 @@ defmodule SmartWire do
   end
 
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co, :decode_err,
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :ext_abort, :in_query, :results, :stmt_err, :server_err, :co, :decode_err,
               :late, :late_err, :late_pending, :stmt_until, :hold_timeout, :notices],
         do: Process.delete({__MODULE__, k})
 
@@ -1481,17 +1820,20 @@ defmodule SmartWire do
 
   defp skip_lead(<<c, rest::binary>>) when c in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v, ?;], do: skip_lead(rest)
 
+  # NPS ends a -- comment at the first "\r" or "\n" (live, NPS 7.2 and 11.2).
   defp skip_lead(<<"--", rest::binary>>) do
-    case :binary.split(rest, "\n") do
-      [_, r] -> skip_lead(r)
-      [_] -> ""
+    case split_line_end(rest) do
+      {_comment, _eol, r} -> skip_lead(r)
+      {_comment} -> ""
     end
   end
 
+  # NPS nests /* */ comments (live, NPS 7.2 and 11.2): count the depth, so the
+  # first "*/" of "/* a /* b */ c */" does not end the comment.
   defp skip_lead(<<"/*", rest::binary>>) do
-    case :binary.split(rest, "*/") do
-      [_, r] -> skip_lead(r)
-      [_] -> nil
+    case skip_block_soft(rest, 1) do
+      nil -> nil
+      r -> skip_lead(r)
     end
   end
 
@@ -1563,19 +1905,63 @@ defmodule SmartWire do
   # text cannot be split, any SET DATESTYLE text counts: the check can only
   # refuse too much, never too little.
   @doc false
+  # (QUOTED SET NAME, review of #1126, live on 7.2 and 11.2) NPS also takes
+  # SET "DATESTYLE" TO 'SQL' and SET "datestyle" TO 'SQL'. So this check reads
+  # a double-quoted word by its content ("" is one quote), without regard to
+  # case, as well as the plain word.
+  @datestyle_re ~r/\bSET\s+((SESSION|LOCAL)\s+)?(DATESTYLE\b|"DATESTYLE")/i
+
   def sets_datestyle?(sql) when is_binary(sql) do
     sql
-    |> lex(new_stmt(), [])
+    |> lex(Map.put(new_stmt(), :qwords, true), [])
     |> Enum.any?(fn
-      ["SET", "DATESTYLE" | _] -> true
-      ["SET", w, "DATESTYLE" | _] when w in ["SESSION", "LOCAL"] -> true
+      ["SET", w, d | _] when w in ["SESSION", "LOCAL"] -> datestyle_word?(d)
+      ["SET", w | _] -> datestyle_word?(w)
       _ -> false
     end)
   catch
-    :unknown -> Regex.match?(~r/\bSET\s+((SESSION|LOCAL)\s+)?DATESTYLE\b/i, sql)
+    # (review of #1119) The fallback must see SET/**/DATESTYLE and
+    # SET --c<CR>"datestyle" too: it checks the raw text and the text with
+    # every comment made a blank. Either match refuses (the check may refuse
+    # too much, never too little).
+    :unknown -> Enum.any?([sql, blank_comments(sql, [])], &Regex.match?(@datestyle_re, &1))
   end
 
   def sets_datestyle?(_sql), do: false
+
+  # The text with each comment replaced by one blank, left to right: '--'
+  # ends at CR or LF, '/* */' nests, and a '...' or "..." literal is copied
+  # as it is (a '--' inside it starts no comment). Text that does not end
+  # (a comment or a literal) runs to the end; nothing throws.
+  @doc false
+  def blank_comments(<<>>, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+  def blank_comments(<<"--", r::binary>>, acc) do
+    case split_line_end(r) do
+      {_comment, eol, rest} -> blank_comments(rest, [eol, " " | acc])
+      {_comment} -> blank_comments(<<>>, [" " | acc])
+    end
+  end
+
+  def blank_comments(<<"/*", r::binary>>, acc), do: blank_comments(skip_block_soft(r, 1) || <<>>, [" " | acc])
+
+  def blank_comments(<<q, r::binary>>, acc) when q in [?', ?"] do
+    rest = skip_quoted_soft(r, q)
+    blank_comments(rest, [<<q>> <> binary_part(r, 0, byte_size(r) - byte_size(rest)) | acc])
+  end
+
+  def blank_comments(<<c, r::binary>>, acc), do: blank_comments(r, [<<c>> | acc])
+
+  # After the opening quote: the rest after the closing quote ('' or "" is
+  # one quote inside), or <<>> when the literal does not end.
+  defp skip_quoted_soft(<<>>, _q), do: <<>>
+  defp skip_quoted_soft(<<q, q, r::binary>>, q), do: skip_quoted_soft(r, q)
+  defp skip_quoted_soft(<<q, r::binary>>, q), do: r
+  defp skip_quoted_soft(<<_, r::binary>>, q), do: skip_quoted_soft(r, q)
+
+  defp datestyle_word?("DATESTYLE"), do: true
+  defp datestyle_word?({:quoted, name}), do: ascii_upcase(name) == "DATESTYLE"
+  defp datestyle_word?(_), do: false
 
   defp new_stmt(keep \\ 4), do: %{words: [], nwords: 0, content: false, body: false, keep: keep}
 
@@ -1585,19 +1971,29 @@ defmodule SmartWire do
   end
 
   defp lex(<<"--", r::binary>>, st, acc) do
-    case :binary.split(r, "\n") do
-      [_, rest] -> lex(rest, st, acc)
-      [_] -> lex(<<>>, st, acc)
+    case split_line_end(r) do
+      {_comment, _eol, rest} -> lex(rest, st, acc)
+      {_comment} -> lex(<<>>, st, acc)
     end
   end
 
   defp lex(<<"/*", r::binary>>, st, acc), do: lex(skip_block(r, 1), st, acc)
 
+  # A double-quoted word is a word of the statement only for a check that
+  # asks for it (:qwords, the SET DATESTYLE guard): {:quoted, content}, with
+  # "" as one quote. The other checks see it as content, as before.
+  defp lex(<<?", r::binary>>, %{qwords: true} = st, acc) do
+    rest = skip_quoted(r, ?")
+    name = binary_part(r, 0, byte_size(r) - byte_size(rest) - 1) |> String.replace(~s(""), ~s("))
+    lex(rest, add_word(st, {:quoted, name}), acc)
+  end
+
   defp lex(<<q, r::binary>>, st, acc) when q in [?', ?"] do
     lex(skip_quoted(r, q), %{st | content: true}, acc)
   end
 
-  defp lex(<<?;, r::binary>>, %{body: false} = st, acc), do: lex(r, new_stmt(st.keep), end_stmt(st, acc))
+  defp lex(<<?;, r::binary>>, %{body: false} = st, acc),
+    do: lex(r, Map.merge(new_stmt(st.keep), Map.take(st, [:qwords])), end_stmt(st, acc))
 
   defp lex(<<c, _::binary>> = b, st, acc) when c in ?a..?z or c in ?A..?Z or c == ?_ do
     {word, rest} = take_word(b, 0)
@@ -1641,6 +2037,32 @@ defmodule SmartWire do
 
   defp end_stmt(%{content: false}, acc), do: acc
   defp end_stmt(st, acc), do: [Enum.reverse(st.words) | acc]
+
+  # The text of a -- comment up to its first "\r" or "\n" (NPS ends the
+  # comment at either, live on NPS 7.2 and 11.2): {comment, eol, rest}, or
+  # {comment} when the text ends first.
+  @doc false
+  def split_line_end(text) do
+    case :binary.match(text, ["\n", "\r"]) do
+      {i, 1} ->
+        <<comment::binary-size(i), eol, rest::binary>> = text
+        {comment, <<eol>>, rest}
+
+      :nomatch ->
+        {text}
+    end
+  end
+
+  @doc false
+  # The rest after the end of a nested /* */ comment (`text` starts after the
+  # opening "/*"), or nil when it does not end.
+  def skip_block_comment(text), do: skip_block_soft(text, 1)
+
+  defp skip_block_soft(<<>>, _depth), do: nil
+  defp skip_block_soft(<<"*/", r::binary>>, 1), do: r
+  defp skip_block_soft(<<"*/", r::binary>>, d), do: skip_block_soft(r, d - 1)
+  defp skip_block_soft(<<"/*", r::binary>>, d), do: skip_block_soft(r, d + 1)
+  defp skip_block_soft(<<_, r::binary>>, d), do: skip_block_soft(r, d)
 
   defp skip_block(<<>>, _depth), do: throw(:unknown)
   defp skip_block(<<"*/", r::binary>>, 1), do: r
@@ -1794,6 +2216,7 @@ defmodule SmartWire do
         no_key_timeout?(conn) -> @no_key_msg <> "; nothing was sent"
         blank_sql?(sql) -> "empty SQL statement: nothing was sent to the server"
         tx_failed?(conn) and not first_keyword_is?(sql, "ROLLBACK") -> @aborted_msg
+        tx_control_in_block?(conn, sql) -> @tx_block_msg
         true -> nil
       end
 
@@ -3022,6 +3445,7 @@ defmodule SmartWire do
     co_put(sent: true, sql: sql, kws: :lazy, first_commit: first_keyword_is?(sql, "COMMIT"))
     Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
+    Process.delete({__MODULE__, :ext_abort})
     # (#862) the unload files that this statement creates
     Process.delete({__MODULE__, :unload_created})
     # (#237) the finished statements of this text, newest first, and the
@@ -3136,6 +3560,12 @@ defmodule SmartWire do
           raise Error, message: load_failure_message(local, "")
         end
 
+        # PARSER ABORT: 'x' and then 'Z' with no 'E' never reads as success.
+        if Process.delete({__MODULE__, :ext_abort}) do
+          if tx_open?(conn), do: set_tx(conn, 1, 1)
+          raise Error, message: "external table: the server stopped the load (parser abort) and sent no error text"
+        end
+
         # (#237) A statement with rows but no tag still counts (not seen live).
         if res, do: push_result(res, count)
 
@@ -3197,7 +3627,7 @@ defmodule SmartWire do
               do: Process.put({__MODULE__, :stmt_err}, "the server ignored the statement: " <> @aborted_msg)
 
           _ ->
-            push_result(res, parse_tag(tag, -1))
+            push_result(res, parse_tag(tag, -1), tag)
         end
 
         recv_loop(conn, nil, dbos, parse_tag(tag, count), unload)
@@ -3227,13 +3657,28 @@ defmodule SmartWire do
       ?x ->
         read_n(conn, 4)
 
-        if Process.get({__MODULE__, :ext_load_err}) do
-          # (#292) The answer to our EXTAB_ERROR frame; 'e', 'E' and 'Z' follow.
-          recv_loop(conn, res, dbos, count, unload)
-        else
-          # The server sends E and Z after it (#237 review).
-          recover_at_boundary(conn, "external table: cancelled by server (parser abort)")
+        # (#292) After our EXTAB_ERROR frame, and (PARSER ABORT, live in the
+        # Rust B2 run) when the bad rows of a load reach MAXERRORS, the server
+        # sends 'x' and then 'e' (the log file), 'E' and 'Z'. Read on to 'Z'
+        # as for any statement: 'e' writes the log, 'E' raises the server
+        # error after the drain. The old code sent a cancel and read 'e' as a
+        # plain message, which lost the stream position; a close mid-answer
+        # can restart NPS 7.2. A 'Z' with no 'E' after 'x' is still an error.
+        unless Process.get({__MODULE__, :ext_load_err}) do
+          Process.put({__MODULE__, :ext_abort}, true)
+
+          # Guard, as after our EXTAB_ERROR frame: a server that sends no 'Z'
+          # gets a cancel at half and at full drain time, then the close (the
+          # #188 order). No cancel goes out now: the server ends the
+          # statement itself.
+          unless Process.get({__MODULE__, :deadline}) do
+            now = System.monotonic_time(:millisecond)
+            Process.put({__MODULE__, :deadline}, now + drain_ms())
+            if conn.backend, do: Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
+          end
         end
+
+        recv_loop(conn, res, dbos, count, unload)
 
       ?e ->
         ext_receive_log_file(conn)
@@ -3506,6 +3951,15 @@ defmodule SmartWire do
       # 'I' (EmptyQueryResponse) has an int32 length (1) and a NUL body,
       # like every standard message (brief rule A)
       r == ?I -> read_body(conn); drain_to_ready(conn)
+      # DRAIN TYPES (perl #1120 and elixir #1119 reviews): after an 'E' (or a
+      # cancel) a load can still send 'e' (a log file) and 'x' (parser abort).
+      # Neither is a length-framed message: read 'e' through the log-file
+      # receive (the load guard keeps the .nzlog in memory and discards the
+      # rest; outside a load the #523 rules apply) and 'x' with its 4 bytes.
+      # Read as a length, they block or desync the stream, and the #188 path
+      # then cancels and closes the socket mid-answer.
+      r == ?e -> ext_receive_log_file(conn); drain_to_ready(conn)
+      r == ?x -> read_n(conn, 4); drain_to_ready(conn)
       true ->
         body = read_body(conn)
         if r == ?C, do: on_tag(conn, body |> :binary.split(<<0>>) |> hd())
@@ -3518,12 +3972,12 @@ defmodule SmartWire do
   # (#237) Keep the finished statement as one result. After a statement error
   # the server runs nothing more, but no later result may pass as part of a
   # failed call.
-  defp push_result(res, count) do
+  defp push_result(res, count, tag \\ nil) do
     unless Process.get({__MODULE__, :stmt_err}) do
       r =
         case res do
-          nil -> %Result{update_count: count, notices: take_notices()}
-          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count, notices: take_notices()}
+          nil -> %Result{update_count: count, notices: take_notices(), command_tag: tag}
+          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count, notices: take_notices(), command_tag: tag}
         end
 
       Process.put({__MODULE__, :results}, [r | Process.get({__MODULE__, :results}, [])])
@@ -3546,7 +4000,8 @@ defmodule SmartWire do
   # and '...' literals (both with doubled-quote escapes), the same lexical
   # states as the server. A '?' or an apostrophe inside any of them cannot
   # move a bound value out of its literal. An unterminated literal,
-  # identifier or block comment, or a nested /*, raises: never a guess.
+  # identifier or block comment raises: never a guess. A block comment nests
+  # and a -- comment ends at "\r" or "\n", as on the server.
   @doc false
   def interpolate(sql, params) do
     {out, left} = scan(sql, [], params)
@@ -3562,22 +4017,23 @@ defmodule SmartWire do
   end
 
   defp scan(<<"--", rest::binary>>, acc, ps) do
-    case :binary.split(rest, "\n") do
-      [c, r] -> scan(r, ["--" <> c <> "\n" | acc], ps)
-      [c] -> {["--" <> c | acc], ps}
+    # NPS ends the comment at the first "\r" or "\n": a "?" after "--c\r" is code.
+    case split_line_end(rest) do
+      {c, eol, r} -> scan(r, ["--" <> c <> eol | acc], ps)
+      {c} -> {["--" <> c | acc], ps}
     end
   end
 
+  # NPS nests block comments, so the comment ends at the "*/" that closes the
+  # outermost "/*". A comment that never closes raises: never a guess.
   defp scan(<<"/*", rest::binary>>, acc, ps) do
-    case :binary.split(rest, "*/") do
-      [c, r] ->
-        if :binary.match(c, "/*") != :nomatch,
-          do: raise(Error, message: "nested /* comment in statement")
-
-        scan(r, ["/*" <> c <> "*/" | acc], ps)
-
-      [_] ->
+    case skip_block_soft(rest, 1) do
+      nil ->
         raise Error, message: "unterminated /* comment in statement"
+
+      r ->
+        len = byte_size(rest) - byte_size(r)
+        scan(r, ["/*" <> binary_part(rest, 0, len) | acc], ps)
     end
   end
 
@@ -3686,7 +4142,17 @@ defmodule SmartWire do
     # (#656, owner decision) The server names the file, so an unload creates a
     # NEW file and refuses an existing one, unless the caller set
     # unload_overwrite. A refusal writes nothing and fails the statement at 'Z'.
-    target = checked_ext_path(conn, path)
+    # (CATALOG-AND-LOAD.md section 7, review of PR #1110 N1) A load from the
+    # driver's own file writes no client file: an unload request in that
+    # statement is refused, its data goes to the null sink, and the load
+    # fails at 'Z'.
+    target =
+      if Process.get({__MODULE__, :load_guard}) do
+        ext_refuse("unload refused: the server asked to write #{inspect(path)} during a load from the " <>
+                     "driver's own temporary file; that statement writes no client file")
+      else
+        checked_ext_path(conn, path)
+      end
 
     Process.delete({__MODULE__, :unload_used})
 
@@ -3829,13 +4295,27 @@ defmodule SmartWire do
     # reaches EOF (stream_file never sees a short block), and a huge one drives
     # a huge read. Same range as the C driver: 1..16 MiB. The version exchange
     # is done, so answer with EXTAB_ERROR.
-    if block_size < 1 or block_size > @ext_max_block_size do
-      ext_load_fail(
-        conn,
-        {:message, "invalid block size #{block_size} from the server (must be 1..#{@ext_max_block_size})"},
-        path
-      )
-    else
+    guard = Process.get({__MODULE__, :load_guard})
+
+    cond do
+      block_size < 1 or block_size > @ext_max_block_size ->
+        ext_load_fail(
+          conn,
+          {:message, "invalid block size #{block_size} from the server (must be 1..#{@ext_max_block_size})"},
+          path
+        )
+
+      # (CATALOG-AND-LOAD.md section 7) During a load of the driver's own
+      # temporary file the server may read only that file, also when
+      # local_data_dir is not set: a server must not read other client files
+      # through the load. The path is compared in its normal form only.
+      guard != nil and normal_path(path) != guard.file ->
+        ext_refuse("external-table path refused: the load sent the file #{inspect(guard.file)}, " <>
+                     "and the server asked for #{inspect(path)}")
+
+        ext_load_fail(conn, {:policy, Process.delete({__MODULE__, :ext_refused})}, path)
+
+      true ->
       case checked_ext_path(conn, path) do
         nil ->
           # A refusal is answered with EXTAB_ERROR and a fixed frame, never DONE
@@ -3851,7 +4331,47 @@ defmodule SmartWire do
     end
   end
 
+  # The normal form of a path for a compare: no Windows verbatim prefix,
+  # absolute, with "." and ".." applied (no file system access).
+  defp normal_path(path), do: path |> strip_verbatim() |> Path.expand() |> strip_verbatim()
+
+  @doc false
+  # WINDOWS PATHS (review of rust #1118 and #1126): a \\?\ (or //?/) verbatim
+  # prefix is not a path that the server can read in SQL text, and a ".."
+  # inside it is not normalised. Strip it on Windows (a test sets the OS).
+  # \\?\UNC\server\share is \\server\share.
+  def strip_verbatim(path) when is_binary(path) do
+    if windows_os?() do
+      case path do
+        <<p1, p2, ??, p3, "UNC", s, rest::binary>> when p1 in [?\\, ?/] and p2 == p1 and p3 == p1 and s in [?\\, ?/] ->
+          <<p1, p1>> <> rest
+
+        <<p1, p2, ??, p3, rest::binary>> when p1 in [?\\, ?/] and p2 == p1 and p3 == p1 ->
+          rest
+
+        _ ->
+          path
+      end
+    else
+      path
+    end
+  end
+
+  defp windows_os?, do: match?({:win32, _}, Process.get({__MODULE__, :ext_test_os}, :os.type()))
+
   defp ext_load_open(conn, path, block_size, sent_name) do
+    ext_test_hook(:load_open, path)
+    # WINDOWS INODE 0 (review of #1119): Erlang gives inode 0 for every file
+    # on Windows, so the same-file checks of open_ext_file prove nothing
+    # there. For the load's own file the driver has a proof that does not
+    # need an inode: it sends the file and checks that the bytes it sent have
+    # the size and the SHA-256 of the bytes that the load wrote. On a
+    # mismatch it sends EXTAB_ERROR, not DONE, so the server fails the
+    # statement and nothing is loaded. This proves what the server got; it
+    # does not prove which file name the bytes came from (in the 0700 work
+    # directory that only the driver's user can write).
+    expect = with %{expect: {_, _} = e} <- Process.get({__MODULE__, :load_guard}), do: e
+
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     case open_ext_file(conn, path, [:read, :binary], true) do
@@ -3863,15 +4383,35 @@ defmodule SmartWire do
 
         result =
           try do
-            stream_file(conn, f, block_size)
+            stream_file(conn, f, block_size, if(expect, do: {0, :crypto.hash_init(:sha256)}))
           after
             if st, do: :atomics.put(st, 12, 0)
           end
 
         File.close(f)
+
+        result =
+          case {result, expect} do
+            {{:ok, {n, ctx}}, {size, sha}} ->
+              if n == size and :crypto.hash_final(ctx) == sha,
+                do: :ok,
+                else: {:error, {:policy, "the file that the server read is not the file that the load wrote (size or SHA-256 differ)"}}
+
+            {{:ok, _}, _} -> :ok
+            {other, _} -> other
+          end
+
         case result do
-          :ok -> transport_send(conn, <<@extab_done::signed-32>>)
-          {:error, reason} -> ext_load_fail(conn, reason, path)
+          :ok ->
+            transport_send(conn, <<@extab_done::signed-32>>)
+            # The load guard: the server read the helper's file to its end.
+            if g = Process.get({__MODULE__, :load_guard}), do: Process.put({__MODULE__, :load_guard}, %{g | served: true})
+
+          {:error, {:policy, _} = reason} ->
+            ext_load_fail(conn, reason, sent_name)
+
+          {:error, reason} ->
+            ext_load_fail(conn, reason, path)
         end
 
       {:refused, reason} ->
@@ -3882,13 +4422,16 @@ defmodule SmartWire do
     end
   end
 
-  defp stream_file(conn, f, block_size) do
+  # {:ok, acc} at the end of the file; acc is nil, or {bytes, sha256 state}
+  # of what was sent.
+  defp stream_file(conn, f, block_size, acc) do
     case IO.binread(f, block_size) do
-      :eof -> :ok
+      :eof -> {:ok, acc}
       {:error, reason} -> {:error, reason}
       data ->
         transport_send(conn, <<@extab_data::signed-32, byte_size(data)::signed-32>> <> data)
-        if byte_size(data) == block_size, do: stream_file(conn, f, block_size), else: :ok
+        acc = with {n, ctx} <- acc, do: {n + byte_size(data), :crypto.hash_update(ctx, data)}
+        if byte_size(data) == block_size, do: stream_file(conn, f, block_size, acc), else: {:ok, acc}
     end
   end
 
@@ -3931,8 +4474,13 @@ defmodule SmartWire do
         "request; the connection is closed"
 
     case Process.get({__MODULE__, :ext_load_err}) do
-      nil -> server
-      local -> load_failure_message(local, server)
+      nil ->
+        if Process.get({__MODULE__, :ext_abort}),
+          do: "external table: the server stopped the load (parser abort); " <> server,
+          else: server
+
+      local ->
+        load_failure_message(local, server)
     end
   end
 
@@ -3958,6 +4506,64 @@ defmodule SmartWire do
     # Drain to the terminator and write nothing.
     log_path = Path.join(dir, name <> suffix)
 
+    case Process.get({__MODULE__, :load_guard}) do
+      nil -> ext_receive_log_to_file(conn, log_path)
+      guard -> ext_receive_load_log(conn, guard, log_path, log_type)
+    end
+  end
+
+  # (CATALOG-AND-LOAD.md section 7; review of PR #1110 N1; LOCAL_DATA_DIR
+  # LOGS OFF LINUX and CANCEL CLEANUP of the jdbc #1117 and python-async
+  # #1112 reviews) During a load of the driver's own file the server may
+  # write its log files only into the private work directory of the load
+  # (the LOGDIR of the statement). The driver writes no file there: it keeps
+  # the .nzlog text in memory (the load reads the bad rows from it) and reads
+  # the other logs (.nzbad holds row data) into nothing. So there is no file
+  # to open on any platform, a log can never fail the read before 'Z', and
+  # the work directory may go as soon as the statement ends. A log outside
+  # the work directory is refused: its data goes nowhere and the load fails
+  # at 'Z'. The memory is capped; above the cap a WARNING says that the
+  # rest of the log is not kept.
+  @load_log_cap 16 * 1024 * 1024
+  defp ext_receive_load_log(conn, guard, log_path, log_type) do
+    parent = log_path |> normal_path() |> Path.dirname()
+    base = Path.basename(log_path)
+
+    ok? = parent == guard.dir and base not in ["", ".", ".."]
+
+    unless ok?,
+      do: ext_refuse("external table: the server asked to write the log file #{inspect(log_path)} outside " <>
+                       "the work directory #{inspect(guard.dir)} of the load; the driver refuses it")
+
+    keep = ok? and log_type == 1
+    receive_log_mem(conn, keep)
+  end
+
+  defp receive_log_mem(conn, keep) do
+    <<n::signed-32>> = read_n(conn, 4)
+
+    if n > 0 do
+      data = read_n(conn, n)
+
+      if keep do
+        g = Process.get({__MODULE__, :load_guard})
+
+        if g.log_bytes + n <= @load_log_cap do
+          Process.put({__MODULE__, :load_guard}, %{g | log: [g.log, data], log_bytes: g.log_bytes + n})
+        else
+          unless g.log_over,
+            do: Logger.warning("smartwire: the server log of the load is larger than #{@load_log_cap} bytes; " <>
+                                 "the driver keeps only the first part, so a bad row after it is not named")
+
+          Process.put({__MODULE__, :load_guard}, %{g | log_over: true})
+        end
+      end
+
+      receive_log_mem(conn, keep)
+    end
+  end
+
+  defp ext_receive_log_to_file(conn, log_path) do
     # (#523) With local_data_dir set, the server's log directory (/tmp by
     # default) lies outside it. Containment would refuse it and fail a load
     # that the server had already committed, so a retry would load the rows
@@ -4160,8 +4766,11 @@ defmodule SmartWire do
     end
   end
 
-  defp same_file?(a, b),
-    do: a.type == b.type and a.inode == b.inode and a.major_device == b.major_device
+  # A test can set inode 0 on both sides, as Erlang gives on Windows.
+  defp same_file?(a, b) do
+    {ia, ib} = if Process.get({__MODULE__, :ext_test_inode0}), do: {0, 0}, else: {a.inode, b.inode}
+    a.type == b.type and ia == ib and a.major_device == b.major_device
+  end
 
   # Unload and log open: a refusal goes to the null device, as a containment
   # refusal does; the statement fails at ReadyForQuery.
@@ -4423,6 +5032,7 @@ defmodule SmartWire do
   defp checked_ext_path(%{local_data_dir: dir}, candidate) do
     # (#466) A relative name resolves against local_data_dir, not the working
     # directory of the BEAM. All drivers use the same rule.
+    candidate = strip_verbatim(candidate)
     candidate = if Path.type(candidate) == :relative, do: Path.join(dir, candidate), else: candidate
     base = Path.basename(candidate)
 
@@ -4473,9 +5083,16 @@ defmodule SmartWire do
 
   # realpath(3) for a path that must exist: every symlink on the way is
   # resolved (at most 40 hops), ".." is applied to the already-real prefix.
+  # WINDOWS CONTAINMENT (review of #1126): strip a \\?\ prefix BEFORE the
+  # resolve and again after it, so a ".." inside such a path is applied
+  # before any inside-root check.
   defp realpath(path) do
-    [root | rest] = Path.split(Path.absname(path))
-    realpath_walk(root, rest, 0)
+    [root | rest] = Path.split(Path.absname(strip_verbatim(path)))
+
+    case realpath_walk(root, rest, 0) do
+      {:ok, real} -> {:ok, strip_verbatim(real)}
+      other -> other
+    end
   end
 
   defp realpath_walk(cur, [], _hops), do: {:ok, cur}
@@ -4882,7 +5499,7 @@ defmodule SmartWire do
 
   defp read_n_now(conn, n) do
     case sock_read(conn, n) do
-      {:ok, data} when byte_size(data) == n -> data
+      {:ok, data} when byte_size(data) == n -> idle_after_abort(); data
       {:ok, data} -> data <> read_n(conn, n - byte_size(data))
       {:error, :timeout} -> on_timeout(conn, n)
       {:error, why} -> raise Error, message: "recv: #{inspect(why)}"
@@ -4913,7 +5530,7 @@ defmodule SmartWire do
         # (#292) After a failed load the guard sends a cancel at the full
         # deadline too, then closes (the cancel first: a close under a running
         # statement restarts NPS 7.2).
-        if Process.get({__MODULE__, :ext_load_err}) do
+        if Process.get({__MODULE__, :ext_load_err}) || Process.get({__MODULE__, :ext_abort}) do
           cancel_then_close(conn)
           # the close is done: query_multi/2 must not cancel a third time
           Process.delete({__MODULE__, :busy})
@@ -4937,6 +5554,21 @@ defmodule SmartWire do
 
       true ->
         raise Error, message: "recv: :timeout"
+    end
+  end
+
+  # N1 (review of #1119): after a parser abort 'x' the server still sends the
+  # log files ('e') and then 'E' and 'Z'. While data arrives the guard waits:
+  # each read moves the deadline and the half-time cancel on, so a large
+  # .nzlog is never cancelled mid-stream. Only a server that goes quiet for
+  # half the drain time gets the cancel. Once a cancel has gone out (no
+  # resend time left) the deadline stays fixed.
+  defp idle_after_abort do
+    if Process.get({__MODULE__, :ext_abort}) && Process.get({__MODULE__, :resend_at}) &&
+         !Process.get({__MODULE__, :ext_load_err}) do
+      now = System.monotonic_time(:millisecond)
+      Process.put({__MODULE__, :deadline}, now + drain_ms())
+      Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
     end
   end
 
@@ -4989,4 +5621,10 @@ end
 case Code.ensure_compiled(SmartWire.Catalog) do
   {:module, _} -> :ok
   _ -> Code.require_file("smart_wire/catalog.ex", __DIR__)
+end
+
+# (CATALOG-AND-LOAD.md section 7) The load module uses both.
+case Code.ensure_compiled(SmartWire.Load) do
+  {:module, _} -> :ok
+  _ -> Code.require_file("smart_wire/load.ex", __DIR__)
 end
