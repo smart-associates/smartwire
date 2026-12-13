@@ -74,7 +74,7 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
             tcp_keepalive_interval=15, tcp_keepalive_count=4,
             text_values=False, unload_overwrite=False,
             unload_timestamp=False, executemany_bulk_rows=20,
-            json_encoding='auto', on_connect=None):
+            json_encoding='auto', on_connect=None, drain_timeout=60.0):
     # logLevel (#567): -1 (the default) or None sets no level: the driver
     # logger follows the application's logging configuration (WARNING when
     # the application configures nothing). The default is an int, so that
@@ -110,6 +110,10 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
     # link). A FIFO is always written. A log, bad-row or statistics file
     # never replaces a file that exists: it gets a fresh name (T.nzlog.2).
     # Strings 'true'/'false' are accepted.
+    # drain_timeout (seconds, default 60): after a server error the driver
+    # reads on to 'Z'. The server must send a frame at least this often, and
+    # all frames within 5 times this value; else the driver closes the
+    # connection and raises ConnectionClosedError.
     # unload_timestamp (#656): False (the default) keeps the refusal above.
     # True writes an unload whose file exists to NAME.YYYYMMDD-HHMMSS (local
     # time), then .2, .3, ..., with a WARNING and a cursor notice that name
@@ -170,7 +174,8 @@ def connect(user, host='localhost', unix_sock=None, port=5480, database=None,
                       unload_overwrite=unload_overwrite,
                       unload_timestamp=unload_timestamp,
                       executemany_bulk_rows=executemany_bulk_rows,
-                      json_encoding=json_encoding)
+                      json_encoding=json_encoding,
+                      drain_timeout=drain_timeout)
     if on_connect is not None:
         try:
             on_connect(conn)
