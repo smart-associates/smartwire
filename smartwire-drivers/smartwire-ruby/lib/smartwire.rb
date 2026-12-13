@@ -335,6 +335,14 @@ module SmartWire
     err
   end
 
+  # The end of a -- comment: the first CR or LF. NPS ends the comment at a
+  # bare CR too (live on NPS 7.2 and 11.2: "SELECT 1 AS a --x" CR ", 2 AS b"
+  # gives two columns). Every SQL scanner of the driver uses this rule: a
+  # scan that waits for LF reads the code after a CR as comment, and a bound
+  # value after it could leave its literal. LINE_END_B is for binary text.
+  LINE_END = /[\r\n]/.freeze
+  LINE_END_B = Regexp.new('[\r\n]'.b, Regexp::NOENCODING).freeze
+
   # (#252) Index just after the /* */ comment that starts at byte i of the
   # binary string s, or nil when it does not end. NPS nests block comments
   # ("/* a /* b */ c */" is one comment), so the scan counts the depth: the
@@ -398,7 +406,9 @@ module SmartWire
         words << '' if words.empty?
         i = k + 1
       elsif c == 45 && s.getbyte(i + 1) == 45 # --
-        k = s.index("\n", i)
+        # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
+        # 11.2). A scan that waits for LF reads code after a CR as comment.
+        k = s.index(LINE_END_B, i)
         i = k.nil? ? n : k + 1
       elsif c == 47 && s.getbyte(i + 1) == 42 # /*
         i = skip_block_comment(s, i) or return nil
@@ -515,7 +525,9 @@ module SmartWire
         after_into = false
         i = k + 1
       elsif c == 45 && s.getbyte(i + 1) == 45 # --
-        k = s.index("\n", i)
+        # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
+        # 11.2). A scan that waits for LF reads code after a CR as comment.
+        k = s.index(LINE_END_B, i)
         i = k.nil? ? n : k + 1
       elsif c == 47 && s.getbyte(i + 1) == 42 # /*
         i = skip_block_comment(s, i) || n
@@ -635,7 +647,9 @@ module SmartWire
           break
         end
       elsif c == '-' && sql[i + 1] == '-'
-        k = sql.index("\n", i)
+        # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
+        # 11.2: "SELECT 1 AS a --x" CR ", 2 AS b" gives two columns).
+        k = sql.index(LINE_END, i)
         i = k.nil? ? n : k + 1
       elsif c == '/' && sql[i + 1] == '*'
         # NPS nests /* */ comments (live, NPS 7.2 and 11.2): count the depth.
@@ -2941,7 +2955,7 @@ module SmartWire
       loop do
         i += 1 while i < s.bytesize && (s[i] =~ /\s/ || s[i] == ';')
         if s[i, 2] == '--'
-          nl = s.index("\n", i)
+          nl = s.index(LINE_END_B, i) # a -- comment ends at CR or LF, as on NPS
           return false if nl.nil?
 
           i = nl + 1
@@ -3579,7 +3593,9 @@ module SmartWire
       loop do
         u = t.rstrip.sub(/;\z/, '')
         k = u.rindex('--')
-        if k && !u[k..].include?("\n")
+        # The comment runs to the end only when no CR or LF follows: NPS
+        # ends a -- comment at either, and the code after it must stay.
+        if k && !u[k..].match?(LINE_END)
           cut = u[0...k]
           u = cut if SmartWire.statement_words(cut)
         end
