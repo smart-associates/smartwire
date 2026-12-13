@@ -47,6 +47,19 @@ export order is the `ddl.export` section of the file; an unknown schema, an
 empty filter or a refused object throws. Example:
 `cat.ExportDdl("ADMIN", objects: new[] { "table", "view" })`.
 
+Names (CATALOG-AND-LOAD.md 5.1): a named function folds a plain name and a
+plain LIKE pattern to the server case (`cat.Columns("admin", "t")` finds
+ADMIN.T) and keeps a name in double quotes as it is (`"\"MixedCase\""`).
+The generic `Query` and `GetSchema` do not fold. `cat.FoldName(name)` is the
+one fold function (the bulk load uses it too). `Keys` throws for a missing
+table. The DDL renderer refuses a `;` outside a literal, text that does not
+end, a trailing `--` comment, a NUL and `END_PROC` in a procedure body;
+NPS block comments nest, and every scanner counts the depth.
+
+Small API: `conn.OnConnect`, `SmartWireConnection.GetPoolStats`,
+`cmd.StatusMessage`, `CommandType.StoredProcedure`; transactions are the
+ADO.NET `BeginTransaction()` / `Commit()` / `Dispose()`.
+
 ## Build / test
 ```bash
 dotnet build src/SmartAssociates.SmartWire

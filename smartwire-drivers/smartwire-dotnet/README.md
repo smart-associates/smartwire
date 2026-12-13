@@ -172,7 +172,10 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
 
 - Lists: `Databases`, `Schemas`, `Tables`, `Views`, `Columns`,
   `Procedures`, `Synonyms`, `Sequences`, `PrimaryKey`, `UniqueKeys`,
-  `ForeignKeys` and `ReferencingKeys`. Each gives a `DataTable`. The
+  `ForeignKeys` and `ReferencingKeys`. Each gives a `DataTable`.
+  `Keys(schema, table)` gives the four key lists of one table in one call.
+  The key functions throw when the table does not exist, so "no keys"
+  never hides a wrong name; a table with no key gives an empty list. The
   column names are those of the catalog query, in lower case
   (`database`, `schema`, `tablename`, `attname`, `format_type`, ...).
 - DDL: `TableDdl`, `ViewDdl`, `ProcedureDdl`, `SynonymDdl` and
@@ -189,11 +192,24 @@ DataTable same = conn.GetSchema("Tables", new[] { null, "ADMIN", "SALES%", null 
   driver embeds a byte-equal copy of the file that all SmartWire drivers
   share, and picks the row for the version of the server. The driver code
   holds no catalog SQL.
-- A name is the name as NPS stores it: an unquoted name is upper case, a
-  quoted name keeps its case. The driver does not fold the case. A
-  pattern is a LIKE pattern: `%` and `_` match, and a backslash before
-  `_` or `%` matches that character. A `null` pattern matches every name.
-  A `null` database is the current database.
+- **Names follow the SQL rule.** Every named function (the lists,
+  `Columns`, the keys, `ExternalTable`, `Ddl` and `ExportDdl`) reads a name
+  the way an SQL statement reads it. A plain name folds to the case that
+  the server uses for an unquoted name: the driver reads `identifier_case`
+  once for each connection (`UPPERCASE` on NPS 7.2 and 11.2) and folds with
+  the `identifier_folds` rows of the catalog file. So `cat.Columns("admin",
+  "sales")` finds ADMIN.SALES. A name in double quotes keeps its exact
+  case: the C# text `"\"MixedCase\""` finds MixedCase, and a doubled quote
+  inside is one quote. A name that starts with a double quote must end with
+  one, else the call throws. The fold works on each character on its own,
+  so `icx_straße` becomes `ICX_STRAßE`, as NPS stores it. A pattern follows
+  the same rule. The generic `Query` and `GetSchema` do not fold: they take
+  a name as NPS stores it, so a tool that lists objects and then asks for
+  each one must pass the stored name (in double quotes to a named function).
+  `cat.FoldName(name)` and `cat.GetIdentifierCase()` are the public form of
+  the rule. A pattern is a LIKE pattern: `%` and `_` match, and a backslash
+  before `_` or `%` matches that character. A `null` pattern matches every
+  name. A `null` database is the current database.
 - A value goes into the SQL as a literal through the same function as a
   command parameter (quotes doubled, a NUL refused). A database, schema
   or sequence name that becomes an identifier is quoted.
@@ -255,13 +271,27 @@ IReadOnlyList<string> some = cat.ExportDdl("ADMIN", objects: new[] { "table", "v
   tables, views, procedures and synonyms. The export holds these six kinds
   only. It does not export functions, aggregates, libraries or
   materialized views, and a schema that holds them is not an error.
-- `schema` is the name as NPS stores it (upper case unless quoted). A
-  schema that does not exist, or a name in the wrong case, throws; it never
-  gives an empty list. A schema with none of the six kinds gives an empty
+- `schema` and `database` are names as an SQL statement reads them:
+  `ExportDdl("admin")` exports ADMIN, and `ExportDdl("\"admin\"")` finds no
+  schema on an UPPERCASE system. A schema that does not exist throws; it
+  never gives an empty list. A schema with none of the six kinds gives an empty
   list. `objects` limits the kinds (the case does not matter); an empty
   list or an unknown kind throws.
 - A rule that refuses a listed object, or an object that is gone, throws
   an error that names the object. The call never gives a partial export.
+- The DDL text comes from the catalog, and another user can own the object.
+  The renderer therefore checks each raw text of the catalog (a column
+  default, a view definition, a type text, RETURNS, a procedure body) and
+  throws for: a `;` outside a literal, a quoted name or a comment; a literal,
+  quoted name or block comment that does not end; a `--` comment that runs
+  to the end of the text; a NUL character; and the word `END_PROC` inside a
+  procedure body (in any letter case and any place). Only a view definition,
+  which ends its statement, may end with one `;`. A NULL value in an
+  identifier or literal place of a rule is an error, never an empty name or
+  an empty literal. NPS block comments nest, so every SQL scanner of the
+  driver (the statement splitter, the `@name` scanner, the REMOTESOURCE
+  rewrite and this check) ends a comment at the `*/` that matches its own
+  `/*`.
 
 ## ADO.NET provider parts (#982)
 
@@ -675,6 +705,59 @@ CLR type that `GetFieldType` gives:
   skipped. The driver writes a WARNING to stderr and adds a notice to
   `Notices`. The load result does not change.
 
+## Small API items (batch B1)
+
+- **Transactions.** `BeginTransaction()` already gives the pattern: `Commit()`
+  commits, `Dispose()` without `Commit()` rolls back, a second
+  `BeginTransaction()` on the connection throws, and the commit of a failed
+  transaction throws (see Transactions above). The driver adds no second
+  helper.
+  ```csharp
+  using (var tx = conn.BeginTransaction())
+  {
+      // commands on conn
+      tx.Commit();   // without this line the Dispose rolls back
+  }
+  ```
+- **`OnConnect`.** `conn.OnConnect = c => { /* set the session up */ };` runs
+  after the login and before `Open` returns. If it throws, the driver closes
+  the session (a pool never takes it back) and the exception reaches the
+  caller of `Open`. It must not leave a transaction open: `Open` then throws
+  `InvalidOperationException`. With `Pooling=true` it runs once for each new
+  NPS session; a session that the pool lends again does not run it again.
+- **`SmartWireConnection.GetPoolStats(conn)`** gives one snapshot of the pool
+  of the connection string: `Size`, `Idle`, `InUse`, `MaxSize`, `Waits` (Open
+  calls that found no free slot and waited) and `Timeouts` (Open calls that
+  gave up after `PoolTimeout`).
+- **`cmd.StatusMessage`** and **`reader.StatusMessage`** give the command tag
+  of the last statement that the server completed, for example `INSERT 0 5`.
+  The tag of a SELECT is `SELECT`, with no count. The value is null before
+  the first run and when the first statement failed; after a failed later
+  statement it keeps the tag of the last statement that completed. For a
+  reader it is there after the last row is read. `ExecuteNonQuery` and
+  `RecordsAffected` still give the count.
+- **`CommandType.StoredProcedure`** runs `CALL name(@p1, @p2)` with the
+  parameters, in order, as bound values: `cmd.CommandText = "ADMIN.MY_PROC"`.
+  The name must be `NAME` or `SCHEMA.NAME` (a part in double quotes may hold
+  any character except NUL); any other text throws before the send. NPS has
+  no OUT parameters, so only `Input` is accepted. `CommandType.TableDirect`
+  throws `NotSupportedException`; before, it ran the text as SQL.
+- Not added: a row counter of the reader (ADO.NET has none; count the calls
+  of `Read()`).
+
+### Release notes: behaviour changes in batch B1
+
+- Plain names in the named catalog functions now fold to the server case. A
+  call that passed a mixed-case name as NPS stores it (`"MixedCase"`) must
+  put it in double quotes. The generic `Query` and `GetSchema` are unchanged.
+- The key functions throw for a table that does not exist. Before, they gave
+  an empty table.
+- The DDL renderer throws for unsafe catalog text (see the DDL export). An
+  empty identifier in a rule is an error.
+- A nested block comment is no longer refused by the `@name` scanner: it
+  ends at its own `*/`, as on NPS.
+- `CommandType.TableDirect` throws; `CommandType.StoredProcedure` works.
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
@@ -720,6 +803,7 @@ All public types are in the namespace `SmartAssociates.SmartWire` and derive fro
 | `SmartWireTransaction` | `DbTransaction` |
 | `SmartWireException` | `DbException` |
 | `SmartWireNoticeEventArgs` | `EventArgs` |
+| `SmartWirePoolStats`, `TableKeys` | `record` (result types) |
 
 ### Connection string keys
 
