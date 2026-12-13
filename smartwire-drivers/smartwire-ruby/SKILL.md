@@ -29,7 +29,12 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
 - Catalog API and DDL reconstruction: client.catalog (lib/smartwire/catalog.rb,
   #1017). Every query is a row of lib/smartwire/catalog-queries.json (a
   byte-equal copy of smartwire-drivers/catalog-queries.json): no catalog SQL
-  in the code.
+  in the code. Also table_sizes, sessions, running_queries, query_history,
+  users, groups, group_members, functions, aggregates, objects, plain_views,
+  external_table, ddl(:external_table, ...) and export_ddl(schema,
+  database:, objects:) (the order comes from ddl.export in the file; a
+  missing schema raises ObjectNotFoundError; functions, aggregates,
+  libraries and materialized views are not exported).
 - Injection-safe `?` params (hostile input inert); real update counts.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
 - TLS security_level 2/3 via OpenSSL::SSL: TLS 1.2 minimum, @SECLEVEL=1,

@@ -244,9 +244,36 @@ cat.ddl_statements(:table, 'ORDERS', schema: 'ADMIN')  # => Array, one statement
 - **Patterns.** The first argument of `tables`, `views`, `procedures`, `synonyms`, `sequences`, `schemas` and `databases`, and `schema:` of these readers, are `LIKE` patterns: `%` and `_` are wildcards, and `nil` means every name. `SmartWire::Catalog.like_exact('I943_T')` gives a pattern that matches the name as such.
 - **Another database.** `database: 'OTHER'` reads the catalog view of that database (`"OTHER".._v_table`). `all_databases: true` reads the cross-database view (`tables`, `views`, `schemas`, `synonyms`, `sequences`). When NPS refuses that view (`Permission denied`), the driver reads the view of each database. A database that it cannot read raises: the driver never gives a partial list.
 - **Safety.** A value goes to the server through the `?` parameters of the driver. An identifier is quoted (`"` doubled); an empty name and a NUL byte raise.
-- **Errors.** A failed read raises the server error. `SmartWire::CatalogError` (a `SmartWire::Error`) is raised for an object that does not exist (`columns`, `keys`, `ddl`), a missing or unknown parameter, an answer whose columns are not the columns of the catalog row, and a DDL rule that refuses the object (an `EXTERNAL TABLE` or a `TEMP TABLE`). A reader never gives an empty list for a failed read. An empty list is a true answer only for a list (`tables`) and for keys.
+- **Errors.** A failed read raises the server error. `SmartWire::CatalogError` (a `SmartWire::Error`) is raised for an object that does not exist (`columns`, `keys`, `ddl`, `external_table`), a missing or unknown parameter, an answer whose columns are not the columns of the catalog row, and a DDL rule that refuses the object (an `EXTERNAL TABLE` or a `TEMP TABLE`). A reader never gives an empty list for a failed read. An empty list is a true answer only for a list (`tables`) and for keys.
 - **DDL.** `ddl` gives the statements joined with a newline. A table gives `CREATE TABLE` with the columns, types, `DEFAULT`, `NOT NULL`, the primary, unique and foreign keys, `DISTRIBUTE ON` and `ORGANIZE ON`, then one `COMMENT ON` statement for each comment. NPS keeps a view as the text after its rewrite and a `DEFAULT 'x'` as `'x'::"NVARCHAR"`: the DDL holds that text. `CREATE SEQUENCE` has no `CACHE` clause on NPS. A table with a foreign key needs the referred table first.
 - **Data, not code.** `cat.query('tables', schema_pattern: 'ADMIN')` runs any key of the file with its parameters by name, and `cat.query_keys` and `cat.ddl_kinds` list what the file holds. A row picks its server by `min_nps`, `max_nps`, `is_active` and `rule_order` (`cat.server_version`). `SmartWire::Catalog.new(client, file: path)` reads another file.
+- **Storage, sessions, users and more.** These readers give an Array of Hash, like the others:
+
+  ```ruby
+  cat.table_sizes('ORD%', schema: 'ADMIN')       # allocated_bytes, used_bytes, skew; nil means "no storage"
+  cat.sessions(user_pattern: 'AD%')              # a user without ADMIN sees only some sessions
+  cat.running_queries                            # [] is a valid answer
+  cat.query_history(user_pattern: 'AD%')         # newest first; NPS keeps only the recent ones
+  cat.users('AD%')                               # without ADMIN: the own user
+  cat.groups('G%')
+  cat.group_members(group_pattern: 'G%')         # (groupname, username) pairs
+  cat.functions('F%', schema: 'ADMIN')           # user-defined; include_system: true adds the built-in ones
+  cat.aggregates(schema: 'ADMIN')
+  cat.objects('ORD%', schema: 'ADMIN', type: 'VIEW')  # a search across the object types
+  cat.plain_views(schema: 'ADMIN')               # OBJTYPE 'VIEW' only
+  cat.external_table('X', schema: 'ADMIN')       # one Hash: dataobject and each option; no such table raises
+  puts cat.ddl(:external_table, 'X', schema: 'ADMIN')  # CREATE EXTERNAL TABLE ... USING ( DATAOBJECT ... )
+  ```
+
+  The DDL of an external table needs `FORMAT TEXT` and no compression. A table with an option that the rule does not render (LAYOUT, RECORDLENGTH, a cloud connection string) or a DATAOBJECT path with a single quote raises `CatalogError` and names the reason.
+- **Export.** `cat.export_ddl('ADMIN')` gives the statements of a whole schema, in the order in which they must run. The order is the section `ddl.export` of the catalog file: sequences, tables, external tables, views, procedures, synonyms. The export does not cover functions, aggregates, libraries or materialized views, and a schema that holds them is not an error.
+
+  ```ruby
+  cat.export_ddl('ADMIN')                                    # every kind
+  cat.export_ddl('ADMIN', database: 'DEV', objects: %w[table view])  # some kinds; case does not matter
+  ```
+
+  A schema that does not exist (or is in the wrong case: NPS keeps `ADMIN`, not `admin`) raises `SmartWire::ObjectNotFoundError`. An empty `objects` list, a String, or a kind with no active row raises `CatalogError`. A rule that refuses a listed object raises an error that names the object: the call never returns a partial export. An existing schema with no object of the six kinds gives `[]`.
 - **Pool.** `lease.catalog` reads through the lease and refuses after the checkin.
 - **Sequel.** The adapter uses this API for `DB.tables`, `DB.views`, `DB.schema` and `DB.foreign_key_list` (see `sequel-smartwire/README.md`).
 

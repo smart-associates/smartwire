@@ -30,6 +30,10 @@ module SmartWire
   # is not valid.
   class CatalogError < Error; end
 
+  # (#1111) No such object: a query with empty_means 'not_found' gave no
+  # row, or the schema of an export is not there. It is a CatalogError.
+  class ObjectNotFoundError < CatalogError; end
+
   class Catalog
     FILE = File.expand_path('catalog-queries.json', __dir__)
 
@@ -189,6 +193,75 @@ module SmartWire
                            min_objid: min_objid }, all_databases: all_databases)
     end
 
+    # The storage of each table and external table: allocated_bytes,
+    # used_bytes and skew. They are nil for a table with no data on disk:
+    # nil means "no storage", never 0. include_system: also the system
+    # tables (min_objid 0).
+    def table_sizes(pattern = nil, schema: nil, database: nil, include_system: false)
+      query('table_sizes', system_params({ database: database, schema_pattern: schema, table_pattern: pattern },
+                                         :min_objid, include_system))
+    end
+
+    # The sessions. A user without the ADMIN privilege sees only some
+    # sessions: a short list is a valid answer, not an error.
+    def sessions(user_pattern: nil, database_pattern: nil)
+      query('sessions', user_pattern: user_pattern, database_pattern: database_pattern)
+    end
+
+    # The queries that run now. An empty list is a valid answer.
+    def running_queries = query('running_queries')
+
+    # The recent queries, newest first. NPS keeps only the recent ones. A
+    # user without the ADMIN privilege gets the rows of other users with
+    # qh_user, qh_database and qh_sql nil; a pattern skips them.
+    def query_history(user_pattern: nil, database_pattern: nil)
+      query('query_history', user_pattern: user_pattern, database_pattern: database_pattern)
+    end
+
+    # The users. Without the ADMIN privilege: only the own user.
+    def users(pattern = nil) = query('users', user_pattern: pattern)
+
+    # The groups that the user may see.
+    def groups(pattern = nil) = query('groups', group_pattern: pattern)
+
+    # The (groupname, username) pairs of the groups.
+    def group_members(group_pattern: nil, user_pattern: nil)
+      query('group_members', group_pattern: group_pattern, user_pattern: user_pattern)
+    end
+
+    # The user-defined functions, one row for each signature.
+    # include_system: also the built-in functions.
+    def functions(pattern = nil, schema: nil, database: nil, include_system: false)
+      query('functions', system_params({ database: database, schema_pattern: schema, function_pattern: pattern },
+                                       :min_objid, include_system))
+    end
+
+    # The user-defined aggregates, one row for each signature.
+    def aggregates(pattern = nil, schema: nil, database: nil, include_system: false)
+      query('aggregates', system_params({ database: database, schema_pattern: schema, aggregate_pattern: pattern },
+                                        :min_objid, include_system))
+    end
+
+    # A search across the object types of a database: tables, external
+    # tables, views, sequences, synonyms, procedures and more (objtype).
+    def objects(pattern = nil, schema: nil, type: nil, database: nil, include_system: false)
+      query('objects', system_params({ database: database, schema_pattern: schema, object_pattern: pattern,
+                                       objtype_pattern: type }, :min_objid, include_system))
+    end
+
+    # The plain views only (objtype 'VIEW'): never a materialized, system
+    # or management view. The DDL export lists views with it.
+    def plain_views(pattern = nil, schema: nil, database: nil)
+      query('plain_views', database: database, schema_pattern: schema, view_pattern: pattern)
+    end
+
+    # The options of one external table: an Array with one Hash (dataobject
+    # and each option of the USING clause). No such table raises
+    # ObjectNotFoundError.
+    def external_table(relation, schema:, database: nil)
+      query('external_table', database: database, schema: schema, relation: relation)
+    end
+
     # The keys of one table: { primary_key:, unique_keys:, foreign_keys:,
     # referencing_keys: }, each an Array of Hash with one row per key
     # column. No such table raises: a wrong name must not read as "no keys".
@@ -218,7 +291,128 @@ module SmartWire
       render_ddl(obj, kind, checked_params(obj['params'], given, "DDL object #{kind.inspect}"))
     end
 
+
+    # The DDL of the objects of one schema, as an Array of statements in the
+    # order in which they must run. The order is DATA: the active rows of
+    # the section ddl.export of the file, by rule_order, for the server
+    # version. The export holds six kinds: sequence, table, external_table,
+    # view, procedure and synonym. It does not export functions,
+    # aggregates, libraries or materialized views, and a schema that holds
+    # them is not an error.
+    #
+    # schema: the name as NPS stores it (upper case unless it was quoted).
+    # A schema that does not exist, or a name in the wrong case, raises
+    # ObjectNotFoundError. database nil: the current database. objects: an
+    # Array of kinds, for example %w[table view] (case does not matter); a
+    # String, an empty Array or an unknown kind raises CatalogError. A rule
+    # that refuses a listed object, or a listed object that is gone, raises
+    # a CatalogError that names the object: the call never returns a partial
+    # export. An existing schema with no object of the six kinds gives [].
+    #   export_ddl('ADMIN', objects: %w[table view])
+    def export_ddl(schema, database: nil, objects: nil)
+      raise CatalogError, 'the DDL export needs a schema name' unless schema.is_a?(String) && !schema.empty?
+
+      version = server_version
+      args = { 'schema' => schema, 'database' => database }
+      rows = export_rows(version, objects)
+      check = export_section['schema_check']
+      raise CatalogError, 'the catalog file has no ddl.export schema_check' unless check.is_a?(Hash)
+
+      found = run_key(check['list_query'], export_list_params(version, check, args))
+      # The list query matches with LIKE; the check needs the exact name, so
+      # an empty export never stands for a schema that is not there.
+      unless found.any? { |r| r[check['match_field'].to_sym] == schema }
+        where = database.nil? ? '' : " in database #{database.inspect}"
+        raise ObjectNotFoundError, "the DDL export found no schema #{schema.inspect}#{where}: no such schema " \
+                                   '(NPS keeps names in upper case unless they were quoted)'
+      end
+      rows.flat_map { |row| export_kind(version, row, args) }
+    end
+
     private
+
+    def system_params(params, name, include_system)
+      # min_objid 0 lists the system objects too.
+      params[name] = 0 if include_system
+      params
+    end
+
+    def export_section
+      export = @doc['ddl']['export']
+      unless export.is_a?(Hash) && export['order'].is_a?(Array)
+        raise CatalogError, 'the catalog file has no ddl.export order'
+      end
+
+      export
+    end
+
+    # The rows of ddl.export.order for the server version, in rule_order.
+    # A kind of the filter with no row is an error: the export must not
+    # leave a kind out in silence.
+    def export_rows(version, kinds)
+      rows = export_section['order'].sort_by { |r| r['rule_order'] }
+                                    .select { |r| r['is_active'] == true && in_range?(r, version) }
+      return rows if kinds.nil?
+
+      unless kinds.is_a?(Array) && kinds.all? { |k| k.is_a?(String) || k.is_a?(Symbol) }
+        raise CatalogError, "objects must be an Array of DDL kinds, for example %w[table view]"
+      end
+
+      kinds = kinds.map { |k| k.to_s.downcase }
+      # An empty filter exports nothing: that is a caller error, not an empty schema.
+      raise CatalogError, 'objects is empty: give at least one DDL kind, or nil for every kind' if kinds.empty?
+
+      missing = (kinds - rows.map { |r| r['object'] }).uniq.sort
+      unless missing.empty?
+        raise CatalogError, "the DDL export has no active row for #{missing.join(', ')} on NPS #{version.join('.')}"
+      end
+
+      rows.select { |r| kinds.include?(r['object']) }
+    end
+
+    # The parameters of the list query of an export row or of the
+    # schema_check. A schema that goes to a LIKE parameter is escaped, so
+    # that the schema MY_S does not also list the objects of MYXS.
+    def export_list_params(version, row, args)
+      defs = pick(@doc['queries'].select { |q| q['key'] == row['list_query'] }, version,
+                  "query #{row['list_query'].inspect}")['params']
+      kinds = defs.to_h { |p| [p['name'], p['kind']] }
+      params = (row['list_values'] || {}).dup
+      (row['list_args'] || {}).each do |pname, arg|
+        value = args.fetch(arg)
+        next if value.nil?
+
+        params[pname] = kinds[pname] == 'like' ? self.class.like_exact(value, @file) : value
+      end
+      params
+    end
+
+    def run_key(key, params)
+      row = query_row(key)
+      check_rows(row, run(row, params))
+    end
+
+    def export_kind(version, row, args)
+      listed = run_key(row['list_query'], export_list_params(version, row, args))
+      if row['sort_field']
+        field = row['sort_field'].to_sym
+        # sort_by is not stable: the index keeps the order of the list.
+        listed = listed.each_with_index.sort_by { |r, i| [r.fetch(field), i] }.map(&:first)
+      end
+      listed.flat_map do |item|
+        ddl_params = row['ddl_params'].to_h { |p, f| [p, item.fetch(f.to_sym)] }
+        begin
+          obj = pick(@doc['ddl']['objects'].select { |o| o['object'] == row['object'] }, version,
+                     "DDL object #{row['object'].inspect}")
+          render_ddl(obj, row['object'], checked_params(obj['params'], ddl_params, "DDL object #{row['object'].inspect}"))
+        rescue CatalogError => e
+          # A refused or vanished object stops the export and names the
+          # object: a skip would give a schema with a hole.
+          shown = ddl_params.compact.sort.map { |k, v| "#{k}=#{v.inspect}" }.join(', ')
+          raise e.class, "DDL export of #{row['object']} #{shown}: #{e.message}"
+        end
+      end
+    end
 
     def stringify(hash) = hash.to_h { |k, v| [k.to_s, v] }
 
@@ -397,7 +591,7 @@ module SmartWire
     # error (no such object), never an empty answer.
     def check_rows(row, rows)
       if rows.empty? && row['empty_means'] != 'empty'
-        raise CatalogError, "query #{row['key'].inspect} found no row: no such object"
+        raise ObjectNotFoundError, "query #{row['key'].inspect} found no row: no such object"
       end
 
       rows
@@ -504,7 +698,7 @@ module SmartWire
         begin
           [src, check_rows(qrow, run(qrow, params.select { |k, _| names.include?(k) }))]
         rescue CatalogError => e
-          raise CatalogError, "no #{kind} #{shown.inspect}: #{e.message}"
+          raise e.class, "no #{kind} #{shown.inspect}: #{e.message}"
         end
       end
       found = rows.fetch(obj['object_source'])
