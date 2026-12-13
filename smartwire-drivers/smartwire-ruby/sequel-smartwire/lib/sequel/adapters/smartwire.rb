@@ -121,7 +121,7 @@ module Sequel
         m = output_identifier_meth
         with_catalog(opts) do |cat|
           schema, name = catalog_relation(cat, table, opts)
-          cat.keys(name, schema: schema)[:foreign_keys].group_by { |r| r[:constraintname] }.map do |cname, rows|
+          cat.keys(stored(name), schema: stored(schema))[:foreign_keys].group_by { |r| r[:constraintname] }.map do |cname, rows|
             { name: m.call(cname), columns: rows.map { |r| m.call(r[:attname]) },
               key: rows.map { |r| m.call(r[:pkattname]) }, table: m.call(rows.first[:pkrelation]),
               on_update: fk_action(rows.first[:updt_type]), on_delete: fk_action(rows.first[:del_type]),
@@ -146,9 +146,15 @@ module Sequel
         m = output_identifier_meth
         schema = opts[:schema] && input_identifier_meth.call(opts[:schema].to_s)
         with_catalog(opts) do |cat|
-          cat.public_send(reader, nil, schema: schema && ::SmartWire::Catalog.like_exact(schema)).map { |r| m.call(r[column]) }
+          cat.public_send(reader, nil, schema: schema && stored(::SmartWire::Catalog.like_exact(schema))).map { |r| m.call(r[column]) }
         end
       end
+
+      # (#1121) The catalog folds a plain name to the identifier_case of the
+      # server (contract 5.1). A name here is already as NPS stores it (Sequel
+      # applied its identifier rules, or the catalog gave it), so it goes in
+      # double quotes and keeps its case.
+      def stored(name) = %("#{name.to_s.gsub('"', '""')}")
 
       # [schema, name] of a table or view as NPS stores them. With no
       # schema: the one schema of the database that holds the name. A name
@@ -161,7 +167,7 @@ module Sequel
         schema ||= opts[:schema]
         return [im.call(schema.to_s), name] if schema
 
-        exact = ::SmartWire::Catalog.like_exact(name)
+        exact = stored(::SmartWire::Catalog.like_exact(name))
         found = (cat.tables(exact) + cat.views(exact)).map { |r| r[:schema] }.uniq
         return [found.first, name] if found.size == 1
 
@@ -177,7 +183,7 @@ module Sequel
         m = output_identifier_meth(opts[:dataset])
         with_catalog(opts) do |cat|
           schema, name = catalog_relation(cat, table_name, opts)
-          cols = cat.columns(name, schema: schema)
+          cols = cat.columns(stored(name), schema: stored(schema))
           pk = cat.query('primary_key', schema: schema, relation: name).map { |r| r[:attname] }
           cols.map do |r|
             # auto_increment false: NPS has no auto-increment column (Sequel
