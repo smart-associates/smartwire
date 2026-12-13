@@ -313,8 +313,22 @@ next_ok = fn c, what ->
   end
 end
 
+# (B2 PARSER ABORT, live in the Rust B2 run) An 'x' frame is no longer a
+# failure of the driver: the server sends 'e', 'E' and 'Z' after it, so the
+# driver reads on to 'Z' with NO cancel and raises the server error.
+{:ok, c} = SmartWire.connect(host: "127.0.0.1", port: port, database: "D", user: "u", password: "p")
+{:ok, _} = SmartWire.query(c, "begin")
+FakeNps237.clear(st)
+r = SmartWire.query(c, "xframe")
+check.(r == {:error, "ERROR:  parser abort"}, "an 'x' frame: the server error expected, got #{inspect(r)}")
+check.("CANCEL" not in FakeNps237.seen(st), "an 'x' frame: no cancel expected: #{inspect(FakeNps237.seen(st))}")
+check.(SmartWire.transaction_status(c) == :failed, "an 'x' frame: the open transaction must be :failed")
+{:ok, _} = SmartWire.query(c, "rollback")
+next_ok.(c, "an 'x' frame")
+SmartWire.close(c)
+IO.puts("ok #237 an 'x' frame: read to 'Z' with no cancel, the server error, connection kept")
+
 for {bad, what, want, keep} <- [
-      {"xframe", "an 'x' frame", "external table: cancelled by server (parser abort)", true},
       {"unknownq", "an unknown frame", "unexpected message type 113", true},
       {"dfirst", "'D' before 'T'", "'D' before 'T'", true},
       {"badt", "a malformed whole 'T' frame (MatchError)", "malformed server message: 'T'", true},
@@ -368,7 +382,7 @@ FakeNps237.clear(st)
 t0 = System.monotonic_time(:millisecond)
 r = SmartWire.query(c, "xstuck")
 el = System.monotonic_time(:millisecond) - t0
-check.(match?({:error, "external table: cancelled by server (parser abort); the drain" <> _}, r) and
+check.(match?({:error, "external table: the server stopped the load (parser abort); the statement did not end" <> _}, r) and
          String.ends_with?(elem(r, 1), "the connection is closed"),
        "stuck drain: a close after the drain expected, got #{inspect(r)}")
 check.(Enum.count(FakeNps237.seen(st), &(&1 == "CANCEL")) == 2,

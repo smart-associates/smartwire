@@ -100,6 +100,57 @@ package has no catalog SQL: change a row of the shared file, copy it, and
 run `python3 catalog/testdata/gen_reference_1012.py`. See README.md,
 section "Catalog and DDL".
 
+Extension (catalog-ext): `TableSizes`, `Sessions`, `RunningQueries`,
+`QueryHistory`, `Users`, `Groups`, `GroupMembers`, `Functions`,
+`Aggregates`, `Objects`, `ExternalTable`, `ExternalTableDDL` and
+`ExportDDL(ctx, database, schema, objects)` (`catalog/export.go`). The
+export order is the section `ddl.export` of the file: the code has no list
+of kinds. It covers six kinds only (sequence, table, external_table, view,
+procedure, synonym), not functions, aggregates, libraries or materialized
+views. An empty `objects` slice, an unknown schema and a refused object are
+errors. Test: `catalog/export_1111_test.go`.
+
+Names (B1): a named function folds a plain name and a plain LIKE pattern
+with the `identifier_folds` rows of the file, chosen by the server's
+`identifier_case` (`catalog/fold.go`, read once per `Catalog`); a
+double-quoted name keeps its case; `Query` and the export of listed names
+do not fold (`ddl` is the no-fold core of `DDL`). Use `catalog.QuoteIdent`
+for a name that comes from the server. Render hardening: block comments
+nest, so `CheckFragment` and the scanners in `conn.go` and `response.go`
+count the depth. Tests: `catalog/fold_test.go`, `catalog/render_944_test.go`,
+`nested_comment_1113_test.go`. Small API: `section6.go`
+(`Transaction`, `LastCommandTag`) and `Connector.SetOnConnect`.
+
+## Bulk load (B2)
+Files `load.go`, `load_rules.go` and `load_csv.go`. `LoadRows`,
+`LoadMaps` and `LoadCSV` take a `*sql.Conn`. The driver embeds
+`driver-src/bulk-load.json`, a byte copy of
+`smartwire-drivers/bulk-load.json`: change a row of the shared file, then
+copy it. The code has no type list other than `loadValueKind`. The load
+writes one file in a new 0700 directory (inside `localdatadir` when it is
+set) and runs one `INSERT ... SELECT * FROM EXTERNAL` at driver level
+inside `Conn.Raw`. While it runs, `conn.loadFile` and `conn.loadDir` make
+`xferTable` serve only that file, `getFileFromBE` write logs only into
+that directory, and `unloadInit` refuse an unload. Names fold with the
+catalog fold (`resolveLoadName`). The release and `identifier_case` are
+read once per connection (`catalog.OpenKnown`). Offline tests:
+`load_b2_test.go`, `load_csv_names_b2_test.go` with the fake server in
+`load_fake_b2_test.go`. Live test: `load_live_b2_test.go` (section 7.4).
+More guards: a plain dotted name is refused before any statement; the
+bad-rows error comes only when the logged bad rows are more than
+MaxErrors; two relations of one name are refused; the work path has no
+`\\?\` prefix (`plainPath`). The driver's own time values load back
+(time.UTC or a fixed zone, `fixedZoneOffset`; TIME and TIMETZ on
+0000-01-01, the offset written into a TIMETZ column; DATE at midnight).
+`Transaction` marks the connection (`conn.txBlock`), and
+`refuseTxControl` refuses COMMIT, END, ROLLBACK and ABORT in the SQL text
+(`txControlIn`) at the caller entry points only (Exec, Query, Prepare,
+stmt Exec and Query). The driver's own COMMIT and ROLLBACK are never
+checked. On a `*sql.DB`, `Transaction` retries BeginTx once on
+`driver.ErrBadConn`. To run on Windows:
+`GOOS=windows go test -c`, upload, set the `SMARTWIRE_TEST_*` variables.
+A DSN value escapes `\` with `\`: quote a Windows `localdatadir`.
+
 ## JSON decode (#1063)
 `driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else
 LATIN9; the key `json_encoding` forces one decode.

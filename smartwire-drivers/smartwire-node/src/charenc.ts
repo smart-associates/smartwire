@@ -54,6 +54,27 @@ export function decodeLatin9(b: Buffer): string {
   return out;
 }
 
+const LATIN9_BYTE = new Map(Object.entries(LATIN9).map(([b, ch]) => [ch, Number(b)]));
+
+/**
+ * The LATIN9 bytes of a text, or the first character that LATIN9 cannot
+ * hold. Never a replacement character: the bulk load must name the value
+ * that it cannot write (contract section 7.2).
+ */
+export function encodeLatin9(text: string): Buffer | { bad: string } {
+  const out = Buffer.alloc(text.length);
+  let n = 0;
+  for (const ch of text) {
+    const mapped = LATIN9_BYTE.get(ch);
+    const code = ch.codePointAt(0) as number;
+    if (mapped !== undefined) out[n++] = mapped;
+    // The eight Latin-1 characters that LATIN9 replaced are not in LATIN9.
+    else if (code <= 0xff && LATIN9[code] === undefined) out[n++] = code;
+    else return { bad: ch };
+  }
+  return out.subarray(0, n);
+}
+
 export function decodeLatin1(b: Buffer): string {
   return b.toString("latin1");
 }

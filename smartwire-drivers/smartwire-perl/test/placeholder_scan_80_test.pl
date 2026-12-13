@@ -22,8 +22,11 @@ my $q = q{SELECT 'it''s ?', "a""?" FROM t WHERE a = ?};
 check($q, substr($q, 0, -1) . ' 7', 7);
 check('SELECT a - ? FROM t WHERE b = ?', "SELECT a -  1 FROM t WHERE b = 'x'", 1, 'x');
 check('SELECT 1', 'SELECT 1');
+# NPS block comments nest (live on 7.2 and 11.2): the inner '*/' does not end
+# the outer comment, so the first '?' is comment and only the second binds.
+check('SELECT /* /* */ ? */ WHERE a = ?', 'SELECT /* /* */ ? */ WHERE a =  1', 1);
 for my $bad (q{SELECT 'abc WHERE a = ?}, q{SELECT "abc WHERE a = ?},
-             'SELECT /* abc WHERE a = ?', 'SELECT /* /* */ ? */ WHERE a = ?') {
+             'SELECT /* abc WHERE a = ?', 'SELECT /* /* */ ? WHERE a = ?') {
     if (eval { Smart::Wire::Client::render_params($bad, 1); 1 }) {
         warn "FAILED $bad rendered\n"; $f++;
     }

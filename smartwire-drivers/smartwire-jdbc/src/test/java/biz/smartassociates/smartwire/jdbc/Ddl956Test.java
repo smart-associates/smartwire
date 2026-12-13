@@ -183,6 +183,7 @@ public class Ddl956Test {
         {
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();   // 5.1: a plain name reads the identifier case once
             f.P().T(vcols).D("DB", "S", "I956_V", "ADMIN", "it's", "SELECT 1;", "VIEW").C("SELECT").Z();
             f.P().T(vcols).D("DB", "S", "I956_V", "ADMIN", "it's", "SELECT 1;", "VIEW").C("SELECT").Z();
             SmartWireConnection c = f.connection();
@@ -202,6 +203,7 @@ public class Ddl956Test {
         {   // The server refuses the catalog read: the error reaches the caller.
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 7.2.1.11-P2 [Build 7]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();   // 5.1: a plain name reads the identifier case once
             f.E("Permission denied on \"_V_VIEW\".").Z();
             SmartWireCatalog cat = f.connection();
             refused("a refused catalog read", "42501", "Permission denied", () -> cat.getDdl("view", "S", "V"));
@@ -209,6 +211,7 @@ public class Ddl956Test {
         {   // A view that gives another column count than the file: an error, never a value under a wrong name.
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();   // 5.1: a plain name reads the identifier case once
             f.P().T(new String[]{"A", "B"}).D("x", "y").C("SELECT").Z();
             SmartWireCatalog cat = f.connection();
             refused("a wrong column count", "XX000", "columns, not the", () -> cat.getDdl("view", "S", "V"));
@@ -216,6 +219,7 @@ public class Ddl956Test {
         {   // No row: no such object (42704).
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();   // 5.1: a plain name reads the identifier case once
             f.P().T(vcols).C("SELECT").Z();
             SmartWireCatalog cat = f.connection();
             refused("no such view", "42704", "no such object", () -> cat.getDdl("view", "S", "NOPE"));
@@ -223,6 +227,7 @@ public class Ddl956Test {
         {   // A pooled handle gives the interface too, and never the physical connection.
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();   // 5.1: a plain name reads the identifier case once
             f.P().T(vcols).D("DB", "S", "V", "ADMIN", null, "SELECT 1;", "VIEW").C("SELECT").Z();
             SmartWirePooledConnection pc = new SmartWirePooledConnection(f.connection());
             java.sql.Connection h = pc.getConnection();

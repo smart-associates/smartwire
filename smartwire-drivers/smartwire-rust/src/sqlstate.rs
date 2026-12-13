@@ -53,7 +53,11 @@ pub(crate) fn parse_rules(src: &str) -> Result<Vec<Rule>, String> {
 
 /// A minimal JSON reader: the crate has no dependencies by design.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Json { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
+/// A parsed JSON value. `Int` holds a whole number that an `f64` cannot
+/// hold exactly (beyond 2^53): the BIGINT limits of `bulk-load.json`
+/// (9223372036854775807) would otherwise round to 2^63, and a value of
+/// 2^63 would pass the limit. Every other number is `Num`.
+pub(crate) enum Json { Null, Bool(bool), Num(f64), Int(i128), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
 
 impl Json {
     pub(crate) fn get(&self, k: &str) -> Option<&Json> {
@@ -113,8 +117,11 @@ fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
         Some(_) => {
             let st = *p;
             while *p < b.len() && matches!(b[*p], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') { *p += 1; }
-            std::str::from_utf8(&b[st..*p]).ok().and_then(|t| t.parse().ok()).map(Json::Num)
-                .ok_or_else(|| format!("bad value at byte {st}"))
+            let text = std::str::from_utf8(&b[st..*p]).ok().ok_or_else(|| format!("bad value at byte {st}"))?;
+            if let Ok(n) = text.parse::<i128>() {
+                if n.unsigned_abs() > 1u128 << 53 { return Ok(Json::Int(n)); }
+            }
+            text.parse().ok().map(Json::Num).ok_or_else(|| format!("bad value at byte {st}"))
         }
     }
 }
@@ -168,6 +175,16 @@ mod tests {
     #[test]
     fn rules_match_the_python_table_817() {
         let py = concat!(env!("CARGO_MANIFEST_DIR"), "/../smartwire-python/driver-src/smartwire/error-rules.json");
+        // The path is fixed when the test is built. A test binary that runs
+        // on another machine (a Windows run of a cross-built binary) or a
+        // crate from a registry has no repository: skip with a clear
+        // message, as session::tests::catalog_copy_equals_the_source_980
+        // does. In the repository a missing table is still a failure.
+        let in_repo = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.git")).exists();
+        if !in_repo {
+            eprintln!("SKIPPED rules_match_the_python_table_817: not in the smartwire repository, so {py} cannot be compared");
+            return;
+        }
         let other = std::fs::read_to_string(py).expect("the Python table must be readable from the repo");
         assert_eq!(parse_rules(&other).unwrap(), parse_rules(RULES_JSON).unwrap(),
                    "src/error-rules.json differs from {py}");

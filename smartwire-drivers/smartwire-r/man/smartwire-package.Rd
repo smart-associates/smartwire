@@ -23,6 +23,21 @@
 \alias{sw_tls_info}
 \alias{print.smartwire_result}
 \title{smartwire: a native driver and DBI backend for IBM Netezza (NPS)}
+\value{
+\code{sw_connect()} returns a connection object (an environment).
+\code{sw_query()} returns a data frame of character columns, or \code{NULL}
+invisibly when the SQL returns no rows. \code{sw_query_multi()} returns a
+list with one result (a list) for each statement. \code{sw_execute()} and
+\code{sw_update_count()} return the affected-row count. \code{sw_send_query()}
+returns a result object of class \code{smartwire_result}, and \code{sw_fetch()}
+the next rows as a data frame. \code{sw_has_completed()} returns \code{TRUE} or
+\code{FALSE}. \code{sw_transaction_status()} returns a character string.
+\code{sw_tls_info()} returns a named list, or \code{NULL} for an unsecured
+session. \code{sw_notices()} returns a character vector.
+\code{sw_session_settings()} returns a data frame. \code{sw_close()},
+\code{sw_clear_result()} and \code{sw_cancel()} return \code{TRUE} or \code{FALSE}
+invisibly.
+}
 \description{
 Two interfaces share one wire-protocol implementation:
 }
@@ -70,12 +85,25 @@ catalog; \code{sw_ddl(con, kind, name)} gives the CREATE statement of an object.
 See the README of the driver for every rule of these functions.
 }
 
+\seealso{
+Useful links:
+\itemize{
+  \item \url{https://github.com/smart-associates/smartwire}
+  \item Report bugs at \url{https://github.com/smart-associates/smartwire/issues}
+}
+
+}
 \author{
-\strong{Maintainer}: Smart Associates Limited \email{smartwire-support@smart.associates} [copyright holder]
+\strong{Maintainer}: Adam Matusewicz \email{smartwire-support@smart.associates}
 
 Authors:
 \itemize{
-  \item Smart Associates Limited \email{smartwire-support@smart.associates} [copyright holder]
+  \item Adam Matusewicz \email{smartwire-support@smart.associates}
+}
+
+Other contributors:
+\itemize{
+  \item Smart Associates Limited [copyright holder, funder]
 }
 
 }

@@ -496,7 +496,18 @@ def _folds(doc):
     return spec
 
 
-_FOLDS = {"upper": str.upper, "lower": str.lower}
+def _fold_each(fold):
+    """A fold that works on one character at a time. NPS folds each
+    character on its own and keeps a character that has no
+    single-character form: it stores icx_straße as ICX_STRAßE, while
+    Python's str.upper() gives ICX_STRASSE (the same for the lower case of
+    a dotted capital I)."""
+    def apply(text):
+        return "".join(c if len(fold(c)) != 1 else fold(c) for c in text)
+    return apply
+
+
+_FOLDS = {"upper": _fold_each(str.upper), "lower": _fold_each(str.lower)}
 
 
 def _fold_row(doc, case):
@@ -515,14 +526,27 @@ def _fold_row(doc, case):
     return row
 
 
+# NAME TRIM: the blanks that SQL reads around a name.
+_NAME_BLANKS = " \t\r\n\f\v"
+
+
+def _trim_name(text):
+    """NAME TRIM (review of jdbc #1117): blanks around a name are not part
+    of it, as in SQL. A quoted name keeps the blanks inside its quotes."""
+    return text.strip(_NAME_BLANKS)
+
+
 def fold_name(doc, case, text):
     """A plain name folds the way the server folds an unquoted name. A name
     in double quotes keeps its case: the quotes go and a doubled quote is
     one quote. A name that starts with a double quote must end with one,
-    with every quote inside doubled."""
+    with every quote inside doubled. Blanks around the name go first
+    (_trim_name), so " id" and "id " fold to ID, as SQL reads them; this is
+    the one place of the rule for the catalog and the load."""
     if not isinstance(text, str):
         raise CatalogError("a name must be text, not %s"
                            % type(text).__name__)
+    text = _trim_name(text)
     if text.startswith('"'):
         # A quoted name keeps its case: it needs no identifier_case.
         body = text[1:-1] if len(text) >= 2 and text.endswith('"') else None
@@ -546,7 +570,7 @@ def _fold_params(conn, params):
     for k in todo:
         value = params[k]
         if case is None and not (isinstance(value, str)
-                                 and value.startswith('"')):
+                                 and _trim_name(value).startswith('"')):
             case = identifier_case(conn)    # read once, only for a plain name
         out[k] = fold_name(doc, case, value)
     return out

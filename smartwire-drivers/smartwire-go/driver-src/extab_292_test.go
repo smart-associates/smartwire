@@ -52,7 +52,7 @@ func TestFailedLoadKeepsTheConnection292(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed load gave no error")
 	}
-	for _, want := range []string{"no such file", missing, "Transaction rolled back by client"} {
+	for _, want := range []string{noFileText(t), missing, "Transaction rolled back by client"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q lacks %q", err, want)
 		}
@@ -124,7 +124,7 @@ func TestLoadGuardCancelsTwiceThenCloses292(t *testing.T) {
 	}()
 	cn := &conn{c: cli, dialer: d, opts: values{}, haveCancelKey: true}
 	_, _, err := cn.simpleExec("select 1")
-	if err == nil || !strings.Contains(err.Error(), "no such file") || !strings.Contains(err.Error(), "two cancels") {
+	if err == nil || !strings.Contains(err.Error(), noFileText(t)) || !strings.Contains(err.Error(), "two cancels") {
 		t.Fatalf("error %v", err)
 	}
 	if !cn.bad {

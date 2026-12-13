@@ -119,6 +119,13 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.DataSource989Test
   biz.smartassociates.smartwire.jdbc.CliHelpTest
   biz.smartassociates.smartwire.jdbc.Json1044Test
+  # CATALOG-AND-LOAD.md batch B2: a CR ends a '--' comment; the bulk load (fake server).
+  biz.smartassociates.smartwire.jdbc.CrLineEndB2Test
+  biz.smartassociates.smartwire.jdbc.BulkLoadB2Test
+  # Decode-speed pass of the row path: the same values and texts as before (RowDecodeBench is the speed check, not run here).
+  biz.smartassociates.smartwire.jdbc.RowDecodePerfTest
+  biz.smartassociates.smartwire.jdbc.RowDecodeOracleTest
+  biz.smartassociates.smartwire.jdbc.proto.RowDecodeFmtTest
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a
@@ -137,6 +144,13 @@ LIVE_TESTS=(
   "ExtTabE2E:SMARTWIRE_TEST_HOSTS"
   # #656: an unload refuses an existing file unless unloadOverwrite=true. Also needs SMARTWIRE_TEST_DB (a scratch database).
   "biz.smartassociates.smartwire.jdbc.Unload656E2E:SMARTWIRE_TEST_HOSTS"
+  # CATALOG-AND-LOAD.md sections 3 to 5: catalog lists, external-table DDL, exportDdl. Also needs SMARTWIRE_TEST_DB.
+  "biz.smartassociates.smartwire.jdbc.CatalogExtE2E:SMARTWIRE_TEST_HOSTS"
+  # CATALOG-AND-LOAD.md batch B1: the name fold, #944 refusals, transaction(work), onConnect, getStatusMessage.
+  # Also needs SMARTWIRE_TEST_DB. Objects ICX_JDBC_B1_*, dropped at the end.
+  "biz.smartassociates.smartwire.jdbc.CatalogB1E2E:SMARTWIRE_TEST_HOSTS"
+# CATALOG-AND-LOAD.md 7.4: the bulk load. Also needs SMARTWIRE_TEST_DB. Objects ICX_JDBC_B2_*, dropped at the end.
+"biz.smartassociates.smartwire.jdbc.BulkLoadB2E2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
   "TlsTest:SMARTWIRE_TEST_HOSTS"
   # Proves sslVerify actually verifies, which TlsTest does not: it only shows

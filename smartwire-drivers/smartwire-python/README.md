@@ -1,4 +1,4 @@
-# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.13`)
+# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.14`)
 
 The Python DB-API 2.0 driver for IBM Netezza Performance Server (NPS) and
 IBM PureData System for Analytics. Install it with `pip install smartwire`
@@ -31,6 +31,34 @@ every fix by release. Verified live against classic
 statement of each transaction, and `commit()` or `rollback()` ends it.
 The driver follows the server's `BEGIN`, `COMMIT` and `ROLLBACK` tags, also
 when your SQL text sends them.
+
+### The transaction block: `conn.transaction()`
+
+```python
+with conn.transaction():
+    cur = conn.cursor()
+    cur.execute("INSERT INTO t VALUES (?)", [1])
+    cur.execute("UPDATE u SET n = n + 1")
+# The block committed. An exception in the block rolls back and propagates.
+```
+
+- The block works with `autocommit` on or off. It sends `BEGIN` before
+  the first statement, `COMMIT` at the end, and `ROLLBACK` when an
+  exception leaves the block. After the block, `autocommit` has its old
+  value.
+- A failed statement in the block fails the whole transaction. The
+  `COMMIT` at the end then raises `TransactionRolledBackError`: a failed
+  block never reads as success.
+- NPS has no savepoints. A nested `conn.transaction()` raises
+  `ProgrammingError`. So does a block that starts while a transaction is
+  open: call `commit()` or `rollback()` first.
+- Inside the block, `commit()`, `rollback()`, a change of `autocommit` and
+  `COMMIT` or `ROLLBACK` as SQL text raise `ProgrammingError`. The block
+  owns the end of the transaction.
+- When the `ROLLBACK` after an exception fails, the driver logs a WARNING
+  and raises the exception of the block.
+- On a pooled connection, `with lease.transaction() as conn` gives the
+  lease, so the cursors of the block end with the lease.
 
 - With no open transaction, `commit()` and `rollback()` send nothing.
 - After a statement fails inside a transaction, NPS ignores every later
@@ -134,6 +162,19 @@ pool.close()
 - A procedure that runs SET inside `SELECT my_proc()` is not visible to the driver. Call `conn.mark_session_dirty()` after it.
 - The pool also closes a session with a cancel request in flight, or one that sent a cancel during its last statement.
 - `pool.size`, `pool.idle`, `pool.in_use` and `pool.discarded` show the state.
+- `pool.stats()` returns the state as one dict, read under the pool lock:
+  `size` (sessions open or opening), `idle`, `in_use`, `min_size`,
+  `max_size`, `waits` (`acquire()` calls that waited), `timeouts`
+  (`acquire()` calls that raised `PoolTimeoutError`), `discarded` and
+  `closed`.
+- `create_pool(..., on_connect=setup)` runs `setup(conn)` for each new
+  session (see `on_connect` in the `connect()` table).
+
+```python
+>>> pool.stats()
+{'size': 2, 'idle': 1, 'in_use': 1, 'min_size': 0, 'max_size': 8,
+ 'waits': 0, 'timeouts': 0, 'discarded': 0, 'closed': False}
+```
 
 SQLAlchemy has its own pool; use it with the `smartwire-sqlalchemy` dialect.
 
@@ -251,7 +292,7 @@ wire-level design (ported from, and verified consistent with, the
 
 ```bash
 pip install smartwire                                        # from PyPI, from 0.2.12
-pip install wheels/smartwire-0.2.13-py3-none-any.whl         # the wheel in this folder
+pip install wheels/smartwire-0.2.14-py3-none-any.whl         # the wheel in this folder
 ```
 
 `smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
@@ -296,7 +337,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.13 while the old
+**Warning:** if you install `smartwire-python` 0.2.14 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -310,11 +351,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.13 below the
+2. Install the package with the version pinned. pip sorts 0.2.14 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire==0.2.13"
+   pip install "smartwire==0.2.14"
    ```
 
 3. Make sure that the import works:
@@ -401,7 +442,9 @@ the statement raises, and a COMMIT in flight raises
 ## Dates and `connect()` options
 
 - `SET DATESTYLE` raises `NotSupportedError` before the driver sends it. The
-  driver reads only ISO date text (#488).
+  driver reads only ISO date text (#488). The check also reads a comment
+  between the words and a quoted name: `SET "datestyle" TO 'SQL'` is
+  refused too.
 - `datestyle` is a `connect()` key. The default `'ISO'` is the only value the
   driver reads. `'MDY'` and `'DMY'` make the connect send `set DateStyle` to
   `US` or `EUROPEAN`, which the driver does not support. Do not use them.
@@ -579,8 +622,17 @@ print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 Rules:
 
 - Each row is a dict. The keys are the lower-case column names of the query.
-- A name is the name as NPS stores it. An unquoted name is upper case. A
-  quoted name keeps its case. The module does not fold the case.
+- A name reads as an SQL statement reads it. A plain name folds to the
+  `identifier_case` of the server (`UPPERCASE` on NPS 7.2 and NPS 11.2), so
+  `columns(conn, "orders", "admin")` finds ORDERS in ADMIN. A name in
+  double quotes keeps its case: `'"MixedCase"'` finds MixedCase, and a
+  doubled `""` is one quote. A name that starts with a double quote must
+  end with one. The fold works on each character on its own and keeps a
+  character that has no single-character form (NPS stores `icx_straße` as
+  `ICX_STRAßE`). The same rule holds for each name and each LIKE pattern
+  of every named function. The module reads `identifier_case` once for each
+  connection, with the query `identifier_case` of the file. The generic
+  `query()` does not fold: it takes a name as NPS stores it.
 - A pattern is a LIKE pattern: `_` matches one character and `%` matches
   any text. `None` matches every name. Use `escape_like()` for an exact
   name: `catalog.tables(conn, catalog.escape_like("MY_TABLE"))`.
@@ -630,9 +682,10 @@ DDL export:
 - The export holds these six kinds only. It does not export functions,
   aggregates, libraries or materialized views. A schema that holds them is
   not an error.
-- A schema that does not exist raises `ObjectNotFoundError`. NPS keeps a
-  name in upper case unless it was quoted, so `export_ddl(conn, "admin")`
-  raises: give `"ADMIN"`.
+- A schema that does not exist raises `ObjectNotFoundError`. A plain name
+  folds first, so `export_ddl(conn, "admin")` exports ADMIN on an UPPERCASE
+  system. A quoted name keeps its case, so `export_ddl(conn, '"admin"')`
+  raises on such a system.
 - `objects` is a list of kinds; the case of a kind does not matter. A plain
   string, an empty list or an unknown kind raises `CatalogError`.
 - A listed object that a rule refuses, or that another session drops
@@ -663,6 +716,114 @@ Every query and every DDL rule is data: the file `catalog-queries.json` in
 the package, a copy of `smartwire-drivers/catalog-queries.json`. The file
 holds one row for each query, with the NPS versions that it applies to.
 The first active row in `rule_order` for the server version wins.
+
+## Bulk load: `load_rows()` and `load_csv()`
+
+`smartwire.load_rows()` and `smartwire.load_csv()` load many rows through
+ONE external-table statement: `INSERT INTO t SELECT * FROM EXTERNAL
+'<file>' (...) USING (REMOTESOURCE 'odbc' ...)`. The driver writes the rows
+to a private temporary file and serves it to NPS. The same call works on
+NPS 7.2 and NPS 11.2.
+
+```python
+import smartwire
+
+conn = smartwire.connect(host="nps", database="DB", user="u", password="p")
+
+res = smartwire.load_rows(conn, "ORDERS",
+                          [(1, "Café", 9.5), (2, None, 12.25)],
+                          columns=["ID", "NAME", "PRICE"])
+print(res.sent, res.inserted, res.rejected, res.created)   # 2 2 0 True
+
+res = smartwire.load_csv(conn, "ORDERS", "/data/orders.csv",
+                         max_errors=10)
+for bad in res.bad_rows:      # rows that the server left out
+    print(bad)
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `table`, `schema` | `schema=None` | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case (upper case on default NPS), so `"orders"` loads `ORDERS`. A name written in double quotes, for example `'"orders"'`, keeps its case; `""` inside it is one double quote. Column names, dict keys and CSV header names follow the same rule. The load refuses, with `ProgrammingError` and before any statement, an empty quoted name (`'""'`), a plain name with a double quote inside, a quoted name that is not complete, and a plain name that holds `.` in any position (table, schema, column, dict key, CSV header); it refuses two names that are one column (`a,a`, or `a` and `A`). `None` is the current schema. |
+| `rows` (`load_rows`) | required | A list of sequences, or a list of dicts. Every dict must have exactly the keys of the first row. |
+| `path` (`load_csv`) | required | A UTF-8 CSV file. `header=True` reads the column names from the first record. `delimiter=","` and `quote='"'` set the dialect. |
+| `columns` | `None` | Names, or `(name, type)` pairs. A pair gives the type of a new column. |
+| `create` | `'if_missing'` | `'if_missing'` creates a missing table. `'never'` raises when the table does not exist. |
+| `max_errors` | `0` | The number of bad rows that the load may leave out. `0`: one bad row fails the whole load and nothing is inserted. |
+
+The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
+(`sent - inserted`), `created` and `bad_rows`.
+
+- `inserted` comes from the command tag of the INSERT, never from the
+  count of rows sent. A row is never dropped in silence: each left-out row
+  is in `rejected`, and the driver logs a WARNING.
+- More bad rows than `max_errors` raise `BadRowsError` (a `DataError`).
+  Its `bad_rows` lists the rows that the server logged. Any other server
+  error of the INSERT keeps its own class and SQLSTATE, with the logged
+  bad rows in its `bad_rows` attribute.
+- The WARNING of a left-out row and the message of `BadRowsError` name the
+  row, the column and the type, then "refused by the server". They never
+  carry the value or any part of the server reason. The full
+  server reason (it can quote the field) is in `bad_rows` and in the DEBUG
+  log. A value that the driver refuses is named by its row, its column and
+  the code point of the character, never by its text.
+- With autocommit off, a load that fails after the INSERT ran (bad rows,
+  a count above the rows sent, a file the server never read, a log outside
+  the work directory) marks your transaction failed. `commit()` raises
+  `TransactionRolledBackError`; `rollback()` works and also removes a table
+  that the load created.
+- Blanks around a plain name are not part of it, as in SQL: the CSV header
+  `id, name` loads the columns `ID` and `NAME`. A quoted name keeps the
+  blanks inside its quotes.
+- A plain SQL name cannot hold a dot. `sales.orders` is refused: pass the
+  schema in `schema=`, or quote the name if the dot is part of it. A
+  column such as `price.usd` must be quoted too:
+
+  ```python
+  smartwire.load_rows(conn, "ORDERS", [(1, 9.5)],
+                      columns=["ID", '"price.usd"'])
+  smartwire.load_rows(conn, "ORDERS", [(1, 9.5)], schema="SALES")
+  # CSV header line: id,"""price.usd"""  (the field is "price.usd")
+  ```
+- The load runs in your transaction. With `autocommit=False` the helper
+  never commits. Under autocommit the helper runs CREATE TABLE and the
+  INSERT in one transaction of its own. A table that the helper created
+  does not stay after a failed load.
+- An existing table decides the types. For a new table the type of each
+  column comes from the type rules in `bulk-load.json`: integers are
+  `BIGINT`, `Decimal` values are `NUMERIC(p,s)`, floats are
+  `DOUBLE PRECISION`, text is `NVARCHAR(n)`, bytes are `VARBINARY(n)`. The
+  helper reads every value before it decides. The table is
+  `DISTRIBUTE ON RANDOM`.
+- `load_csv()` reads an unquoted empty field as NULL and a quoted empty
+  field (`""`) as the empty string. A bad row names its CSV line.
+- A key or a value of `bulk-load.json` that the driver does not implement
+  raises `LoadRulesError` when the file loads.
+- A value that the target column cannot hold raises before the load
+  starts and names the row and the column. Examples: a character that
+  LATIN9 cannot hold in a `VARCHAR` column, a NUL character, a
+  timezone-aware `datetime`, and infinity for a `REAL` column (NPS stores
+  0.0 in silence).
+- The temporary directory (mode 0700) and file (mode 0600) are deleted in
+  every case. With `local_data_dir` set, they are inside that directory.
+  During the load statement the driver serves exactly that file and
+  refuses every other file that the server names. The server may write
+  its log files only into that directory, and an unload request in the
+  statement is refused. The `executemany` bulk path uses the same guard.
+- `VARCHAR` and `CHAR` values go as LATIN9; `NVARCHAR`, `NCHAR`, `JSON`,
+  `JSONB` and `JSONPATH` values go as UTF-8.
+- A load with no row into a new table needs the type of each column in
+  `columns`: no value can choose it.
+
+Every rule is data: the file `bulk-load.json` in the package, a byte-equal
+copy of `smartwire-drivers/bulk-load.json`. It holds the SQL text, the
+USING options, the type rules, the CSV text rules and the escape rule.
+A new row in the file changes the behaviour with no code change.
+
+The escape rule, proven live on NPS 7.2 and NPS 11.2: the delimiter is
+`|`, the escape character is `\`, and NULL is the bare marker `\N`. The
+writer puts `\` before `\`, `|`, CR and LF. So the empty string, the text
+`\N`, the text `NULL`, a backslash, the delimiter, CR and LF all load as
+the same text.
 
 ## JSON values (#1063)
 
@@ -759,6 +920,7 @@ conn = smartwire.connect(user="alice", host="nps-host.example.com",
 | `unload_overwrite` | bool | `False` | `True` lets an external-table unload replace an existing client file. |
 | `unload_timestamp` | bool | `False` | `True` writes an unload whose file exists to `NAME.YYYYMMDD-HHMMSS`. `unload_overwrite=True` wins. |
 | `executemany_bulk_rows` | int | `20` | Bulk-load threshold of `executemany()`. 0 turns it off. |
+| `on_connect` | callable | `None` | `on_connect(conn)` runs after the login and before `connect()` returns, for example to set the session up. When it raises, the driver closes the connection and raises the error. It must not leave a transaction open: then `connect()` raises `ProgrammingError`. A value that is not callable raises before a socket opens. |
 
 Boolean options also accept the strings `'true'` and `'false'`. An unknown value raises before a socket opens.
 
@@ -778,6 +940,7 @@ check = smartwire.session_state(conn.session_id, user="alice", host="nps-host.ex
 | `cursor()` | `-> Cursor` | Creates a cursor on this connection. |
 | `commit()` | `-> None` | Commits the open transaction. With none open, it sends nothing. Raises `TransactionRolledBackError` for a failed transaction and `CommitOutcomeUnknownError` when the link breaks during the COMMIT. |
 | `rollback()` | `-> None` | Rolls back the open transaction. With none open, it sends nothing. |
+| `transaction()` | `-> context manager` | One transaction: `COMMIT` at the end of the `with` block, `ROLLBACK` on an exception. See "The transaction block". |
 | `close()` | `-> None` | Closes the connection. An open transaction is rolled back by the server. Raises `ConnectionClosedError` when already closed. |
 | `cancel()` | `-> bool` | Sends a cancel request for the running statement. Safe to call from another thread. Returns `False` when no statement runs. When the answer may be complete already (an open stream), the request goes out only when the driver must wait for the server, so that a cancel never aborts an idle transaction (#1025). |
 | `autocommit` | property, bool, default `True` | `False` starts a transaction with `BEGIN` before the first statement. Setting `True` with an open transaction commits it. |
@@ -802,6 +965,7 @@ with conn.cursor() as cur:
 |---|---|---|
 | `execute` | `(operation, args=None, stream=None) -> Cursor` | Runs one SQL text. `args` is a sequence of `?` values. `stream` is a file-like object for COPY. Blank SQL raises `ProgrammingError`. `SET DATESTYLE` raises `NotSupportedError`. A statement in a failed transaction raises `TransactionAbortedError`. A timezone-aware `datetime` argument raises `InterfaceError`. |
 | `executemany` | `(operation, param_sets) -> Cursor` | Runs the statement for each parameter set. See "Behaviour changes in 0.2.9" for the one-transaction and bulk-load rules. |
+| `callproc` | `(procname, parameters=None) -> tuple` | Sends `CALL procname(?, ...)` with bound values. `procname` is a name or `schema.name`, unquoted or in double quotes. Another text raises `ProgrammingError`. Returns the parameters; read the result with `fetchone()`. NPS has no OUT parameters. |
 | `fetchone` | `() -> tuple or None` | Next row, or `None` at the end. |
 | `fetchmany` | `(num=None) -> tuple` | Next `num` rows (default `arraysize`). A negative size raises `ProgrammingError`. |
 | `fetchall` | `() -> tuple` | All remaining rows. |
@@ -812,6 +976,8 @@ with conn.cursor() as cur:
 | `setinputsizes`, `setoutputsize` | `(...)` | No-ops, as the DB-API allows. |
 | `description` | property | `None`, or a tuple of 7-item tuples `(name, type_code, None, None, None, None, None)`. |
 | `rowcount` | property, int | Rows produced or affected. -1 when unknown. |
+| `rownumber` | property, int or `None` | The 0-based index of the next row of the result set. `None` when the cursor has no result set. |
+| `statusmessage` | property, str or `None` | The command tag of the last statement that completed, for example `'INSERT 0 3'`. A query gives `'SELECT'` with no count. A whole result (no more rows than `fetch_size`) has its tag at once; a streamed result has it after the last row is read. When a later statement of a SQL text fails, the tag of the statement before it stays. `None` before the first statement and when the first statement fails. |
 | `arraysize` | int, default `1` | Default size of `fetchmany()`. |
 | `fetch_size` | int, default `1000` | Rows per read of an open result. 0 reads all. A value that is not an integer of 0 or more raises `ProgrammingError`. See "Large results stream (#408)". |
 | `query_timeout` | number or `None` | Per-cursor limit in seconds. `None` uses the connection value. 0 means no limit. |
@@ -833,6 +999,9 @@ All classes are in the `smartwire` namespace and derive from PEP 249: `Warning`,
 | `CharacterDecodeError` | `ClientReadError` | A text value of a row does not decode (`sqlstate` 22021). |
 | `DateValueError` | `ClientReadError` | A BC DATE or TIMESTAMP in typed mode (`sqlstate` 22008). |
 | `ConnectionClosedError` | `InterfaceError` | The connection is closed (`smartwire.core`). |
+| `BadRowsError` | `DataError` | A bulk load had more bad rows than `max_errors`. `bad_rows` lists them. |
+| `LoadRulesError` | `Error` | The file `bulk-load.json` is missing, of another version, or has no rule for the server version. |
+| `catalog.CatalogError` | `Error` | The server gives an `identifier_case` that no active `identifier_folds` row of `catalog-queries.json` knows. A bulk load raises it before any CREATE, INSERT or BEGIN, because it folds a plain name with the catalog rule. |
 
 A server error is raised as `ServerProgrammingError`, `ServerIntegrityError`, `ServerDataError` or `ServerOperationalError` (in `smartwire.core`). Each has `sqlstate`, `sqlstate_source` and `rule` attributes. The mapping is in `error-rules.json`.
 
@@ -889,7 +1058,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire-0.2.13.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire-0.2.14.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,

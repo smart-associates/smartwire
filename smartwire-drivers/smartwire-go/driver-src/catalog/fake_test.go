@@ -103,11 +103,24 @@ func fakeDB(t *testing.T, h fakeHandler) *sql.DB {
 var versionColumns = []string{"VERSION"}
 
 // withVersion answers the version query with release and gives every
-// other query to h.
+// other query to h. The fake server has identifier_case UPPERCASE, as the
+// lab appliances have.
 func withVersion(release string, h fakeHandler) fakeHandler {
+	return withServer(release, "UPPERCASE", nil, h)
+}
+
+// withServer is withVersion for a server with the identifier_case given.
+// It counts each read of identifier_case in *reads (nil: no count).
+func withServer(release, identifierCase string, reads *int, h fakeHandler) fakeHandler {
 	return func(query string, args []driver.Value) (*fakeAnswer, error) {
-		if query == "SELECT version() AS version" {
+		switch query {
+		case "SELECT version() AS version":
 			return answer(versionColumns, []driver.Value{"Release " + release + " [Build 1]"}), nil
+		case "SELECT identifier_case":
+			if reads != nil {
+				*reads++
+			}
+			return answer([]string{"IDENTIFIER_CASE"}, []driver.Value{identifierCase}), nil
 		}
 		return h(query, args)
 	}

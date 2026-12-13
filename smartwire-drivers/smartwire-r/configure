@@ -17,12 +17,27 @@
 #   SMARTWIRE_R_WITHOUT_KERBEROS=1  build without Kerberos
 #   SMARTWIRE_R_REQUIRE_TLS=1       stop when TLS cannot be built
 #   SMARTWIRE_R_REQUIRE_KERBEROS=1  stop when Kerberos cannot be built
+#   SMARTWIRE_R_OPENSSL_DIRS        the folders to search for OpenSSL when
+#                                   pkg-config does not know it (default:
+#                                   /opt/R/<arch>, then the Homebrew folders)
+#
+# Windows: configure.win runs this script with SMARTWIRE_R_WINDOWS=1. Then
+# OpenSSL is the static library of Rtools (pkg-config --static), the
+# transport links Winsock (ws2_32) and the certificate store API (crypt32),
+# and the result goes to src/Makevars.win. Rtools has no GSS-API library, so
+# Kerberos is built only when KRB5_CFLAGS and KRB5_LIBS name one.
 
 : "${R_HOME:=$(R RHOME)}"
 CC=$("${R_HOME}/bin/R" CMD config CC)
 CFLAGS=$("${R_HOME}/bin/R" CMD config CFLAGS)
 CPPFLAGS=$("${R_HOME}/bin/R" CMD config CPPFLAGS)
 LDFLAGS=$("${R_HOME}/bin/R" CMD config LDFLAGS)
+
+if [ -n "${SMARTWIRE_R_WINDOWS}" ]; then
+  windows=yes; makevars=src/Makevars.win; static="--static"
+else
+  windows=no; makevars=src/Makevars; static=""
+fi
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t smartwire)
 trap 'rm -rf "$tmp"' EXIT
@@ -36,6 +51,31 @@ try_link() {
 
 have_pkg() { command -v pkg-config >/dev/null 2>&1 && pkg-config --exists "$1" 2>/dev/null; }
 
+# static_only <libdir>: true when the folder has libssl.a and no shared
+# libssl. The linker then takes the static library, which needs the
+# Libs.private of the .pc file too (for example -lz): pkg-config --static.
+static_only() {
+  [ -n "$1" ] && [ -f "$1/libssl.a" ] || return 1
+  for f in "$1"/libssl.dylib "$1"/libssl.so "$1"/libssl.so.* "$1"/libssl.dll.a; do
+    [ -e "$f" ] && return 1
+  done
+  return 0
+}
+
+# static_libs <pkg-config> <plain flags>: the static flags of openssl, or
+# the plain flags when pkg-config --static fails or prints nothing (a .pc
+# file whose Requires.private names a package that is not installed). Then
+# the link test decides, and its NOTE names the flags that it used. An
+# empty result would make the link test fail and lose TLS for no reason.
+static_libs() {
+  if out=$("$1" --static --libs openssl 2>"$tmp/pc.log") && [ -n "$out" ]; then
+    echo "$out"
+  else
+    echo "smartwire configure: pkg-config --static --libs openssl failed; using: $2" >&2
+    echo "$2"
+  fi
+}
+
 PKG_CPPFLAGS=""
 PKG_LIBS=""
 
@@ -46,12 +86,36 @@ if [ -z "${SMARTWIRE_R_WITHOUT_TLS}" ]; then
   if [ -n "${OPENSSL_LIBS}" ]; then
     ssl_cflags="${OPENSSL_CFLAGS}"; ssl_libs="${OPENSSL_LIBS}"
   elif have_pkg "openssl >= 1.1.1"; then
-    ssl_cflags=$(pkg-config --cflags openssl); ssl_libs=$(pkg-config --libs openssl)
+    ssl_static="$static"
+    if [ -z "$ssl_static" ] && static_only "$(pkg-config --variable=libdir libssl 2>/dev/null)"; then
+      ssl_static="--static"
+    fi
+    # pkgconf also fails --cflags when a Requires.private is missing: then
+    # the include folder of the .pc file is enough.
+    ssl_cflags=$(pkg-config --cflags openssl 2>/dev/null) ||
+      ssl_cflags="-I$(pkg-config --variable=includedir openssl)"
+    ssl_libs=$(pkg-config --libs openssl)
+    [ -n "$ssl_static" ] && ssl_libs=$(static_libs pkg-config "$ssl_libs")
+  elif [ "$windows" = yes ]; then
+    ssl_cflags=""; ssl_libs="-lssl -lcrypto -lz -lws2_32 -lgdi32 -lcrypt32"
   else
     ssl_cflags=""; ssl_libs="-lssl -lcrypto"
-    for d in /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl /usr/local/opt/openssl; do
+    # /opt/R/<arch> holds the static libraries of the CRAN macOS toolchain.
+    # Only the folder of this architecture: an arm64 R cannot link x86_64
+    # libraries, and the reverse.
+    arch=$(uname -m)
+    dirs="/opt/R/$arch /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl /usr/local/opt/openssl"
+    for d in ${SMARTWIRE_R_OPENSSL_DIRS:-$dirs}; do
       if [ -f "$d/include/openssl/ssl.h" ]; then
-        ssl_cflags="-I$d/include"; ssl_libs="-L$d/lib -lssl -lcrypto"; break
+        ssl_cflags="-I$d/include"; ssl_libs="-L$d/lib -lssl -lcrypto"
+        if command -v pkg-config >/dev/null 2>&1; then pc=pkg-config
+        elif [ -x "$d/bin/pkg-config" ]; then pc="$d/bin/pkg-config"
+        else pc=""; fi
+        if static_only "$d/lib" && [ -f "$d/lib/pkgconfig/openssl.pc" ] && [ -n "$pc" ]; then
+          ssl_libs=$(PKG_CONFIG_PATH="$d/lib/pkgconfig"; export PKG_CONFIG_PATH
+                     static_libs "$pc" "$ssl_libs")
+        fi
+        break
       fi
     done
   fi
@@ -70,6 +134,8 @@ PROG
     tls=yes
     PKG_CPPFLAGS="$PKG_CPPFLAGS -DSW_HAVE_TLS $ssl_cflags"
     PKG_LIBS="$PKG_LIBS $ssl_libs"
+    # The Winsock transport and the Windows trust store (src/smartwire.c).
+    [ "$windows" = yes ] && PKG_LIBS="$PKG_LIBS -lws2_32 -lcrypt32"
   else
     tls_why="the OpenSSL development files (1.1.1 or later) were not found"
   fi
@@ -82,17 +148,23 @@ if [ -z "${SMARTWIRE_R_WITHOUT_KERBEROS}" ]; then
   krb_def=""
   if [ -n "${KRB5_LIBS}" ]; then
     krb_cflags="${KRB5_CFLAGS}"; krb_libs="${KRB5_LIBS}"
+  elif [ "$windows" = yes ]; then
+    krb_cflags=""; krb_libs=""
   elif have_pkg krb5-gssapi; then
     krb_cflags=$(pkg-config --cflags krb5-gssapi); krb_libs=$(pkg-config --libs krb5-gssapi)
+  elif [ "$(uname -s)" = "Darwin" ]; then
+    # macOS has the GSS framework in the system. It comes before krb5-config:
+    # the krb5-config of macOS links the Kerberos framework, whose GSS-API
+    # calls are deprecated (a compiler warning for each call).
+    krb_cflags=""; krb_libs="-framework GSS"; krb_def="-DSW_GSS_FRAMEWORK"
   elif command -v krb5-config >/dev/null 2>&1 && krb5-config --libs gssapi >/dev/null 2>&1; then
     krb_cflags=$(krb5-config --cflags gssapi); krb_libs=$(krb5-config --libs gssapi)
-  elif [ "$(uname -s)" = "Darwin" ]; then
-    # macOS has the GSS framework in the system.
-    krb_cflags=""; krb_libs="-framework GSS"; krb_def="-DSW_GSS_FRAMEWORK"
   else
     krb_cflags=""; krb_libs="-lgssapi_krb5"
   fi
-  if try_link "$krb_cflags $krb_def" "$krb_libs" <<'PROG'
+  if [ "$windows" = yes ] && [ -z "${KRB5_LIBS}" ]; then
+    krb_why="Rtools has no GSS-API library; set KRB5_CFLAGS and KRB5_LIBS to use one"
+  elif try_link "$krb_cflags $krb_def" "$krb_libs" <<'PROG'
 #if defined(SW_GSS_FRAMEWORK)
 #include <GSS/GSS.h>
 #else
@@ -120,11 +192,17 @@ PROG
 fi
 
 echo "smartwire configure: TLS (OpenSSL): $tls; Kerberos (GSS-API): $krb"
+[ "$tls" = yes ] && echo "smartwire configure: OpenSSL flags: $ssl_cflags $ssl_libs"
 if [ "$tls" = no ]; then
   echo "smartwire configure: NOTE: no TLS in this build ($tls_why)."
+  [ -n "${ssl_libs}" ] && echo "  The link test used: $ssl_cflags $ssl_libs"
   echo "  sw_connect() will refuse security_level 2 and 3, ssl_verify and ssl_root_cert."
-  echo "  For TLS install libssl-dev (Debian, Ubuntu), openssl-devel (RHEL, Fedora)"
-  echo "  or openssl (Homebrew), then install this package again."
+  if [ "$windows" = yes ]; then
+    echo "  For TLS install Rtools (it has a static OpenSSL), then install this package again."
+  else
+    echo "  For TLS install libssl-dev (Debian, Ubuntu), openssl-devel (RHEL, Fedora)"
+    echo "  or openssl (Homebrew), then install this package again."
+  fi
   if [ -n "${SMARTWIRE_R_REQUIRE_TLS}" ]; then
     echo "smartwire configure: ERROR: SMARTWIRE_R_REQUIRE_TLS is set and TLS cannot be built." >&2
     exit 1
@@ -133,13 +211,15 @@ fi
 if [ "$krb" = no ]; then
   echo "smartwire configure: NOTE: no Kerberos in this build ($krb_why)."
   echo "  sw_connect() will refuse kerberos = TRUE."
-  echo "  For Kerberos install libkrb5-dev (Debian, Ubuntu), krb5-devel (RHEL, Fedora)"
-  echo "  or krb5 (Homebrew), then install this package again."
+  if [ "$windows" != yes ]; then
+    echo "  For Kerberos install libkrb5-dev (Debian, Ubuntu), krb5-devel (RHEL, Fedora)"
+    echo "  or krb5 (Homebrew), then install this package again."
+  fi
   if [ -n "${SMARTWIRE_R_REQUIRE_KERBEROS}" ]; then
     echo "smartwire configure: ERROR: SMARTWIRE_R_REQUIRE_KERBEROS is set and Kerberos cannot be built." >&2
     exit 1
   fi
 fi
 
-sed -e "s|@cppflags@|$PKG_CPPFLAGS|" -e "s|@libs@|$PKG_LIBS|" src/Makevars.in > src/Makevars
+sed -e "s|@cppflags@|$PKG_CPPFLAGS|" -e "s|@libs@|$PKG_LIBS|" src/Makevars.in > "$makevars"
 exit 0

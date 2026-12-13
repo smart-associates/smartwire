@@ -1,5 +1,7 @@
 // Public data types of the smartwire Node.js driver.
 
+import type { Connection } from "./connection";
+
 /** The JavaScript value of one result cell. NULL is `null`. */
 export type Value = null | boolean | number | bigint | string | Buffer;
 
@@ -49,13 +51,37 @@ export type JsonEncoding = "auto" | "utf8" | "latin9";
 /** Certificate check of a TLS session. */
 export type SslVerify = "full" | "ca" | "none";
 
-/** Something that can log the warnings and debug lines of the driver. */
+/** A row that the server refused in a bulk load (loadRows, loadCsv), from the .nzlog file of the load. */
+export interface LoadBadRow {
+  /** The record of the load file, from 1 (the row of loadRows, the data record of loadCsv). */
+  row: number;
+  /** loadCsv: the line of the CSV file where the record starts. */
+  line?: number;
+  /** The column name, or its number when the log names no loaded column. */
+  column: string | number;
+  /** The column type that the server read. */
+  type: string;
+  /** The reason of the server. */
+  reason: string;
+}
+
+/** Something that can log the warnings, info and debug lines of the driver. */
 export interface Logger {
   warn(message: string): void;
+  /** Counts of the bulk load (rows sent, inserted, rejected); never a row value. Without it, the line goes to debug. */
+  info?(message: string): void;
   debug?(message: string): void;
 }
 
 export interface ConnectOptions {
+  /**
+   * A function that gets the new connection after the login and before
+   * connect() returns, for example to set the session up. If it throws (or
+   * its promise rejects), the driver closes the connection and the error
+   * goes to the caller. It must not leave a transaction open: commit() or
+   * rollback() in it. A pool runs it for each connection that it opens.
+   */
+  onConnect?: (conn: Connection) => void | Promise<void>;
   host: string;
   /** Default 5480. */
   port?: number;
