@@ -51,7 +51,10 @@ func setsDatestyle(q string) bool {
 			start = true
 			i++
 		case c == '-' && i+1 < len(q) && q[i+1] == '-', c == '/' && i+1 < len(q) && q[i+1] == '*':
-			i = skipSpace(q, i)
+			// Skip the comment only. skipSpace would also skip a ';' after
+			// it, and then "SELECT 1 /* c */; SET DATESTYLE SQL" would not
+			// read the SET as the start of a statement.
+			i = skipComment(q, i)
 		default:
 			i++
 		}

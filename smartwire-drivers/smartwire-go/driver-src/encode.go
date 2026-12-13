@@ -238,7 +238,11 @@ func mustParse(f string, typ oid.Oid, s []byte) (time.Time, error) {
 		str[len(str)-3] == ':' {
 		f += ":00"
 	}
-	t, err := time.Parse(f, str)
+	// Review 2 of PR #1113: time.Parse gives time.Local when the offset of
+	// the text is the offset of the local zone, so the value depended on
+	// the zone of the client host. With UTC as the base, offset 0 gives
+	// time.UTC and any other offset a fixed zone, on every host.
+	t, err := time.ParseInLocation(f, str, time.UTC)
 	if err != nil {
 		return t, fmt.Errorf("decode: %s", err)
 	}
