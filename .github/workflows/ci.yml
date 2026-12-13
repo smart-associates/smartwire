@@ -868,6 +868,7 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
       # (CATALOG-AND-LOAD 7) loadRows() and loadCsv() against a fake appliance: rules, refusals, bad rows, transactions, cancel cleanup
       - run: php -d ffi.enable=1 smartwire-php/test/bulk_load_b2_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/load_c_gaps_b2_test.php
 
   other-runtimes:
     needs: changes
