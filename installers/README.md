@@ -12,7 +12,7 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-13): all 14 installers are current, build 3486.**
+> **Rebuild status (2026-12-13): all 14 installers are current, build 3489.**
 > Release 0.2.15: `smartwire` (libsmartwire), `smartwire-php`,
 > `smartwire-jdbc` and `smartwire-dotnet` all have version 0.2.15.
 > `smartwire-php` 0.2.15 needs `smartwire` (libsmartwire) 0.2.15 or later.
@@ -23,7 +23,7 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 > Mac (`.pkg`). The whole-package gate passed (`verify_installers.py --strict`:
 > 14 checked, 0 failures, 0 unverified), and every pkg passed
 > `verify_artifact.py` on the Mac
-> (`packaging/proof/transcripts/installers-build-3486.log`).
+> (`packaging/proof/transcripts/installers-build-3489.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
 ## Which package do I want?
