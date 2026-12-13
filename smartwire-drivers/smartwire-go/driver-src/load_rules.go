@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/catalog"
 )
@@ -467,7 +468,7 @@ func (t *textRules) kind(text string) (string, error) {
 			return t.kinds[i], nil
 		}
 	}
-	return "", loadErr(ErrLoadRules, "bulk-load.json: text_rules: no rule reads the value %q", text)
+	return "", loadErr(ErrLoadRules, "bulk-load.json: text_rules: no rule reads a value of %d characters", utf8.RuneCountInString(text))
 }
 
 // textChecks: after a text rule matches, the value must also convert to
@@ -545,7 +546,7 @@ func (w *loadWriter) field(dst []byte, col *loadCol, value any) ([]byte, error) 
 	}
 	for _, r := range col.refusals {
 		if r.re.MatchString(s) {
-			return nil, fmt.Errorf("%q cannot load into %s: %s", s, col.sqlType, r.reason)
+			return nil, fmt.Errorf("the value cannot load into %s: %s", col.sqlType, r.reason)
 		}
 	}
 	var enc []byte
@@ -556,13 +557,13 @@ func (w *loadWriter) field(dst []byte, col *loadCol, value any) ([]byte, error) 
 		b, bad, ok := encodeLatin9(s)
 		if !ok {
 			// Never replace a character: the caller must see the value.
-			return nil, fmt.Errorf("LATIN9 cannot hold the character %c (U+%04X)", bad, bad)
+			return nil, fmt.Errorf("LATIN9 cannot hold the character %s", describeChar(s, bad))
 		}
 		enc = b
 	case "ascii":
 		for _, r := range s {
 			if r >= 0x80 {
-				return nil, fmt.Errorf("ASCII cannot hold the character %c (U+%04X)", r, r)
+				return nil, fmt.Errorf("ASCII cannot hold the character %s", describeChar(s, r))
 			}
 		}
 		enc = []byte(s)
@@ -570,6 +571,20 @@ func (w *loadWriter) field(dst []byte, col *loadCol, value any) ([]byte, error) 
 		return nil, loadErr(ErrLoadRules, "bulk-load.json: the encoding %q is unknown", col.encoding)
 	}
 	return w.escapeBytes(dst, enc), nil
+}
+
+// describeChar names a character of a value by its code point and its
+// position. EXCEPTION PRIVACY (review of jdbc #1117): the text of the
+// value stays out of the message.
+func describeChar(s string, r rune) string {
+	pos := 0
+	for _, c := range s {
+		pos++
+		if c == r {
+			break
+		}
+	}
+	return fmt.Sprintf("U+%04X at character %d of the value", r, pos)
 }
 
 // latin9Special are the eight LATIN9 (ISO 8859-15) bytes that differ from

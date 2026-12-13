@@ -432,8 +432,8 @@ func (f *loadFakeNPS) extDone(data []byte) {
 	f.ext = nil
 	f.files = append(f.files, data)
 	type badRow struct {
-		row, col int
-		typ, why string
+		row, col        int
+		typ, why, field string
 	}
 	var good [][]any
 	var bad []badRow
@@ -446,7 +446,7 @@ func (f *loadFakeNPS) extDone(data []byte) {
 		for c, d := range ext.defs {
 			v, w := checkFakeValue(d.typ, rec[c])
 			if w != "" {
-				bad = append(bad, badRow{k + 1, c + 1, d.typ, w})
+				bad = append(bad, badRow{k + 1, c + 1, d.typ, w, string(rec[c])})
 				why = w
 				break
 			}
@@ -465,7 +465,8 @@ func (f *loadFakeNPS) extDone(data []byte) {
 	if len(bad) > 0 {
 		log := "Found bad records\n\nbad #: input row #(byte offset)\n----\n"
 		for n, b := range bad {
-			log += fmt.Sprintf("%d: %d(1) [%d, %s] %s, \"x\"[|]\n", n+1, b.row, b.col, b.typ, b.why)
+			// NPS quotes the field content in the reason.
+			log += fmt.Sprintf("%d: %d(1) [%d, %s] %s, \"%s\"[|]\n", n+1, b.row, b.col, b.typ, b.why, b.field)
 		}
 		dir := ext.logDir
 		if f.logDirOverride != "" {

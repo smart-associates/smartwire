@@ -120,7 +120,7 @@ func (c *csvReader) next() (line int64, fields []csvField, ok bool, err error) {
 			continue
 		}
 		if state == csvAfterQuote {
-			return 0, nil, false, loadErr(ErrLoadArgument, "LoadCSV: line %d: the character %q follows a closing quote", c.line, ch)
+			return 0, nil, false, loadErr(ErrLoadArgument, "LoadCSV: line %d: the character U+%04X follows a closing quote", c.line, ch)
 		}
 		if state == csvStart && c.hasQuote && ch == c.quote {
 			state, wasQuoted = csvQuoted, true
