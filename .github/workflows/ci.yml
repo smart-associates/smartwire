@@ -815,6 +815,8 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/api_b1_test.php
       # (CATALOG-AND-LOAD 5.1 rule 9) the libsmartwire scanners: CR line end, injection case, quoted SET DATESTYLE
       - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
+      # (CATALOG-AND-LOAD 7) loadRows() and loadCsv() against a fake appliance: rules, refusals, bad rows, transactions, cancel cleanup
+      - run: php -d ffi.enable=1 smartwire-php/test/bulk_load_b2_test.php
 
   other-runtimes:
     needs: changes
