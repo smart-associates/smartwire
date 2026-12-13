@@ -1208,6 +1208,7 @@ final class BulkLoad {
         boolean ownTx = conn.getAutoCommit();
         boolean[] created = {false};
         long[] inserted = {0};
+        boolean[] ran = {false};
         List<SmartWireLoad.BadRow> bad = new ArrayList<>();
         SmartWireSession.Work<Void> work1 = c -> {
             try (Statement st = conn.createStatement()) {
@@ -1253,6 +1254,7 @@ final class BulkLoad {
                     if (SmartWireConnection.LOG.isLoggable(java.util.logging.Level.FINE))
                         SmartWireConnection.LOG.fine(label + ": the server asked for the load file " + guard.asked());
                 }
+                ran[0] = true;   // the server answered the INSERT: any failure below is the driver's own
                 if (!guard.served())
                     // A count from a file that the driver did not send is no proof of a load.
                     throw new SQLException(label + ": the server did not read the client file of the load" + kept(ownTx), STATE);
@@ -1276,8 +1278,12 @@ final class BulkLoad {
             if (ownTx) conn.runTransaction(conn, work1);
             else work1.run(conn);
         } catch (SQLException | RuntimeException e) {
+            // 7.5 rule 18: the server's INSERT ran and the driver failed the load (file
+            // never read, count above the rows sent, MAXERRORS ignored). Only ROLLBACK
+            // may follow: a COMMIT would keep rows of a load that the caller saw fail.
             if (created[0] && !ownTx)
                 dropCreated(conn, statement(doc, "drop_table", version, Map.of("table", qualified)), qualified, label);
+            if (ran[0] && !ownTx) conn.markTransactionFailed();
             throw e;
         }
         SmartWireLoad.Result result = new SmartWireLoad.Result(qualified, sent, inserted[0], created[0], bad);

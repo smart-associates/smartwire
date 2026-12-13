@@ -32,6 +32,7 @@ public class LoadRulesFuTest {
         sparseCsvLineMap();
         ruleKeys();
         exceptionPrivacy();
+        failedLoadInCallerTransaction();
         System.out.println("[OK] LoadRulesFuTest: " + BulkLoadB2Test.checks + " checks passed");
     }
 
@@ -173,6 +174,40 @@ public class LoadRulesFuTest {
             check(srv.createdSql.isEmpty() && !srv.words().contains("insert"), "no CREATE and no INSERT: " + srv.words());
         } finally {
             BulkLoad.docForTests = null;
+        }
+    }
+
+    /**
+     * RULE 18: a load that the driver fails after the server's INSERT may
+     * have run, inside the caller's open transaction, marks that transaction
+     * failed: COMMIT throws, ROLLBACK works. Before, the driver's own checks
+     * (file never read, count above rows sent, MAXERRORS ignored) left the
+     * transaction open and a COMMIT kept the rows of a load that had failed.
+     */
+    static void failedLoadInCallerTransaction() throws Exception {
+        Path other = Files.createTempDirectory("icx-fu-tx").toRealPath();
+        try {
+            for (String why : new String[]{"file never read", "count above rows sent", "MAXERRORS ignored", "log outside the work directory"}) {
+                try (LoadNps srv = new LoadNps()) {
+                    srv.addTable("ADMIN", "ICX_FU", "TABLE", "I", "INTEGER", "T", "VARCHAR(1)");
+                    SmartWireLoad.Options o = new SmartWireLoad.Options();
+                    Object[] r1 = row(1, "a"), r2 = row(2, "a");
+                    if (why.equals("file never read")) srv.readFile = false;
+                    else if (why.equals("count above rows sent")) srv.extraCount = 1;
+                    else if (why.equals("MAXERRORS ignored")) { srv.honourMaxErrors = false; r2 = row(2, "toolong"); }
+                    else { srv.logDirOverride = other.toString(); r2 = row(2, "toolong"); o.maxErrors(1); }
+                    SmartWireConnection c = srv.connection();
+                    c.setAutoCommit(false);
+                    Object[] f1 = r1, f2 = r2;
+                    raises(SQLException.class, "a failed load in the caller's transaction: " + why, () -> c.loadRows("ICX_FU", rows(f1, f2), o));
+                    SQLException x = raises(SQLException.class, "COMMIT after: " + why, c::commit);
+                    check("25P02".equals(x.getSQLState()) || "40000".equals(x.getSQLState()), "COMMIT is refused (" + why + "): " + x.getSQLState() + " " + x);
+                    c.rollback();
+                    check(srv.rows("ADMIN", "ICX_FU").isEmpty(), "ROLLBACK works and no row stays (" + why + ")");
+                }
+            }
+        } finally {
+            BulkLoad.removeTree(other, "test");
         }
     }
 
