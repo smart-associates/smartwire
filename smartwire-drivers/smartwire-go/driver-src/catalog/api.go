@@ -113,8 +113,15 @@ type Keys struct {
 }
 
 // Keys reads the primary key, the unique keys, the foreign keys and the
-// referencing keys of a table. One failed read fails the call.
+// referencing keys of a table. One failed read fails the call. A table
+// that does not exist is an error that wraps ErrNotFound.
 func (c *Catalog) Keys(ctx context.Context, database, schema, table string) (*Keys, error) {
+	// The key queries give no row for a table with no key and for a table
+	// that does not exist. The table query tells the two cases apart, so a
+	// wrong name never reads as "no keys".
+	if _, err := c.Table(ctx, database, schema, table); err != nil {
+		return nil, err
+	}
 	var k Keys
 	var err error
 	if k.Primary, err = c.PrimaryKey(ctx, database, schema, table); err != nil {
