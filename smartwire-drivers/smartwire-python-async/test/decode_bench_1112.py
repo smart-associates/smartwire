@@ -68,7 +68,15 @@ async def main():
     prof = cProfile.Profile() if os.environ.get("PROF") else None
     t0 = time.perf_counter(); c0 = time.process_time()
     if prof: prof.enable()
-    res = await c.query("SELECT * FROM t")
+    if os.environ.get("STREAM"):          # the path of c.stream(): batches of rows
+        rows = []
+        async with c.stream("SELECT * FROM t") as st:
+            async for r in st:
+                rows.append(r)
+        class res: pass
+        res.rows = rows
+    else:
+        res = await c.query("SELECT * FROM t")
     if prof: prof.disable()
     wall = time.perf_counter() - t0; cpu = time.process_time() - c0
     print(f"rows={len(res.rows)} wall={wall:.2f}s cpu={cpu:.2f}s first={res.rows[0]}")
