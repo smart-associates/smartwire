@@ -363,6 +363,73 @@ fails the connect. A procedure runs with `db.ExecContext(ctx, "CALL
 p(?)", v)`, and `db.Stats()` gives the pool statistics: the driver adds no
 second API for them.
 
+## Bulk load
+
+`smartwire.LoadRows`, `smartwire.LoadMaps` and `smartwire.LoadCSV` load
+many rows in one statement. Each call takes a `*sql.Conn`. The driver
+writes the rows to one private file in a new temporary directory, inside
+`localdatadir` when it is set. It runs one `INSERT INTO ... SELECT * FROM
+EXTERNAL` and deletes the directory after the statement. During that
+statement the driver sends only that file, writes the server's log files
+only into that directory and refuses an unload.
+
+The rules come from `bulk-load.json`, which the driver embeds: the column
+types of a new table, the text and escape rules, the encodings and the
+value refusals. A value that cannot load gives an error that names the row
+and the column (`errors.Is(err, smartwire.ErrLoadValue)`), and the driver
+sends nothing.
+
+- A missing table is created (`Create: "never"` refuses it). The types of
+  a new table come from the values, or from `LoadColumn.Type`.
+- Names follow the SQL identifier rules: `"orders"` loads `ORDERS`, and a
+  name in double quotes keeps its case.
+- `MaxErrors` is the number of bad rows that the load may leave out. With
+  0, one bad row fails the load. The error is a `*smartwire.BadRowsError`
+  that lists each bad row with its row, CSV line, column and reason.
+- `LoadResult.Inserted` comes from the command tag of the server, never
+  from the rows sent. `Rejected` is `Sent - Inserted`.
+- Without an open transaction, the load runs in its own transaction and
+  rolls back on any failure: a table that it created does not stay. In an
+  open transaction (`conn.BeginTx` or `BEGIN`), the load never commits.
+  You commit or roll back.
+- Go has no standard type for an exact decimal, a date or a time of day.
+  Use `smartwire.Decimal("12.345")`, `smartwire.Date{Year: 2024, Month: 1,
+  Day: 2}` and `smartwire.TimeOfDay{Hour: 3, Minute: 4, Second: 5}`. A
+  `time.Time` must be in UTC.
+
+Rows:
+
+```go
+conn, err := db.Conn(ctx)
+if err != nil {
+    return err
+}
+defer conn.Close()
+res, err := smartwire.LoadRows(ctx, conn, "orders", [][]any{
+    {int64(1), "first", smartwire.Decimal("9.50")},
+    {int64(2), "second", nil},
+}, &smartwire.LoadOptions{Columns: []smartwire.LoadColumn{
+    {Name: "id"}, {Name: "note"}, {Name: "amount"},
+}})
+if err != nil {
+    return err
+}
+fmt.Println(res.Inserted, res.Rejected)
+```
+
+CSV (the first record names the columns):
+
+```go
+res, err := smartwire.LoadCSV(ctx, conn, "orders", "/data/orders.csv",
+    &smartwire.CSVOptions{LoadOptions: smartwire.LoadOptions{MaxErrors: 10}})
+var bad *smartwire.BadRowsError
+if errors.As(err, &bad) {
+    for _, r := range bad.BadRows {
+        fmt.Println(r.Line, r.Column, r.Reason)
+    }
+}
+```
+
 ## Behaviour changes in 0.2.9
 
 These changes alter what your code receives. Read them before you upgrade.

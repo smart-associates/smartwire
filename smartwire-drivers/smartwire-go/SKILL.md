@@ -121,6 +121,22 @@ count the depth. Tests: `catalog/fold_test.go`, `catalog/render_944_test.go`,
 `nested_comment_1113_test.go`. Small API: `section6.go`
 (`Transaction`, `LastCommandTag`) and `Connector.SetOnConnect`.
 
+## Bulk load (B2)
+Files `load.go`, `load_rules.go` and `load_csv.go`. `LoadRows`,
+`LoadMaps` and `LoadCSV` take a `*sql.Conn`. The driver embeds
+`driver-src/bulk-load.json`, a byte copy of
+`smartwire-drivers/bulk-load.json`: change a row of the shared file, then
+copy it. The code has no type list other than `loadValueKind`. The load
+writes one file in a new 0700 directory (inside `localdatadir` when it is
+set) and runs one `INSERT ... SELECT * FROM EXTERNAL` at driver level
+inside `Conn.Raw`. While it runs, `conn.loadFile` and `conn.loadDir` make
+`xferTable` serve only that file, `getFileFromBE` write logs only into
+that directory, and `unloadInit` refuse an unload. Names fold with the
+catalog fold (`resolveLoadName`). The release and `identifier_case` are
+read once per connection (`catalog.OpenKnown`). Offline tests:
+`load_b2_test.go`, `load_csv_names_b2_test.go` with the fake server in
+`load_fake_b2_test.go`. Live test: `load_live_b2_test.go` (section 7.4).
+
 ## JSON decode (#1063)
 `driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else
 LATIN9; the key `json_encoding` forces one decode.
