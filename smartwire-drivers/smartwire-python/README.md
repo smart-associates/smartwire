@@ -442,7 +442,9 @@ the statement raises, and a COMMIT in flight raises
 ## Dates and `connect()` options
 
 - `SET DATESTYLE` raises `NotSupportedError` before the driver sends it. The
-  driver reads only ISO date text (#488).
+  driver reads only ISO date text (#488). The check also reads a comment
+  between the words and a quoted name: `SET "datestyle" TO 'SQL'` is
+  refused too.
 - `datestyle` is a `connect()` key. The default `'ISO'` is the only value the
   driver reads. `'MDY'` and `'DMY'` make the connect send `set DateStyle` to
   `US` or `EUROPEAN`, which the driver does not support. Do not use them.
@@ -741,7 +743,7 @@ for bad in res.bad_rows:      # rows that the server left out
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `table`, `schema` | `schema=None` | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case (upper case on default NPS), so `"orders"` loads `ORDERS`. A name written in double quotes, for example `'"orders"'`, keeps its case; `""` inside it is one double quote. Column names, dict keys and CSV header names follow the same rule. The load refuses, with `ProgrammingError` and before any statement, an empty quoted name (`'""'`), a plain name with a double quote inside and a quoted name that is not complete; it refuses two names that are one column (`a,a`, or `a` and `A`). `None` is the current schema. |
+| `table`, `schema` | `schema=None` | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case (upper case on default NPS), so `"orders"` loads `ORDERS`. A name written in double quotes, for example `'"orders"'`, keeps its case; `""` inside it is one double quote. Column names, dict keys and CSV header names follow the same rule. The load refuses, with `ProgrammingError` and before any statement, an empty quoted name (`'""'`), a plain name with a double quote inside, a quoted name that is not complete, and a plain name that holds `.` in any position (table, schema, column, dict key, CSV header); it refuses two names that are one column (`a,a`, or `a` and `A`). `None` is the current schema. |
 | `rows` (`load_rows`) | required | A list of sequences, or a list of dicts. Every dict must have exactly the keys of the first row. |
 | `path` (`load_csv`) | required | A UTF-8 CSV file. `header=True` reads the column names from the first record. `delimiter=","` and `quote='"'` set the dialect. |
 | `columns` | `None` | Names, or `(name, type)` pairs. A pair gives the type of a new column. |
@@ -755,7 +757,27 @@ The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
   count of rows sent. A row is never dropped in silence: each left-out row
   is in `rejected`, and the driver logs a WARNING.
 - More bad rows than `max_errors` raise `BadRowsError` (a `DataError`).
-  Its `bad_rows` lists the rows that the server logged.
+  Its `bad_rows` lists the rows that the server logged. Any other server
+  error of the INSERT keeps its own class and SQLSTATE, with the logged
+  bad rows in its `bad_rows` attribute.
+- The WARNING of a left-out row and the message of `BadRowsError` name the
+  row, the column, the type and the error class, never the value. The full
+  server reason (it can quote the field) is in `bad_rows` and in the DEBUG
+  log. A value that the driver refuses is named by its row, its column and
+  the code point of the character, never by its text.
+- Blanks around a plain name are not part of it, as in SQL: the CSV header
+  `id, name` loads the columns `ID` and `NAME`. A quoted name keeps the
+  blanks inside its quotes.
+- A plain SQL name cannot hold a dot. `sales.orders` is refused: pass the
+  schema in `schema=`, or quote the name if the dot is part of it. A
+  column such as `price.usd` must be quoted too:
+
+  ```python
+  smartwire.load_rows(conn, "ORDERS", [(1, 9.5)],
+                      columns=["ID", '"price.usd"'])
+  smartwire.load_rows(conn, "ORDERS", [(1, 9.5)], schema="SALES")
+  # CSV header line: id,"""price.usd"""  (the field is "price.usd")
+  ```
 - The load runs in your transaction. With `autocommit=False` the helper
   never commits. Under autocommit the helper runs CREATE TABLE and the
   INSERT in one transaction of its own. A table that the helper created
@@ -768,6 +790,8 @@ The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
   `DISTRIBUTE ON RANDOM`.
 - `load_csv()` reads an unquoted empty field as NULL and a quoted empty
   field (`""`) as the empty string. A bad row names its CSV line.
+- A key or a value of `bulk-load.json` that the driver does not implement
+  raises `LoadRulesError` when the file loads.
 - A value that the target column cannot hold raises before the load
   starts and names the row and the column. Examples: a character that
   LATIN9 cannot hold in a `VARCHAR` column, a NUL character, a
