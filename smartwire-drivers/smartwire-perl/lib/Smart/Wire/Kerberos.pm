@@ -23,7 +23,7 @@ use strict;
 use warnings;
 use Carp ();
 
-our $VERSION = '0.2.11';
+our $VERSION = '0.2.15';
 
 # The GSS backend class. A test replaces it with a fake class that has the
 # same methods: new($spn_host) and step($token_in) giving

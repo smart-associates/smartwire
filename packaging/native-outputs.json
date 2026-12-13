@@ -1,15 +1,15 @@
 {
-  "_note": "Build 102 (libnz 0.2.12, php 0.2.12, jdbc 0.2.14, dotnet 0.2.14, branch release/0.2.12-build102): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 3489 (release 0.2.15: libnz, php, jdbc and dotnet 0.2.15, branch release/0.2.15): linux and portable from the Linux build host; darwin from the Mac build host",
   "darwin": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "0145500551b903d23a6c300e6d68c32d07f456e0dce851a97fcc8555f846d65a",
-    "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "7c05795f61f98636fbb24c947f0a50977af58ae51c32076435d2ef90c6a7592d"
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "aa2e97668b310fdd22d41f29ebe7978ea3cf67d07f4ffcb956efa40f7106df01",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "7a1568f52d367ee69902050d1e016be0d7d9f569227e7a0dc81dfa74a136985d"
   },
   "linux": {
-    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "cd7c651dcd4ecac9009f4cfb86746e161be333ff51844bfba64c440cc168cc2a",
-    "smartwire-drivers/smartwire-c/build/libsmartwire.so": "dc478bf244b8bcb1fb7bf604ecc2a224746a496f99e58e3d9ce1608b4a60b58a",
-    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "46720bac22b2306fa0c60a3c67a910afc3c2a9521f28b8767f52ca4c53fc692a"
+    "smartwire-drivers/smartwire-c/build/libsmartwire.a": "559c18773202676d15480e1d02a0abbb5b8f81a6953f09fc34b8528f8a124150",
+    "smartwire-drivers/smartwire-c/build/libsmartwire.so": "836f819253019c82c805479269a54ce7a13107c538e11ae04f99b03b8f9ddf8c",
+    "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "793df53a311d7d56194bc92cc966c10aff868989d22074fee35532b39fb321b5"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "33e8414e2ea9469306d376d1f4ec4bafe3ec6a9761e12b6a13475050d3696f0d"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "d59950440b338400f4a51c578543861b8a3e12c1c8046518fb301a78381105ef"
   }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "smartwire"
-version = "0.2.13"
+version = "0.2.15"
 edition = "2021"
 # Measured with "cargo check" and "cargo check --features tls": 1.82 passes,
 # 1.80 fails (Option::is_none_or). The optional dependencies have their own

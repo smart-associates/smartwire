@@ -1,0 +1,71 @@
+Installers, build 3489 (SMARTWIRE_BUILD_NUMBER=3489), 2026-12-13, release
+0.2.15, on branch release/0.2.15 at e1cf650f.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- Build 3489 replaces build 3486 (installers-build-3486.log). After build
+  3486 the core Python packages (smartwire, smartwire-python,
+  smartwire-sqlalchemy, smartwire-pyida) went to 0.2.15 (e1cf650f).
+  LICENSE and NOTICE name the shipped wheels (test_license_wheel_names_1110),
+  and every installer carries LICENSE and NOTICE. So the 3486 installers no
+  longer matched the committed LICENSE and NOTICE (verify_installers.py).
+- Build 3489 = git rev-list --count HEAD at e1cf650f. It is higher than
+  3486, in 0..65535, and was never used before. msi ProductVersion
+  0.2.3489. rpm Release: 3489. This build does not tag or publish a release.
+
+Driver outputs: the JDBC dist jar did not change after build 3486.
+check_jdbc_jar.py: the jar matches a rebuild of src/.
+
+Linux (rpm, deb): python3 build.py --driver <d> --format <rpm|deb>, d in
+libnz php jdbc dotnet, and --format msi for jdbc dotnet (the .wxs).
+All 10 exit 0 (471 s). The build did not change the committed jar.
+  verify_artifact.py: 8 of 8 OK.
+
+Windows (msi): the 2 .wxs, the 6 referenced files and
+packaging/templates/license.rtf as one zip over WinRM standard input.
+Zip SHA-256 and all 9 file SHA-256 matched on arrival.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): both exit 0. The downloaded .msi SHA-256 equal the Windows ones.
+  verify_artifact.py: jdbc OK (2 files), dotnet OK (1).
+
+macOS (pkg): the ed25519 host key of the Mac matched the known key before
+the login. From a tar of the tracked files of the working tree (with the
+Linux pins in place) plus the Linux-built .NET assembly; tar SHA-256 checked
+on arrival; a git index built from the Linux file list (2363 files). Run
+under caffeinate:
+  libnz, php:   python3 build.py --driver <d> --format pkg
+  jdbc, dotnet: python3 build.py --driver <d> --format pkg --skip-build
+  All 4 exit 0. verify_artifact.py on the Mac: 4 of 4 OK.
+  Downloaded .pkg SHA-256 equal the Mac ones.
+
+packaging/native-outputs.json: new pins for the outputs whose bytes changed
+in this rebuild: linux smartwire-sso-helper.exe, portable
+SmartAssociates.SmartWire.dll and darwin libsmartwire.a. libsmartwire.so,
+the linux libsmartwire.a and libsmartwire.dylib have the build 3486 hashes.
+The linux, portable and _note sections of the Mac result equal the Linux ones.
+
+publish.py --prune: 14 published, 0 missing. sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+
+Artifacts (bytes, SHA-256):
+  macos-smartwire-0.2.15.pkg                   420546  3385614a8b9f068671e6fd385a56764761951cff2a40f35824ca09e8866e200f
+  macos-smartwire-dotnet-0.2.15.pkg            253717  4adaf2abc01a3a0e3198f248e0f6e5b39f14aabf787deb289e7679ed81c741b1
+  macos-smartwire-jdbc-0.2.15.pkg              487865  d8c629d9e9b845fad55cb9fe174d684fceac2fb7d45f5cf1d931125bc2e45424
+  macos-smartwire-php-0.2.15.pkg               145257  fad1440476194df31fd46845fb61848260e74c1c5c1eb3e0ec09a36018c76c7c
+  redhat_fedora-smartwire-0.2.15.rpm           183043  70941355ff0e645bfd058794724604db59b2f37898e442e03a35765ac2fc105c
+  redhat_fedora-smartwire-dotnet-0.2.15.rpm    219107  5cb35e8a72cd142c1d2eaf66a2091c8ae660b55cc8f00765043672b65d37bd39
+  redhat_fedora-smartwire-jdbc-0.2.15.rpm      474458  80ca986c317a4e7bb71e3ce55b6159b11cea0b60ef27bc2666eed247f764ba55
+  redhat_fedora-smartwire-php-0.2.15.rpm       116808  344522950d19932bfc575ce0fba0e6e03816eac3fef3de941d6d0661f88030cc
+  ubuntu_debian-smartwire-0.2.15.deb           164228  e93ff5d6eec9e4cd95c803c8b1b91e13640a0fcc388d280d1a324cc8dc714cc1
+  ubuntu_debian-smartwire-dotnet-0.2.15.deb    195132  5a4cc67f030a23e8ff74e1b796932245b4030a9d19f17ee9584d4fa3517aafe6
+  ubuntu_debian-smartwire-jdbc-0.2.15.deb      469860  a0f94c066401cc56b13404b87d4d7591ebb85ef70a6ed53a59eddb8afde13393
+  ubuntu_debian-smartwire-php-0.2.15.deb       107260  ef133f9fb7c3175fa292d12382c9b77ed22d450896988ecb67406d551a9d264a
+  windows-smartwire-dotnet-0.2.15.msi          950272  9dd467d87d8fc966d7f4dc1efb5860fffedc9e368966222f89a75cdbde0bb744
+  windows-smartwire-jdbc-0.2.15.msi           1241088  b5223d4786549aa6c642699da6e0235fa2d19384915fe6525d0d8599069132ac
+
+The build folders of this build on the Windows and the Mac host were
+deleted after the download. No build process was left on either host.
+
+Not done: an install and uninstall test of every package on each platform;
+pkgutil --expand-full of the pkgs; live appliance and Kerberos checks of the
+installed packages.

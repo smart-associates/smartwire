@@ -1,6 +1,6 @@
 # Changelog of the Julia driver
 
-## Unreleased
+## 0.2.15 (December 2026)
 
 - New: `SmartWire.load_rows(conn, table, rows)` and
   `SmartWire.load_csv(conn, table, path)` load data with one external-table

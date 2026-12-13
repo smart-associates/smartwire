@@ -1,6 +1,6 @@
 # smartwire-jdbc changelog
 
-## Unreleased
+## 0.2.15 (December 2026)
 
 - **Added: the batch fast path is automatic.** A `PreparedStatement` batch of
   a plain `INSERT ... VALUES (?, ...)` with 1000 rows or more loads through one
