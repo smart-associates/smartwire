@@ -86,6 +86,22 @@ def run(host):
         cur.execute("SELECT count(*) FROM FU_PY_T")
         check(host, "ROLLBACK works; the table has 2 rows",
               [list(r) for r in cur.fetchall()] == [[2]])
+        # Rule 9 and 8 with local_data_dir: the bad row is read back and
+        # named, with no field value in the message.
+        root = tempfile.mkdtemp()
+        c2 = connect(host, local_data_dir=root)
+        try:
+            load.load_rows(c2, "FU_PY_T", [(7, "g"), ("SecretWord", "h")])
+            check(host, "local_data_dir: bad row fails the load", False)
+        except load.BadRowsError as exc:
+            check(host, "local_data_dir: bad row read back, no value",
+                  "SecretWord" not in str(exc) and exc.bad_rows
+                  and exc.bad_rows[0]["row"] == 2, str(exc)[:90])
+        finally:
+            c2.close()
+            check(host, "local_data_dir is empty afterwards",
+                  os.listdir(root) == [])
+            os.rmdir(root)
     finally:
         try:
             c.autocommit = True
