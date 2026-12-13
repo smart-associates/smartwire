@@ -653,6 +653,16 @@ jobs:
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
       - run: ruby smartwire-ruby/test/catalog_names_944_test.rb
       - run: ruby smartwire-ruby/test/small_api_1121_test.rb
+      # (B2) a -- comment ends at CR or LF in every statement scanner
+      - run: ruby smartwire-ruby/test/line_end_b2_test.rb
+      # (B2) parser abort read on to 'Z'; late external-table frames drained; Windows plain paths
+      - run: ruby smartwire-ruby/test/parser_abort_b2_test.rb
+      # (B2) identifier_case per session (pool leases); blanks around a name
+      - run: ruby smartwire-ruby/test/owed_b2_test.rb
+      # (B2) bulk load: load_rows and load_csv (CATALOG-AND-LOAD.md section 7)
+      - run: ruby smartwire-ruby/test/bulk_load_b2_test.rb
+      # (B2) bulk load guards: only the helper file, logs in the work directory, cleanup, privacy
+      - run: ruby smartwire-ruby/test/load_guard_b2_test.rb
       - run: ruby smartwire-ruby/test/gem_deps_test.rb
       # The gem "smartwire": build it, check it as rubygems-publish.yml
       # does, install it alone into an empty GEM_HOME and use it outside the

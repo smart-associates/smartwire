@@ -5424,7 +5424,7 @@ module SmartWire
         # transaction rolls back.
         if ext_in_expected_dir?(log_path)
           log_path = File.join(@ext_expected_dir, File.basename(log_path))
-          f = ext_open_log(log_path)
+          f = ext_open_work_log(log_path)
         else
           ext_refuse("external table: the server asked to write the log file #{log_path.inspect} outside the " \
                      "work directory #{@ext_expected_dir.inspect} of the load; the driver refuses it")
@@ -5480,6 +5480,27 @@ module SmartWire
         @ext_refused = prev
       end
       f
+    end
+
+    # (B2, LOCAL_DATA_DIR LOGS OFF LINUX) A log file of the load goes into
+    # the private work directory that the load helper just made (mode 0700).
+    # The open is relative to that directory and needs no descriptor walk of
+    # local_data_dir, so it works on Windows and macOS too: a new file
+    # (CREATE + EXCL, mode 0600), no link follow; a taken name gets .2, .3.
+    # A failure is a WARNING and the log goes to the null device (#513).
+    def ext_open_work_log(log_path)
+      flags = File::WRONLY | File::CREAT | File::EXCL | File::BINARY |
+              (File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0)
+      (1..1000).each do |n|
+        cand = n == 1 ? log_path : "#{log_path}.#{n}"
+        return File.open(cand, flags, 0o600)
+      rescue Errno::EEXIST
+        next
+      end
+      raise Errno::EEXIST, "no free log file name after #{log_path}"
+    rescue SystemCallError, IOError => e
+      warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written: #{e.message}"
+      File.open(File::NULL, 'ab')
     end
 
     def close_log_quietly(f)
@@ -5793,3 +5814,4 @@ end
 require_relative 'smartwire/pool' # (#983)
 require_relative 'smartwire/session' # (#983)
 require_relative 'smartwire/catalog' # (#1017)
+require_relative 'smartwire/load' # (B2) bulk load: load_rows, load_csv
