@@ -293,7 +293,8 @@ def _resolve_name(what, name, fold):
     inputs and refuses them BEFORE the call: an empty quoted name (""), a
     plain name with a double quote inside (a"b, abc"), and a quoted name
     that is not complete (a lone quote). The catalog gives a name for each
-    of the first two. The SQL then quotes the result with _ident()."""
+    of the first two. A fourth refusal: a plain name with a dot
+    (sales.orders); a quoted "a.b" stays allowed. The SQL then quotes the result with _ident()."""
     _check_name(what, name)
     if name.startswith('"'):
         inner = name[1:-1] if len(name) >= 2 and name.endswith('"') else None
@@ -309,6 +310,16 @@ def _resolve_name(what, name, fold):
             "%s %r: a plain name must not hold a double quote; write the "
             "name in double quotes, with \"\" for a double quote inside"
             % (what, name))
+    elif "." in name:
+        # Review of PR #1118 (all drivers): a caller who writes sales.orders
+        # means the table ORDERS in the schema SALES. The load quotes the
+        # name it gets, so it would create or fill one table that is named
+        # "SALES.ORDERS". Refuse it before any statement: pass schema=, or
+        # quote the name when the dot is part of it.
+        raise ProgrammingError(
+            "%s %r: a plain name must not hold a dot; give the schema with "
+            "schema=, or write the name in double quotes when the dot is "
+            "part of it" % (what, name))
     return fold(name)
 
 

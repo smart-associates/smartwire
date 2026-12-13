@@ -965,6 +965,39 @@ async def test_one_parser_for_names_and_three_extra_refusals(env):
           "a\"b and a lone quote before any statement")
 
 
+async def test_plain_dotted_name_is_refused_before_any_statement(env):
+    # Review of PR #1118 (all drivers): sales.orders is a schema and a
+    # table to the caller. The load would quote it as ONE name and create
+    # the table "SALES.ORDERS". It is refused before any statement; a
+    # quoted "a.b" stays allowed.
+    nps, c = await env.conn()
+    await catalog.identifier_case(c)
+    sent = len(nps.sent)
+    tmp = tempfile.mkdtemp()
+    try:
+        csv_path = os.path.join(tmp, "in.csv")
+        with open(csv_path, "w", encoding="utf-8") as f:
+            f.write("A\n1\n")
+        for bad in ("sales.orders", "a.", ".b", "ADMIN.ICX_T"):
+            exc = await _raises(load.ProgrammingError, load.load_rows(
+                c, bad, [(1,)], columns=["A"]))
+            assert repr(bad) in str(exc) and "dot" in str(exc), exc
+            await _raises(load.ProgrammingError, load.load_rows(
+                c, "ICX_T", [(1,)], columns=["A"], schema=bad))
+            await _raises(load.ProgrammingError, load.load_rows(
+                c, "ICX_T", [(1,)], columns=[bad]))
+            await _raises(load.ProgrammingError, load.load_csv(c, bad, csv_path))
+    finally:
+        shutil.rmtree(tmp)
+    assert len(nps.sent) == sent, nps.sent[sent:]
+    assert nps.created_sql == [] and nps.inserts == []
+    res = await load.load_rows(c, '"sales.orders"', [(1,)], columns=["A"])
+    assert res.table == '"ADMIN"."sales.orders"' and res.inserted == 1, res
+    assert ("ADMIN", "sales.orders") in nps.tables, nps.tables
+    print("ok   a plain name with a dot is refused before any statement; "
+          "a quoted \"a.b\" loads")
+
+
 async def test_duplicate_column_names_are_refused_before_the_file(env):
     nps, c = await env.conn()
     nps.add_table("ADMIN", "ICX_D", [("A", "INTEGER"), ("B", "INTEGER")])
