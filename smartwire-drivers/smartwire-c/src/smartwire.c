@@ -223,6 +223,7 @@ struct smartwire_conn {
      * tag "*ABORT STATE*" and no error, and COMMIT with the tag "COMMIT" while
      * it rolls back. Only the client can know that the transaction failed. */
     int in_tx;
+    int in_tx_block;   /* (B1) inside smartwire_transaction(): the caller may not end the transaction */
     int tx_failed;
 
     /* (#153) One result per statement of the last call, in order. A multi-
@@ -3689,6 +3690,24 @@ static int results_push(smartwire_conn *c, smartwire_result *r)
     return 0;
 }
 
+/* NPS block comments NEST (proven live 2026-12-13 on 7.2 and 11.2): the first
+ * comment end does not close a comment that holds another comment. A scanner that stops at the first
+ * end reads the rest of the comment as SQL, and a bound value or a keyword
+ * check then differs from what the server runs. s points at the opening
+ * slash-star. Returns the pointer after the matching end, or NULL when the
+ * comment has no end. */
+static const char *sw_block_comment_end(const char *s)
+{
+    int depth = 0;
+    do {
+        if (!*s) return NULL;
+        if (s[0] == '/' && s[1] == '*') { s += 2; depth++; }
+        else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
+        else s++;
+    } while (depth > 0);
+    return s;
+}
+
 /* (#153) The first keyword of the SQL text, after blanks, ';', -- comments and
  * slash-star comments, matched without regard to case. Used only to let
  * ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
@@ -3705,9 +3724,9 @@ static int sw_first_keyword_is(const char *s, const char *kw)
          * server reads as SQL. */
         if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n' && *s != '\r') s++; continue; }
         if (s[0] == '/' && s[1] == '*') {
-            const char *e = strstr(s + 2, "*/");
+            const char *e = sw_block_comment_end(s);
             if (!e) return 0;
-            s = e + 2;
+            s = e;
             continue;
         }
         break;
@@ -4806,7 +4825,7 @@ static size_t sw_skip_blank(const char *q, size_t i, size_t n)
     while (i < n) {
         if (isspace((unsigned char)q[i]) || q[i] == ';') i++;
         else if (q[i] == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
-        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = sw_block_comment_end(q + i); i = e ? (size_t)(e - q) : n; }
         else break;
     }
     return i;
@@ -4845,24 +4864,20 @@ static size_t sw_word_q(const char *q, size_t i, size_t n, char *w, size_t wl)
     return sw_word(q, i, n, w, wl);
 }
 
-/* 1 when a statement of q is SET [SESSION | LOCAL] DATESTYLE. Statements
- * split at a ';' outside literals, quoted identifiers and comments. */
-static int sw_sets_datestyle(const char *q)
+/* Runs test(q, i, n) at the start of each statement of q. Statements split
+ * at a ';' outside literals, quoted identifiers and comments. Returns 1 when
+ * test returns 1 for a statement. */
+typedef int (*sw_stmt_test)(const char *q, size_t i, size_t n);
+static int sw_any_statement(const char *q, sw_stmt_test test)
 {
     size_t n = strlen(q), i = 0;
     int start = 1;
-    char w[16];
     while (i < n) {
         if (start) {
             i = sw_skip_blank(q, i, n);
             if (i >= n) return 0;
             start = 0;
-            size_t j = sw_word(q, i, n, w, sizeof w);
-            if (strcmp(w, "SET") == 0) {
-                j = sw_word_q(q, j, n, w, sizeof w);
-                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word_q(q, j, n, w, sizeof w);
-                if (strcmp(w, "DATESTYLE") == 0) return 1;
-            }
+            if (test(q, i, n)) return 1;
         }
         char ch = q[i];
         if (ch == '\'' || ch == '"') {
@@ -4874,11 +4889,35 @@ static int sw_sets_datestyle(const char *q)
             i = j + 1;
         } else if (ch == ';') { start = 1; i++; }
         else if (ch == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
-        else if (ch == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else if (ch == '/' && q[i + 1] == '*') { const char *e = sw_block_comment_end(q + i); i = e ? (size_t)(e - q) : n; }
         else i++;
     }
     return 0;
 }
+
+/* The statement at q[i] is SET [SESSION | LOCAL] DATESTYLE. */
+static int sw_test_datestyle(const char *q, size_t i, size_t n)
+{
+    char w[16];
+    size_t j = sw_word(q, i, n, w, sizeof w);
+    if (strcmp(w, "SET") == 0) {
+        j = sw_word_q(q, j, n, w, sizeof w);
+        if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word_q(q, j, n, w, sizeof w);
+        if (strcmp(w, "DATESTYLE") == 0) return 1;
+    }
+    return 0;
+}
+static int sw_sets_datestyle(const char *q) { return sw_any_statement(q, sw_test_datestyle); }
+
+/* The statement at q[i] ends the transaction: COMMIT, END, ROLLBACK, ABORT. */
+static int sw_test_tx_end(const char *q, size_t i, size_t n)
+{
+    char w[16];
+    sw_word(q, i, n, w, sizeof w);
+    return strcmp(w, "COMMIT") == 0 || strcmp(w, "END") == 0 ||
+           strcmp(w, "ROLLBACK") == 0 || strcmp(w, "ABORT") == 0;
+}
+static int sw_ends_transaction(const char *q) { return sw_any_statement(q, sw_test_tx_end); }
 
 #define SW_STREAM_BUSY "a stream is open on this connection: read it to the end " \
                        "or call smartwire_stream_close() first; nothing was sent"
@@ -4894,6 +4933,14 @@ static int sw_begin_call(smartwire_conn *c, const char *sql)
     results_clear(c);
     notices_clear(c);
     if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    /* (B1) Inside smartwire_transaction() only the library ends the transaction.
+     * A COMMIT or ROLLBACK of the caller would end it under the block, and
+     * the block would then report a commit that never happened. */
+    if (c->in_tx_block && sw_ends_transaction(sql)) {
+        nz_set_err(c, "the transaction of smartwire_transaction() ends only when the block "
+                      "returns: COMMIT, ROLLBACK, END and ABORT are refused inside it; nothing was sent");
+        return -1;
+    }
     if (sql != SW_ISO_DATESTYLE && sw_sets_datestyle(sql)) {
         nz_set_err(c, "SET DATESTYLE is refused: the library reads DATE and TIMESTAMP text in "
                    "the ISO style only, and another DateStyle makes it decode dates wrongly "
@@ -5069,6 +5116,90 @@ static int sw_tx_call(smartwire_conn *c, const char *sql)
 int smartwire_begin(smartwire_conn *c) { return sw_tx_call(c, "BEGIN"); }
 int smartwire_commit(smartwire_conn *c) { return sw_tx_call(c, "COMMIT"); }
 int smartwire_rollback(smartwire_conn *c) { return sw_tx_call(c, "ROLLBACK"); }
+
+/* (CATALOG-AND-LOAD.md section 6) A transaction block. BEGIN, run fn, then
+ * COMMIT when fn returned 0 and the transaction is not failed; else ROLLBACK.
+ * BEGIN refuses an open transaction with 25001, so the block cannot nest and
+ * cannot start inside a transaction of the caller (NPS has no savepoints).
+ * While fn runs, in_tx_block makes sw_begin_call() refuse every statement that
+ * ends the transaction, so the commit that the block reports is its own. */
+int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg)
+{
+    if (!c) return -1;
+    if (!fn) { nz_set_err(c, "smartwire_transaction: the block function is NULL; nothing was sent"); return -1; }
+    if (c->in_tx_block) {
+        nz_set_err(c, "smartwire_transaction: nested block refused (SQLSTATE 25001); nothing was sent");
+        return -1;
+    }
+    if (smartwire_begin(c)) return -1;
+    c->in_tx_block = 1;
+    int frc = fn(c, arg);
+    c->in_tx_block = 0;
+    if (frc != 0) {
+        char why[256];
+        snprintf(why, sizeof why, "smartwire_transaction: the block returned %d, the transaction is rolled back", frc);
+        if (smartwire_rollback(c)) {
+            /* The block failed first; say that, and say that ROLLBACK failed too. */
+            fprintf(stderr, "smartwire WARNING: ROLLBACK after a failed transaction block failed: %s\n",
+                    smartwire_error(c));
+            nz_set_err(c, "%s; the ROLLBACK also failed", why);
+        } else nz_set_err(c, "%s", why);
+        return -1;
+    }
+    if (c->tx_failed) {
+        /* The block caught a statement error and went on. NPS rolls such a
+         * transaction back; a COMMIT of it would read as success. */
+        int had = smartwire_rollback(c);
+        nz_set_err(c, "smartwire_transaction: a statement of the block failed, the transaction is "
+                      "rolled back, not committed (SQLSTATE 40000)%s", had ? "; the ROLLBACK also failed" : "");
+        return -1;
+    }
+    return smartwire_commit(c);
+}
+
+/* (section 6) CALL name(?, ...) with bound values. The name goes into the SQL
+ * text, so it must be a name and nothing more: NAME or SCHEMA.NAME, each part
+ * a plain name or a double-quoted name ("" is one quote, no NUL). */
+static const char *sw_proc_part(const char *s)
+{
+    if (*s == '"') {
+        const char *p = s + 1;
+        int len = 0;
+        for (;;) {
+            if (!*p) return NULL;
+            if (*p == '"') { if (p[1] == '"') { p += 2; len++; continue; } break; }
+            p++; len++;
+        }
+        return len ? p + 1 : NULL;
+    }
+    if (!(isalpha((unsigned char)*s) || *s == '_')) return NULL;
+    while (isalnum((unsigned char)*s) || *s == '_' || *s == '$') s++;
+    return s;
+}
+
+smartwire_result *smartwire_callproc(smartwire_conn *c, const char *name, int nparams,
+                                     const char *const *params)
+{
+    if (!c) return NULL;
+    const char *e = name ? sw_proc_part(name) : NULL;
+    if (e && *e == '.') e = sw_proc_part(e + 1);
+    if (!e || *e || nparams < 0 || (nparams > 0 && !params)) {
+        nz_set_err(c, "smartwire_callproc: %s; nothing was sent",
+                   (!e || *e) ? "the procedure name is not NAME or SCHEMA.NAME (a quoted part may hold "
+                                "any character except NUL)"
+                              : "the parameter count or the parameter array is wrong");
+        return NULL;
+    }
+    size_t cap = strlen(name) + 8 + (size_t)nparams * 3 + 2;
+    char *sql = malloc(cap);
+    if (!sql) { nz_set_err(c, "out of memory"); return NULL; }
+    int k = snprintf(sql, cap, "CALL %s(", name);
+    for (int i = 0; i < nparams; i++) { if (i) sql[k++] = ','; sql[k++] = '?'; }
+    sql[k++] = ')'; sql[k] = 0;
+    smartwire_result *r = smartwire_query_params(c, sql, nparams, params);
+    free(sql);
+    return r;
+}
 
 /* ---- streams (#816) -------------------------------------------------------
  *
@@ -5289,20 +5420,9 @@ static int sw_scan_sql(smartwire_conn *c, const char *sql, sw_scan *sc)
         } else if (s[0] == '-' && s[1] == '-') {
             while (*s && *s != '\n' && *s != '\r') s++;     /* CR or LF ends it */
         } else if (s[0] == '/' && s[1] == '*') {
-            int depth = 0;
-            do {
-                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
-                if (s[0] == '/' && s[1] == '*') {
-                    if (depth > 0) {
-                        nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
-                        sw_scan_free(sc);
-                        return -1;
-                    }
-                    s += 2; depth++;
-                }
-                else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
-                else s++;
-            } while (depth > 0);
+            const char *e = sw_block_comment_end(s);
+            if (!e) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
+            s = e;
         } else if (*s == '?') {
             if (sc->n == sc->cap) {
                 int cap = sc->cap ? sc->cap * 2 : 8;

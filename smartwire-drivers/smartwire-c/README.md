@@ -224,6 +224,8 @@ The header `smartwire.h` has the full contract of each function.
 | `int smartwire_begin(smartwire_conn *c)` | `0` or `-1` | Send BEGIN. With a transaction open, nothing is sent (SQLSTATE `25001`). |
 | `int smartwire_commit(smartwire_conn *c)` | `0` or `-1` | Send COMMIT. With no transaction, nothing is sent (`25P01`). A FAILED transaction is rolled back and the call fails (`40000`). |
 | `int smartwire_rollback(smartwire_conn *c)` | `0` or `-1` | Send ROLLBACK, also with no transaction open. |
+| `int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg)` | `0` or `-1` | BEGIN, call `fn`, then COMMIT when `fn` returned 0 and no statement failed; else ROLLBACK. Nested blocks and COMMIT or ROLLBACK inside `fn` are refused. |
+| `smartwire_result *smartwire_callproc(c, name, nparams, params)` | result or `NULL` | `CALL name(?, ...)` with bound values. `name` is `NAME` or `SCHEMA.NAME`; any other text is refused and nothing is sent. |
 | `int smartwire_get_int64`, `_get_double`, `_get_bool`, `_get_numeric`, `_get_bytes`, `_get_datetime` | `SMARTWIRE_OK`, `SMARTWIRE_NULL`, `SMARTWIRE_EINDEX` or `SMARTWIRE_ECONVERT` | Typed value of a cell. A value that does not convert exactly is an error, never a zero. |
 | `smartwire_stream *smartwire_stream_open_params(...)` | stream, or `NULL` | A stream with `?` parameters. |
 | `smartwire_stmt *smartwire_prepare(smartwire_conn *c, const char *sql)` | statement, or `NULL` | Scan the SQL once for reuse. |
