@@ -841,6 +841,14 @@ foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}
   now reads the server answer to its end, throws the server error and keeps
   the connection. Before, it closed the connection in the middle of the
   answer (on NPS 7.2 that can restart the appliance).
+- A cancel (`Cancel()`, the command timeout or a cancellation token) that
+  comes just before the reader starts to wait on the server now goes out
+  within milliseconds. Before, the driver held such a cancel until its 30 s
+  cap, so the statement ran on for up to 30 s after the cancel.
+- The driver's own COMMIT and ROLLBACK (`Commit()`, `Rollback()`, `Dispose`
+  and the rollback of a load) are never refused after a cancel or a
+  timeout. A `Commit()` of a transaction that a cancel aborted sends
+  ROLLBACK and throws SQLSTATE 40000.
 
 ## Client type and REMOTESOURCE (#107)
 

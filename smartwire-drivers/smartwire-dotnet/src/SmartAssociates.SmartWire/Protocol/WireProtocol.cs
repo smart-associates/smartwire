@@ -271,6 +271,9 @@ public sealed class WireProtocol : IDisposable
     private volatile Task<int>? _curRead;
     /// <summary>Test seam: runs before each read of the stream (a slow reader).</summary>
     internal Action? BeforeFillHook;
+    /// <summary>Test seam: runs after the held-cancel check of a fill and
+    /// before the reader marks itself as in a read.</summary>
+    internal Action? ReadGapHook;
 
     /// <summary>Fill the empty buffer. False at the end of the stream.</summary>
     private async ValueTask<bool> FillA(bool async)
@@ -322,8 +325,17 @@ public sealed class WireProtocol : IDisposable
         if (t is null && async) t = StartRead();
         _curRead = t;
         Interlocked.Increment(ref _readSeq);
+        ReadGapHook?.Invoke();
         _readerInRead = true;
-        if (rearm) lock (_runLock) if (_heldRun == run) ArmWaitProbe(run);
+        // Batch B2: a cancel that came after the held-cancel check above and
+        // before the line before this one saw no read, so Hold() armed no
+        // probe, and the cancel stayed held until the 30 s cap while the
+        // reader waited on the server. Arm the probe for any hold of this
+        // run now; the probe sends only when this read still waits with no
+        // received byte, so a read that gets bytes is not cancelled early.
+        lock (_runLock)
+            if (rearm ? _heldRun == run : _heldRun != 0 && _heldRun == _runId && _running && !_inStep)
+                ArmWaitProbe(_heldRun);
         try
         {
             if (t is not null) n = async ? await t.ConfigureAwait(false) : t.GetAwaiter().GetResult();
