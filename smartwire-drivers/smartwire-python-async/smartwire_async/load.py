@@ -1103,7 +1103,7 @@ async def load_rows(conn, table, rows, columns=None, schema=None,
     """Load rows from memory into a table (CATALOG-AND-LOAD.md 7.1).
 
     rows: sequences (lists, tuples) or mappings (dicts); an iterator is read
-    once into a list. With mappings the column names are the keys of the
+    once into a list, in the worker thread. With mappings the column names are the keys of the
     first row, and every row must have exactly these keys. columns: names,
     or (name, type) pairs; for a new table a pair gives the type, a bare
     name takes the type from the type rules of bulk-load.json (every value
@@ -1121,7 +1121,18 @@ async def load_rows(conn, table, rows, columns=None, schema=None,
             not isinstance(rows, collections.abc.Iterable):
         raise ProgrammingError("load_rows: rows must be a list of rows")
     if not isinstance(rows, (list, tuple)):
-        rows = list(rows)
+        # Review N6 of PR #1112: an iterator runs the caller's code and can
+        # read a large source. Read it in the worker thread, never on the
+        # event loop; a cancel stops the read at the next row.
+        source = rows
+
+        def read_all(stop):
+            out = []
+            for row in source:
+                _checkpoint(stop)
+                out.append(row)
+            return out
+        rows = await _in_thread(read_all)
     mapping = bool(rows) and isinstance(rows[0], collections.abc.Mapping)
     names = None
     if mapping and not given:

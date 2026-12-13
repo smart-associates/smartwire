@@ -1118,6 +1118,26 @@ async def test_rows_and_file_work_off_the_event_loop(env):
           "the send yields after each block (%d blocks)" % blocks)
 
 
+async def test_iterator_rows_are_read_off_the_event_loop(env):
+    # Review N6 of PR #1112: a generator (or another iterable that is not a
+    # list) is read once into a list. That read runs user code and can take
+    # long: it must run in the worker thread, never on the event loop.
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_L", [("I", "INTEGER")])
+    seen = set()
+
+    def gen():
+        for k in range(1000):
+            seen.add(threading.get_ident())
+            yield (k,)
+    res = await load.load_rows(c, "ICX_L", gen())
+    assert res.inserted == 1000, res
+    assert seen and threading.get_ident() not in seen, \
+        "the iterator was read on the event loop thread"
+    assert nps.data[("ADMIN", "ICX_L")] == [(k,) for k in range(1000)]
+    print("ok   an iterator of rows is read in the worker thread")
+
+
 async def test_cancel_waits_for_the_thread_and_removes_the_file(env):
     before = _leftovers()
     nps, c = await env.conn()
