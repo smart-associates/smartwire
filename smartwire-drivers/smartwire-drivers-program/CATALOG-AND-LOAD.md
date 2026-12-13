@@ -401,12 +401,19 @@ rule fire, and a mutation proof (the test fails when the rule is removed).
    with no case difference and with `""` as one quote, as well as the plain
    word. This applies after `SET SESSION` or `SET LOCAL` and after a comment.
 8. **Log and exception privacy.** A WARNING or INFO log line and an
-   exception message never hold a row value or field content. A bad row is
-   named by its row number, its CSV line, its column, its type and the error
-   class (the server reason before the quoted field content). A value that
-   the driver refuses is named by its row, its column and the code point
-   and position of the character. The full server reason goes only to a
-   DEBUG line and to the bad rows of the result or the error.
+   exception message carry no part of the server's reject reason. A
+   letters-only prefix of the reason still leaks a letters-only field value,
+   such as a name or a code, so no prefix of the reason is allowed. Use only
+   fixed driver text, the row number, the CSV line, the column number, the
+   driver's own column type, the count of bad rows and the SQLSTATE. The full
+   reason goes only to `bad_rows` and to a DEBUG line. A value that the driver
+   refuses is named by its row, its column and the code point and position of
+   the character. No part of a value appears in an exception message: the text
+   "the year 12345 is outside" is a leak. Test: feed the reason
+   `Bad numeric value Smith in column 3`. Assert that `Smith` is absent from
+   the WARNING line and from the exception text, and that the full reason is
+   in `bad_rows`.
+
 9. **`local_data_dir` logs off Linux.** With `local_data_dir` set, the
    driver must also write the `.nzlog` of a load where it has no secure
    directory walk (Windows, and macOS where the walk is not available). It
@@ -423,9 +430,20 @@ rule fire, and a mutation proof (the test fails when the rule is removed).
 11. **Rule keys.** Every key of `csv_rules` and `escape_rules`, and every
     encoding, float form, text kind, type limit and placeholder of the rows
     of `bulk-load.json`, is one that the driver implements. The driver
-    refuses any other key or value when it reads the file. It never applies
-    a hard-coded behaviour to a value that it does not know, and it never
-    reads an unknown encoding as ASCII.
+    refuses any other key or value when it reads the file. The driver runs these five checks on the active rows
+    only, as the Python reference `_check_rule_keys` in `load.py` does:
+    (a) a `type_rules` limit stat is a known stat, and its keys are only
+    `stat`, `min` and `max`; (b) the placeholders of a `type_rules` template
+    are known; (c) the placeholders of `using_options` are only `maxerrors`
+    or `logdir`; (d) `value_refusals.ignore_case` is a boolean; (e)
+    `escape_rules.escape` is exactly 1 character. The driver never applies a
+    hard-coded behaviour to a value that it does not know, and it never reads
+    an unknown encoding as ASCII. Test: one offline test per check with a bad
+    copy of the file: the stat `min_valu` for (a), the template
+    `NUMERIC({precison},0)` for (b), the option `{log_dir}` for (c), a
+    non-boolean `ignore_case` for (d), and a 2-character `escape` for (e).
+    Each test asserts that the driver refuses the file.
+
 12. **Name trim.** Blanks around a PLAIN name are not part of the name, as
     in SQL: `" id"` and `"id "` fold to ID, and the CSV header `id, name`
     gives the columns ID and NAME. The trim is in the ONE fold function of
@@ -433,6 +451,52 @@ rule fire, and a mutation proof (the test fails when the rule is removed).
     load read a name the same way. The refusals of section 7.2 read the
     trimmed name, and a name of blanks only is empty. A quoted name keeps
     the blanks inside its quotes (`'" a "'` is the name ` a `).
+13. **Windows same file.** When a check skips the device compare on
+    Windows, the check returns false if the inode (file index) is 0. The
+    check still compares the device of the two `lstat` results of the names.
+    Test: two names with inode 0 return false. A differing device returns
+    false.
+
+14. **Drain types.** The recovery drain after a cancel, a timeout or an error
+    reads every frame type that the load can see. That includes `e` (log
+    file, to a null sink) and `x` (parser abort), through to `Z`. A drain
+    that treats an unknown type as fatal closes the socket mid-answer (#188).
+    Test: a die-style timeout, meaning an exception raised by the timer and
+    not only `cancel()`, followed by the frames `e`, `x` and `Z`. The
+    connection stays usable.
+
+15. **Value check for every kind.** A value given with an explicit kind
+    (float, integer, decimal, date and so on) is checked as text before any
+    conversion. `1,5` for a float is a data error, never `1`. A DateTime or
+    Timestamp with a sub-microsecond fraction is refused, never cut. Test:
+    `1,5` for a float raises the data error. A timestamp with 7 fractional
+    digits is refused and not truncated.
+
+16. **Drain after E.** The drain that runs after an `E` error, not only after
+    a cancel, also reads `e` and `x` frames with their real layouts. Test:
+    the frames `E`, `e`, `Z` and the frames `E`, `x` (with a non-zero field),
+    `Z`. Each sequence drains to `Z` and the connection stays usable.
+
+17. **Windows inode 0.** Where the platform gives inode 0 for every file
+    (Erlang on Windows), an inode compare proves nothing. The driver then
+    needs another proof for its own file: the size and a hash of what it
+    wrote, or a handle kept open from creation. The driver documents the
+    proof in a code comment. Test: with inode 0 for every file, a file whose
+    hash differs from the written content is refused.
+
+18. **Failed load in caller transaction.** When a load runs inside the
+    caller's open transaction, and the driver fails it after the server's
+    INSERT may have run, the driver marks that transaction failed. These
+    cases count: the log is outside the work directory, MAXERRORS is
+    ignored, the file is never read, the count is above the rows sent, or any
+    other driver check fails. Only ROLLBACK may run after that. COMMIT throws
+    (SQLSTATE 25P02, or 40000 as in node). Test: for each failure case,
+    COMMIT throws and ROLLBACK works.
+
+19. **Late file request.** The drain after a cancel answers a late `l` (file
+    request) frame with the error frame. It then reads on to `Z`. Test: a
+    cancel, then a late `l` frame, then the error frame and `Z`. The driver
+    sends the error frame in answer to `l`, and the connection stays open.
 
 ## 8. Done means
 
