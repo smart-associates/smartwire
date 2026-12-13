@@ -123,7 +123,7 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 }
                 h = new Handle();
                 h.proxy = (Connection) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
-                    new Class<?>[]{Connection.class, SmartWireCatalog.class}, h);   // #956: unwrap(SmartWireCatalog.class) gives the handle
+                    new Class<?>[]{Connection.class, SmartWireCatalog.class, SmartWireSession.class}, h);   // #956, section 6: unwrap gives the handle
                 current = h;
             }
         }
@@ -256,6 +256,17 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             if ("unwrap".equals(name) && args != null && args.length == 1 && ((Class<?>) args[0]).isInstance(proxy)) return proxy;
             if (("setCatalog".equals(name) || "setSchema".equals(name)) && m.getParameterCount() == 1)
                 return setPlace(name, m, args);
+            if ("transaction".equals(name) && m.getDeclaringClass() == SmartWireSession.class) {
+                // Section 6 (item 16): the work gets this handle, never the
+                // physical connection: its statements belong to the handle and
+                // close with it, and a close of the work's connection is a handle close.
+                try {
+                    return physical.runTransaction(this.proxy, (SmartWireSession.Work<?>) args[0]);
+                } catch (SQLException e) {
+                    if (fatal(e)) fireError(e);
+                    throw e;
+                }
+            }
             Object r = call(physical, m, args);
             if (r instanceof Statement) {
                 Runnable hook = beforeRegisterForTests;
@@ -288,7 +299,8 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
         private Object statementProxy(Statement s, Class<?> type) throws SQLException {
             Class<?> iface = CallableStatement.class.isAssignableFrom(type) ? CallableStatement.class
                 : PreparedStatement.class.isAssignableFrom(type) ? PreparedStatement.class : Statement.class;
-            Statement p = (Statement) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(), new Class<?>[]{iface},
+            Statement p = (Statement) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
+                new Class<?>[]{iface, SmartWireStatus.class},   // section 6: unwrap(SmartWireStatus.class) gives this proxy
                 (px, m, a) -> {
                     if (m.getDeclaringClass() == Object.class) {
                         switch (m.getName()) {

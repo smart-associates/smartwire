@@ -30,7 +30,7 @@ import java.util.concurrent.Executor;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
  * {@link SQLFeatureNotSupportedException} until later increments.
  */
-final class SmartWireConnection implements Connection, SmartWireCatalog {
+final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWireSession {
 
     private final WireConnection wire;
     private final String database;
@@ -107,6 +107,8 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         default int droppedSteps() { return 0; }
         /** #151: the NOTICE texts of the last query, in arrival order. */
         default java.util.List<String> notices() { return java.util.Collections.emptyList(); }
+        /** Section 6 (statusmessage): the last command tag of the last query, or null. */
+        default String lastTag() { return null; }
     }
     private final Sender sender;
 
@@ -140,6 +142,10 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
             @Override public java.util.List<String> notices() { return w.lastNotices; }
             @Override public int droppedSteps() { return w.lastDroppedSteps; }
             @Override public boolean open() { return w.isOpen(); }
+            @Override public String lastTag() {
+                java.util.List<String> t = w.lastCommandTags;
+                return t.isEmpty() ? null : t.get(t.size() - 1);
+            }
         };
     }
 
@@ -940,6 +946,16 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         }
         if (txFailed && !isRollback(sql)) throw aborted();
         refuseDateStyle(sql);   // #478: before anything is sent
+        if (txBlock) {
+            // Section 6: inside transaction() only the end of the work ends the
+            // transaction. A COMMIT or ROLLBACK in the text would end it in the
+            // middle, and the rest of the work would run in a second transaction
+            // that an error at the end could no longer undo.
+            java.util.List<String> kws = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControls(sql);
+            if (kws.contains("COMMIT") || kws.contains("END") || kws.contains("ROLLBACK") || kws.contains("ABORT"))
+                throw new SQLException("COMMIT, END, ROLLBACK or ABORT in the SQL text inside transaction(): the transaction"
+                    + " ends at the end of the work; nothing was sent", "25000");
+        }
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
         if (!autoCommit && !inTx) connTracked("BEGIN");
@@ -1147,6 +1163,9 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     /** #184: the batch fast path saw a result it cannot trust inside the
      *  open transaction; commit() must then roll back, as after a failed statement. */
     void markTransactionFailed() { if (inTx) txFailed = true; }
+
+    /** Section 6 (statusmessage): the last command tag of the last query, or null. */
+    String lastCommandTag() { return sender.lastTag(); }
 
     /** The row count of the last command tag of the last query, or -1. */
     long lastUpdateCount() { return sender.updateCount(); }
@@ -1477,6 +1496,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     @Override
     public void setAutoCommit(boolean v) throws SQLException {
         checkOpen();
+        refuseInBlock("setAutoCommit()");
         if (v == autoCommit) return;
         // JDBC: switching auto-commit on commits the open transaction.
         if (v && inTx) commit();
@@ -1488,6 +1508,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     @Override
     public void commit() throws SQLException {
         checkOpen();
+        refuseInBlock("commit()");
         // In auto-commit mode only a transaction that SQL text opened (BEGIN) can be committed.
         if (autoCommit && !inTx) throw new SQLException("commit() in auto-commit mode: call setAutoCommit(false) first", "25000");
         if (!inTx) return;   // nothing ran since the last commit or rollback
@@ -1525,9 +1546,82 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     @Override
     public void rollback() throws SQLException {
         checkOpen();
+        refuseInBlock("rollback()");
         if (autoCommit && !inTx) throw new SQLException("rollback() in auto-commit mode: call setAutoCommit(false) first", "25000");
         if (!inTx) return;
         txQuery("ROLLBACK");
+    }
+
+    // ---- CATALOG-AND-LOAD.md section 6: transaction(work) ----------------------
+
+    /** True while the work of transaction() runs. */
+    private volatile boolean txBlock;
+
+    private void refuseInBlock(String what) throws SQLException {
+        // An early commit() would make the rest of the work a second
+        // transaction, and an error after it could no longer undo the
+        // committed part.
+        if (txBlock) throw new SQLException(what + " inside transaction(): the transaction ends at the end of the work", "25000");
+    }
+
+    @Override public <T> T transaction(SmartWireSession.Work<T> work) throws SQLException {
+        return runTransaction(this, work);
+    }
+
+    /**
+     * Section 6 (item 10 of the port rules): the work of one transaction.
+     * exposed is the connection that the work gets: this connection, or the
+     * handle of a pooled connection, so that the statements of the work
+     * belong to the handle and close with it (item 16).
+     */
+    <T> T runTransaction(Connection exposed, SmartWireSession.Work<T> work) throws SQLException {
+        checkOpen();
+        if (work == null) throw new SQLException("transaction(): the work is null", "HY009");
+        if (txBlock)
+            throw new SQLException("nested transaction(): NPS has no savepoints, so the work of a transaction cannot hold"
+                + " another one", "25000");
+        if (inTx || txFailed)
+            // With auto-commit off, a statement before the call opened a
+            // transaction. The commit at the end would commit that work too.
+            throw new SQLException("transaction(): a transaction is already open; call commit() or rollback() first", "25000");
+        boolean saved = autoCommit;
+        autoCommit = false;   // the next statement of the work sends BEGIN
+        txBlock = true;
+        T result;
+        try {
+            result = work.run(exposed);
+        } catch (Throwable t) {
+            txBlock = false;
+            try {
+                if (!isClosed() && (inTx || txFailed)) rollback();
+            } catch (SQLException | RuntimeException rb) {
+                // The error of the work is the one the caller needs. A failed
+                // ROLLBACK closes or breaks the connection, and the server rolls
+                // back the transaction of a closed session.
+                LOG.warning("transaction(): the ROLLBACK after " + t + " failed: " + rb);
+                t.addSuppressed(rb);
+            } finally {
+                autoCommit = saved;
+            }
+            throw t;
+        }
+        txBlock = false;
+        try {
+            if (exposed != this && exposed.isClosed()) {
+                // The work closed its pooled handle. The handle cleanup could not
+                // end the transaction (it is refused inside the work), so roll
+                // back here: a commit would write the work of a closed handle.
+                if (!isClosed() && (inTx || txFailed)) rollback();
+                throw new SQLException("transaction(): the work closed its connection handle; the transaction is rolled"
+                    + " back, not committed", "08003");
+            }
+            // commit() rolls back a failed transaction and throws 40000: never a false success.
+            if (inTx || txFailed) commit();
+            else checkOpen();   // a work that closed the connection never reads as a commit
+        } finally {
+            autoCommit = saved;
+        }
+        return result;
     }
 
     /**

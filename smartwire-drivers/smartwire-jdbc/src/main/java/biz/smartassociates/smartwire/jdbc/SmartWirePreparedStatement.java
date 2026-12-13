@@ -595,6 +595,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (fastShape == null) return super.executeBatch();   // #138 loop, unchanged
         try { return executeBatchFast(); }
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { fastRows.clear(); discardRenderedBatch(); throw internal(e); }
+        finally { clearStatusMessage(); }   // section 6: a batch has no one status
     }
 
     /**
