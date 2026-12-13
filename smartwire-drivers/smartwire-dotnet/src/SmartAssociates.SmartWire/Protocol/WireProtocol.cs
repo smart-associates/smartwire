@@ -2398,6 +2398,7 @@ public sealed class WireProtocol : IDisposable
         SawAbortState = false;
         _extRefused = null; // a refusal belongs to one statement only
         _extLoadFailed = false;
+        _parserAbort = false;
         _dbos = null; // descriptor is per-statement
         _charDecodeError = null; // #949: one answer only
         _createdUnload = null;   // #862: one statement only
@@ -2436,6 +2437,13 @@ public sealed class WireProtocol : IDisposable
                             // #995: a client-side read error only; the server
                             // statement did not fail.
                             throw new SmartWireException(why, "22021") { DecodeOnly = true };
+                        }
+                        // Batch B2: a parser abort with no server error. The
+                        // stream is in step; the statement did not complete.
+                        if (_parserAbort && _extRefused is null)
+                        {
+                            _parserAbort = false;
+                            throw new SmartWireException("external table: cancelled by server (parser abort)");
                         }
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
@@ -2635,9 +2643,15 @@ public sealed class WireProtocol : IDisposable
                         await ReadNA(4, async).ConfigureAwait(false);
                         // #292: after our EXTAB_SOCK_ERROR frame the server
                         // sends 'x', the log-file exchange 'e', 'E' and 'Z'.
-                        // Read on to 'Z' and keep the connection.
-                        if (_extLoadFailed) break;
-                        throw new SmartWireException("external table: cancelled by server (parser abort)");
+                        // Batch B2 (PARSER ABORT, found live): the server also
+                        // sends 'x' when the bad rows of a load reach
+                        // MAXERRORS, then 'e', 'E' and 'Z'. The old code
+                        // threw here, in the middle of the answer: the rest
+                        // stayed in the socket, and a close then can restart
+                        // NPS 7.2. Read on to 'Z' in every case: 'E' raises
+                        // the server error, and the connection stays usable.
+                        _parserAbort = true;
+                        break;
                     case 'e':
                         ExtReceiveLogFile();
                         break;
@@ -3769,6 +3783,8 @@ public sealed class WireProtocol : IDisposable
         { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' };
 
     private bool _extLoadFailed;
+    /// <summary>Batch B2: the server sent 'x' (parser abort) in this answer.</summary>
+    private bool _parserAbort;
     private bool _loadGuardFired;
 
     /// <summary>(#29, #292) The client file cannot be opened or read. Send the
