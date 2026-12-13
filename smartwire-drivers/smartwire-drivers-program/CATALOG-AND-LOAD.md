@@ -234,6 +234,8 @@ a synonym, a sequence and a database, for the `schema` and `database` of
    first CR or LF; proven live on NPS 7.2 and NPS 11.2 (`SELECT 1 AS a --x`
    CR `, 2 AS b` gives two columns). A scanner that waits for LF alone reads
    code as comment.
+10. Blanks around a plain name are not part of it (section 7.5 rule 12):
+    `fold_name` removes them before the fold.
 
 The reference is `fold_name`, `fold_params` and the `identifier_case`
 argument of `export_ddl` in `packaging/catalog_queries.py`. The Python driver
@@ -305,6 +307,15 @@ Owner name rule for the load helper (the table, the schema and each column):
    complete (a lone quote). A port copies this one rule and has no quote
    parser of its own. An `identifier_case` that no row knows is the error
    of the catalog (`CatalogError`), before any CREATE, INSERT or BEGIN.
+6. The fourth load refusal, in every name position (the table, the
+   schema, a column name, a key of a column mapping and a CSV header
+   name): a plain name that holds `.` (for example `sales.orders` or
+   `price.usd`) is a programming error, before any statement and before
+   the temporary file. A plain SQL name cannot hold a dot: SQL reads
+   `sales.orders` as a schema and a table, but the load quotes it as one
+   name. The caller passes the schema in `schema`, or writes the name in
+   double quotes. A quoted `"a.b"` is one name and stays allowed; in a
+   CSV header the field is `"price.usd"` (`"""price.usd"""` in the file).
 
 NPS block comments nest. This is proven live. Every statement scanner (the
 `;` check of a DDL fragment, the check of a view definition and the check of a
@@ -339,6 +350,153 @@ and into an existing table with VARCHAR and NVARCHAR columns; load a CSV file
 with a header; prove one bad row fails the load with `max_errors=0` and is
 counted with `max_errors=1`; prove the rollback case. Names: `ICX_*`. Drop
 every object at the end.
+
+### 7.5 Rules for every driver (reviews of the ports)
+
+The reviews of the ports found these rules. The Python sync driver is the
+reference for each rule. Each driver needs an offline test that makes the
+rule fire, and a mutation proof (the test fails when the rule is removed).
+
+1. **Error code.** After a failed INSERT, the driver reads the bad rows from
+   the `.nzlog` file of the load. The bad-rows error ("max_errors reached";
+   `BadRowsError` in Python) comes ONLY when the number of logged bad rows is
+   greater than `max_errors`. Any other server error keeps its own class and
+   SQLSTATE, and the driver attaches the logged bad rows to it where the
+   language allows (`exc.bad_rows` in Python). Test: one logged bad row,
+   `max_errors=5` and the server error 57014 give 57014 to the caller.
+2. **Parser abort.** When the bad rows reach MAXERRORS, the server sends
+   `x` (parser abort), then `e`, `E` and `Z`. The driver must read on to `Z`,
+   raise the server error from `E`, and keep the connection usable. A driver
+   that stops or closes the socket at `x` can restart NPS 7.2. Test: a fake
+   server sends `x`, `e`, `E`, `Z`.
+3. **Cancel cleanup.** After a cancel or a timeout during a load, the driver
+   reads on to `Z`. The work directory must stay until that read ends; the
+   driver removes it after the read. A server log file that the driver
+   cannot open or write (the directory is gone, a permission, a full disk)
+   goes to a null sink with a WARNING. A log problem never stops the read
+   before `Z` and is never the error of the load (#513). Test: a cancel
+   during the INSERT, then a log frame and the error; the connection stays
+   open and no work directory stays.
+4. **Transaction guard.** A guard that refuses COMMIT, ROLLBACK, END or
+   ABORT text inside `transaction()` applies ONLY to the statements of the
+   caller. The driver's own COMMIT and ROLLBACK (the end of the block, the
+   API `commit()` and `rollback()`, the rollback after a cancel or a
+   timeout) must never pass through it. Test: a cancel or a timeout inside
+   the block sends ROLLBACK, and the connection stays usable.
+5. **Windows paths.** A path that goes into SQL (the EXTERNAL file and the
+   LOGDIR) must not have the verbatim prefix `\\?\` or `\\?\UNC\`. The
+   driver builds every file path with the path join of the platform. A
+   refused server write goes to the null sink of the platform (`NUL` on
+   Windows, or a sink in memory), never to a hard-coded `/dev/null`.
+6. **Windows containment.** Before an inside-root check of `local_data_dir`,
+   the driver removes a `\\?\` prefix BEFORE it resolves the path and again
+   AFTER it (strip, resolve, strip). Without the first strip, a `..` in a
+   `\\?\` path can stay in the resolved path (Python 3.9 and 3.10 do not
+   normalise a `\\?\` path), and `\\?\D:\data\..\..\x` passes the check of
+   the root `D:\data`. The driver compares a server path only in its
+   normalised form, on both sides of the compare.
+7. **Quoted SET name.** NPS accepts `SET "DATESTYLE" TO 'SQL'` and
+   `SET "datestyle" TO 'SQL'` (proven live on NPS 7.2 and 11.2). The SET
+   DATESTYLE guard must read a double-quoted parameter name by its content,
+   with no case difference and with `""` as one quote, as well as the plain
+   word. This applies after `SET SESSION` or `SET LOCAL` and after a comment.
+8. **Log and exception privacy.** A WARNING or INFO log line and an
+   exception message carry no part of the server's reject reason. A
+   letters-only prefix of the reason still leaks a letters-only field value,
+   such as a name or a code, so no prefix of the reason is allowed. Use only
+   fixed driver text, the row number, the CSV line, the column number, the
+   driver's own column type, the count of bad rows and the SQLSTATE. The full
+   reason goes only to `bad_rows` and to a DEBUG line. A value that the driver
+   refuses is named by its row, its column and the code point and position of
+   the character. No part of a value appears in an exception message: the text
+   "the year 12345 is outside" is a leak. Test: feed the reason
+   `Bad numeric value Smith in column 3`. Assert that `Smith` is absent from
+   the WARNING line and from the exception text, and that the full reason is
+   in `bad_rows`.
+
+9. **`local_data_dir` logs off Linux.** With `local_data_dir` set, the
+   driver must also write the `.nzlog` of a load where it has no secure
+   directory walk (Windows, and macOS where the walk is not available). It
+   creates the log relative to the work directory that the load created
+   (create new, no link follow), or it keeps the log in memory. Test: force
+   the branch with no walk; one bad row with `max_errors=0` gives the
+   bad-rows error that names that row.
+10. **Sparse CSV line map.** To name the CSV line of a bad row, the driver
+    keeps only the records whose line is not the last kept line plus the
+    record distance (the first record, a record after a skipped empty line
+    or after a quoted line break). One entry per record (8 bytes a row) is
+    too much for a load of 200 million rows. As an alternative, the driver
+    can read the CSV file again for the few bad rows after the load.
+11. **Rule keys.** Every key of `csv_rules` and `escape_rules`, and every
+    encoding, float form, text kind, type limit and placeholder of the rows
+    of `bulk-load.json`, is one that the driver implements. The driver
+    refuses any other key or value when it reads the file. The driver runs these five checks on the active rows
+    only, as the Python reference `_check_rule_keys` in `load.py` does:
+    (a) a `type_rules` limit stat is a known stat, and its keys are only
+    `stat`, `min` and `max`; (b) the placeholders of a `type_rules` template
+    are known; (c) the placeholders of `using_options` are only `maxerrors`
+    or `logdir`; (d) `value_refusals.ignore_case` is a boolean; (e)
+    `escape_rules.escape` is exactly 1 character. The driver never applies a
+    hard-coded behaviour to a value that it does not know, and it never reads
+    an unknown encoding as ASCII. Test: one offline test per check with a bad
+    copy of the file: the stat `min_valu` for (a), the template
+    `NUMERIC({precison},0)` for (b), the option `{log_dir}` for (c), a
+    non-boolean `ignore_case` for (d), and a 2-character `escape` for (e).
+    Each test asserts that the driver refuses the file.
+
+12. **Name trim.** Blanks around a PLAIN name are not part of the name, as
+    in SQL: `" id"` and `"id "` fold to ID, and the CSV header `id, name`
+    gives the columns ID and NAME. The trim is in the ONE fold function of
+    the driver (section 5.1), before the fold, so the catalog API and the
+    load read a name the same way. The refusals of section 7.2 read the
+    trimmed name, and a name of blanks only is empty. A quoted name keeps
+    the blanks inside its quotes (`'" a "'` is the name ` a `).
+13. **Windows same file.** When a check skips the device compare on
+    Windows, the check returns false if the inode (file index) is 0. The
+    check still compares the device of the two `lstat` results of the names.
+    Test: two names with inode 0 return false. A differing device returns
+    false.
+
+14. **Drain types.** The recovery drain after a cancel, a timeout or an error
+    reads every frame type that the load can see. That includes `e` (log
+    file, to a null sink) and `x` (parser abort), through to `Z`. A drain
+    that treats an unknown type as fatal closes the socket mid-answer (#188).
+    Test: a die-style timeout, meaning an exception raised by the timer and
+    not only `cancel()`, followed by the frames `e`, `x` and `Z`. The
+    connection stays usable.
+
+15. **Value check for every kind.** A value given with an explicit kind
+    (float, integer, decimal, date and so on) is checked as text before any
+    conversion. `1,5` for a float is a data error, never `1`. A DateTime or
+    Timestamp with a sub-microsecond fraction is refused, never cut. Test:
+    `1,5` for a float raises the data error. A timestamp with 7 fractional
+    digits is refused and not truncated.
+
+16. **Drain after E.** The drain that runs after an `E` error, not only after
+    a cancel, also reads `e` and `x` frames with their real layouts. Test:
+    the frames `E`, `e`, `Z` and the frames `E`, `x` (with a non-zero field),
+    `Z`. Each sequence drains to `Z` and the connection stays usable.
+
+17. **Windows inode 0.** Where the platform gives inode 0 for every file
+    (Erlang on Windows), an inode compare proves nothing. The driver then
+    needs another proof for its own file: the size and a hash of what it
+    wrote, or a handle kept open from creation. The driver documents the
+    proof in a code comment. Test: with inode 0 for every file, a file whose
+    hash differs from the written content is refused.
+
+18. **Failed load in caller transaction.** When a load runs inside the
+    caller's open transaction, and the driver fails it after the server's
+    INSERT may have run, the driver marks that transaction failed. These
+    cases count: the log is outside the work directory, MAXERRORS is
+    ignored, the file is never read, the count is above the rows sent, or any
+    other driver check fails. Only ROLLBACK may run after that. COMMIT throws
+    (SQLSTATE 25P02, or 40000 as in node). Test: for each failure case,
+    COMMIT throws and ROLLBACK works.
+
+19. **Late file request.** The drain after a cancel answers a late `l` (file
+    request) frame with the error frame. It then reads on to `Z`. Test: a
+    cancel, then a late `l` frame, then the error frame and `Z`. The driver
+    sends the error frame in answer to `l`, and the connection stays open.
 
 ## 8. Done means
 

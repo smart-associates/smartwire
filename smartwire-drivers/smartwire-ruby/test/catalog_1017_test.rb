@@ -32,7 +32,9 @@ FIX = JSON.parse(File.read(File.expand_path('catalog_fixture_1017.json', __dir__
 SCHEMA = FIX['schema']
 DB = FIX['database']
 PROC_ARGS = '(INTEGER, CHARACTER VARYING(20))'
-QUOTED = 'I1017 Mixed-Case'
+# A plain name folds to upper case (contract 5.1): a mixed-case name is given
+# in double quotes.
+QUOTED = '"I1017 Mixed-Case"'
 
 def result(columns, rows)
   r = SmartWire::Result.new
@@ -45,17 +47,28 @@ end
 # A connection that answers from a table of [sql, values] => answer. An
 # unknown statement raises, as a server does: it never gives an empty answer.
 class FakeConn
-  attr_reader :sent
+  attr_reader :sent, :case_reads
 
-  def initialize(answers = {}, &blk)
+  # server_case: what the server answers to the identifier_case query
+  # ('UPPERCASE' on both lab appliances). That read goes to case_reads, not to
+  # sent: the tests of the readers count the statements of the readers.
+  def initialize(answers = {}, server_case: 'UPPERCASE', &blk)
     @answers = answers
     @blk = blk
     @sent = []
+    @case_reads = []
+    @server_case = server_case
   end
 
   def query(sql) = query_params(sql, [])
 
   def query_params(sql, values)
+    if sql == 'SELECT identifier_case'
+      @case_reads << sql
+      raise @server_case if @server_case.is_a?(Exception)
+
+      return result([['IDENTIFIER_CASE', 25]], @server_case.nil? ? [] : [[@server_case]])
+    end
     @sent << [sql, values]
     a = @blk ? @blk.call(sql, values) : @answers[[sql, values]]
     raise SmartWire::Error, "ERROR:  the fake has no answer for #{sql} #{values.inspect}" if a.nil?
@@ -143,7 +156,7 @@ check(raises(SmartWire::CatalogError, 'has no parameter nope') { ncat.query('tab
 check(raises(SmartWire::CatalogError, 'needs the parameter "schema"') { ncat.query('columns', relation: 'T') }, 'a missing required parameter raises')
 check(raises(SmartWire::CatalogError, 'is empty') { ncat.tables(database: '') }, 'an empty database name raises')
 check(raises(SmartWire::CatalogError, 'must be an integer') { ncat.tables(min_objid: '1; DROP') }, 'a bad integer raises')
-check(raises(SmartWire::CatalogError, 'must be a String') { ncat.tables(schema: 5) }, 'a value that is not a String raises')
+check(raises(SmartWire::CatalogError, 'must be text') { ncat.tables(schema: 5) }, 'a name that is not text raises')
 check(raises(SmartWire::CatalogError, 'no active row') { ncat.query('no_such_key') }, 'an unknown key raises')
 check(raises(SmartWire::CatalogError, 'no active row') { ncat.ddl(:index, 'X', schema: 'S') }, 'an unknown DDL kind raises')
 n0 = none.sent.size
@@ -154,7 +167,7 @@ check(none.sent.last[1].last.zero?, 'an integer given as text is an Integer bind
 check(none.sent.size == n0 + 2, 'the refused calls sent nothing')
 
 # ---- 5 -----------------------------------------------------------------------
-ncat.tables("x' OR '1'='1", schema: 'S', database: 'a"b')
+ncat.tables(%("x' OR '1'='1"), schema: 'S', database: '"a""b"')
 sql, values = none.sent.last
 check(sql.include?('FROM "a""b".._v_table WHERE') && !sql.include?("OR '1'"), "the database is a quoted identifier (#{sql[0, 120]})")
 check(values[1] == "x' OR '1'='1", 'a value goes as a bound parameter, never into the text')
@@ -314,5 +327,159 @@ Dir.mktmpdir('sw1017') do |dir|
   check(raises(SmartWire::CatalogError, 'has no queries') { Cat.new(none, file: bad) }, 'a catalog file with no queries raises')
   check(raises(SmartWire::CatalogError, 'cannot be read') { Cat.new(none, file: File.join(dir, 'none.json')) }, 'a missing catalog file raises')
 end
+
+# ---- 12 (CATALOG-AND-LOAD sections 3 and 5) ---------------------------------
+# A scripted server: it picks the answer by a fragment of the SQL, and builds
+# the result with the columns of the catalog row of the key.
+def cols_of(key) = Cat.document['queries'].find { |q| q['key'] == key }['columns']
+
+def answer(key, hashes) = result(cols_of(key).map { |c| [c.upcase, 25] }, hashes.map { |h| cols_of(key).map { |c| h[c.to_sym] } })
+
+SCRIPT_KEYS = {
+  'version()' => 'nps_version', '_v_schema WHERE' => 'schemas', '_v_sequence WHERE' => 'sequences',
+  '_v_table WHERE schema LIKE' => 'tables', '_v_view WHERE' => 'plain_views', '_v_procedure WHERE' => 'procedures',
+  '_v_synonym WHERE schema LIKE' => 'synonyms', '_v_synonym WHERE schema =' => 'synonym', '_v_table WHERE schema =' => 'table'
+}.freeze
+
+def scripted(data, version: 'Release 11.2.1.10 [Build 300]')
+  log = []
+  conn = FakeConn.new do |sql, values|
+    key = SCRIPT_KEYS.find { |frag, k| k && sql.include?(frag) }&.last
+    key = 'sequence_attributes' if sql.include?('FROM "DB1"."ADMIN"."S1"')
+    log << [key, sql, values]
+    next answer('nps_version', [{ version: version }]) if key == 'nps_version'
+
+    h = data[key]
+    h = h.call(values) if h.respond_to?(:call)
+    h.nil? ? nil : answer(key, h)
+  end
+  [conn, log]
+end
+
+# The plain wrappers: the SQL is built from the row, the parameters are bound, the order is as in the file.
+{
+  'table_sizes' => [-> (c) { c.table_sizes('T%', schema: 'ADMIN') }, 'FROM _v_table_storage_stat', ['ADMIN', 'T%', 200_000]],
+  'sessions' => [-> (c) { c.sessions(user_pattern: 'A%') }, 'FROM _v_session', ['A%', '%']],
+  'running_queries' => [-> (c) { c.running_queries }, 'FROM _v_qrystat', []],
+  'query_history' => [-> (c) { c.query_history(user_pattern: 'A%', database_pattern: 'D%') }, 'FROM _v_qryhist', ['A%', 'D%']],
+  'users' => [-> (c) { c.users('A%') }, 'FROM _v_user', ['A%']],
+  'groups' => [-> (c) { c.groups('G%') }, 'FROM _v_group', ['G%']],
+  'group_members' => [-> (c) { c.group_members(group_pattern: 'G%') }, nil, ['G%', '%']],
+  'functions' => [-> (c) { c.functions('F%', schema: 'ADMIN') }, 'FROM _v_function', nil],
+  'aggregates' => [-> (c) { c.aggregates('A%', schema: 'ADMIN') }, 'FROM _v_aggregate', nil],
+  'objects' => [-> (c) { c.objects('O%', schema: 'ADMIN', type: 'VIEW') }, 'FROM _v_objects', nil],
+  'plain_views' => [-> (c) { c.plain_views('V%', schema: 'ADMIN') }, 'FROM _v_view', ['ADMIN', 'V%', 200_000]]
+}.each do |key, (call, from, vals)|
+  seen = nil
+  conn = FakeConn.new do |sql, values|
+    next answer('nps_version', [{ version: 'Release 11.2.1.10' }]) if sql.include?('version()')
+
+    seen = [sql, values]
+    answer(key, [])
+  end
+  got = (call.call(Cat.new(conn)) rescue $!)
+  check(got == [] && seen, "#{key}: an empty answer is an empty list (#{got.inspect[0, 80]})")
+  check(from.nil? || seen[0].include?(from), "#{key}: reads #{from}")
+  check(vals.nil? || seen[1] == vals, "#{key}: binds #{vals.inspect}, got #{seen && seen[1].inspect}")
+  check(seen[0].count('?') == seen[1].size && !seen[0].include?(':'), "#{key}: every value is a bound parameter")
+end
+sys = []
+Cat.new(FakeConn.new { |s, v| sys << v; s.include?('version()') ? answer('nps_version', [{ version: '11.2' }]) : answer('functions', []) }).functions(include_system: true)
+check(sys.last.last == 0, 'include_system sends min_objid 0')
+check(raises(SmartWire::CatalogError, 'no parameter') { Cat.new(FakeConn.new { answer('nps_version', [{ version: '11.2' }]) }).query('users', nope: 1) }, 'an unknown parameter raises')
+
+# external_table: no row is a not-found error (ObjectNotFoundError), never an empty list.
+ex = Cat.new(FakeConn.new { |s, _v| s.include?('version()') ? answer('nps_version', [{ version: '11.2.1.10' }]) : answer('external_table', []) })
+check(raises(SmartWire::ObjectNotFoundError, 'no such object') { ex.external_table('NOPE', schema: 'S') }, 'external_table of a missing table raises ObjectNotFoundError')
+check(SmartWire::ObjectNotFoundError < SmartWire::CatalogError, 'ObjectNotFoundError is a CatalogError')
+ext_row = cols_of('external_table').to_h { |c| [c.to_sym, nil] }.merge(database: 'DB1', schema: 'ADMIN', tablename: 'X', dataobject: '/tmp/x.csv', nullvalue_given: 'f',
+                                                                       other_options: 'NONE', dataobject_quote: 'NO', format: 'TEXT', compress: 'FALSE')
+ex1 = Cat.new(FakeConn.new { |s, _v| s.include?('version()') ? answer('nps_version', [{ version: '11.2.1.10' }]) : answer('external_table', [ext_row]) })
+check(ex1.external_table('X', schema: 'ADMIN').first[:dataobject] == '/tmp/x.csv', 'external_table gives the row of the options')
+
+# ---- 13 export_ddl ------------------------------------------------------------
+syn = { database: 'DB1', schema: 'ADMIN', synonym_name: 'S1', refdatabase: 'DB1', refschema: 'ADMIN', refobjname: 'T1', owner: 'ADMIN' }
+data = {
+  'schemas' => [{ database: 'DB1', schema: 'ADMIN', owner: 'ADMIN', schemaid: 1 }],
+  'sequences' => [], 'tables' => [], 'plain_views' => [], 'procedures' => [],
+  'synonyms' => [syn.merge(objid: 5)], 'synonym' => [syn]
+}
+conn, log = scripted(data)
+out = Cat.new(conn).export_ddl('ADMIN', database: 'DB1')
+check(out == ['CREATE SYNONYM "ADMIN"."S1" FOR "DB1"."ADMIN"."T1";'], "export_ddl renders the synonym (#{out.inspect})")
+lists = log.map(&:first)
+check(lists == %w[nps_version schemas sequences tables tables plain_views procedures synonyms synonym],
+      "the export reads the schema first, then the kinds in the order of the file (#{lists.inspect})")
+check(log.assoc('schemas')[2] == ['ADMIN', 0] && log.assoc('schemas')[1].include?('LIKE'),
+      "the schema check passes the exact schema (#{log.assoc('schemas')[2].inspect})")
+tabs = log.select { |k, _| k == 'tables' }.map { |_, _, v| v[2] }
+check(tabs == ['TABLE', 'EXTERNAL TABLE'], "the list values come from the file (#{tabs.inspect})")
+
+# The order is DATA: a copy of the file with other rule_order values gives another order.
+Dir.mktmpdir('sw_export') do |dir|
+  doc = JSON.parse(File.read(Cat::FILE))
+  order = doc['ddl']['export']['order']
+  order.find { |r| r['object'] == 'synonym' }['rule_order'] = 5
+  order.find { |r| r['object'] == 'sequence' }['is_active'] = false
+  f = File.join(dir, 'c.json')
+  File.write(f, JSON.generate(doc))
+  c2, l2 = scripted(data)
+  Cat.new(c2, file: f).export_ddl('ADMIN', database: 'DB1')
+  seq = l2.map(&:first)
+  check(seq.index('synonyms') < seq.index('tables') && !seq.include?('sequences'), "a changed rule_order and is_active change the export (#{seq.inspect})")
+end
+
+# The schema check: no row, a row of another case, and a row of another name are not-found errors.
+# (A plain admin folds to ADMIN and is found: contract 5.1. A quoted "admin" keeps its case.)
+%w["admin" ADMI].each do |bad|
+  c3, l3 = scripted(data)
+  check(raises(SmartWire::ObjectNotFoundError, 'no schema') { Cat.new(c3).export_ddl(bad) }, "a schema #{bad} that is not there raises, never an empty list")
+  check(l3.map(&:first).none?('synonyms'), 'and the export lists no object')
+end
+c4, = scripted(data.merge('schemas' => []))
+check(raises(SmartWire::ObjectNotFoundError, 'no such schema') { Cat.new(c4).export_ddl('ADMIN') }, 'no schema row raises ObjectNotFoundError')
+c5, l5 = scripted(data.merge('schemas' => ->(v) { [{ database: 'DB1', schema: v[0].delete('\\'), owner: 'A', schemaid: 1 }] }))
+Cat.new(c5).export_ddl('MY_S')
+check(l5.assoc('schemas')[2][0] == 'MY\\_S', 'a schema for a LIKE parameter is escaped')
+
+# Empty schema (exists, no object of the six kinds) is an empty list.
+c6, = scripted(data.merge('synonyms' => []))
+check(Cat.new(c6).export_ddl('ADMIN', database: 'DB1') == [], 'an existing schema with no object gives an empty list')
+
+# The objects filter.
+[[[], 'empty'], ['table', 'Array of DDL kinds'], [[1], 'Array of DDL kinds'], [%w[function], 'no active row for function'],
+ [%w[table nope], 'no active row for nope']].each do |bad, part|
+  c7, l7 = scripted(data)
+  check(raises(SmartWire::CatalogError, part) { Cat.new(c7).export_ddl('ADMIN', database: 'DB1', objects: bad) }, "objects #{bad.inspect} raises (#{part})")
+  check(l7.map(&:first).none?('schemas'), 'and no schema list is read')
+end
+c8, l8 = scripted(data)
+check(Cat.new(c8).export_ddl('ADMIN', database: 'DB1', objects: %w[SYNONYM]) == out && l8.map(&:first).none?('tables'), 'objects are folded to lower case and filter the kinds')
+check(raises(SmartWire::CatalogError, 'needs a schema') { Cat.new(c8).export_ddl('') }, 'an empty schema name raises')
+check(raises(SmartWire::CatalogError, 'needs a schema') { Cat.new(c8).export_ddl(nil) }, 'a nil schema name raises')
+
+# A guard: the sequence rule refuses a DATATYPE that it does not know. The export stops and names the object.
+seq_row = { database: 'DB1', schema: 'ADMIN', seqname: 'S1', owner: 'A', objid: 7 }
+seq_attr = { sequence_name: 'S1', data_type: nil, datatype: 1700, last_value: 1, increment_by: 1, min_value: 1, max_value: 9,
+             is_cycled: 'f', is_called: 'f', cache_value: 1, start_with: 1 }
+c9, = scripted(data.merge('sequences' => [seq_row], 'sequence_attributes' => [seq_attr]))
+e = raises(SmartWire::CatalogError, 'DDL export of sequence') { Cat.new(c9).export_ddl('ADMIN', database: 'DB1') }
+check(e && e.message.include?('sequence="S1"') && e.message.include?('DATATYPE'), "a refused object stops the export and is named (#{e&.message&.[](0, 120)})")
+# An object that is gone between the list and the DDL is an error too.
+c10, = scripted(data.merge('synonym' => []))
+e = raises(SmartWire::ObjectNotFoundError, 'DDL export of synonym') { Cat.new(c10).export_ddl('ADMIN', database: 'DB1') }
+check(e && e.message.include?('synonym="S1"'), "a listed object that is gone raises and is named (#{e&.message&.[](0, 120)})")
+
+# A sort_field keeps the list order for equal values (a stable sort) and sorts by the column.
+tr = ->(n, id) { { database: 'DB1', schema: 'ADMIN', tablename: n, objtype: 'TABLE', owner: 'A', objid: id } }
+c11, l11 = scripted(data.merge('tables' => [tr.call('B', 9), tr.call('A', 3), tr.call('C', 3)],
+                                'table' => ->(v) { [tr.call(v[1], 1)] }))
+begin
+  Cat.new(c11).export_ddl('ADMIN', database: 'DB1', objects: ['table'])
+rescue SmartWire::Error
+  nil # the fake has no columns: the order of the table reads is what counts
+end
+order = l11.select { |k, _| k == 'table' }.map { |_, _, v| v[1] }
+check(order.first == 'A', "the tables go in objid order, equal ids in list order (first table read: #{order.inspect})")
 
 finish!

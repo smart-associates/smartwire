@@ -36,6 +36,47 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   callback bypass accepts NPS 7's weak self-signed certs (no Java-style
   algorithm-constraint workaround needed). Both gens, both levels.
 
+## Catalog API (`connection.Catalog`)
+Lists, DDL and the schema export all read rows of the shared
+`catalog-queries.json`; the driver holds no catalog SQL. Wave 2 adds
+`TableSizes`, `Sessions`, `RunningQueries`, `QueryHistory`, `Users`,
+`Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects`,
+`PlainViews`, `ExternalTable`, `ExternalTableDdl` and
+`ExportDdl(schema, database, objects)` (each with an `Async` form). The
+export order is the `ddl.export` section of the file; an unknown schema, an
+empty filter or a refused object throws. Example:
+`cat.ExportDdl("ADMIN", objects: new[] { "table", "view" })`.
+
+Names (CATALOG-AND-LOAD.md 5.1): a named function folds a plain name and a
+plain LIKE pattern to the server case (`cat.Columns("admin", "t")` finds
+ADMIN.T) and keeps a name in double quotes as it is (`"\"MixedCase\""`).
+The generic `Query` and `GetSchema` do not fold. `cat.FoldName(name)` is the
+one fold function (the bulk load uses it too). `Keys` throws for a missing
+table. The DDL renderer refuses a `;` outside a literal, text that does not
+end, a trailing `--` comment, a NUL and `END_PROC` in a procedure body;
+NPS block comments nest, and every scanner counts the depth.
+
+Small API: `conn.OnConnect`, `SmartWireConnection.GetPoolStats`,
+`cmd.StatusMessage`, `CommandType.StoredProcedure`; transactions are the
+ADO.NET `BeginTransaction()` / `Commit()` / `Dispose()`.
+
+## Bulk load (`LoadRows`, `LoadCsv`)
+`conn.LoadRows(table, rows, columns, schema, create, maxErrors)` and
+`conn.LoadCsv(table, path, header, delimiter, quote, columns, ...)` (each with
+an `Async` form) load through ONE external-table INSERT from a private
+temporary file. Rules: the embedded `bulk-load.json` (byte-equal copy of
+`smartwire-drivers/bulk-load.json`). Names fold with `Catalog.FoldName`; a
+plain dotted name, an empty quoted name and a stray quote throw
+`ArgumentException` before any statement. `maxErrors` sends MAXERRORS
+`maxErrors + 1`; too many bad rows: SQLSTATE 22000 with `BadRows`; other server
+errors keep their SQLSTATE. No open transaction: CREATE + INSERT in an own
+transaction; in the caller's transaction: never commits. During the INSERT the
+wire serves only the helper's file and takes logs only into its work
+directory (`WireProtocol.LoadExpect`). Example:
+`conn.LoadRows("orders", rows, new SmartWireLoadColumn[] { "id", ("amount", "NUMERIC(12,2)") })`.
+Offline tests: `tests/AuthSecurityTest/LoadB2.cs` (fake NPS in `LoadB2Fake.cs`);
+live: `tests/LiveB2`.
+
 ## Build / test
 ```bash
 dotnet build src/SmartAssociates.SmartWire

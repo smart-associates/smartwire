@@ -34,7 +34,12 @@ from one process at a time (wrap in your own GenServer/pool for sharing).
   `session:`. `query_timeout` cancels at its moment. A result has `notices`.
 - (#1039) `SmartWire.Catalog` reads every catalog query and DDL rule from
   `priv/catalog-queries.json` (a copy of the shared file). No catalog SQL
-  in code. A failed read raises.
+  in code. A failed read raises. Also the lists `table_sizes`, `sessions`,
+  `running_queries`, `query_history`, `users`, `groups`, `group_members`,
+  `functions`, `aggregates`, `objects`, `plain_views`, `external_table/2`,
+  `ddl(conn, :external_table, ...)` and `export_ddl(conn, "SCHEMA",
+  database: nil, objects: nil)` (the DDL of a schema in file order; a missing
+  schema or a refused object raises and names it).
 - Ported from the fully-debugged reference drivers — passed the full live
   E2E on the first run.
 - **hex.pm publication is GATED** — nothing outside our GitHub until the
@@ -53,7 +58,23 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   by default, `char_varchar_encoding:` latin1 or utf8 (#954);
   UTF-8 n-types); error-drain on 'E'.
 - Injection-safe `?` params (hostile input inert); real update counts.
+- Catalog names (section 5.1): a named catalog function folds a plain name
+  and a LIKE pattern with the `identifier_case` of the server (`admin` finds
+  ADMIN; per character, so `straße` stays `STRAßE`); a double-quoted name
+  keeps its case; `Catalog.fold_name/2` is the one fold function.
+  `Catalog.fetch/3` does not fold. `Catalog.keys/2` of a missing table raises.
+- DDL render hardening (#944): a `;` outside a literal, text that does not
+  end, a trailing `--` comment and `END_PROC` in a body are refused. NPS
+  nests `/* */` and ends `--` at `\r` or `\n`: all scanners follow it.
+- Section 6: `SmartWire.transaction/2`, `connect(on_connect: fun)`,
+  `Result.command_tag`, `SmartWire.callproc/3`. No cursor, no own pool.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
+- Bulk load (section 7): `load_rows/4` and `load_csv/4`, one external-table
+  INSERT from a private file (0700 directory, 0600 file, always deleted);
+  rules from `priv/bulk-load.json`; `max_errors` 0 by default, every bad row
+  named, never a field value; the load guard serves only the load file and
+  takes logs only for its directory (also on Windows: `\\?\` prefix
+  stripped before the check); a parser abort fails the statement.
 - TLS security_level 2/3 via `:ssl`. TWO OTP gotchas solved: (1)
   `Application.ensure_all_started(:ssl)` needed in plain-script runs
   (:ssl_not_started); (2) NPS 7 answers OTP 26's default ClientHello with

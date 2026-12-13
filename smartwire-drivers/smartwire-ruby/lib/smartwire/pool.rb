@@ -99,6 +99,12 @@ module SmartWire
         raise Error, "checkout_timeout must be a positive number of seconds, got #{checkout_timeout.inspect}"
       end
 
+      # (#1121) A bad on_connect fails here, not at the first checkout.
+      on_connect = connect_options[:on_connect]
+      unless on_connect.nil? || on_connect.respond_to?(:call)
+        raise Error, "on_connect must respond to call (a Proc), got #{on_connect.class}; no connection was opened"
+      end
+
       @size = size
       @checkout_timeout = checkout_timeout
       @connect_options = connect_options.dup.freeze
@@ -113,6 +119,9 @@ module SmartWire
       @returning = {}.compare_by_identity # checked in, the reset runs now
       @opening = 0                       # connects that run now
       @closed = false
+      @waits = 0                         # (#1121) checkouts that waited for a free connection
+      @timeouts = 0                      # (#1121) checkouts that raised PoolTimeoutError
+      @discarded = 0                     # (#1121) connections closed at their checkin
     end
 
     # Check a connection out, give its Lease to the block, and check it in
@@ -180,6 +189,7 @@ module SmartWire
         @mutex.synchronize do
           @returning.delete(client)
           keep = ok && !@closed
+          @discarded += 1 unless keep
           @idle.push(client) if keep
           @cond.signal
         end
@@ -204,10 +214,17 @@ module SmartWire
 
     def closed? = @closed
 
-    # {size:, open:, idle:, in_use:}
+    # (#1121) The state of the pool as one Hash, read under the pool lock:
+    # size (the most connections the pool opens), open (connections now:
+    # idle, in use, being reset), idle, in_use, waits (checkouts that
+    # waited for a free connection), timeouts (checkouts that raised
+    # PoolTimeoutError), discarded (connections closed at their checkin)
+    # and closed.
     def stats
       @mutex.synchronize do
-        { size: @size, open: @idle.size + @out.size + @returning.size, idle: @idle.size, in_use: @out.size + @returning.size }
+        { size: @size, open: @idle.size + @out.size + @returning.size, idle: @idle.size,
+          in_use: @out.size + @returning.size, waits: @waits, timeouts: @timeouts, discarded: @discarded,
+          closed: @closed }
       end
     end
 
@@ -218,6 +235,7 @@ module SmartWire
     # The body of #checkout, with asynchronous exceptions masked.
     def checkout_masked(timeout)
       deadline = mono + timeout
+      waited = false
       @mutex.synchronize do
         loop do
           raise Error, 'the pool is closed' if @closed
@@ -230,7 +248,14 @@ module SmartWire
             break
           end
           left = deadline - mono
-          raise PoolTimeoutError, "no connection came free within #{timeout} s (pool size #{@size})" unless left.positive?
+          unless left.positive?
+            @timeouts += 1
+            raise PoolTimeoutError, "no connection came free within #{timeout} s (pool size #{@size})"
+          end
+          unless waited
+            waited = true
+            @waits += 1
+          end
 
           Thread.handle_interrupt(Object => :immediate) { @cond.wait(@mutex, left) }
         end

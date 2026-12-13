@@ -73,9 +73,13 @@ describe("renderParams()", () => {
     assert.throws(() => renderParams("SELECT ?", [1, 2]), /2 parameters supplied but 1 placeholders/);
   });
 
-  it("refuses an unterminated literal and a nested comment: the server lexer decides", () => {
+  it("refuses an unterminated literal and an unterminated comment", () => {
     assert.throws(() => renderParams("SELECT 'abc", []), /unterminated string literal/);
-    assert.throws(() => renderParams("SELECT /* a /* b */ */ ?", [1]), /nested/);
+    assert.throws(() => renderParams("SELECT /* a /* b */ ?", [1]), /unterminated \/\* comment/);
+  });
+
+  it("block comments nest, as they do on NPS: a '?' in the comment is no placeholder, the '?' after it is", () => {
+    assert.match(renderParams("SELECT /* a /* b ? */ c ? */ ?", [1]), /^SELECT \/\* a \/\* b \? \*\/ c \? \*\/ +1$/);
   });
 
   it("names the parameter of a refused value", () => {

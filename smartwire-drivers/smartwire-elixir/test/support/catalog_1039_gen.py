@@ -109,6 +109,16 @@ def seq(**kw):
     return {"sequence_attributes": [cols("sequence_attributes", **base)]}
 
 
+def ext(**kw):
+    base = dict(database="DB1", schema="ADMIN", tablename="E1", description="the 'ext' table", dataobject="/tmp/e 1.csv",
+                delim="|", nullvalue="NULL", nullvalue_given="t", maxerrors="5", skiprows="1", fillrecord="TRUE",
+                datestyle="YMD", datedelim="-", timedelim=":", datetimedelim=" ", meridiandelim=" ", format="TEXT", compress="FALSE", other_options="NONE", dataobject_quote="NO")
+    base.update(kw)
+    return {"external_table": [cols("external_table", **base)],
+            "columns": [col(1, "ID", "INTEGER"), col(2, "Cust Name", "CHARACTER VARYING(20)", "t", None, "a name")]}
+
+
+ET = {"schema": "ADMIN", "relation": "E1"}
 TP = {"schema": "ADMIN", "relation": "T1"}
 SQP = {"database": "DB1", "schema": "ADMIN", "sequence": "SEQ1"}
 DDL = [
@@ -129,6 +139,10 @@ DDL = [
                        refobjname="T 1")]}),
     ("sequence", SQP, seq()), ("sequence", SQP, seq(is_cycled="f", data_type="INTEGER")),
     ("sequence", SQP, seq(data_type=None)),
+    ("external_table", ET, ext()), ("external_table", dict(ET, database="DB1"), ext(delim=None, nullvalue_given="f")),
+    ("external_table", ET, ext(format="FIXED")), ("external_table", ET, ext(compress="TRUE")),
+    ("external_table", ET, ext(other_options="LAYOUT")), ("external_table", ET, ext(dataobject_quote="YES")),
+    ("external_table", ET, dict(ext(), external_table=[])),
 ]
 ddl = []
 for vtext in VERSIONS:
@@ -141,9 +155,101 @@ for vtext in VERSIONS:
             case["error"] = str(exc)
         ddl.append(case)
 
+# ---- Export: fixed list rows, as text. The Elixir driver reads every column as
+# text, so OBJID is text there; the reference reads it as a number (the Python
+# driver types its rows), so the fetch below makes it a number for the reference.
+def listing(key, **kw):
+    names = cq.query(doc, key, (11, 2))["columns"]
+    row = {n: None for n in names}
+    row.update(kw)
+    return row
+
+
+def tbl(name, objid, objtype="TABLE"):
+    return listing("tables", database="DB1", schema="ADMIN", tablename=name, objtype=objtype, objid=objid)
+
+
+def table_rows(name):
+    return dict(PLAIN, table=[cols("table", database="DB1", schema="ADMIN", tablename=name, objtype="TABLE",
+                                   owner="ADMIN")])
+
+
+EXPORT_SCHEMA = [listing("schemas", database="DB1", schema="ADMIN", schemaid="1"),
+                 listing("schemas", database="DB1", schema="ADMIN2", schemaid="2")]
+EXPORT_LISTS = {
+    "schemas": EXPORT_SCHEMA,
+    "sequences": [listing("sequences", database="DB1", schema="ADMIN", seqname="SEQ1", objid="5")],
+    # OBJID as text: "99" is the older table, and sorts after "300001" as text.
+    "tables": [tbl("T_NEW", "300001"), tbl("T_OLD", "99"), tbl("T_SAME", "99"), tbl("E1", "100", "EXTERNAL TABLE")],
+    "plain_views": [listing("plain_views", database="DB1", schema="ADMIN", viewname="V2", objtype="VIEW", objid="20"),
+                    listing("plain_views", database="DB1", schema="ADMIN", viewname="V1", objtype="VIEW", objid="9")],
+    "procedures": [listing("procedures", database="DB1", schema="ADMIN", procedure="P1", arguments="(INTEGER)")],
+    "synonyms": [listing("synonyms", database="DB1", schema="ADMIN", synonym_name="S1")],
+}
+EXPORT_SOURCES = {
+    "sequence_attributes": seq()["sequence_attributes"],
+    "view": [cols("view", schema="ADMIN", viewname="V", definition="SELECT 1;", objtype="VIEW")],
+    "procedure_definition": proc()["procedure_definition"],
+    "synonym": [cols("synonym", schema="ADMIN", synonym_name="S1", refdatabase="DB1", refschema="ADMIN",
+                     refobjname="T1")],
+}
+
+
+def export_fetch(lists, sources):
+    """The fetch of one export case. calls records each call: key, params and the rows (as text)."""
+    calls = []
+
+    def fetch(key, params):
+        if key in lists and key != "tables":
+            rows = lists[key]
+        elif key == "tables":
+            rows = [r for r in lists[key] if r["objtype"] == params["objtype_pattern"]]
+        elif key == "table":
+            rows = table_rows(params["relation"])["table"]
+        elif key == "external_table":
+            rows = ext(tablename=params["relation"])["external_table"]
+        elif key == "columns":
+            rows = PLAIN["columns"]
+        elif key in PLAIN:
+            rows = PLAIN[key]
+        else:
+            rows = sources[key]
+        calls.append([key, dict(params), rows])
+        # The reference reads OBJID as a number, as the Python driver does.
+        return [dict(r, objid=int(r["objid"])) if r.get("objid") else r for r in rows]
+
+    return fetch, calls
+
+
+exports = []
+EXPORT_ARGS = [
+    {"schema": "ADMIN"},
+    {"schema": "ADMIN", "database": "DB1"},
+    {"schema": "ADMIN", "objects": ["table", "VIEW"]},
+    {"schema": "ADMIN", "objects": ["sequence"]},
+    {"schema": "ADMIN", "objects": []},
+    {"schema": "ADMIN", "objects": "view"},
+    {"schema": "ADMIN", "objects": ["index"]},
+    {"schema": "admin"},
+    {"schema": ""},
+    {"schema": "AD_MIN"},
+]
+for vtext in VERSIONS:
+    version = cq.parse_version(vtext)
+    for args in EXPORT_ARGS:
+        case = {"version": vtext, "args": args}
+        fetch, calls = export_fetch(EXPORT_LISTS, EXPORT_SOURCES)
+        try:
+            case["statements"] = cq.export_ddl(doc, version, args["schema"], fetch,
+                                               database=args.get("database"), objects=args.get("objects"))
+        except cq.CatalogError as exc:
+            case["error"] = str(exc)
+        case["calls"] = calls
+        exports.append(case)
+
 out = os.path.join(HERE, "catalog_1039_cases.json")
 with open(out, "w", encoding="utf-8") as handle:
     json.dump({"_about": "Made by catalog_1039_gen.py from the reference reader. Do not edit by hand.",
-               "builds": builds, "ddl": ddl}, handle, indent=1, ensure_ascii=True)
+               "builds": builds, "ddl": ddl, "exports": exports}, handle, indent=1, ensure_ascii=True)
     handle.write("\n")
-print("wrote", out, len(builds), "builds,", len(ddl), "DDL cases")
+print("wrote", out, len(builds), "builds,", len(ddl), "DDL cases,", len(exports), "export cases")

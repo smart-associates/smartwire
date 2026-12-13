@@ -1359,6 +1359,588 @@
    "version": "7.2.1.11"
   },
   {
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "statements": [
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(20)\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DELIMITER ','\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_E\" IS 'it''s external';"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "kind": "external_table",
+   "params": {
+    "database": "DB",
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": null,
+      "description": null,
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "false",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "true",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": null,
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "false",
+      "other_options": "NONE",
+      "quotedvalue": null,
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "false",
+      "schema": "ADMIN",
+      "skiprows": null,
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "statements": [
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(20)\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    INCLUDEHEADER TRUE\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "FIXED",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "TRUE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "LAYOUT",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "YES",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "7.2.1.11"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": []
+   },
+   "version": "7.2.1.11"
+  },
+  {
    "error": true,
    "kind": "no_such_kind",
    "params": {},
@@ -2003,10 +2585,3099 @@
    "version": "11.2.1.10"
   },
   {
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "statements": [
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(20)\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DELIMITER ','\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_E\" IS 'it''s external';"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "kind": "external_table",
+   "params": {
+    "database": "DB",
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": null,
+      "description": null,
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "false",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "true",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": null,
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "false",
+      "other_options": "NONE",
+      "quotedvalue": null,
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "false",
+      "schema": "ADMIN",
+      "skiprows": null,
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "statements": [
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" CHARACTER VARYING(20)\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    INCLUDEHEADER TRUE\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "FIXED",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "TRUE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "NO",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "LAYOUT",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": [
+     {
+      "adjustdistzeroint": null,
+      "boolstyle": null,
+      "compress": "FALSE",
+      "crinstring": null,
+      "ctrlchars": null,
+      "database": "DB",
+      "dataobject": "/tmp/i1020 it's.csv",
+      "dataobject_quote": "YES",
+      "datedelim": "-",
+      "datestyle": "YMD",
+      "datetimedelim": " ",
+      "decimaldelim": null,
+      "delim": ",",
+      "description": "it's external",
+      "disablenfc": null,
+      "encoding": "INTERNAL",
+      "escape": null,
+      "fillrecord": "true",
+      "format": "TEXT",
+      "ignorezero": null,
+      "includeheader": "false",
+      "includezeroseconds": null,
+      "lfinstring": null,
+      "logdir": null,
+      "maxerrors": "5",
+      "maxrows": null,
+      "meridiandelim": " ",
+      "nullvalue": "NULL",
+      "nullvalue_given": "true",
+      "other_options": "NONE",
+      "quotedvalue": "DOUBLE",
+      "recorddelim": null,
+      "recorddelim_given": "false",
+      "remotesource": null,
+      "requirequotes": "true",
+      "schema": "ADMIN",
+      "skiprows": "1",
+      "socketbufsize": null,
+      "tablename": "I1020_E",
+      "timedelim": ":",
+      "timeextrazeros": null,
+      "timestyle": "24HOUR",
+      "truncstring": null,
+      "y2base": null
+     }
+    ]
+   },
+   "version": "11.2.1.10"
+  },
+  {
+   "error": true,
+   "kind": "external_table",
+   "params": {
+    "relation": "I1020_E",
+    "schema": "ADMIN"
+   },
+   "rows": {
+    "columns": [
+     {
+      "attcolleng": "4",
+      "attname": "ID",
+      "attnotnull": "true",
+      "attnum": "1",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "INTEGER",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     },
+     {
+      "attcolleng": "4",
+      "attname": "NAME",
+      "attnotnull": "false",
+      "attnum": "2",
+      "atttypid": "23",
+      "coldefault": null,
+      "database": "DB",
+      "description": null,
+      "format_type": "CHARACTER VARYING(20)",
+      "relation": "I1020_E",
+      "relation_type": "TABLE",
+      "schema": "ADMIN"
+     }
+    ],
+    "external_table": []
+   },
+   "version": "11.2.1.10"
+  },
+  {
    "error": true,
    "kind": "no_such_kind",
    "params": {},
    "rows": {},
+   "version": "11.2.1.10"
+  }
+ ],
+ "export": [
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "schemaid": "200001"
+      }
+     ]
+    ],
+    [
+     "sequences",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "objid": "300000",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "seqname": "I1020_SEQ"
+      }
+     ]
+    ],
+    [
+     "sequence_attributes",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "sequence": "I1020_SEQ"
+     },
+     [
+      {
+       "cache_value": "100000",
+       "data_type": "BIGINT",
+       "datatype": "20",
+       "increment_by": "5",
+       "is_called": "true",
+       "is_cycled": "false",
+       "last_value": "100",
+       "max_value": "9223372036854775807",
+       "min_value": "1",
+       "sequence_name": "I1020_SEQ",
+       "start_with": "105"
+      }
+     ]
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300020",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300010",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300100",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T1",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T2",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T10",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "EXTERNAL TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300030",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_E"
+      }
+     ]
+    ],
+    [
+     "external_table",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "adjustdistzeroint": null,
+       "boolstyle": null,
+       "compress": "FALSE",
+       "crinstring": null,
+       "ctrlchars": null,
+       "database": "DB",
+       "dataobject": "/tmp/i1020 it's.csv",
+       "dataobject_quote": "NO",
+       "datedelim": "-",
+       "datestyle": "YMD",
+       "datetimedelim": " ",
+       "decimaldelim": null,
+       "delim": ",",
+       "description": "it's external",
+       "disablenfc": null,
+       "encoding": "INTERNAL",
+       "escape": null,
+       "fillrecord": "true",
+       "format": "TEXT",
+       "ignorezero": null,
+       "includeheader": "false",
+       "includezeroseconds": null,
+       "lfinstring": null,
+       "logdir": null,
+       "maxerrors": "5",
+       "maxrows": null,
+       "meridiandelim": " ",
+       "nullvalue": "NULL",
+       "nullvalue_given": "true",
+       "other_options": "NONE",
+       "quotedvalue": "DOUBLE",
+       "recorddelim": null,
+       "recorddelim_given": "false",
+       "remotesource": null,
+       "requirequotes": "true",
+       "schema": "ADMIN",
+       "skiprows": "1",
+       "socketbufsize": null,
+       "tablename": "I1020_E",
+       "timedelim": ":",
+       "timeextrazeros": null,
+       "timestyle": "24HOUR",
+       "truncstring": null,
+       "y2base": null
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_E",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "plain_views",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objid": "300060",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V2"
+      },
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objid": "300050",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V1"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "view": "I1020_V1"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V1"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "view": "I1020_V2"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V2"
+      }
+     ]
+    ],
+    [
+     "procedures",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "arguments": "(INTEGER)",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      },
+      {
+       "arguments": "()",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "arguments": "(INTEGER)",
+      "database": "DB",
+      "procedure": "I1020_P",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "arguments": "(INTEGER)",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "arguments": "()",
+      "database": "DB",
+      "procedure": "I1020_P",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "arguments": "()",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      }
+     ]
+    ],
+    [
+     "synonyms",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": null,
+       "owner": "ADMIN",
+       "refdatabase": "DB",
+       "refobjname": "I1020_T",
+       "refschema": "ADMIN",
+       "schema": "ADMIN",
+       "synonym_name": "I1020_S"
+      }
+     ]
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "synonym": "I1020_S"
+     },
+     [
+      {
+       "database": "DB",
+       "description": null,
+       "owner": "ADMIN",
+       "refdatabase": "DB",
+       "refobjname": "I1020_T",
+       "refschema": "ADMIN",
+       "schema": "ADMIN",
+       "synonym_name": "I1020_S"
+      }
+     ]
+    ]
+   ],
+   "database": null,
+   "objects": null,
+   "schema": "ADMIN",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"I1020_SEQ\" AS BIGINT START WITH 105 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"I1020_T1\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T1\" IS 'it''s a table';",
+    "CREATE TABLE \"ADMIN\".\"I1020_T2\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T2\" IS 'it''s a table';",
+    "CREATE TABLE \"ADMIN\".\"I1020_T10\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T10\" IS 'it''s a table';",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DELIMITER ','\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_E\" IS 'it''s external';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1020_V1\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1020_V2\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I1020_P\"(INTEGER)\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;",
+    "COMMENT ON PROCEDURE \"ADMIN\".\"I1020_P\"(INTEGER) IS 'a proc; with ''quotes''';",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I1020_P\"()\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;",
+    "COMMENT ON PROCEDURE \"ADMIN\".\"I1020_P\"() IS 'a proc; with ''quotes''';",
+    "CREATE SYNONYM \"ADMIN\".\"I1020_S\" FOR \"DB\".\"ADMIN\".\"I1020_T\";"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "database": "DB",
+      "min_schemaid": 0,
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "schemaid": "200001"
+      }
+     ]
+    ],
+    [
+     "sequences",
+     {
+      "database": "DB",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "objid": "300000",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "seqname": "I1020_SEQ"
+      }
+     ]
+    ],
+    [
+     "sequence_attributes",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "sequence": "I1020_SEQ"
+     },
+     [
+      {
+       "cache_value": "100000",
+       "data_type": "BIGINT",
+       "datatype": "20",
+       "increment_by": "5",
+       "is_called": "true",
+       "is_cycled": "false",
+       "last_value": "100",
+       "max_value": "9223372036854775807",
+       "min_value": "1",
+       "sequence_name": "I1020_SEQ",
+       "start_with": "105"
+      }
+     ]
+    ],
+    [
+     "tables",
+     {
+      "database": "DB",
+      "objtype_pattern": "TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300020",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300010",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300100",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T1",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T2",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T10",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "tables",
+     {
+      "database": "DB",
+      "objtype_pattern": "EXTERNAL TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300030",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_E"
+      }
+     ]
+    ],
+    [
+     "external_table",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "adjustdistzeroint": null,
+       "boolstyle": null,
+       "compress": "FALSE",
+       "crinstring": null,
+       "ctrlchars": null,
+       "database": "DB",
+       "dataobject": "/tmp/i1020 it's.csv",
+       "dataobject_quote": "NO",
+       "datedelim": "-",
+       "datestyle": "YMD",
+       "datetimedelim": " ",
+       "decimaldelim": null,
+       "delim": ",",
+       "description": "it's external",
+       "disablenfc": null,
+       "encoding": "INTERNAL",
+       "escape": null,
+       "fillrecord": "true",
+       "format": "TEXT",
+       "ignorezero": null,
+       "includeheader": "false",
+       "includezeroseconds": null,
+       "lfinstring": null,
+       "logdir": null,
+       "maxerrors": "5",
+       "maxrows": null,
+       "meridiandelim": " ",
+       "nullvalue": "NULL",
+       "nullvalue_given": "true",
+       "other_options": "NONE",
+       "quotedvalue": "DOUBLE",
+       "recorddelim": null,
+       "recorddelim_given": "false",
+       "remotesource": null,
+       "requirequotes": "true",
+       "schema": "ADMIN",
+       "skiprows": "1",
+       "socketbufsize": null,
+       "tablename": "I1020_E",
+       "timedelim": ":",
+       "timeextrazeros": null,
+       "timestyle": "24HOUR",
+       "truncstring": null,
+       "y2base": null
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_E",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "plain_views",
+     {
+      "database": "DB",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objid": "300060",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V2"
+      },
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objid": "300050",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V1"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "view": "I1020_V1"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V1"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "view": "I1020_V2"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V2"
+      }
+     ]
+    ],
+    [
+     "procedures",
+     {
+      "database": "DB",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "arguments": "(INTEGER)",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      },
+      {
+       "arguments": "()",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "arguments": "(INTEGER)",
+      "database": "DB",
+      "procedure": "I1020_P",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "arguments": "(INTEGER)",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "arguments": "()",
+      "database": "DB",
+      "procedure": "I1020_P",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "arguments": "()",
+       "database": "DB",
+       "description": "a proc; with 'quotes'",
+       "executedasowner": "true",
+       "owner": "ADMIN",
+       "procedure": "I1020_P",
+       "proceduresignature": "I1020_P(INTEGER)",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n",
+       "returns": "INTEGER",
+       "schema": "ADMIN",
+       "varargs": "false"
+      }
+     ]
+    ],
+    [
+     "synonyms",
+     {
+      "database": "DB",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": null,
+       "owner": "ADMIN",
+       "refdatabase": "DB",
+       "refobjname": "I1020_T",
+       "refschema": "ADMIN",
+       "schema": "ADMIN",
+       "synonym_name": "I1020_S"
+      }
+     ]
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "synonym": "I1020_S"
+     },
+     [
+      {
+       "database": "DB",
+       "description": null,
+       "owner": "ADMIN",
+       "refdatabase": "DB",
+       "refobjname": "I1020_T",
+       "refschema": "ADMIN",
+       "schema": "ADMIN",
+       "synonym_name": "I1020_S"
+      }
+     ]
+    ]
+   ],
+   "database": "DB",
+   "objects": null,
+   "schema": "ADMIN",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"I1020_SEQ\" AS BIGINT START WITH 105 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"I1020_T1\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T1\" IS 'it''s a table';",
+    "CREATE TABLE \"ADMIN\".\"I1020_T2\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T2\" IS 'it''s a table';",
+    "CREATE TABLE \"ADMIN\".\"I1020_T10\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T10\" IS 'it''s a table';",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DELIMITER ','\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_E\" IS 'it''s external';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1020_V1\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1020_V2\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I1020_P\"(INTEGER)\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;",
+    "COMMENT ON PROCEDURE \"ADMIN\".\"I1020_P\"(INTEGER) IS 'a proc; with ''quotes''';",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I1020_P\"()\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1;\nEND;\nEND_PROC;",
+    "COMMENT ON PROCEDURE \"ADMIN\".\"I1020_P\"() IS 'a proc; with ''quotes''';",
+    "CREATE SYNONYM \"ADMIN\".\"I1020_S\" FOR \"DB\".\"ADMIN\".\"I1020_T\";"
+   ],
+   "version": "7.2.1.11"
+  },
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "schemaid": "200001"
+      }
+     ]
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300020",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300010",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300100",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T1",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T2",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T10",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "plain_views",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objid": "300060",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V2"
+      },
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objid": "300050",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V1"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "view": "I1020_V1"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V1"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "view": "I1020_V2"
+     },
+     [
+      {
+       "database": "DB",
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+       "description": null,
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "viewname": "I1020_V2"
+      }
+     ]
+    ]
+   ],
+   "database": null,
+   "objects": [
+    "TABLE",
+    "View"
+   ],
+   "schema": "ADMIN",
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"I1020_T1\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T1\" IS 'it''s a table';",
+    "CREATE TABLE \"ADMIN\".\"I1020_T2\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T2\" IS 'it''s a table';",
+    "CREATE TABLE \"ADMIN\".\"I1020_T10\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nDISTRIBUTE ON RANDOM;",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_T10\" IS 'it''s a table';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1020_V1\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"I1020_V2\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "schemaid": "200001"
+      }
+     ]
+    ],
+    [
+     "sequences",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "objid": "300000",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "seqname": "I1020_SEQ"
+      }
+     ]
+    ],
+    [
+     "sequence_attributes",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "sequence": "I1020_SEQ"
+     },
+     [
+      {
+       "cache_value": "100000",
+       "data_type": "BIGINT",
+       "datatype": "20",
+       "increment_by": "5",
+       "is_called": "true",
+       "is_cycled": "false",
+       "last_value": "100",
+       "max_value": "9223372036854775807",
+       "min_value": "1",
+       "sequence_name": "I1020_SEQ",
+       "start_with": "105"
+      }
+     ]
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "EXTERNAL TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300030",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_E"
+      }
+     ]
+    ],
+    [
+     "external_table",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "adjustdistzeroint": null,
+       "boolstyle": null,
+       "compress": "FALSE",
+       "crinstring": null,
+       "ctrlchars": null,
+       "database": "DB",
+       "dataobject": "/tmp/i1020 it's.csv",
+       "dataobject_quote": "NO",
+       "datedelim": "-",
+       "datestyle": "YMD",
+       "datetimedelim": " ",
+       "decimaldelim": null,
+       "delim": ",",
+       "description": "it's external",
+       "disablenfc": null,
+       "encoding": "INTERNAL",
+       "escape": null,
+       "fillrecord": "true",
+       "format": "TEXT",
+       "ignorezero": null,
+       "includeheader": "false",
+       "includezeroseconds": null,
+       "lfinstring": null,
+       "logdir": null,
+       "maxerrors": "5",
+       "maxrows": null,
+       "meridiandelim": " ",
+       "nullvalue": "NULL",
+       "nullvalue_given": "true",
+       "other_options": "NONE",
+       "quotedvalue": "DOUBLE",
+       "recorddelim": null,
+       "recorddelim_given": "false",
+       "remotesource": null,
+       "requirequotes": "true",
+       "schema": "ADMIN",
+       "skiprows": "1",
+       "socketbufsize": null,
+       "tablename": "I1020_E",
+       "timedelim": ":",
+       "timeextrazeros": null,
+       "timestyle": "24HOUR",
+       "truncstring": null,
+       "y2base": null
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_E",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ]
+   ],
+   "database": null,
+   "objects": [
+    "external_table",
+    "sequence"
+   ],
+   "schema": "ADMIN",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"I1020_SEQ\" AS BIGINT START WITH 105 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"I1020_E\"\n(\n    \"ID\" INTEGER NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/tmp/i1020 it''s.csv')\n    DELIMITER ','\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    ENCODING 'INTERNAL'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"I1020_E\" IS 'it''s external';"
+   ],
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "database": "DB",
+      "min_schemaid": 0,
+      "schema_pattern": "MY\\_S\\%"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "MY_S%",
+       "schemaid": "200001"
+      }
+     ]
+    ],
+    [
+     "sequences",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S\\%"
+     },
+     []
+    ],
+    [
+     "tables",
+     {
+      "database": "DB",
+      "objtype_pattern": "TABLE",
+      "schema_pattern": "MY\\_S\\%"
+     },
+     []
+    ],
+    [
+     "tables",
+     {
+      "database": "DB",
+      "objtype_pattern": "EXTERNAL TABLE",
+      "schema_pattern": "MY\\_S\\%"
+     },
+     []
+    ],
+    [
+     "plain_views",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S\\%"
+     },
+     []
+    ],
+    [
+     "procedures",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S\\%"
+     },
+     []
+    ],
+    [
+     "synonyms",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S\\%"
+     },
+     []
+    ]
+   ],
+   "database": "DB",
+   "objects": null,
+   "schema": "MY_S%",
+   "statements": [],
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "schema_pattern": "admin"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "schemaid": "200001"
+      }
+     ]
+    ]
+   ],
+   "database": null,
+   "error": true,
+   "objects": null,
+   "schema": "admin",
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [],
+   "database": null,
+   "error": true,
+   "objects": [],
+   "schema": "ADMIN",
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [],
+   "database": null,
+   "error": true,
+   "objects": "table",
+   "schema": "ADMIN",
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [],
+   "database": null,
+   "error": true,
+   "objects": [
+    1
+   ],
+   "schema": "ADMIN",
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [],
+   "database": null,
+   "error": true,
+   "objects": [
+    "function"
+   ],
+   "schema": "ADMIN",
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [],
+   "database": null,
+   "error": true,
+   "objects": null,
+   "schema": "",
+   "version": "11.2.1.10"
+  },
+  {
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "schemaid": "200001"
+      }
+     ]
+    ],
+    [
+     "sequences",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "objid": "300000",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "seqname": "I1020_SEQ"
+      }
+     ]
+    ],
+    [
+     "sequence_attributes",
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "sequence": "I1020_SEQ"
+     },
+     [
+      {
+       "cache_value": "100000",
+       "data_type": "BIGINT",
+       "datatype": "20",
+       "increment_by": "5",
+       "is_called": "true",
+       "is_cycled": "false",
+       "last_value": "100",
+       "max_value": "9223372036854775807",
+       "min_value": "1",
+       "sequence_name": "I1020_SEQ",
+       "start_with": "105"
+      }
+     ]
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300020",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300010",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      },
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300100",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T1"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T1",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T1",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T2"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T2",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T2",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300001",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_T10"
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_T10",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "relation": "I1020_T10",
+      "schema": "ADMIN"
+     },
+     []
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "EXTERNAL TABLE",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB",
+       "description": "it's a table",
+       "objid": "300030",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "schema": "ADMIN",
+       "tablename": "I1020_E"
+      }
+     ]
+    ],
+    [
+     "external_table",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "adjustdistzeroint": null,
+       "boolstyle": null,
+       "compress": "FALSE",
+       "crinstring": null,
+       "ctrlchars": null,
+       "database": "DB",
+       "dataobject": "/tmp/i1020 it's.csv",
+       "dataobject_quote": "NO",
+       "datedelim": "-",
+       "datestyle": "YMD",
+       "datetimedelim": " ",
+       "decimaldelim": null,
+       "delim": ",",
+       "description": "it's external",
+       "disablenfc": null,
+       "encoding": "INTERNAL",
+       "escape": null,
+       "fillrecord": "true",
+       "format": "FIXED",
+       "ignorezero": null,
+       "includeheader": "false",
+       "includezeroseconds": null,
+       "lfinstring": null,
+       "logdir": null,
+       "maxerrors": "5",
+       "maxrows": null,
+       "meridiandelim": " ",
+       "nullvalue": "NULL",
+       "nullvalue_given": "true",
+       "other_options": "NONE",
+       "quotedvalue": "DOUBLE",
+       "recorddelim": null,
+       "recorddelim_given": "false",
+       "remotesource": null,
+       "requirequotes": "true",
+       "schema": "ADMIN",
+       "skiprows": "1",
+       "socketbufsize": null,
+       "tablename": "I1020_E",
+       "timedelim": ":",
+       "timeextrazeros": null,
+       "timestyle": "24HOUR",
+       "truncstring": null,
+       "y2base": null
+      }
+     ]
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "relation": "I1020_E",
+      "schema": "ADMIN"
+     },
+     [
+      {
+       "attcolleng": "4",
+       "attname": "ID",
+       "attnotnull": "true",
+       "attnum": "1",
+       "atttypid": "23",
+       "coldefault": null,
+       "database": "DB",
+       "description": null,
+       "format_type": "INTEGER",
+       "relation": "I1020_E",
+       "relation_type": "TABLE",
+       "schema": "ADMIN"
+      }
+     ]
+    ]
+   ],
+   "database": null,
+   "error": true,
+   "objects": null,
+   "schema": "ADMIN",
    "version": "11.2.1.10"
   }
  ]
