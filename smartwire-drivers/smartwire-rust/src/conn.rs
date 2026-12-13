@@ -3319,7 +3319,7 @@ impl Connection {
                         .ok_or_else(|| Error::new("external table: 'U' before 'u'"))?;
                     self.ext_unload_data(f)?;
                 }
-                b'l' => self.ext_load_file()?,
+                b'l' => if self.cancel_went_out() { self.ext_refuse_late_load()? } else { self.ext_load_file()? },
                 b'x' => {
                     self.read_n(4)?;
                     // (#292) After a failed load the server answers with 'x',
@@ -3362,13 +3362,49 @@ impl Connection {
     /// After a server error: consume messages up to ReadyForQuery so the
     /// connection stays usable. Every message here is length-framed, 'I'
     /// too (measured on NPS 7.2 and 11.2).
+    ///
+    /// (DRAIN TYPES and DRAIN AFTER E, contract 7.5 rules 14, 16, 19) The
+    /// frames of a load have their own layouts: 'x' (parser abort), 'e' (a
+    /// log file) and 'l' (a late file request). Read as a length-framed
+    /// message, each of them would lose the position, and the driver would
+    /// close the socket mid-answer (#188: that restarts NPS 7.2). So the
+    /// drain reads each with its real layout. A late 'l' gets the error
+    /// frame, never the file.
     fn drain_to_ready(&mut self) -> Result<()> {
         loop {
             let r = self.read_byte()?;
             self.read_n(4)?;
-            self.read_body()?;
+            match r {
+                b'x' => { self.read_n(4)?; }
+                b'e' => self.ext_receive_log_file()?,
+                b'l' => self.ext_refuse_late_load()?,
+                _ => { self.read_body()?; }
+            }
             if r == b'Z' { return Ok(()); }
         }
+    }
+
+    /// (LATE FILE REQUEST, contract 7.5 rule 19) The server asks for a client
+    /// file after the statement was cancelled or has failed. Read the
+    /// request, send the 12-byte error frame and no data, and go on. This is
+    /// not the error of the call: the caller sees the cancel or the server
+    /// error, with its own SQLSTATE.
+    fn ext_refuse_late_load(&mut self) -> Result<()> {
+        self.read_n(4)?; // fixed pad
+        self.read_ext_name("load file")?;
+        self.read_n(4)?; // host version
+        self.s.write_all(&1i32.to_be_bytes())?; // client version = 1
+        self.s.flush()?;
+        self.read_n(4)?; // format
+        self.read_i32()?; // block size
+        self.s.write_all(&EXTAB_ERROR_FRAME)?;
+        self.s.flush()?;
+        Ok(())
+    }
+
+    /// A cancel request of this call went out (the handle, the timeout).
+    fn cancel_went_out(&self) -> bool {
+        self.run_state.sent_this_call() || self.timer.as_ref().is_some_and(|t| t.borrow().cancel_sent)
     }
 
     fn parse_command_tag(&mut self, tag: &str) {
@@ -3840,7 +3876,14 @@ impl Connection {
             let n = self.read_i32()?;
             if n == 0 { break; }
             let block = self.read_n(n as usize)?;
-            f.write_all(&block)?;
+            // A write that fails (a full disk) must not return before 'Z':
+            // the rest of the log goes to a sink, with a WARNING.
+            if let Err(e) = f.write_all(&block) {
+                let msg = format!("the server's log file {path:?} was not written: {e}");
+                eprintln!("WARNING: smartwire: {msg}");
+                self.push_notice(format!("WARNING: {msg}"));
+                f = Box::new(std::io::sink());
+            }
         }
         Ok(())
     }
@@ -7461,6 +7504,70 @@ mod tests {
         assert_eq!(c.query("SELECT 8").unwrap().unwrap().rows, [[Some("8".to_string())]]);
     }
 
+    /// The frame 'e' (a log file) as the server sends it: an empty log
+    /// stream, so only the layout matters.
+    #[cfg(unix)]
+    fn drain_log_frame() -> Vec<u8> {
+        let mut f = vec![b'e', 0xFF, 0xFF, 0xFF, 0xFF];
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        f.extend_from_slice(&((dir.len() + 1) as i32).to_be_bytes());
+        f.extend_from_slice(dir.as_bytes());
+        f.push(0);
+        f.extend_from_slice(b"rs_drain_e_log\0");
+        f.extend_from_slice(&1i32.to_be_bytes());
+        f.extend_from_slice(&0i32.to_be_bytes());
+        f
+    }
+
+    /// (DRAIN AFTER E and DRAIN TYPES, contract 7.5 rules 14 and 16) The
+    /// drain after an 'E' reads 'e' and 'x' with their real layouts, through
+    /// to 'Z', and the connection stays usable. Read as length-framed
+    /// messages, 'e' and 'x' lose the position.
+    #[cfg(unix)]
+    #[test]
+    fn drain_after_an_error_reads_log_and_abort_frames() {
+        let x = || vec![b'x', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1];   // a non-zero field
+        for (what, frames) in [("E e Z", drain_log_frame()), ("E x Z", x()), ("E e x Z", [drain_log_frame(), x()].concat())] {
+            let mut input = error("ERROR:  boom");
+            input.extend(frames);
+            input.extend(ready());
+            input.extend(select_answer("9"));
+            let (_server, mut c) = scripted(&input);
+            let e = c.query("SELECT 1").unwrap_err();
+            assert!(e.message().contains("boom"), "{what}: {}", e.message());
+            assert!(!c.closed, "{what}: the connection closed mid-answer");
+            assert_eq!(c.query("SELECT 9").unwrap().unwrap().rows, [[Some("9".to_string())]], "{what}");
+        }
+    }
+
+    /// (LATE FILE REQUEST, contract 7.5 rule 19) A file request that comes
+    /// after the error is answered with the 12-byte error frame (and the
+    /// client version), never with the file, and the drain reads on to 'Z'.
+    #[cfg(unix)]
+    #[test]
+    fn late_file_request_in_the_drain_gets_the_error_frame() {
+        use std::io::Read;
+        let mut input = error("ERROR:  Query was cancelled.");
+        input.extend(load_request("/etc/hostname"));
+        input.extend(ready());
+        input.extend(select_answer("9"));
+        let (mut server, mut c) = scripted(&input);
+        let e = c.query("SELECT 1").unwrap_err();
+        assert!(e.message().contains("cancelled"), "{}", e.message());
+        assert!(!c.closed);
+        assert_eq!(c.query("SELECT 9").unwrap().unwrap().rows, [[Some("9".to_string())]]);
+        // The client wrote its version (4 bytes) and the error frame, and
+        // no file data (the data block header is 0,0,0,1 + length).
+        drop(c);
+        let mut got = Vec::new();
+        server.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        let _ = server.read_to_end(&mut got);
+        let mut want = 1i32.to_be_bytes().to_vec();
+        want.extend_from_slice(&EXTAB_ERROR_FRAME);
+        assert!(got.windows(want.len()).any(|w| w == want.as_slice()), "no error frame in {got:?}");
+        assert!(!got.windows(9).any(|w| w == b"localhost"), "the file was sent");
+    }
+
     /// Guard drop when the ROLLBACK fails: the connection closes.
     #[cfg(unix)]
     #[test]
@@ -8237,6 +8344,43 @@ mod tests {
         let (p1, p2, req) = h.join().unwrap();
         assert_eq!((p1.as_str(), p2.as_str()), ("CALL SWR_SPIN()", "SELECT 42"));
         assert_eq!(req, CANCEL_REQ, "length, cancel code, pid, key");
+    }
+
+    /// (DRAIN TYPES and LATE FILE REQUEST, contract 7.5 rules 14 and 19) After
+    /// a timeout cancel, the server sends a late 'l' (file request), then 'e'
+    /// and 'x', then the error and 'Z'. The driver answers 'l' with the error
+    /// frame and no file, reads every frame to 'Z', raises the cancel error
+    /// (57014) and keeps the connection.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_then_late_file_request_log_and_abort_frames() {
+        use std::io::Read;
+        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            read_p(&mut srv);
+            let (cs, _) = accept_cancel(&l);
+            drop(cs);
+            srv.write_all(&load_request("/etc/hostname")).unwrap();
+            let mut reply = [0u8; 16];
+            srv.read_exact(&mut reply).unwrap();   // client version + the error frame
+            let mut f = drain_log_frame();
+            f.extend([b'x', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1]);
+            f.extend(failed_answer("ERROR:  Query was cancelled."));
+            srv.write_all(&f).unwrap();
+            read_p(&mut srv);
+            srv.write_all(&select_answer("42")).unwrap();
+            reply
+        });
+        c.set_query_timeout(Some(std::time::Duration::from_millis(300)));
+        let e = c.query("CALL SWR_SPIN()").expect_err("the timeout must fail the query");
+        assert_eq!(e.sqlstate(), Some("57014"), "{}", e.message());
+        assert!(!c.closed, "cancel and drain, never close");
+        assert_eq!(first_value(c.query("SELECT 42")), "42");
+        let reply = h.join().unwrap();
+        assert_eq!(&reply[..4], &1i32.to_be_bytes());
+        assert_eq!(&reply[4..], &EXTAB_ERROR_FRAME, "a late file request gets the error frame, not data");
     }
 
     /// The second server answer is accepted too.
