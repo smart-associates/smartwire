@@ -33,4 +33,27 @@ internal static class Latin9
         }
         return sb.ToString();
     }
+
+    /// <summary>Batch B2: the LATIN9 byte of each character, for a CHAR or
+    /// VARCHAR column of the bulk load. Returns the index of the first
+    /// character that LATIN9 cannot hold, or -1 when every character fits.
+    /// The driver never replaces a character.</summary>
+    public static int TryEncode(string text, List<byte> output)
+    {
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            int b = c switch
+            {
+                '€' => 0xA4, 'Š' => 0xA6, 'š' => 0xA8, 'Ž' => 0xB4,
+                'ž' => 0xB8, 'Œ' => 0xBC, 'œ' => 0xBD, 'Ÿ' => 0xBE,
+                // The eight LATIN1 characters at those positions are not LATIN9.
+                '\u00A4' or '\u00A6' or '\u00A8' or '\u00B4' or '\u00B8' or '\u00BC' or '\u00BD' or '\u00BE' => -1,
+                _ => c <= 0xFF ? c : -1,
+            };
+            if (b < 0) return i;
+            output.Add((byte)b);
+        }
+        return -1;
+    }
 }

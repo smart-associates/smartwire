@@ -51,6 +51,13 @@ public sealed class SmartWireCommand : DbCommand
         }
     }
     private const int MaxTimeout = int.MaxValue / 1000;
+    /// <summary>Text (the default) or StoredProcedure. With StoredProcedure,
+    /// CommandText is the name of a procedure (NAME or SCHEMA.NAME; a part in
+    /// double quotes may hold any character except NUL) and the driver runs
+    /// <c>CALL name(@p1, @p2)</c> with the parameters in the order of the
+    /// collection, bound as values. NPS has no OUT parameters: only Input is
+    /// accepted. The value that the procedure returns is the result set.
+    /// TableDirect is not supported.</summary>
     public override CommandType CommandType { get; set; } = CommandType.Text;
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
@@ -73,6 +80,17 @@ public sealed class SmartWireCommand : DbCommand
     /// <summary>The NOTICE texts of this command's last execution (#155):
     /// the EXPLAIN plan, a SHOW answer, GROOM progress. At most 100.</summary>
     public IReadOnlyList<string> Notices { get; private set; } = Array.Empty<string>();
+
+    /// <summary>CATALOG-AND-LOAD.md section 6: the command tag of the last
+    /// statement of this command's last execution that the server completed,
+    /// for example <c>INSERT 0 5</c>, <c>UPDATE 3</c> or <c>SELECT</c> (the tag
+    /// of a SELECT has no count). Null before the first execution, and when
+    /// the first statement failed. When a later statement of a text fails,
+    /// the value keeps the tag of the last statement that completed. For a
+    /// reader, the tag is there when the last row is read or the reader is
+    /// closed. <see cref="DbDataReader.RecordsAffected"/> and ExecuteNonQuery
+    /// give the count of the INSERT, UPDATE and DELETE statements.</summary>
+    public string? StatusMessage { get; private set; }
 
     /// <summary>The sum of the INSERT, UPDATE and DELETE counts of every
     /// statement in the text (#155: "INSERT ...; SELECT ..." keeps the
@@ -197,13 +215,23 @@ public sealed class SmartWireCommand : DbCommand
         if (CommandTimeout > 0 && !wire.HasBackendKey)
             throw new SmartWireException(Protocol.WireProtocol.NoKeyError);
         Notices = Array.Empty<string>();
+        StatusMessage = null;
         try
         {
             // Copy the results while the connection lock is held.
             return await conn.TrackedA(sql, async s =>
             {
-                await RunTimedA(s, sink, async).ConfigureAwait(false);
-                return new List<Protocol.NpsStatementResult>(wire.LastResults);
+                try
+                {
+                    await RunTimedA(s, sink, async).ConfigureAwait(false);
+                    return new List<Protocol.NpsStatementResult>(wire.LastResults);
+                }
+                finally
+                {
+                    // The tags of the statements that completed, also when a
+                    // later statement of the text failed.
+                    StatusMessage = wire.LastTags.Count > 0 ? wire.LastTags[^1] : null;
+                }
             }, async).ConfigureAwait(false);
         }
         finally
@@ -495,9 +523,10 @@ public sealed class SmartWireCommand : DbCommand
         if (_conn.State != ConnectionState.Open) throw new InvalidOperationException("Prepare: the connection is not open");
         if (string.IsNullOrWhiteSpace(CommandText))
             throw new InvalidOperationException("Prepare: CommandText is empty: there is no SQL statement to prepare");
-        if (SmartWireConnection.SetsDatestyle(CommandText))
+        string sqlText = CommandSql();
+        if (SmartWireConnection.SetsDatestyle(sqlText))
             throw new SmartWireException(SmartWireConnection.DatestyleRefused);
-        var plan = Scan(CommandText);
+        var plan = Scan(sqlText);
         foreach (SmartWireParameter p in _params) Literal(p.Value);
         _plan = plan;
     }
@@ -512,6 +541,42 @@ public sealed class SmartWireCommand : DbCommand
     internal static int ScanCount;
     protected override DbParameter CreateDbParameter() => new SmartWireParameter();
 
+    // A procedure name: NAME or SCHEMA.NAME. A part in double quotes holds any
+    // character except NUL, with a doubled quote for a quote. Nothing else may
+    // reach the SQL text of a CALL, so "p(); DROP TABLE t" stops before the send.
+    private const string ProcPart = "(?:[A-Za-z_][A-Za-z0-9_$]*|\"(?:[^\"\u0000]|\"\")+\")";
+    private static readonly System.Text.RegularExpressions.Regex ProcName =
+        new(@"\A" + ProcPart + @"(?:\." + ProcPart + @")?\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+    private static readonly System.Text.RegularExpressions.Regex ParamIdent =
+        new(@"\A[A-Za-z_][A-Za-z0-9_]*\z", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>The SQL text of the command: CommandText, or for
+    /// CommandType.StoredProcedure the CALL of the named procedure with one
+    /// @name placeholder for each parameter. Render binds the values.</summary>
+    private string CommandSql()
+    {
+        if (CommandType == CommandType.Text) return CommandText;
+        if (CommandType != CommandType.StoredProcedure)
+            throw new NotSupportedException($"CommandType {CommandType} is not supported; use Text or StoredProcedure");
+        string name = CommandText.Trim();
+        if (!ProcName.IsMatch(name))
+            throw new SmartWireException(
+                $"CommandType.StoredProcedure: '{CommandText}' is not a procedure name (NAME or SCHEMA.NAME; a quoted part may hold any character except NUL)");
+        var sb = new StringBuilder("CALL ").Append(name).Append('(');
+        int n = 0;
+        foreach (SmartWireParameter p in _params)
+        {
+            if (p.Direction != ParameterDirection.Input)
+                throw new NotSupportedException($"CommandType.StoredProcedure: parameter '{p.ParameterName}' is {p.Direction}; NPS has no OUT parameters");
+            string pn = p.ParameterName.TrimStart('@');
+            if (!ParamIdent.IsMatch(pn))
+                throw new SmartWireException($"CommandType.StoredProcedure: parameter {n + 1} has no usable name ('{p.ParameterName}'); give each parameter a name such as @p1");
+            if (n++ > 0) sb.Append(", ");
+            sb.Append('@').Append(pn);
+        }
+        return sb.Append(')').ToString();
+    }
+
     /// <summary>Substitute @name parameters for their SQL literals (GH #80).
     /// The scanner skips '...' literals and "..." identifiers (a doubled
     /// quote is an escape), -- comments to end of line and block
@@ -520,11 +585,12 @@ public sealed class SmartWireCommand : DbCommand
     /// guess there lets a bound value become SQL.</summary>
     internal string Render()
     {
-        if (_params.Count == 0) return CommandText;
+        string sqlText = CommandSql();
+        if (_params.Count == 0) return sqlText;
         // #982: the scan that Prepare kept, when the text is still the same.
-        var plan = _plan is { } kept && string.Equals(kept.Text, CommandText, StringComparison.Ordinal)
-            ? kept : Scan(CommandText);
-        var outp = new StringBuilder(CommandText.Length + 32);
+        var plan = _plan is { } kept && string.Equals(kept.Text, sqlText, StringComparison.Ordinal)
+            ? kept : Scan(sqlText);
+        var outp = new StringBuilder(sqlText.Length + 32);
         foreach (var (text, isParam) in plan.Parts)
         {
             if (isParam && _params.Find(text) is { } p) outp.Append(Literal(p.Value));
@@ -570,27 +636,21 @@ public sealed class SmartWireCommand : DbCommand
             }
             else if (ch == '-' && i + 1 < n && sql[i + 1] == '-')
             {
-                while (i < n && sql[i] != '\n') i++;
+                // NPS ends a "--" comment at the first CR or LF. A scan to LF
+                // only would bind an @name that the server reads after a
+                // bare CR inside a literal (an injection).
+                i = SqlText.LineCommentEnd(sql, i);
                 outp.Append(sql, start, i - start);
             }
             else if (ch == '/' && i + 1 < n && sql[i + 1] == '*')
             {
-                int depth = 0;
-                while (true)
-                {
-                    if (i >= n) throw new SmartWireException("unterminated block comment in SQL text");
-                    if (sql[i] == '/' && i + 1 < n && sql[i + 1] == '*')
-                    {
-                        if (depth > 0) throw new SmartWireException("nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
-                        depth++; i += 2;
-                    }
-                    else if (sql[i] == '*' && i + 1 < n && sql[i + 1] == '/')
-                    {
-                        depth--; i += 2;
-                        if (depth == 0) break;
-                    }
-                    else i++;
-                }
+                // NPS block comments nest (live on NPS 7.2 and 11.2): the
+                // comment ends at the "*/" that matches its own "/*". A
+                // scan that stops at the first "*/" would read an @name
+                // inside the comment as a parameter.
+                int e = SqlText.SkipBlockComment(sql, i);
+                if (e < 0) throw new SmartWireException("unterminated block comment in SQL text");
+                i = e;
                 outp.Append(sql, start, i - start);
             }
             else if (ch == '@')
