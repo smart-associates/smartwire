@@ -206,6 +206,14 @@ describe("catalog: a catalog value never ends its place in the DDL text", () => 
     await assert.rejects(view("SELECT 1; DROP TABLE X").ddl("view", v), refused);
   });
 
+  it("a materialized, system or management view is refused: no CREATE VIEW for it", async () => {
+    // _v_view lists these kinds for an ADMIN user (live 2026-12-13).
+    for (const objtype of ["MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW"]) {
+      const cat = new Catalog(withCell(/_v_view/, "OBJTYPE", objtype));
+      await assert.rejects(cat.ddl("view", { schema: "ADMIN", view: "I970C_V" }), /not rendered as CREATE VIEW/);
+    }
+  });
+
   it("a procedure body with END_PROC is refused; a ';' in a body is not", async () => {
     const proc = (body: string): Catalog => new Catalog(host("Release 11.2.1.10", () => ({
       columns: ["DATABASE", "SCHEMA", "PROCEDURE", "PROCEDURESIGNATURE", "ARGUMENTS", "RETURNS", "EXECUTEDASOWNER", "DESCRIPTION", "PROCEDURESOURCE", "OWNER", "OBJID", "VARARGS"],

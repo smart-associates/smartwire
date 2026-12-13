@@ -246,16 +246,32 @@ sw_close(con)
 cat("ok late_cancel_error_read_over_tls\n")
 
 # 17. sw_close() of a busy TLS connection: cancel and drain first, then close.
+# The test checks the order on the client. When the driver closes the main
+# socket, the server must have acknowledged the cancel: it closed the cancel
+# connection after it logged "cancel" (see .sw_cancel()). trace() records
+# this at the socket close of the connection with the order_probe mark (a
+# garbage collection can close other connections). The log of the fake
+# server cannot show the order: it has no session number, and the thread of
+# an earlier session can write its "eof" after srv$reset(), before the
+# "cancel" of this test (seen once on CI).
+close_order <- new.env()
+trace(".sw_sock_close", quote(if (isTRUE(con$order_probe))
+        close_order$acked <- c(close_order$acked, !is.null(con$cancel_acked_at))),
+      where = asNamespace("smartwire"), print = FALSE)
+cancel_then_close <- function() {
+  a <- close_order$acked; close_order$acked <- NULL
+  identical(a, TRUE)
+}
 srv$reset()
 con <- connect(srv, security_level = 3)
 # The state after an interrupt: the statement was sent, its answer was not read.
 smartwire:::.sw_wr(con, c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
                          charToRaw("select SLOW"), as.raw(0)))
-con$busy <- TRUE; con$framing_ok <- TRUE
+con$busy <- TRUE; con$framing_ok <- TRUE; con$order_probe <- TRUE
 invisible(fake_tls_wait(srv, "^query tls select SLOW"))
 suppressWarnings(sw_close(con))
 l <- fake_tls_wait(srv, "^eof$|^closed")
-stopifnot(any(grepl("^cancel", l)), which(grepl("^cancel", l))[1] < which(grepl("^eof$|^closed", l))[1])
+stopifnot(cancel_then_close(), any(grepl("^cancel", l)))
 must_fail(sw_tls_info(con), "connection is closed")
 cat("ok close_of_a_busy_tls_connection_cancels_first\n")
 
@@ -266,11 +282,12 @@ srv$reset()
 con <- connect(srv, security_level = 3)
 smartwire:::.sw_wr(con, c(charToRaw("P"), as.raw(c(0xFF, 0xFF, 0xFF, 0xFF)),
                          charToRaw("select SLOW"), as.raw(0)))
-con$busy <- TRUE; con$framing_ok <- TRUE
+con$busy <- TRUE; con$framing_ok <- TRUE; con$order_probe <- TRUE
 invisible(fake_tls_wait(srv, "^query tls select SLOW"))
 rm(con); suppressWarnings(invisible(gc()))
 l <- fake_tls_wait(srv, "^eof$|^closed")
-stopifnot(any(grepl("^cancel", l)), which(grepl("^cancel", l))[1] < which(grepl("^eof$|^closed", l))[1])
+stopifnot(cancel_then_close(), any(grepl("^cancel", l)))
+untrace(".sw_sock_close", where = asNamespace("smartwire"))
 cat("ok garbage_collection_of_a_busy_tls_connection_cancels_first\n")
 
 # 18. The DBI interface passes the options through.

@@ -737,6 +737,7 @@
    "database": "TESTDB",
    "definition": "SELECT I1011_T.\"ID\", I1011_T.CUST FROM TESTSCHEMA.I1011_T WHERE (I1011_T.AMT > '0'::NUMERIC);",
    "description": null,
+   "objtype": "VIEW",
    "owner": "TESTUSER",
    "schema": "TESTSCHEMA",
    "viewname": "I1011_V"
