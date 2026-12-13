@@ -1004,6 +1004,52 @@ pub struct Connection {
     late_hit: bool,
 }
 
+/// The read side of the answer stream, buffered. The protocol reads a
+/// message in four small steps (type byte, marker, length, body), and each
+/// step was one system call, so a result of a million rows cost four
+/// million of them. The buffer takes one large read and serves the small
+/// steps from memory. A large read, or a read with nothing buffered that is
+/// as big as the buffer, goes straight to the stream. Writes pass through
+/// at once, so a request still leaves in the order the protocol needs.
+/// The buffer sits OUTSIDE the deadline stream, so every fill still runs
+/// the timeout and cancel logic of that stream.
+pub(crate) struct ReadBuf<S> {
+    inner: S,
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+}
+
+const READ_BUF_SIZE: usize = 64 * 1024;
+
+impl<S> ReadBuf<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        ReadBuf { inner, buf: vec![0u8; READ_BUF_SIZE], pos: 0, end: 0 }
+    }
+}
+
+impl<S: Read> Read for ReadBuf<S> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.pos == self.end {
+            if out.len() >= self.buf.len() { return self.inner.read(out); }
+            let n = self.inner.read(&mut self.buf)?;
+            self.pos = 0;
+            self.end = n;
+            if n == 0 { return Ok(0); }
+        }
+        let n = out.len().min(self.end - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl<S: Write> Write for ReadBuf<S> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.inner.write(b) }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
 /// (#29) The stream of a connection the server ended: every call fails.
 struct ClosedStream;
 impl Read for ClosedStream {
@@ -2956,7 +3002,7 @@ impl Connection {
         ts.pending = self.tls_pending.take();
         let st = cancel::SharedTimer::new(ts);
         let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
-        self.s = Box::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
+        self.s = Box::new(ReadBuf::new(cancel::Timed { inner: Box::new(inner), st: st.clone() }));
         self.timer = Some(st);
     }
 
@@ -4385,6 +4431,53 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
 // caller; that is expected, not a defect, so the warning is allowed there.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod tests {
+    // ---- read buffer of the answer stream ----------------------------------
+
+    /// Counts the reads that reach the wrapped stream.
+    struct CountRead { data: Vec<u8>, pos: usize, reads: usize }
+    impl Read for CountRead {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let n = b.len().min(self.data.len() - self.pos).min(7919);
+            b[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl Write for CountRead {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    /// A row costs four small reads (type byte, marker, length, body). Each
+    /// of them was one system call. The buffer must serve them from memory,
+    /// and it must give the same bytes in the same order.
+    #[test]
+    fn read_buf_serves_small_reads_from_memory_and_keeps_the_bytes() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let mut rb = ReadBuf::new(CountRead { data: data.clone(), pos: 0, reads: 0 });
+        let mut got = Vec::new();
+        let sizes = [1usize, 4, 4, 37, 1, 4, 4, 1000, 70_000, 3];
+        let mut k = 0;
+        while got.len() < data.len() {
+            let n = sizes[k % sizes.len()].min(data.len() - got.len());
+            let mut b = vec![0u8; n];
+            std::io::Read::read_exact(&mut rb, &mut b).unwrap();
+            got.extend_from_slice(&b);
+            k += 1;
+        }
+        assert_eq!(got, data);
+        assert!(rb.inner.reads < 40, "{} inner reads for {} small reads", rb.inner.reads, k);
+    }
+
+    /// A write goes straight to the stream: the buffer is for reads only.
+    #[test]
+    fn read_buf_passes_writes_through() {
+        let mut rb = ReadBuf::new(CountRead { data: vec![], pos: 0, reads: 0 });
+        assert_eq!(std::io::Write::write(&mut rb, b"abc").unwrap(), 3);
+        assert_eq!(rb.inner.reads, 0);
+    }
+
     use super::*;
 
     /// (#482) Offline: one dbos record, decoded for each type of the issue.
