@@ -690,6 +690,79 @@ def test_csv_line_map_is_sparse():
     print("ok   SPARSE CSV LINE MAP: one entry per change of step")
 
 
+# ------------------------------------------------------- RULE KEYS
+
+def _doc_with(change):
+    import copy
+    import json as _json
+    doc = copy.deepcopy(load.document())
+    change(doc)
+    tmp = bl.tempfile.mkdtemp()
+    path = os.path.join(tmp, "bulk-load.json")
+    with open(path, "w", encoding="utf-8") as f:
+        _json.dump(doc, f)
+    return tmp, path
+
+
+def _set(section, key, value):
+    def change(doc):
+        doc[section][key] = value
+    return change
+
+
+def _row(section, key, value, k=0):
+    def change(doc):
+        doc[section][k][key] = value
+    return change
+
+
+def test_unknown_rule_key_or_value_is_refused():
+    # RULE KEYS (review of jdbc #1117): a key or a value of bulk-load.json
+    # that the reader does not implement is a LoadRulesError when the file
+    # loads, never a hard-coded behaviour in silence.
+    def limit(doc):
+        doc["type_rules"][0]["limits"][0]["stat"] = "max_digits"
+    cases = [
+        ("csv_rules has the key 'comment'", _set("csv_rules", "comment", "#")),
+        ("unquoted_empty", _set("csv_rules", "unquoted_empty", "empty_string")),
+        ("quoted_empty", _set("csv_rules", "quoted_empty", "null")),
+        ("csv_rules.encoding", _set("csv_rules", "encoding", "latin9")),
+        ("record_ends", _set("csv_rules", "record_ends", ["\n"])),
+        ("strip_bom", _set("csv_rules", "strip_bom", "yes")),
+        ("skip_empty_lines", _set("csv_rules", "skip_empty_lines", 1)),
+        ("conflict_kind", _set("csv_rules", "conflict_kind", "json")),
+        ("null_kind", lambda d: d.__setitem__("null_kind", "blob")),
+        ("escape_rules has the key 'quote'", _set("escape_rules", "quote", '"')),
+        ("escape_rules.escape", _set("escape_rules", "escape", "\\\\")),
+        ("escape_rules.delimiter", _set("escape_rules", "delimiter", "\u00a7")),
+        ("escaped_characters", _set("escape_rules", "escaped_characters",
+                                    ["ab"])),
+        ("the encoding 'latin1'", _row("column_encodings", "encoding",
+                                       "latin1")),
+        ("the form 'scientific'", _row("float_text_rules", "form",
+                                       "scientific")),
+        ("the kind 'bytes'", _row("text_rules", "kind", "bytes")),
+        ("ignore_case", _row("value_refusals", "ignore_case", "yes")),
+        ("max_digits", limit),
+        ("template placeholder {max_len}", _row("type_rules", "template",
+                                                "VARCHAR({max_len})", 5)),
+        ("placeholder {rows}", _row("using_options", "value", "{rows}", 12)),
+    ]
+    for want, change in cases:
+        tmp, path = _doc_with(change)
+        try:
+            exc = _raises(load.LoadRulesError, load.document, path)
+        finally:
+            bl.shutil.rmtree(tmp)
+        assert want in str(exc) and "does not implement" in str(exc), \
+            (want, str(exc))
+    # The shipped file passes, and the stats of a column are the known ones.
+    load.document(load._file_path())
+    assert set(load._Col("A", None).stats()) == load._STATS
+    print("ok   RULE KEYS: %d unknown keys or values refused at load time"
+          % len(cases))
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -710,3 +783,4 @@ if __name__ == "__main__":
     test_executemany_bulk_error_holds_no_field_value()
     test_local_data_dir_bad_rows_without_the_secure_walk()
     test_csv_line_map_is_sparse()
+    test_unknown_rule_key_or_value_is_refused()

@@ -150,7 +150,112 @@ def _check_document(doc, path):
     for name in ("escape_rules", "csv_rules"):
         if not isinstance(doc.get(name), dict):
             raise LoadRulesError("%s: %r must be an object" % (path, name))
+    _check_rule_keys(doc, path)
     return doc
+
+
+# RULE KEYS: what this reader implements. A key or a value of bulk-load.json
+# that is not here is an error when the file loads.
+_CSV_KEYS = frozenset(("encoding", "strip_bom", "unquoted_empty",
+                       "quoted_empty", "record_ends", "skip_empty_lines",
+                       "conflict_kind", "about"))
+_ESCAPE_KEYS = frozenset(("delimiter", "escape", "null_marker", "record_end",
+                          "escaped_characters", "refused_characters", "about",
+                          "proof"))
+_RECORD_ENDS = frozenset(("\r\n", "\n", "\r"))
+_FLOAT_FORMS = frozenset(("positional", "shortest"))
+_STATS = frozenset(("min_value", "max_value", "precision", "scale",
+                    "max_chars", "max_bytes"))
+_OPTION_PLACEHOLDERS = frozenset(("maxerrors", "logdir"))
+
+
+def _check_rule_keys(doc, path):
+    """RULE KEYS (review of jdbc #1117): every key of csv_rules and
+    escape_rules, and every encoding, form, kind, limit and placeholder of
+    the rule rows, is one that this reader implements. Any other key or
+    value is a LoadRulesError when the file loads. Before, the reader read
+    an unknown value with a hard-coded behaviour in silence (for example a
+    csv_rules.unquoted_empty other than null still gave NULL)."""
+    def bad(what):
+        return LoadRulesError("%s: %s; this driver does not implement it"
+                              % (path, what))
+    csv = doc["csv_rules"]
+    for key in csv:
+        if key not in _CSV_KEYS:
+            raise bad("csv_rules has the key %r" % key)
+    # The reader opens the file as UTF-8 and reads the record ends of
+    # _csv_records only.
+    if csv.get("encoding") != "utf-8":
+        raise bad("csv_rules.encoding is %r (only utf-8 is known)"
+                  % (csv.get("encoding"),))
+    if csv.get("unquoted_empty") != "null":
+        raise bad("csv_rules.unquoted_empty is %r (only null is known)"
+                  % (csv.get("unquoted_empty"),))
+    if csv.get("quoted_empty") != "empty_string":
+        raise bad("csv_rules.quoted_empty is %r (only empty_string is known)"
+                  % (csv.get("quoted_empty"),))
+    for key in ("strip_bom", "skip_empty_lines"):
+        if not isinstance(csv.get(key), bool):
+            raise bad("csv_rules.%s is not true or false" % key)
+    ends = csv.get("record_ends")
+    if not isinstance(ends, list) or set(ends) != _RECORD_ENDS or \
+            len(ends) != len(_RECORD_ENDS):
+        raise bad("csv_rules.record_ends is not [CR LF, LF, CR] (the only "
+                  "record ends that the reader knows)")
+    kinds = set(r.get("kind") for r in doc.get("value_kinds") or ()
+                if isinstance(r, dict))
+    for where, kind in (("csv_rules.conflict_kind", csv.get("conflict_kind")),
+                        ("null_kind", doc.get("null_kind"))):
+        if kind not in kinds:
+            raise bad("%s is %r, not a value kind" % (where, kind))
+    esc = doc["escape_rules"]
+    for key in esc:
+        if key not in _ESCAPE_KEYS:
+            raise bad("escape_rules has the key %r" % key)
+    for key in ("delimiter", "escape", "null_marker", "record_end"):
+        v = esc.get(key)
+        if not isinstance(v, str) or not v or not v.isascii():
+            raise bad("escape_rules.%s is not an ASCII text" % key)
+    if len(esc["escape"]) != 1:
+        raise bad("escape_rules.escape is not one character")
+    for key in ("escaped_characters", "refused_characters"):
+        v = esc.get(key)
+        if not isinstance(v, list) or not all(
+                isinstance(c, str) and len(c) == 1 for c in v):
+            raise bad("escape_rules.%s is not a list of single characters"
+                      % key)
+    for row in doc["column_encodings"]:
+        if row.get("encoding") not in _CODECS and \
+                row.get("encoding") != "binary":
+            raise bad("column_encodings has the encoding %r (known: %s, "
+                      "binary)" % (row.get("encoding"),
+                                   ", ".join(sorted(_CODECS))))
+    for row in doc["float_text_rules"]:
+        if row.get("form") not in _FLOAT_FORMS:
+            raise bad("float_text_rules has the form %r (known: %s)"
+                      % (row.get("form"), ", ".join(sorted(_FLOAT_FORMS))))
+    for row in doc["text_rules"]:
+        if row.get("kind") not in _TEXT_CHECKS:
+            raise bad("text_rules has the kind %r, which cannot come from "
+                      "CSV text" % (row.get("kind"),))
+    for row in doc["value_refusals"]:
+        if not isinstance(row.get("ignore_case"), bool):
+            raise bad("value_refusals.ignore_case is not true or false")
+    for row in doc["type_rules"]:
+        for lim in row.get("limits") or ():
+            if not isinstance(lim, dict) or lim.get("stat") not in _STATS or \
+                    not set(lim) <= {"stat", "min", "max"}:
+                raise bad("type_rules has the limit %r (known stats: %s; "
+                          "keys stat, min, max)"
+                          % (lim, ", ".join(sorted(_STATS))))
+        for name in _PLACEHOLDER_RE.findall(row.get("template") or ""):
+            if name not in _STATS:
+                raise bad("type_rules has the template placeholder {%s}"
+                          % name)
+    for row in doc["using_options"]:
+        for name in _PLACEHOLDER_RE.findall(str(row.get("value", ""))):
+            if name not in _OPTION_PLACEHOLDERS:
+                raise bad("using_options has the placeholder {%s}" % name)
 
 
 def document(path=None):
