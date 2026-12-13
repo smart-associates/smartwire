@@ -144,12 +144,22 @@ public class LoadRulesFuTest {
         bad.put("float_text_rules", d -> first(d, "float_text_rules").put("form", "scientific"));
         bad.put("text_rules", d -> first(d, "text_rules").put("kind", "bytes"));
         bad.put("ignore_case", d -> first(d, "value_refusals").put("ignore_case", "yes"));
+        bad.put("min_valu", d -> { Map<String, Object> r = first(d, "type_rules");
+            r.put("limits", new ArrayList<Object>(List.of(new LinkedHashMap<String, Object>(Map.of("stat", "min_valu", "min", 1))))); });
+        bad.put("{precison}", d -> first(d, "type_rules").put("template", "NUMERIC({precison},0)"));
+        bad.put("{log_dir}", d -> first(d, "using_options").put("value", "{log_dir}"));
         for (Map.Entry<String, Edit> e : bad.entrySet()) {
             Map<String, Object> doc = shippedDoc();
             e.getValue().apply(doc);
             SQLException x = raises(SQLException.class, "bulk-load.json with a bad " + e.getKey(), () -> BulkLoad.check(doc));
             check("XX000".equals(x.getSQLState()) && x.getMessage().contains(e.getKey()), "the refusal names " + e.getKey() + ": " + x.getMessage());
         }
+        // Active rows only: a switched-off row may name a value that the driver does not know.
+        Map<String, Object> off = shippedDoc();
+        first(off, "column_encodings").put("encoding", "utf-16");
+        first(off, "column_encodings").put("is_active", Boolean.FALSE);
+        BulkLoad.check(off);
+        check(true, "a switched-off row with an unknown encoding passes the key check");
         // Defence in depth: an unchecked document with an unknown column
         // encoding fails the load before the CREATE or the INSERT.
         Map<String, Object> doc = shippedDoc();

@@ -115,6 +115,8 @@ final class BulkLoad {
     static final Set<String> ENCODINGS = Set.of("latin9", "utf-8", "ascii", "binary");
     /** The float text forms that valueText implements. */
     static final Set<String> FLOAT_FORMS = Set.of("positional", "shortest");
+    private static final Set<String> STATS = Set.of("min_value", "max_value", "precision", "scale", "max_chars", "max_bytes");
+    private static final Set<String> OPTION_PLACEHOLDERS = Set.of("maxerrors", "logdir");
     private static final Set<String> CSV_KEYS = Set.of("encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends",
         "skip_empty_lines", "conflict_kind", "about");
     private static final Set<String> ESCAPE_KEYS = Set.of("delimiter", "escape", "null_marker", "record_end", "escaped_characters",
@@ -168,17 +170,45 @@ final class BulkLoad {
             if (!ok) throw unknownRule("escape_rules." + k + " is not a list of single characters");
         }
 
-        for (Map<String, Object> r : list(doc, "column_encodings"))
+        for (Map<String, Object> r : on(list(doc, "column_encodings")))
             if (!ENCODINGS.contains(r.get("encoding")))
                 throw unknownRule("column_encodings has the encoding '" + r.get("encoding") + "' (known: " + new TreeSet<>(ENCODINGS) + ")");
-        for (Map<String, Object> r : list(doc, "float_text_rules"))
+        for (Map<String, Object> r : on(list(doc, "float_text_rules")))
             if (!FLOAT_FORMS.contains(r.get("form")))
                 throw unknownRule("float_text_rules has the form '" + r.get("form") + "' (known: " + new TreeSet<>(FLOAT_FORMS) + ")");
-        for (Map<String, Object> r : list(doc, "text_rules"))
+        for (Map<String, Object> r : on(list(doc, "text_rules")))
             if (!TextRules.KNOWN.contains(r.get("kind")))
                 throw unknownRule("text_rules has the kind '" + r.get("kind") + "', which cannot come from CSV text");
-        for (Map<String, Object> r : list(doc, "value_refusals"))
+        for (Map<String, Object> r : on(list(doc, "value_refusals")))
             if (!(r.get("ignore_case") instanceof Boolean)) throw unknownRule("value_refusals.ignore_case is not true or false");
+        // (a) a limit names a known stat, with the keys stat, min and max only;
+        // (b) a template names known stats. A misspelt name would otherwise
+        // fail at the first load that needs the row, or pick the wrong type.
+        for (Map<String, Object> r : on(list(doc, "type_rules"))) {
+            if (r.get("limits") instanceof List)
+                for (Object o : (List<?>) r.get("limits")) {
+                    if (!(o instanceof Map) || !STATS.contains(((Map<?, ?>) o).get("stat"))
+                            || !Set.of("stat", "min", "max").containsAll(((Map<?, ?>) o).keySet()))
+                        throw unknownRule("type_rules has a limit with an unknown stat or key (known stats: " + new TreeSet<>(STATS)
+                            + "; keys stat, min, max)");
+                }
+            Matcher m = PLACEHOLDER.matcher(String.valueOf(r.get("template") == null ? "" : r.get("template")));
+            while (m.find())
+                if (!STATS.contains(m.group(1))) throw unknownRule("type_rules has the template placeholder {" + m.group(1) + "}");
+        }
+        // (c) using_options names only maxerrors and logdir.
+        for (Map<String, Object> r : on(list(doc, "using_options"))) {
+            Matcher m = PLACEHOLDER.matcher(String.valueOf(r.get("value") == null ? "" : r.get("value")));
+            while (m.find())
+                if (!OPTION_PLACEHOLDERS.contains(m.group(1))) throw unknownRule("using_options has the placeholder {" + m.group(1) + "}");
+        }
+    }
+
+    /** Active rows only (7.5 rule 11): a row that is switched off may name a value that this driver does not know yet. */
+    private static List<Map<String, Object>> on(List<Map<String, Object>> rows) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> r : rows) if (Boolean.TRUE.equals(r.get("is_active"))) out.add(r);
+        return out;
     }
 
     @SuppressWarnings("unchecked")
