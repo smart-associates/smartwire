@@ -17,6 +17,10 @@ use crate::kerberos;
 use crate::keepalive;
 use crate::latin9;
 use crate::session;
+use crate::sqllex;
+
+/// (CATALOG-AND-LOAD.md 7) The bulk load: load_rows, load_maps, load_csv.
+pub mod load;
 use crate::types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
@@ -120,6 +124,16 @@ struct UnlCreated {
     ino: u64,
 }
 
+/// (CATALOG-AND-LOAD.md 7) The guard of one bulk-load statement: the
+/// canonical path of the helper's own data file, its canonical directory,
+/// and whether the server read the file to its end.
+#[derive(Debug)]
+pub(crate) struct LoadExpect {
+    pub(crate) file: std::path::PathBuf,
+    pub(crate) dir: std::path::PathBuf,
+    pub(crate) served: bool,
+}
+
 /// Driver error: the message and, when known, the SQLSTATE.
 ///
 /// (#817) The message is the text as before: the server text unchanged, or
@@ -130,6 +144,9 @@ struct UnlCreated {
 pub struct Error {
     message: String,
     sqlstate: Option<String>,
+    /// (CATALOG-AND-LOAD.md 7) The rows that the server refused in a failed
+    /// bulk load; empty for every other error.
+    bad_rows: Vec<load::BadRow>,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.message) }
@@ -141,7 +158,7 @@ impl Error {
     pub fn new(message: impl Into<String>) -> Error {
         let message = message.into();
         let sqlstate = bracket_code(&message).map(str::to_string);
-        Error { message, sqlstate }
+        Error { message, sqlstate, bad_rows: Vec::new() }
     }
     /// (#817) An error with a SQLSTATE that is not in the text.
     pub(crate) fn with_sqlstate(message: impl Into<String>, sqlstate: Option<&str>) -> Error {
@@ -158,6 +175,10 @@ impl Error {
     /// the rows of `src/error-rules.json` (the table of the sync Python
     /// driver). `None` when no code is known.
     pub fn sqlstate(&self) -> Option<&str> { self.sqlstate.as_deref() }
+    /// (CATALOG-AND-LOAD.md 7) The rows that the server refused when a bulk
+    /// load ([`Connection::load_rows`], [`Connection::load_csv`]) failed
+    /// because of bad rows; empty for every other error.
+    pub fn bad_rows(&self) -> &[load::BadRow] { &self.bad_rows }
 }
 fn bracket_code(m: &str) -> Option<&str> {
     let s = m.strip_prefix('[')?;
@@ -400,11 +421,13 @@ impl Transaction<'_> {
     /// Commit; see [`Connection::commit`] for the failed-transaction case.
     pub fn commit(mut self) -> Result<()> {
         self.done = true;
+        self.conn.tx_guard = false;
         self.conn.commit()
     }
     /// Roll back.
     pub fn rollback(mut self) -> Result<()> {
         self.done = true;
+        self.conn.tx_guard = false;
         self.conn.rollback()
     }
 }
@@ -419,6 +442,7 @@ impl std::ops::DerefMut for Transaction<'_> {
 
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
+        self.conn.tx_guard = false;
         if self.done || !self.conn.in_tx || self.conn.closed { return; }
         if self.conn.rollback().is_err() {
             self.conn.close_stream();
@@ -705,6 +729,11 @@ pub struct ConnectOpts {
     /// before any network I/O, and runs the `SET` statements after the
     /// login. A statement that fails closes the connection.
     pub session: Vec<(String, String)>,
+    /// A function to run on each new connection, after the login and the
+    /// session settings, before `connect` returns. Set it with
+    /// [`ConnectOpts::with_on_connect`]. A pool that connects with these
+    /// options runs it for each connection that it opens.
+    pub on_connect: Option<OnConnect>,
 }
 
 /// (#134 review) The same defaults as [`ConnectOpts::new`] with empty host,
@@ -725,7 +754,7 @@ impl std::fmt::Debug for ConnectOpts {
             .field("tcp_keepalive_interval", &self.tcp_keepalive_interval)
             .field("tcp_keepalive_count", &self.tcp_keepalive_count).field("drain_timeout", &self.drain_timeout)
             .field("char_varchar_encoding", &self.char_varchar_encoding).field("json_encoding", &self.json_encoding)
-            .field("session", &self.session)
+            .field("session", &self.session).field("on_connect", &self.on_connect)
             .finish()
     }
 }
@@ -735,6 +764,24 @@ impl Default for ConnectOpts {
 }
 
 impl ConnectOpts {
+    /// Run `f` on each new connection, after the login and the session
+    /// settings, before [`Connection::connect`] returns: set a session
+    /// variable, check the server version, create a temporary table. A pool
+    /// that connects with these options runs it for each connection that it
+    /// opens.
+    ///
+    /// If `f` returns an error, the driver closes the connection and
+    /// `connect` returns that error. If `f` leaves a transaction open, the
+    /// driver rolls it back, closes the connection and returns `25001`: a
+    /// connection must not start its life inside a transaction. The
+    /// statements of `f` belong to the base session: they do not mark the
+    /// connection as changed, so a pool does not replace it for them.
+    pub fn with_on_connect<F>(mut self, f: F) -> Self
+    where F: Fn(&mut Connection) -> Result<()> + Send + Sync + 'static {
+        self.on_connect = Some(OnConnect(std::sync::Arc::new(f)));
+        self
+    }
+
     pub fn new(host: &str, database: &str, user: &str, password: &str) -> Self {
         ConnectOpts {
             host: host.into(),
@@ -758,6 +805,7 @@ impl ConnectOpts {
             char_varchar_encoding: "latin9".into(),
             json_encoding: "auto".into(),
             session: Vec::new(),
+            on_connect: None,
         }
     }
 
@@ -789,6 +837,7 @@ impl ConnectOpts {
             char_varchar_encoding: "latin9".into(),
             json_encoding: "auto".into(),
             session: Vec::new(),
+            on_connect: None,
         }
     }
 }
@@ -840,12 +889,30 @@ pub struct Connection {
     /// server text. The connection stays open. Only a lost link or the guard
     /// deadline closes it.
     ext_load_error: Option<String>,
+    /// The server aborted an external-table load ('x'), for example when
+    /// the bad rows reach MAXERRORS. Its answer goes on ('e', 'E', 'Z'):
+    /// the reader keeps it and fails the call at 'Z', so the connection
+    /// stays in step. A return at 'x' closed the socket mid-answer, and a
+    /// close mid-query restarts NPS 7.2 (#188).
+    ext_parser_abort: bool,
+    /// (CATALOG-AND-LOAD.md 7) While the bulk load runs its INSERT: the
+    /// one file that the server may read, and the one directory that it
+    /// may write its log files into. `None` outside a load.
+    load_expect: Option<LoadExpect>,
     /// (#947) ConnectOpts::char_varchar_encoding.
     char_enc: latin9::CharEncoding,
     /// (#1063) ConnectOpts::json_encoding.
     json_enc: latin9::JsonEncoding,
     /// (#1013) The version numbers of the server, read once by the catalog.
     pub(crate) nps_version: Option<Vec<u32>>,
+    /// The identifier_case of the server, read once (catalog names).
+    pub(crate) identifier_case: Option<String>,
+    /// The command tag of the last statement ("INSERT 0 5"); see
+    /// [`Connection::status_message`].
+    status_message: Option<String>,
+    /// True while a [`Transaction`] guard owns the transaction: SQL text
+    /// that ends it (COMMIT, ROLLBACK, END, ABORT) is refused.
+    tx_guard: bool,
     /// (#947, #964) The first value of this call that the driver could not
     /// decode (CHAR or VARCHAR with `char_enc`; NCHAR, NVARCHAR, JSON or a
     /// text row as UTF-8), and the count of results kept before its result
@@ -939,6 +1006,16 @@ const MALFORMED: &str = "malformed server message: ";
 /// (#273) The longest handshake error text, and the one deadline for reading it.
 const MAX_HS_ERROR: usize = 1 << 20;
 const HS_ERROR_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+/// A function that [`Connection::connect`] runs on a new connection, after
+/// the login and before `connect` returns; see
+/// [`ConnectOpts::with_on_connect`].
+#[derive(Clone)]
+pub struct OnConnect(std::sync::Arc<dyn Fn(&mut Connection) -> Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for OnConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("OnConnect(..)") }
+}
+
 /// (#134) Shuts the socket down when `connect` fails, so a refusal never
 /// leaves the session open at the server. `connect` disarms it on success.
 struct ShutdownOnError(Option<TcpStream>);
@@ -983,10 +1060,10 @@ fn is_single_commit(sql: &str) -> bool {
     let mut i = 0;
     while i < b.len() {
         if b[i..].starts_with(b"--") {
-            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            i = sqllex::line_comment_end(b, i);
             text.push(' ');
         } else if b[i..].starts_with(b"/*") {
-            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+            match sqllex::skip_block_comment(b, i) { Some(e) => i = e, None => return false }
             text.push(' ');
         } else {
             text.push(b[i] as char);
@@ -1020,9 +1097,9 @@ fn sets_datestyle(sql: &str) -> bool {
         while i < b.len() {
             if b[i].is_ascii_whitespace() || b[i] == b';' { i += 1; }
             else if b[i..].starts_with(b"--") {
-                i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+                i = sqllex::line_comment_end(b, i);
             } else if b[i..].starts_with(b"/*") {
-                i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+                i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
             } else { break; }
         }
         i
@@ -1068,9 +1145,9 @@ fn sets_datestyle(sql: &str) -> bool {
             start = true;
             i += 1;
         } else if b[i..].starts_with(b"--") {
-            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            i = sqllex::line_comment_end(b, i);
         } else if b[i..].starts_with(b"/*") {
-            i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
         } else {
             i += 1;
         }
@@ -1096,9 +1173,9 @@ fn first_keyword_is(sql: &str, kw: &str) -> bool {
     while i < b.len() {
         if b[i].is_ascii_whitespace() { i += 1; }
         else if b[i..].starts_with(b"--") {
-            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            i = sqllex::line_comment_end(b, i);
         } else if b[i..].starts_with(b"/*") {
-            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+            match sqllex::skip_block_comment(b, i) { Some(e) => i = e, None => return false }
         } else { break; }
     }
     let end = i + kw.len();
@@ -1265,7 +1342,7 @@ impl Connection {
             None => Err(e),
             Some(n) => {
                 eprintln!("WARNING: smartwire: {n}");
-                Err(Error { message: format!("{} ({n})", e.message), sqlstate: e.sqlstate })
+                Err(Error { message: format!("{} ({n})", e.message), sqlstate: e.sqlstate, bad_rows: e.bad_rows })
             }
         }
     }
@@ -1729,7 +1806,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc, json_enc, nps_version: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, ext_parser_abort: false, load_expect: None, char_enc, json_enc, nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -1925,6 +2002,24 @@ impl Connection {
         c.session_dirty = false;
         c.base_query_timeout = c.query_timeout;
         c.base_drain = opts.drain_timeout;
+        if let Some(OnConnect(hook)) = &opts.on_connect {
+            // The socket is still guarded: every refusal below closes it.
+            let mut r = hook(&mut c);
+            if r.is_ok() && c.in_tx {
+                let _ = c.rollback();
+                r = Err(Error::new("[25001] on_connect left a transaction open; the connection is closed \
+                                    (commit or roll back in the function)"));
+            }
+            if let Err(e) = r {
+                c.close_stream();
+                return Err(e);
+            }
+            // The function ran on every new connection: its statements are
+            // the base session, not a change by the borrower.
+            c.session_dirty = false;
+            c.base_query_timeout = c.query_timeout;
+        }
+        c.status_message = None;   // the caller starts with no tag: bootstrap tags are not theirs
         guard.0 = None;   // connected: the connection owns the socket now
         Ok(c)
     }
@@ -2232,8 +2327,17 @@ impl Connection {
     /// guard (it dereferences to the connection), then call
     /// [`Transaction::commit`]. A guard dropped without commit or rollback
     /// rolls back.
+    ///
+    /// Refused: a nested call (`25001`), a call while the open transaction
+    /// failed (`25P02`), and SQL text that ends the transaction (COMMIT,
+    /// ROLLBACK, END, ABORT) while the guard lives. Such SQL would end the
+    /// transaction under the guard, and the statements that follow would
+    /// run in autocommit with no sign. Use [`Transaction::commit`] and
+    /// [`Transaction::rollback`]. A COMMIT of a failed transaction rolls
+    /// back and returns `40000`; the guard never reports it as success.
     pub fn transaction(&mut self) -> Result<Transaction<'_>> {
         self.begin()?;
+        self.tx_guard = true;
         Ok(Transaction { conn: self, done: false })
     }
 
@@ -2251,6 +2355,12 @@ impl Connection {
         // (#158) Notices belong to one call: clear them before any refusal,
         // or a refused call shows the notices of the call before it.
         self.notices.clear();
+        // A transaction() guard owns the transaction: SQL that ends it is
+        // refused before anything is sent.
+        if self.tx_guard && crate::pool::ends_transaction(sql) {
+            return Err(Error::new("[25000] COMMIT, ROLLBACK, END and ABORT are refused inside \
+                transaction(): use Transaction::commit or Transaction::rollback; nothing was sent"));
+        }
         // (#1014) Mark before the send: a statement that fails half-way can
         // still have changed the session. A false mark costs one reconnect.
         if !self.session_dirty && crate::pool::changes_session(sql) { self.session_dirty = true; }
@@ -2600,6 +2710,7 @@ impl Connection {
         self.tx_failed = false;
         self.ext_refused = None;
         self.ext_load_error = None;
+        self.ext_parser_abort = false;
         self.decode_error = None;
     }
 
@@ -2816,6 +2927,7 @@ impl Connection {
         self.s.write_all(&msg)?;
         self.s.flush()?;
         self.last_update_count = -1;
+        self.status_message = None;   // never the tag of an earlier statement
         self.dbos = None; // descriptor is per-statement
         self.commit_answer = None;
         self.commit_ignored = None;
@@ -2871,7 +2983,12 @@ impl Connection {
                     // back in sync, and a recorded refusal can now be
                     // surfaced. (#247) So can a rolled-back COMMIT; when both
                     // happened, the error reports both, the COMMIT first.
-                    let other = match (self.commit_answer.take(), self.ext_refused.take()) {
+                    // An 'x' with no 'E' after it: the load did not finish,
+                    // and no tag may read as its success.
+                    let refused = self.ext_refused.take().or_else(|| std::mem::take(&mut self.ext_parser_abort)
+                        .then(|| "external table: the server aborted the load (parser abort) and sent no error; the outcome of \
+                                  the statement is unknown".to_string()));
+                    let other = match (self.commit_answer.take(), refused) {
                         (Some(c), Some(r)) => Some(format!(
                             "{c}; the client also refused an external-table path: {r}")),
                         (Some(c), None) => Some(c),
@@ -3088,6 +3205,8 @@ impl Connection {
                     // not in it: the text stays as the server sent it.
                     let code = crate::sqlstate::for_server_text(&msg);
                     self.server_error = true;
+                    // The server text names the cause of an earlier 'x'.
+                    self.ext_parser_abort = false;
                     // (#158) A path refusal recorded earlier in this statement
                     // belongs to it. Left set, it failed the NEXT query.
                     if let Some(why) = self.ext_refused.take() {
@@ -3137,11 +3256,13 @@ impl Connection {
                 b'x' => {
                     self.read_n(4)?;
                     // (#292) After a failed load the server answers with 'x',
-                    // then the log exchange 'e', then 'E' and 'Z'. Read on to
-                    // 'Z' and keep the connection. Without a failed load,
-                    // 'x' is still a parser abort (#237).
+                    // then the log exchange 'e', then 'E' and 'Z'. The server
+                    // sends the same frames when the bad rows of a good file
+                    // reach MAXERRORS (measured on NPS 11.2). Read on to 'Z'
+                    // in both cases and keep the connection: the call fails
+                    // there (or with the server's 'E').
                     if self.ext_load_error.is_none() {
-                        return Err(Error::new("external table: cancelled by server (parser abort)"));
+                        self.ext_parser_abort = true;
                     }
                 }
                 b'e' => self.ext_receive_log_file()?,
@@ -3185,6 +3306,7 @@ impl Connection {
 
     fn parse_command_tag(&mut self, tag: &str) {
         let parts: Vec<&str> = tag.trim_matches('\0').split_whitespace().collect();
+        self.status_message = Some(tag.trim_matches('\0').trim().to_string());
         // (#158) BEGIN WORK, COMMIT WORK and ROLLBACK WORK give the bare tags.
         match parts.first().map(|h| h.to_ascii_uppercase()).as_deref() {
             Some("BEGIN") => self.last_tx_tag = Some("BEGIN"),
@@ -3198,6 +3320,14 @@ impl Connection {
             _ => -1,
         };
     }
+
+    /// The command tag of the last statement that the server completed, for
+    /// example `"INSERT 0 5"` or `"CREATE TABLE"`. With several statements
+    /// in one call it is the tag of the last one. `None` before the first
+    /// statement, and after a statement that failed or sent no tag. This is
+    /// the one place to read the tag of [`Connection::execute`]; the
+    /// statements of [`Connection::query_all`] carry their own tag too.
+    pub fn status_message(&self) -> Option<&str> { self.status_message.as_deref() }
 
     /// Execute DDL/DML; returns the affected-row count (0 for tag-less
     /// statements like CREATE/DROP/SET).
@@ -3301,6 +3431,19 @@ impl Connection {
         // or the OS rejects the path.
         let path = String::from_utf8_lossy(&raw);
         let path = path.trim_end_matches('\0').trim();
+        // (CATALOG-AND-LOAD.md 7, review of PR #1110 N1) The INSERT of the
+        // bulk load reads one client file and writes none. A server that asks
+        // for an unload in that statement gets nothing written: the bytes go
+        // to the null device, and the statement fails after 'Z'.
+        if self.load_expect.is_some() {
+            self.ext_refuse(format!(
+                "unload refused: the server asked to write {path:?} during a load from the driver's own \
+                 temporary file; that statement writes no client file"));
+            let f = Self::open_null_device("unload")?;
+            self.s.write_all(&[0, 0, 0, 0])?;
+            self.s.flush()?;
+            return Ok(f);
+        }
         // Refused: keep speaking the protocol — ack and stream as usual — but send
         // the bytes to the null device so nothing lands outside the allowlist and
         // no temp litter is left. The statement fails at 'Z'.
@@ -3322,8 +3465,10 @@ impl Connection {
 
     /// The null device, where refused output goes so the protocol continues.
     fn open_null_device(what: &str) -> Result<std::fs::File> {
-        std::fs::OpenOptions::new().create(true).append(true).open("/dev/null")
-            .map_err(|e| Error::new(format!("{what}: cannot open /dev/null: {e}")))
+        // Windows has no /dev/null; its null device is NUL.
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        std::fs::OpenOptions::new().create(true).append(true).open(null)
+            .map_err(|e| Error::new(format!("{what}: cannot open {null}: {e}")))
     }
 
     /// 'U' — unload data blocks: int32 status; DATA carries int32 len + bytes,
@@ -3388,6 +3533,21 @@ impl Connection {
             return self.ext_load_failed(why);
         }
         let block_size = block_size as usize;
+        // (CATALOG-AND-LOAD.md 7) During the bulk load the server may read
+        // only the helper's own file. Any other name is refused with the
+        // EXTAB error frame, also when local_data_dir is not set: a server
+        // must not read other client files through the helper.
+        if let Some(exp) = &self.load_expect {
+            let asked = match &self.local_data_dir {
+                Some(root) => std::path::Path::new(root).join(&path),
+                None => std::path::PathBuf::from(&path),
+            };
+            if std::fs::canonicalize(&asked).ok().as_deref() != Some(exp.file.as_path()) {
+                let why = format!("external-table path refused: the load helper sent the file {:?}, and the \
+                                   server asked for {path:?}", exp.file);
+                return self.ext_load_failed(why);
+            }
+        }
         let load_from = match self.checked_ext_path(&path) {
             Some(p) => p,
             None => {
@@ -3432,6 +3592,8 @@ impl Connection {
         self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
         self.s.flush()?;
         self.run_state.set_load_sending(false);
+        // The load helper checks that the server read its file to the end.
+        if let Some(exp) = &mut self.load_expect { exp.served = true; }
         Ok(())
     }
 
@@ -3461,6 +3623,55 @@ impl Connection {
         let log_type = self.read_i32()?;
         let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
         let mut path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
+        // (CATALOG-AND-LOAD.md 7, review of PR #1110 N1) During the bulk load
+        // the server writes its log files only into the private work
+        // directory of the load (the LOGDIR of the statement). Another path is
+        // refused: the stream is read to nowhere and the statement fails after
+        // 'Z', so the load rolls back. Inside the work directory the log is
+        // written there, not moved by the #514 rule below: the helper reads
+        // the bad rows from it.
+        if let Some(exp) = &self.load_expect {
+            // Path::join, not a '/' join: on Windows the directory is
+            // C:\... and only the platform join gives the real file.
+            let joined = load_log_path(&dir, &String::from_utf8_lossy(&name), suffix);
+            let path = joined.to_string_lossy().into_owned();
+            let named = joined.file_name().is_some_and(|b| b != "." && b != "..");
+            let parent = joined.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            // Both sides canonical: exp.dir is the plain form that went
+            // into the SQL; canonicalize() of it is the form of the parent.
+            let inside = named && std::fs::canonicalize(parent).ok().is_some_and(|d|
+                std::fs::canonicalize(&exp.dir).ok().as_deref() == Some(d.as_path()));
+            // A refused or failed write goes to a sink that cannot fail:
+            // a return before 'Z' closes the connection mid-answer, and a
+            // close mid-query restarts NPS 7.2 (#188).
+            let mut f: Box<dyn Write> = if inside {
+                match self.open_log_unique(&path) {
+                    Ok((f, _)) => Box::new(f),
+                    Err(e) => {
+                        let why = match e { OpenFail::Violation(w) => w, OpenFail::Io(e) => e.to_string() };
+                        self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} \
+                                                 of the load: {why}"));
+                        Box::new(std::io::sink())
+                    }
+                }
+            } else {
+                self.ext_refuse(format!(
+                    "external table: the server asked to write the log file {path:?} outside the work directory \
+                     {:?} of the load; the driver refuses it", exp.dir));
+                Box::new(std::io::sink())
+            };
+            loop {
+                let n = self.read_i32()?;
+                if n == 0 { break; }
+                let block = self.read_n(n as usize)?;
+                if let Err(e) = f.write_all(&block) {
+                    self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} of the \
+                                             load: {e}"));
+                    f = Box::new(std::io::sink());
+                }
+            }
+            return Ok(());
+        }
         // (#514) With local_data_dir set, the server's log directory (/tmp by
         // default) lies outside it. Containment refused that path after the
         // load had committed, so a good load raised an error and a retry
@@ -3495,15 +3706,17 @@ impl Connection {
         if opened.is_none() && skipped.is_none() {
             skipped = self.ext_refused.clone();
         }
-        let mut f = match opened {
-            Some(f) => f,
+        let mut f: Box<dyn Write> = match opened {
+            Some(f) => Box::new(f),
             None => {
                 self.ext_refused = prev_refused; // a log problem must not fail the load
                 let msg = format!("the server's log file {path:?} was not written: {}",
                                   skipped.unwrap_or_else(|| "unknown reason".into()));
                 eprintln!("WARNING: smartwire: {msg}");
                 self.push_notice(format!("WARNING: {msg}"));
-                Self::open_null_device("log file")?
+                // Never fails, on every platform: an error here returned
+                // before 'Z' and closed the connection mid-answer.
+                Box::new(std::io::sink())
             }
         };
         loop {
@@ -3514,6 +3727,12 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+/// The file of a log that the server writes during a bulk load: the
+/// directory (the LOGDIR of the statement) joined with the platform rule.
+pub(crate) fn load_log_path(dir: &str, name: &str, suffix: &str) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("{name}{suffix}"))
 }
 
 // ---- big-endian cursor over a message body ---------------------------------
@@ -3914,11 +4133,9 @@ fn has_statement_separator(sql: &str) -> bool {
                 }
                 i += 1;
             }
-            b'-' if b.get(i + 1) == Some(&b'-') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'-' if b.get(i + 1) == Some(&b'-') => i = sqllex::line_comment_end(b, i),
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) { i += 1; }
-                i += 2;
+                i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
             }
             b';' => { last_semicolon = Some(i); i += 1; }
             c if !c.is_ascii_whitespace() => { if last_semicolon.is_some() { return true; } i += 1; }
@@ -3930,7 +4147,7 @@ fn has_statement_separator(sql: &str) -> bool {
 
 /// GH #80: render `?` placeholders with a lexer that agrees with the
 /// server about what is outside SQL text. It skips `--` line comments,
-/// block comments (nesting refused), `"..."` identifiers (`""` escape) and `'...'`
+/// block comments (nesting counted), `"..."` identifiers (`""` escape) and `'...'`
 /// literals (`''` escape). An unterminated literal, identifier or block
 /// comment is an error, because a guess there lets a bound value become SQL.
 fn render_params(sql: &str, params: &[Value]) -> Result<String> {
@@ -3956,23 +4173,12 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
                     i += 1;
                 }
             }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' { i += 1; }
-            }
+            // The comment ends at the first CR or LF, as on the server.
+            b'-' if b.get(i + 1) == Some(&b'-') => i = sqllex::line_comment_end(b, i),
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut depth = 0usize;
-                loop {
-                    if i >= b.len() {
-                        return Err(Error::new("unterminated block comment in SQL text"));
-                    }
-                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                        if depth > 0 { return Err(Error::new("nested block comment in SQL text (refused: the server's nesting rule is not assumed)")); }
-                        depth += 1; i += 2; }
-                    else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                        depth -= 1; i += 2;
-                        if depth == 0 { break; }
-                    } else { i += 1; }
-                }
+                // NPS block comments nest: count the depth.
+                i = sqllex::skip_block_comment(b, i)
+                    .ok_or_else(|| Error::new("unterminated block comment in SQL text"))?;
             }
             b'?' => {
                 out.push_str(&sql[seg..i]);
@@ -4166,7 +4372,7 @@ mod tests {
                    "SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n");
         assert_eq!(render_params("SELECT \"a\"\"?\", ?", &one).unwrap(), "SELECT \"a\"\"?\", 'x'");
         assert_eq!(render_params("SELECT /* ? */ ?", &one).unwrap(), "SELECT /* ? */ 'x'");
-        assert!(render_params("SELECT /* /* ? */ ? */ ?", &one).is_err());
+        assert_eq!(render_params("SELECT /* /* ? */ ? */ ?", &one).unwrap(), "SELECT /* /* ? */ ? */ 'x'");
         assert_eq!(render_params("SELECT ? -- end ?", &one).unwrap(), "SELECT 'x' -- end ?");
         assert_eq!(render_params("INSERT INTO t VALUES (?, ?)", &[Value::Text("a".into()), Value::Null]).unwrap(),
                    "INSERT INTO t VALUES ('a', NULL)");
@@ -4175,6 +4381,28 @@ mod tests {
         }
         assert!(render_params("SELECT 1 -- ?", &one).is_err());
         assert!(render_params("SELECT ?, ?", &one).is_err());
+    }
+    /// (#944 hardening) NPS block comments nest. Every scanner must see
+    /// `/* a /* b */ ; SET DATESTYLE x */` as ONE comment: the first `*/`
+    /// closes only the inner one. A scanner that stops there reads the rest
+    /// as SQL code.
+    #[test]
+    fn block_comments_nest_in_every_scanner_944() {
+        let nested = "/* a /* b */ ; SET DATESTYLE SQL; COMMIT */ ";
+        assert!(!has_statement_separator(&format!("SELECT 1 {nested}")));
+        assert!(has_statement_separator(&format!("SELECT 1 {nested}; SELECT 2")));
+        assert!(!sets_datestyle(&format!("{nested}SELECT 1")));
+        assert!(sets_datestyle(&format!("{nested}SET DATESTYLE SQL")));
+        assert!(first_keyword_is(&format!("{nested}COMMIT"), "COMMIT"));
+        assert!(!first_keyword_is(&format!("{nested}SELECT 1"), "SET"));
+        assert!(is_single_commit(&format!("{nested}COMMIT")));
+        assert!(!is_single_commit(&format!("{nested}COMMIT; SELECT 1")));
+        // An unterminated nested comment has no end.
+        assert!(!is_single_commit("/* a /* b */ COMMIT"));
+        assert!(!first_keyword_is("/* a /* b */ COMMIT", "COMMIT"));
+        let one = [Value::Text("x".into())];
+        assert_eq!(render_params(&format!("SELECT ? {nested}"), &one).unwrap(), format!("SELECT 'x' {nested}"));
+        assert!(render_params("SELECT ? /* a /* b */", &one).is_err());
     }
     #[test]
     fn julian_roundtrip() {
@@ -4343,7 +4571,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, ext_parser_abort: false, load_expect: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -6942,7 +7170,6 @@ mod tests {
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("'D' before 'T'", frame(b'D', &[0x80, 0, 0, 0, 5, b'1'])),
             ("unexpected message type", vec![0x01, 0, 0, 0, 0]),
-            ("cancelled by server", vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0]),
             ("io:", Vec::new()),                                  // EOF
             (MALFORMED, { let mut f = vec![b'N', 0, 0, 0, 0]; f.extend_from_slice(&i32::MAX.to_be_bytes()); f }),
         ];
@@ -6959,6 +7186,40 @@ mod tests {
             assert!(!c.in_transaction() && !c.transaction_failed(), "{want}: tx state cleared");
             assert_eq!(c.query("SELECT 1").unwrap_err().message(), "connection closed", "{want}");
         }
+    }
+
+    /// A parser abort ('x') is part of the answer: the server goes on with
+    /// 'e', 'E' and 'Z' (measured on NPS 11.2 when the bad rows of a load
+    /// reach MAXERRORS). The call fails, and the connection stays in step.
+    /// A return at 'x' closed the socket mid-answer, which restarts NPS 7.2.
+    #[test]
+    fn parser_abort_reads_on_to_ready_and_keeps_the_connection() {
+        let x = || vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0];
+        // 'x', then the server error, then 'Z'.
+        let mut input = answer(&["BEGIN"]);
+        input.extend(x());
+        input.extend(error("ERROR:  External Table : count of bad input rows reached maxerrors limit"));
+        input.extend(ready());
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(select_answer("7"));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query("INSERT INTO t SELECT * FROM EXTERNAL '/f' USING (REMOTESOURCE 'odbc')").unwrap_err();
+        assert!(e.message().contains("maxerrors"), "{}", e.message());
+        assert!(!c.closed && c.transaction_failed(), "the connection stays open, the transaction is aborted");
+        c.rollback().unwrap();
+        assert_eq!(c.query("SELECT 7").unwrap().unwrap().rows, [[Some("7".to_string())]]);
+        // 'x' and no 'E': a tag after it never reads as success.
+        let mut input = x();
+        input.extend(tag("INSERT 0 2"));
+        input.extend(ready());
+        input.extend(select_answer("8"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query("INSERT INTO t SELECT * FROM EXTERNAL '/f' USING (REMOTESOURCE 'odbc')").unwrap_err();
+        assert!(e.message().contains("parser abort") && e.message().contains("outcome of the statement is unknown"),
+                "{}", e.message());
+        assert!(!c.closed);
+        assert_eq!(c.query("SELECT 8").unwrap().unwrap().rows, [[Some("8".to_string())]]);
     }
 
     /// Guard drop when the ROLLBACK fails: the connection closes.
@@ -8784,6 +9045,13 @@ END_PROC;";
     mod json_1063;
     /// (#1013) The catalog reader and the DDL renderer.
     mod catalog_1013;
+    /// The catalog extension and the DDL export (CATALOG-AND-LOAD.md sections 3 to 5).
+    mod catalog_ext;
+    mod small_api_b1;
+    /// The LINE END rule: a `--` comment ends at the first CR or LF.
+    mod line_end_b2;
+    /// The bulk load (CATALOG-AND-LOAD.md section 7).
+    mod bulk_load_b2;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping

@@ -40,6 +40,7 @@ fn table(cols: usize, rows: &[Vec<Option<&str>>]) -> Vec<u8> {
 fn cat_conn(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
     let (s, mut c) = scripted(input);
     c.nps_version = Some(V112.to_vec());
+    c.identifier_case = Some("UPPERCASE".into());
     (s, c)
 }
 fn rows(columns: &[&str], rows: &[Vec<Option<&str>>]) -> CatalogRows {
@@ -170,6 +171,7 @@ fn version_is_read_once() {
     input.extend(table(5, &[]));
     input.extend(table(5, &[]));
     let (s, mut c) = scripted(&input);
+    c.identifier_case = Some("UPPERCASE".into());
     assert_eq!(c.catalog().nps_version().unwrap(), V112);
     assert!(c.catalog().databases(None).unwrap().is_empty());
     assert!(c.catalog().databases(Some("X%")).unwrap().is_empty());
@@ -365,14 +367,14 @@ fn a_value_that_ends_its_place_in_the_ddl_is_refused() {
     let doc = catalog::doc().unwrap();
     let obj = catalog::ddl_object(doc, "table", &V112).unwrap();
     let params = [("schema", "ADMIN"), ("relation", "T")];
-    for bad in ["0); DROP TABLE \"ADMIN\".\"X\"; --", "0;", "'x", "\"x", "0 -- note", "0 /* open", "0 /* a /* b */ */"] {
+    for bad in ["0); DROP TABLE \"ADMIN\".\"X\"; --", "0;", "'x", "\"x", "0 -- note", "0 /* open", "0 /* a /* b */ ; ", "0 /* a /* b */ */ ; 1", "\0", "0 /* a /* b */"] {
         let mut src = table_sources("TABLE", &[]);
         src[1].1.rows[1][8] = Some(bad.to_string());
         let e = catalog::render(doc, obj, "table", &params, &src).unwrap_err();
         assert!(e.message().contains(catalog::UNSAFE_DDL), "{bad:?}: {}", e.message());
     }
     // The same characters inside a literal, a name or a closed comment stay.
-    for good in ["'a;b--c'", "\"a;b\"", "0 /* ; */", "0 -- c\n"] {
+    for good in ["'a;b--c'", "\"a;b\"", "0 /* ; */", "0 -- c\n", "0 /* a /* b ; */ ; */"] {
         let mut src = table_sources("TABLE", &[]);
         src[1].1.rows[1][8] = Some(good.to_string());
         let got = catalog::render(doc, obj, "table", &params, &src).unwrap();

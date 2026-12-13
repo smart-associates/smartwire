@@ -1,0 +1,3 @@
+# go test -c and go test -o write a test binary <package>.test here.
+# A binary must never reach a commit (one did: driver-src.test, 15 MB).
+*.test

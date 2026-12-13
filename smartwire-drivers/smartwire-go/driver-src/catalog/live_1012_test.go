@@ -151,7 +151,17 @@ func TestLive1012CatalogAndDDL(t *testing.T) {
 				for k, v := range p.Params {
 					params[k] = v
 				}
-				stmts, err := recCat.DDL(ctx, p.Object, params)
+				// The names are as the server stores them (a mixed case name
+				// among them): DDL folds a plain name, so each one goes in
+				// quotes. The record keeps the stored names.
+				quoted := catalog.Params{}
+				for k, v := range params {
+					if s, ok := v.(string); ok && k != "arguments" {
+						v = catalog.QuoteIdent(s)
+					}
+					quoted[k] = v
+				}
+				stmts, err := recCat.DDL(ctx, p.Object, quoted)
 				if err != nil {
 					t.Fatalf("DDL %s %v: %v", p.Object, p.Params, err)
 				}

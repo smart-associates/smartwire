@@ -42,10 +42,9 @@ fn statements(sql: &str) -> Option<Vec<Vec<Tok>>> {
         let c = b[i];
         if c.is_ascii_whitespace() { i += 1; }
         else if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' { i += 1; }
+            i = crate::sqllex::line_comment_end(b, i);
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let end = sql[i + 2..].find("*/")?;
-            i = i + 2 + end + 2;
+            i = crate::sqllex::skip_block_comment(b, i)?;
         } else if c == b'\'' || c == b'"' {
             let mut j = i + 1;
             loop {
@@ -73,6 +72,14 @@ fn statements(sql: &str) -> Option<Vec<Vec<Tok>>> {
     }
     out.push(cur);
     Some(out)
+}
+
+/// True when a statement of `sql` is COMMIT, ROLLBACK, END or ABORT (with
+/// WORK or TRANSACTION). Text that the lexer cannot read counts as true: it
+/// fails closed. Used by the `transaction()` guard.
+pub(crate) fn ends_transaction(sql: &str) -> bool {
+    let Some(stmts) = statements(sql) else { return true; };
+    stmts.iter().any(|t| matches!(word(t.first()), "COMMIT" | "ROLLBACK" | "END" | "ABORT"))
 }
 
 fn word(t: Option<&Tok>) -> &str {
@@ -119,6 +126,14 @@ pub fn changes_session(sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// (#944 hardening) A nested block comment is one comment.
+    #[test]
+    fn block_comments_nest_944() {
+        use super::changes_session;
+        assert!(!changes_session("/* a /* b */ SET x = 1 */ SELECT 1"));
+        assert!(changes_session("/* a /* b */ c */ SET x = 1"));
+        assert!(changes_session("/* a /* b */ SELECT 1"), "no end: fail closed");
+    }
     use super::*;
 
     /// (#1014) The allowlist fails closed: every statement that is not on

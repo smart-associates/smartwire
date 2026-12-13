@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -86,6 +87,30 @@ func logTo(l **log.Logger, line string) {
 	logMu.RLock()
 	defer logMu.RUnlock()
 	loggerOr(*l).Print(line)
+}
+
+// logEnabled reports whether a line sent to *l would be written anywhere.
+// The driver sets a discarding logger for every level that is off, and the
+// hot paths (row decode runs a Debug line per field) must not pay for the
+// caller lookup or the formatting of a line that nobody reads. A caller may
+// also set the exported loggers by hand, so the check looks at the real
+// output and not at the LogLevel text.
+func logEnabled(l **log.Logger) bool {
+	logMu.RLock()
+	defer logMu.RUnlock()
+	return *l != nil && (*l).Writer() != io.Discard
+}
+
+// anyLogEnabled is true when at least one level writes somewhere.
+func anyLogEnabled() bool {
+	logMu.RLock()
+	defer logMu.RUnlock()
+	for _, l := range [...]*log.Logger{Debug, Info, Fatal} {
+		if l != nil && l.Writer() != io.Discard {
+			return true
+		}
+	}
+	return false
 }
 
 // #525: the loggers were nil until the first Initialize, which runs at the
@@ -233,37 +258,53 @@ func prefixString() string {
 
 /* Wrappers to print functions to change pefix format */
 func (elog *NZLogger) Debugf(fname string, s string, args ...interface{}) {
+	if !logEnabled(&Debug) {
+		return
+	}
 	prefixStr := prefixString() + "[DEBUG] " + fname + " "
 	logTo(&Debug, prefixStr+fmt.Sprintf(s, args...))
 }
 
 /* Used for adding debug log without format */
 func (elog *NZLogger) Debugln(args ...interface{}) {
+	if !logEnabled(&Debug) {
+		return
+	}
 	prefixStr := prefixString() + "[DEBUG] "
 	logTo(&Debug, prefixStr+fmt.Sprintln(args...))
 }
 
 /* Info logger adds messages for client */
 func (elog *NZLogger) Infof(fname string, s string, args ...interface{}) {
+	if !logEnabled(&Info) {
+		return
+	}
 	prefixStr := prefixString() + "[INFO] " + fname + " "
 	logTo(&Info, prefixStr+fmt.Sprintf(s, args...))
 }
 
 func (elog *NZLogger) Infoln(args ...interface{}) {
+	if !logEnabled(&Info) {
+		return
+	}
 	prefixStr := prefixString() + "[INFO] "
 	logTo(&Info, prefixStr+fmt.Sprintln(args...))
 }
 
 /* Fatal logs error and returns error*/
 func (elog *NZLogger) Fatalf(fname string, s string, args ...interface{}) error {
-	prefixStr := prefixString() + "[FATAL] " + fname + " "
-	logTo(&Fatal, prefixStr+fmt.Sprintf(s, args...))
+	if logEnabled(&Fatal) {
+		prefixStr := prefixString() + "[FATAL] " + fname + " "
+		logTo(&Fatal, prefixStr+fmt.Sprintf(s, args...))
+	}
 	return fmt.Errorf(s, args...)
 }
 
 func (elog *NZLogger) Fatalln(fname string, args ...interface{}) error {
-	prefixStr := prefixString() + "[FATAL] " + fname + " "
-	logTo(&Fatal, prefixStr+fmt.Sprintln(args...))
+	if logEnabled(&Fatal) {
+		prefixStr := prefixString() + "[FATAL] " + fname + " "
+		logTo(&Fatal, prefixStr+fmt.Sprintln(args...))
+	}
 	// Fatalln's args are values, not a format string + operands, so the
 	// returned error must be rendered the same way Println just rendered
 	// them. `fmt.Errorf("", args...)` produced an error whose whole text was
@@ -276,7 +317,16 @@ func (elog *NZLogger) Fatalln(fname string, args ...interface{}) error {
 /* Function name is determined from caller stack at runtime
  * Returns function name with line number
  */
+// callerLookups counts the runtime.Caller calls of funName (test hook).
+var callerLookups atomic.Int64
+
+// funName returns "" when every log level is off: the name is only text for
+// a log line, and runtime.Caller cost 62% of the CPU of a SELECT * (#perf).
 func funName(depthList ...int) string {
+	if !anyLogEnabled() {
+		return ""
+	}
+	callerLookups.Add(1)
 	var depth int
 	if depthList == nil {
 		depth = 1
