@@ -39,8 +39,26 @@ def make_fetch(case, calls):
     return fetch
 
 
+def add_objtype(case, version):
+    """The view query returns objtype since the catalog extension (the DDL
+    rule for a view refuses a materialized, system or management view). A
+    recorded 'view' row without it gets the objtype of the 'plain_views' row
+    of the same view, else 'VIEW', and the columns go in the order of the
+    query row."""
+    columns = cq.query(doc, "view", version)["columns"]
+    plain = {(r["schema"], r["viewname"]): r["objtype"]
+             for x in case["responses"] if x["key"] == "plain_views" for r in x["rows"]}
+    for x in case["responses"]:
+        if x["key"] != "view":
+            continue
+        for i, r in enumerate(x["rows"]):
+            r.setdefault("objtype", plain.get((r["schema"], r["viewname"]), "VIEW"))
+            x["rows"][i] = {k: r[k] for k in columns if k in r}
+
+
 for e in fx.get("exports", []):
     v = cq.parse_version(e["version"])
+    add_objtype(e, v)
     calls = []
     try:
         e["statements"] = cq.export_ddl(doc, v, e["schema"], make_fetch(e, calls), database=e.get("database"),

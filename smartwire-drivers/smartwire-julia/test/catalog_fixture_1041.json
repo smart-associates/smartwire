@@ -2061,7 +2061,8 @@
        "viewname": "V_LATE",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -2077,7 +2078,8 @@
        "viewname": "V_EARLY",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -2773,7 +2775,8 @@
        "viewname": "V_LATE",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -2789,7 +2792,8 @@
        "viewname": "V_EARLY",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -3401,7 +3405,8 @@
        "viewname": "V_LATE",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -3417,7 +3422,8 @@
        "viewname": "V_EARLY",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -3814,7 +3820,8 @@
        "viewname": "V_LATE",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -3830,7 +3837,8 @@
        "viewname": "V_EARLY",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -4227,7 +4235,8 @@
        "viewname": "V_LATE",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -4243,7 +4252,8 @@
        "viewname": "V_EARLY",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -4642,7 +4652,8 @@
        "viewname": "V_LATE",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
@@ -4658,7 +4669,8 @@
        "viewname": "V_EARLY",
        "owner": "ADMIN",
        "description": null,
-       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
       }
      ],
      "when": {
