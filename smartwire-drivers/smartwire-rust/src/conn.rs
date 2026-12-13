@@ -3295,6 +3295,11 @@ impl Connection {
                         msg = format!("{msg} (the client also could not decode a value: {why})");
                     }
                     self.drain_to_ready()?;
+                    // A log path that the drain refused (outside the work
+                    // directory of a load) belongs to this failed call, whose
+                    // error is already built. Left set, it would fail the
+                    // NEXT statement (the ROLLBACK of the load).
+                    self.ext_refused = None;
                     self.commit_answer = None;
                     self.reached_ready = true;
                     return Err(Error::with_sqlstate(msg, code));
@@ -7537,7 +7542,29 @@ mod tests {
             assert!(e.message().contains("boom"), "{what}: {}", e.message());
             assert!(!c.closed, "{what}: the connection closed mid-answer");
             assert_eq!(c.query("SELECT 9").unwrap().unwrap().rows, [[Some("9".to_string())]], "{what}");
+            let _ = std::fs::remove_file(std::env::temp_dir().join("rs_drain_e_log.nzlog"));
         }
+    }
+
+    /// A log path outside the work directory, refused in the drain after an
+    /// 'E', must not fail the next statement.
+    #[cfg(unix)]
+    #[test]
+    fn refused_log_in_the_drain_does_not_fail_the_next_statement() {
+        let work = std::env::temp_dir().join(format!("sw-drain-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let mut input = error("ERROR:  boom");
+        input.extend(drain_log_frame());   // its directory is the temp dir, not `work`
+        input.extend(ready());
+        input.extend(select_answer("9"));
+        let (_server, mut c) = scripted(&input);
+        c.load_expect = Some(LoadExpect { file: work.join("f"), dir: work.clone(), served: false,
+                                          warnings: Vec::new(), memory_logs: Vec::new() });
+        let e = c.query("SELECT 1").unwrap_err();
+        assert!(e.message().contains("boom"), "{}", e.message());
+        c.load_expect = None;
+        assert_eq!(c.query("SELECT 9").unwrap().unwrap().rows, [[Some("9".to_string())]]);
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     /// (LATE FILE REQUEST, contract 7.5 rule 19) A file request that comes
@@ -8381,6 +8408,7 @@ mod tests {
         let reply = h.join().unwrap();
         assert_eq!(&reply[..4], &1i32.to_be_bytes());
         assert_eq!(&reply[4..], &EXTAB_ERROR_FRAME, "a late file request gets the error frame, not data");
+        let _ = std::fs::remove_file(std::env::temp_dir().join("rs_drain_e_log.nzlog"));
     }
 
     /// The second server answer is accepted too.
