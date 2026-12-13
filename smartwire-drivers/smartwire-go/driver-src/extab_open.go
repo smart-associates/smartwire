@@ -63,6 +63,38 @@ func (cn *conn) openLogUnique(path string) (*os.File, string, error) {
 	return cn.openUniqueName(path)
 }
 
+// openLoadLog creates a log file of the server in the work directory of a
+// load (LOCAL_DATA_DIR LOGS OFF LINUX, review of jdbc #1117). The driver
+// made that directory itself (mode 0700), so the file is created relative
+// to a handle of the directory (os.Root), exclusively, with mode 0600 and
+// with no link follow, on every platform. Before, with localdatadir set,
+// the open went through the descriptor walk of openBeneath, which exists
+// only on Linux with /proc: on Windows and macOS the log was refused, and
+// the bad rows of a failed load were lost. When the name exists, name.2,
+// name.3 and so on are tried (#656). It returns the file and the path used.
+func openLoadLog(dir, base string) (*os.File, string, error) {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer r.Close()
+	for n := 1; n <= maxLogSuffix; n++ {
+		name := base
+		if n > 1 {
+			name = fmt.Sprintf("%s.%d", base, n)
+		}
+		f, err := r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return f, filepath.Join(dir, name), nil
+	}
+	return nil, "", fmt.Errorf("%w: %q and the names %q.2 to .%d exist already (#656)", errExtTabRefused, base, base, maxLogSuffix)
+}
+
 // timeNow is time.Now; a test can fix the clock.
 var timeNow = time.Now
 

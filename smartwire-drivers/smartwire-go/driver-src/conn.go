@@ -1716,6 +1716,17 @@ func sameRealPath(name, want string) bool {
 	return filepath.Clean(real) == filepath.Clean(want)
 }
 
+// samePathText reports whether two paths are the same text after
+// filepath.Clean, without the Windows verbatim prefix, and on Windows
+// without case (NTFS names compare without case).
+func samePathText(a, b string) bool {
+	a, b = filepath.Clean(plainPath(a)), filepath.Clean(plainPath(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 // loadDirTarget returns the path to open for a file that the server names
 // during a load: the same base name inside the canonical work directory
 // (cn.loadDir). It returns "" when the file is not directly inside that
@@ -1728,7 +1739,12 @@ func (cn *conn) loadDirTarget(path string) string {
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 		return ""
 	}
-	if !sameRealPath(filepath.Dir(path), cn.loadDir) {
+	// The server names the LOGDIR that the load sent, so the text matches
+	// first. That check needs no resolve: when the work directory is gone
+	// (a disk or permission problem), the open below fails with a WARNING
+	// instead of a refusal that fails the load (#513: a log problem is
+	// never an error). Another spelling must resolve to the directory.
+	if dir := filepath.Dir(path); !samePathText(dir, cn.loadDir) && !sameRealPath(dir, cn.loadDir) {
 		return ""
 	}
 	return filepath.Join(cn.loadDir, base)
@@ -1794,7 +1810,7 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		// inside it. Open the path that the check returned.
 		fullpath = loadLog
 		var used string
-		if fh, used, err = cn.openLogUnique(fullpath); err != nil {
+		if fh, used, err = openLoadLog(cn.loadDir, filepath.Base(loadLog)); err != nil {
 			msg := fmt.Sprintf("the server's log file %q was not written: %v", fullpath, err)
 			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
 			cn.addNotice("WARNING: " + msg)
@@ -1872,7 +1888,12 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 
 		if status {
 			if _, err := fh.Write([]byte(dataBuffer)); err != nil {
-				elog.Infof(chopPath(funName()), "Error in writing data to file: %q", err)
+				// CANCEL CLEANUP RULE (#513): a log problem is never an
+				// error. The rest of the stream is read to nowhere, so the
+				// read goes on to 'Z' and the statement keeps its own result.
+				msg := fmt.Sprintf("the server's log file %q was not written completely: %v", fh.Name(), err)
+				elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+				cn.addNotice("WARNING: " + msg)
 				status = false
 			} else {
 				elog.Debugln(chopPath(funName()), "Successfully written data into file", fh.Name())
