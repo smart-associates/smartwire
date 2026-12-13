@@ -459,6 +459,9 @@ void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
  *     directory, with mode 0600, never overwriting; local_data_dir is not
  *     used for them. A log that cannot be written is skipped with a warning.
  * The guard replaces the local_data_dir check for the guarded statement.
+ * The guard stays set until smartwire_load_guard_end() (it fails closed): a
+ * statement that fails, or a caller that forgets the end call, leaves it on, and
+ * every later file request or unload on the connection is refused.
  * Returns 0, or -1 with smartwire_error() set.
  */
 int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir);

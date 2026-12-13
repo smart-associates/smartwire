@@ -3088,9 +3088,10 @@ static int ext_load_file(smartwire_conn *c)
         FILE *gf = ext_guard_open(c, name.p ? name.p : "");
         free(name.p);
         if (!gf) return ext_load_error(c);
-        if (block <= 0 || block > (1 << 24)) { fclose(gf); nz_set_err(c, "load: bad block size %d", block); return -1; }
+        /* The server must get the ERROR frame, or it waits for ever (#29). */
+        if (block <= 0 || block > (1 << 24)) { fclose(gf); nz_set_err(c, "load: bad block size %d", block); return ext_load_error(c); }
         unsigned char *gb = malloc((size_t)block);
-        if (!gb) { fclose(gf); nz_set_err(c, "out of memory"); return -1; }
+        if (!gb) { fclose(gf); nz_set_err(c, "out of memory"); return ext_load_error(c); }
         sw_set_ext_loading(c, 1);
         for (;;) {
             size_t got = fread(gb, 1, (size_t)block, gf);
@@ -3349,13 +3350,56 @@ static int ext_receive_log(smartwire_conn *c)
         int32_t n;
         if (read_i32(c, &n)) { if (f) fclose(f); return -1; }
         if (n == 0) break;                              /* zero length = end */
-        unsigned char *blk = malloc((size_t)n);
-        if (!blk || read_n(c, blk, (size_t)n)) { free(blk); if (f) fclose(f); return -1; }
-        if (f) fwrite(blk, 1, (size_t)n, f);
-        free(blk);
+        /* The block length is the server's word: cap it, and read through
+         * one fixed buffer, never a malloc of that length. */
+        if (n < 0 || n > (1 << 24)) {
+            if (f) fclose(f);
+            nz_set_err(c, "external table: bad log block length %d", n);
+            return -1;
+        }
+        unsigned char blk[4096];
+        for (int left = n; left > 0; ) {
+            int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+            if (read_n(c, blk, (size_t)take)) { if (f) fclose(f); return -1; }
+            if (f) fwrite(blk, 1, (size_t)take, f);
+            left -= take;
+        }
     }
     if (f) fclose(f);
     return 0;                  /* refusal reported at 'Z', not here */
+}
+
+/* (B2) Read one 'e' log message of the server and throw it away: nothing is
+ * opened, nothing is written. The drain after a cancel or an error uses it,
+ * because a log that the server names there (any directory) must never be
+ * written. Same layout and caps as ext_receive_log. Returns 0, or -1. */
+static int ext_skip_log(smartwire_conn *c)
+{
+    int32_t dl;
+    if (read_i32(c, &dl)) return -1;
+    if (dl < 0 || dl > 65536) { nz_set_err(c, "external table: bad log-dir length %d", dl); return -1; }
+    unsigned char blk[4096];
+    for (int left = dl; left > 0; ) {
+        int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+        if (read_n(c, blk, (size_t)take)) return -1;
+        left -= take;
+    }
+    nz_buf name = {0};
+    if (ext_read_cname(c, &name, "log file")) { free(name.p); return -1; }
+    free(name.p);
+    int32_t type;
+    if (read_i32(c, &type)) return -1;
+    for (;;) {
+        int32_t n;
+        if (read_i32(c, &n)) return -1;
+        if (n == 0) return 0;
+        if (n < 0 || n > (1 << 24)) { nz_set_err(c, "external table: bad log block length %d", n); return -1; }
+        for (int left = n; left > 0; ) {
+            int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+            if (read_n(c, blk, (size_t)take)) return -1;
+            left -= take;
+        }
+    }
 }
 
 /* ---- query channel ------------------------------------------------------------ */
@@ -3563,7 +3607,7 @@ static int sw_recover(smartwire_conn *c)
         unsigned char marker[4];
         if (read_n(c, marker, 4)) break;
         /* (B2) The frames of a load that the server may still send: 'x' parser
-         * abort, 'e' log file (to the guard dir or a null sink), 'l' a late
+         * abort, 'e' log file (read and thrown away, never written), 'l' a late
          * file request (answered with the ERROR frame). Read each to its
          * end: a close in the middle of an answer restarts NPS 7.2 (#188). */
         if (r == 'x') {
@@ -3572,7 +3616,7 @@ static int sw_recover(smartwire_conn *c)
             continue;
         }
         if (r == 'e') {
-            if (ext_receive_log(c)) break;
+            if (ext_skip_log(c)) break;
             continue;
         }
         if (r == 'l') {

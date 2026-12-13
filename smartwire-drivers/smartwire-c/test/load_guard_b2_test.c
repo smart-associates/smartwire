@@ -176,6 +176,48 @@ int main(void)
     smartwire_load_guard_end(&C);
     end_conn();
 
+    /* 6. DRAIN LOG: with no guard and no local_data_dir the drain writes no log */
+    char dlog[PATH_MAX * 2];
+    snprintf(dlog, sizeof dlog, "%s/other", T);
+    begin_conn();
+    frame('K', "\0\0\0\0\0\0\0\0", 8);
+    fr_e(dlog, "DRAINLOG", "SHOULD-NOT-BE-WRITTEN\n");
+    frame_E("ERROR:  Query was cancelled\n");
+    frame_Z();
+    r = smartwire_query(&C, "SELECT 1");
+    CHECK(r == NULL && !C.closed, "drain log: the drain ends and the connection stays (%s)", smartwire_error(&C));
+    snprintf(dlog, sizeof dlog, "%s/other/DRAINLOG.nzlog", T);
+    CHECK(access(dlog, F_OK) != 0, "drain log: no file appears in the directory the server named");
+    end_conn();
+
+    /* 7. LOG BLOCK CAP: a 2^31-1 block length is an error, never a malloc */
+    begin_conn();
+    raw_be32(2); q_put("/", 2); q_put("N", 2); raw_be32(1);
+    raw_be32(0x7fffffff);
+    CHECK(ext_receive_log(&C) == -1 && strstr(C.err, "bad log block length"),
+          "log cap: a block length of 2^31-1 is refused (%s)", C.err);
+    end_conn();
+    begin_conn();
+    raw_be32(2); q_put("/", 2); q_put("N", 2); raw_be32(1);
+    raw_be32(0x7fffffff);
+    CHECK(ext_skip_log(&C) == -1 && strstr(C.err, "bad log block length"),
+          "log cap (drain): a block length of 2^31-1 is refused (%s)", C.err);
+    end_conn();
+
+    /* 8. GUARDED LOAD with a bad block size: the server gets the ERROR frame */
+    begin_conn();
+    CHECK(smartwire_load_guard_begin(&C, own, work) == 0, "guard begin");
+    q_put("l", 1); raw_z4(); raw_z4();
+    q_put(own, strlen(own) + 1);
+    raw_be32(1); raw_be32(0); raw_be32(0);              /* block size 0 */
+    fr_x(); frame_E("ERROR:  External Table : file error\n"); frame_Z();
+    r = smartwire_query(&C, "INSERT INTO T SELECT * FROM EXTERNAL 'x'");
+    CHECK(r == NULL && strstr(smartwire_error(&C), "bad block size") && !C.closed,
+          "guarded load: a bad block size fails the load, the connection stays (%s)", smartwire_error(&C));
+    CHECK(strstr(client_bytes(), "ER.\x02OR") != NULL, "guarded load: the server got the ERROR frame");
+    smartwire_load_guard_end(&C);
+    end_conn();
+
     /* 4 and 5. The own file is served; the log goes to the work dir */
     char lg[PATH_MAX * 2];
     snprintf(lg, sizeof lg, "%s/OWN.DB.nzlog", work);
