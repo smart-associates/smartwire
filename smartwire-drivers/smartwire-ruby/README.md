@@ -284,6 +284,47 @@ cat.ddl_statements(:table, 'ORDERS', schema: 'ADMIN')  # => Array, one statement
 - **Pool.** `lease.catalog` reads through the lease and refuses after the checkin.
 - **Sequel.** The adapter uses this API for `DB.tables`, `DB.views`, `DB.schema` and `DB.foreign_key_list` (see `sequel-smartwire/README.md`).
 
+## Bulk load (CATALOG-AND-LOAD.md section 7)
+
+`Client#load_rows` and `Client#load_csv` load many rows with one statement. The driver writes the rows to one private file (mode 0600) in a new temporary directory (mode 0700). The directory is inside `local_data_dir:` when you set it. The driver runs one `INSERT INTO ... SELECT * FROM EXTERNAL` and deletes the directory after it reads the answer to its end. During that statement the driver sends only that file, writes the server's log files only into that directory and refuses an unload. A `Pool` lease has the same two methods.
+
+The rules come from `lib/smartwire/bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`: the SQL text, the USING options, the column types of a new table, the CSV rules, the encodings, the escape rules and the value refusals. A change of a rule is a change of that file, not of the code.
+
+- A missing table is created. `create: 'never'` refuses a missing table. The types of a new table come from the values, or from a `[name, type]` pair in `columns:`. An existing table keeps its types.
+- Names follow the SQL identifier rules. `'orders'` loads `ORDERS` on a server that folds to upper case, and `'straße'` loads `STRAßE`. A name in double quotes keeps its case: `'"Orders"'`. The load refuses a plain name with a dot, for example `sales.orders`, before it sends a statement. Give the schema in `schema:`, or put the name in double quotes when the dot is part of the name. The same rule applies to a column name, a CSV header field and a key of a Hash row. In a CSV file the header field for the column `price.usd` is `"""price.usd"""`, because CSV doubles a quote inside a quoted field.
+- `max_errors:` is the number of bad rows that the load may leave out. With `0` (the default), one bad row fails the load. The error is a `SmartWire::BadRowsError`. Its `bad_rows` lists each bad row with its row, CSV line, column, type and server reason. The load raises this error only when the server logged more bad rows than `max_errors:`. When the INSERT fails for another reason, for example a cancel, the error is the server error with its own SQLSTATE.
+- `LoadResult#inserted` comes from the command tag of the server, never from the number of rows sent. `rejected` is `sent - inserted`.
+- Without an open transaction, the load runs in its own transaction and rolls back on any failure: a table that it created does not stay. In an open transaction (`transaction { }`, `begin_transaction` or `autocommit = false`), the load never commits. You commit or roll back. After an error, rows of the load can stay in your transaction: roll it back.
+- A value that cannot load raises `SmartWire::LoadValueError` before the driver sends anything. The message names the row and the column, never the value. A WARNING line, an INFO line and an exception text never hold a row value or a server reason: the reason is only in `bad_rows` and at DEBUG level of `SmartWire.logger`.
+- Ruby values: `nil` is NULL. `true` and `false`, `Integer`, `BigDecimal`, `Float`, `Date`, `Time` and `DateTime` (a timestamp), `String` (text) and `SmartWire::Blob` (bytes) each get their own type rule. A `VARCHAR` column holds LATIN9 text. An `NVARCHAR` column holds UTF-8 text.
+- `load_csv` reads a UTF-8 file. With `header: true` (the default) the first record names the columns. An unquoted empty field is NULL. A quoted empty field (`""`) is the empty string. For a new table the driver reads every record of the file before it decides a column type.
+
+`SmartWire::LoadResult` has `table` (the quoted name), `sent`, `inserted`, `rejected`, `created` (true when the load made the table) and `bad_rows`. Set `SmartWire.logger = Logger.new($stdout)` to get one INFO line per load with the counts and a DEBUG line with the server reason of each bad row.
+
+Rows:
+
+```ruby
+res = c.load_rows('orders', [
+  [1, 'first',  BigDecimal('9.50')],
+  [2, 'second', nil]
+], columns: %w[id note amount])
+puts "#{res.inserted} inserted, #{res.rejected} rejected"
+
+# Hash rows: the keys of the first row name the columns.
+c.load_rows('orders', [{ 'id' => 3, 'note' => 'third' }], create: 'never')
+```
+
+CSV (the first record names the columns):
+
+```ruby
+begin
+  res = c.load_csv('orders', '/data/orders.csv', max_errors: 10)
+  res.bad_rows.each { |b| puts "line #{b[:line]}, column #{b[:column]}" }
+rescue SmartWire::BadRowsError => e
+  puts "#{e.bad_rows.size} bad rows, nothing loaded"
+end
+```
+
 ## API reference
 
 The source is `lib/smartwire.rb`. Everything is in the module `SmartWire`. Result values are Strings. A Ruby `nil` is SQL NULL. The behaviour of each area is in the linked sections of this README.
@@ -361,6 +402,8 @@ c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
 | `typed`, `typed=` | true or false | `true`: Ruby values in place of Strings. |
 | `query_timeout`, `query_timeout=` | Numeric | Seconds of server wait per statement; `0` is no limit. |
 | `session_settings` | Array | The applied session settings with their sources. |
+| `load_rows(table, rows, columns: nil, schema: nil, create: 'if_missing', max_errors: 0)` | `SmartWire::LoadResult` | Load rows (Arrays or Hashes) with one external-table INSERT. See [Bulk load](#bulk-load-catalog-and-loadmd-section-7). |
+| `load_csv(table, path, header: true, delimiter: ',', quote: '"', columns: nil, schema: nil, create: 'if_missing', max_errors: 0)` | `SmartWire::LoadResult` | Load a UTF-8 CSV file with one external-table INSERT. |
 | `cancel` | `true` or `false` | Ask the server to stop the running statement. Safe from another thread. `false` when no statement runs. The statement raises the server's cancel error (`Query was cancelled.`). `true` also when the driver holds the cancel: see [No cancel after the complete answer](#no-cancel-after-the-complete-answer-983). |
 | `close` | `nil` | Close the connection. Drains an open `RowStream` first. Raises `Error` inside an `each_row` block. |
 | `render_params(sql, params)` | String | The SQL text with the parameters bound. It sends nothing. Raises `Error` when the counts differ. |
@@ -427,6 +470,10 @@ All driver errors are `SmartWire::Error` (a `StandardError`) or a subclass.
 | `SmartWire::CompletedAfterTimeoutError` | 01000 | The timeout expired, but the statement completed before the cancel took effect. It was not cancelled. |
 | `SmartWire::CharDecodeError` | `22021` | The bytes of a value are not valid UTF-8: a `CHAR` or `VARCHAR` value with `char_varchar_encoding: 'utf8'`, a JSON value with `json_encoding: 'utf8'`, an `NCHAR` or `NVARCHAR` value, or a text-row value. The connection stays usable. |
 | `SmartWire::CatalogError` | none | A catalog read cannot give a true answer: no such object, a wrong parameter, or a DDL rule that refuses the object. See [Catalog API and DDL reconstruction](#catalog-api-and-ddl-reconstruction-1017). |
+| `SmartWire::LoadArgumentError` | none | A load call cannot run: a bad argument, a refused name, two names for one column, a row of the wrong shape. Nothing is sent. |
+| `SmartWire::LoadRulesError` | none | `bulk-load.json` cannot be read, has a value that the driver does not know, or has no rule for the case. |
+| `SmartWire::LoadValueError` | none | A row value cannot load. The message names the row and the column, never the value. Nothing is sent. |
+| `SmartWire::BadRowsError` | none | The server logged more bad rows than `max_errors:`. Nothing is loaded. `bad_rows` lists the rows, `sent` is the rows sent. |
 | `SmartWire::Kerberos::Unavailable` | none | No usable GSSAPI library is installed. Inherits `StandardError`. |
 | `SmartWire::Kerberos::Error` | none | A GSSAPI call or the Kerberos exchange failed. Inherits `StandardError`. |
 

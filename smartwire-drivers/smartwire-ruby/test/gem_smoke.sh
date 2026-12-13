@@ -44,10 +44,12 @@ ruby -e '
     require dep.name
   end
   fail "NUMERIC decode" unless BigDecimal("12345678901234567890.123").to_s("F") == "12345678901234567890.123"
-  # The three data files that lib/ reads with File.read.
+  # The four data files that lib/ reads with File.read.
   fail "no error rules" if SmartWire::ERROR_RULES.empty?
   fail "no session settings" if SmartWire::Session.shipped_rows.empty?
   fail "no catalog queries" if SmartWire::Catalog.document["queries"].empty?
+  fail "no bulk-load statements" if SmartWire::Load.document["statements"].nil? || SmartWire::Load.document["statements"].empty?
+  fail "no load_rows" unless SmartWire::Client.method_defined?(:load_rows) && SmartWire::Client.method_defined?(:load_csv)
   fail "parse_version" unless SmartWire::Catalog.parse_version("Release 7.2.1.11-P2 [Build 7]") == [7, 2, 1, 11]
   # A connect to a closed local port must raise, with no hang. The driver
   # passes the socket error (Errno::ECONNREFUSED) through unchanged.

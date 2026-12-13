@@ -44,6 +44,19 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   a literal, text that does not end, a trailing -- comment and END_PROC in a
   body are refused. NPS nests /* */ comments: every SQL scanner counts the
   depth.
+- Bulk load (CATALOG-AND-LOAD.md section 7, batch B2): Client#load_rows and
+  Client#load_csv (lib/smartwire/load.rb). One external-table INSERT from a
+  private file in a new work directory (0700, file 0600), deleted after the
+  answer is read to its end. Every rule is a row of lib/smartwire/bulk-load.json
+  (a byte-equal copy of smartwire-drivers/bulk-load.json). inserted comes from
+  the command tag. MAXERRORS is max_errors + 1. BadRowsError only when the
+  logged bad rows are more than max_errors. Own transaction under autocommit,
+  never a commit in the caller's transaction. During the INSERT the driver
+  serves only the helper file, refuses an unload and takes logs only into the
+  work directory. No row value or server reason in a WARNING, INFO or
+  exception text. A -- comment ends at CR or LF in every SQL scanner.
+  identifier_case is kept on the Client, so every lease of a pool reads the
+  value of its own session.
 - Small API: Client#transaction refuses nesting and COMMIT or ROLLBACK
   inside; connect(on_connect:); Pool#stats (waits, timeouts, discarded,
   closed); Client#status_message (last command tag); Client#call_procedure.
