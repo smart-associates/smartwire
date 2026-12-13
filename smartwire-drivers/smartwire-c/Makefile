@@ -384,6 +384,10 @@ build/live_948_catalog_e2e: test/live_948_catalog_e2e.c build/libsmartwire.a
 build/live_catalog_ext_e2e: test/live_catalog_ext_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_catalog_ext_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (CATALOG-AND-LOAD.md section 6) Live proof of smartwire_transaction and smartwire_callproc. Opt-in.
+build/live_b1_api_e2e: test/live_b1_api_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_b1_api_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # (#981) Live proof: transactions, batches, prepared statements, typed accessors. Opt-in.
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)
