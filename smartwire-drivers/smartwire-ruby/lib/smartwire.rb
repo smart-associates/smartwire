@@ -2481,6 +2481,14 @@ module SmartWire
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
       done = false # the ensure below treats an exit with done false as an interrupt
+      # A close from another thread (or a failed drain) ended the connection
+      # in mid-answer. Rows that the read-ahead buffered must not end the
+      # statement as if nothing happened: the caller gets the lost-connection
+      # error, as it did when each message was read from the socket.
+      unless @s
+        done = true
+        raise ConnectionLostError, 'connection closed before the end of the answer'
+      end
       # Fast path: a whole standard message is in the buffer already (a read
       # of 64 KiB holds hundreds of rows). Nothing waits, so the clock, the
       # timeout flag and the fill calls of the slow path have no work here.
