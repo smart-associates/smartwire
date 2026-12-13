@@ -42,9 +42,18 @@ def fake_load_rows(conn, table, rows, columns=None, schema=None,
 load.load_rows = fake_load_rows
 
 
+def _la(data, target, conn, **kw):
+    """Call load_arrow with the real order: conn first."""
+    return _arrow.load_arrow(conn, data, target, **kw)
+
+
+def _ld(df, target, conn, **kw):
+    return _arrow.load_dataframe(conn, df, target, **kw)
+
+
 def loaded(tbl, **kw):
     del CALLS[:]
-    _arrow.load_arrow(tbl, "T", "conn", **kw)
+    _la(tbl, "T", "conn", **kw)
     return CALLS[0]
 
 
@@ -123,13 +132,18 @@ check("NULL stays None in every column", all(v is None for v in row1))
 check("inf loads", row2[names.index("f64")] == float("inf"))
 check("empty string stays empty", row2[names.index("s")] == "")
 
+check("signature: conn first, like load_rows", list(__import__("inspect")
+      .signature(smartwire.load_arrow).parameters)[:3] == ["conn", "table",
+      "target"] and list(__import__("inspect").signature(
+          smartwire.load_dataframe).parameters)[:3] == ["conn", "df", "target"])
+
 # ---- batch and reader input ------------------------------------------
 batch = pa.record_batch([pa.array([1, 2], pa.int32())], names=["x"])
 check("RecordBatch loads", loaded(batch)["rows"] == [(1,), (2,)])
 rdr = pa.RecordBatchReader.from_batches(batch.schema, [batch, batch])
 check("RecordBatchReader loads every batch",
       loaded(rdr)["rows"] == [(1,), (2,), (1,), (2,)])
-refused("a list is not an Arrow table", lambda: _arrow.load_arrow(
+refused("a list is not an Arrow table", lambda: _la(
     [[1]], "T", "conn"), "pyarrow Table")
 
 # ---- empty and all-null ----------------------------------------------
@@ -157,35 +171,35 @@ for t, why in [(pa.uint8(), "unsigned"), (pa.uint64(), "unsigned"),
                (pa.struct([("a", pa.int32())]), "no NPS type")]:
     arr = pa.nulls(1, t) if not pa.types.is_null(t) else pa.nulls(1)
     refused("refuses %s" % t,
-            lambda arr=arr: _arrow.load_arrow(
+            lambda arr=arr: _la(
                 pa.table({"c": arr}), "T", "conn"), "'c'", str(t), why)
-refused("refuses decimal256", lambda: _arrow.load_arrow(
+refused("refuses decimal256", lambda: _la(
     pa.table({"c": pa.array([D("1")], pa.decimal256(40, 2))}), "T", "conn"),
     "38")
-refused("refuses a negative decimal scale", lambda: _arrow.load_arrow(
+refused("refuses a negative decimal scale", lambda: _la(
     pa.table({"c": pa.array([D("1E+2")], pa.decimal128(5, -2))}),
     "T", "conn"), "scale")
-refused("refuses a dictionary column", lambda: _arrow.load_arrow(
+refused("refuses a dictionary column", lambda: _la(
     pa.table({"c": pa.array(["a", "b"]).dictionary_encode()}), "T", "conn"),
     "cast it to its value type")
 refused("refuses nanoseconds that do not fit microseconds",
-        lambda: _arrow.load_arrow(pa.table({"c": pa.array(
+        lambda: _la(pa.table({"c": pa.array(
             [1500], pa.timestamp("ns"))}), "T", "conn"), "nanoseconds")
 check("accepts nanoseconds that are whole microseconds",
       loaded(pa.table({"c": pa.array([1000, None], pa.timestamp("ns"))}))
       ["rows"] == [(datetime.datetime(1970, 1, 1, 0, 0, 0, 1),), (None,)])
-refused("refuses NaN with the column name", lambda: _arrow.load_arrow(
+refused("refuses NaN with the column name", lambda: _la(
     pa.table({"c": pa.array([1.0, float("nan")])}), "T", "conn"), "'c'",
     "NaN")
-refused("refuses NaN in float32", lambda: _arrow.load_arrow(
+refused("refuses NaN in float32", lambda: _la(
     pa.table({"c": pa.array([float("nan")], pa.float32())}), "T", "conn"),
     "NaN")
 check("a null is not NaN", loaded(pa.table({"c": pa.array(
     [None, 1.0])}))["rows"] == [(None,), (1.0,)])
-refused("refuses a year that Python cannot hold", lambda: _arrow.load_arrow(
+refused("refuses a year that Python cannot hold", lambda: _la(
     pa.table({"c": pa.array([10**12], pa.timestamp("s"))}), "T", "conn"),
     "'c'")
-refused("refuses a duplicate column name", lambda: _arrow.load_arrow(
+refused("refuses a duplicate column name", lambda: _la(
     pa.Table.from_arrays([pa.array([1]), pa.array([2])], names=["a", "a"]),
     "T", "conn"), "unique")
 
@@ -200,7 +214,7 @@ df = pd.DataFrame({
                          "1970-01-01 00:00:00.000000"]),
 })
 del CALLS[:]
-_arrow.load_dataframe(df, "T", "conn", schema="S")
+_ld(df, "T", "conn", schema="S")
 c = CALLS[0]
 check("DataFrame: types", dict(c["columns"]) == {
     "i": "BIGINT", "i2": "BIGINT", "f": "DOUBLE PRECISION", "s": None,
@@ -211,20 +225,20 @@ check("DataFrame: the index is not loaded", len(c["columns"]) == 6)
 check("DataFrame: datetime64[ns] with whole microseconds loads",
       c["rows"][0][5] == datetime.datetime(2026, 1, 2, 3, 4, 5, 6))
 refused("DataFrame: sub-microsecond value is refused", lambda:
-        _arrow.load_dataframe(pd.DataFrame({"d": pd.to_datetime(
+        _ld(pd.DataFrame({"d": pd.to_datetime(
             ["2026-01-02 03:04:05.000000006"])}), "T", "conn"), "nanoseconds")
-refused("DataFrame: uint64 is refused", lambda: _arrow.load_dataframe(
+refused("DataFrame: uint64 is refused", lambda: _ld(
     pd.DataFrame({"u": pd.array([1], dtype="uint64")}), "T", "conn"),
     "unsigned")
-refused("DataFrame: categorical is refused", lambda: _arrow.load_dataframe(
+refused("DataFrame: categorical is refused", lambda: _ld(
     pd.DataFrame({"u": pd.Categorical(["a"])}), "T", "conn"), "value type")
 refused("DataFrame: non-string column name is refused",
-        lambda: _arrow.load_dataframe(pd.DataFrame({1: [1]}), "T", "conn"),
+        lambda: _ld(pd.DataFrame({1: [1]}), "T", "conn"),
         "not a string")
 refused("DataFrame: mixed object column is refused",
-        lambda: _arrow.load_dataframe(pd.DataFrame({"m": [1, "a"]}),
+        lambda: _ld(pd.DataFrame({"m": [1, "a"]}),
                                       "T", "conn"), "no single type")
-refused("not a DataFrame is refused", lambda: _arrow.load_dataframe(
+refused("not a DataFrame is refused", lambda: _ld(
     {"a": [1]}, "T", "conn"), "DataFrame")
 
 
@@ -310,8 +324,8 @@ class C(object):
     fetch_arrow = core.Cursor.fetch_arrow
     fetch_dataframe = core.Cursor.fetch_dataframe
 for name, call in (
-        ('load_arrow', lambda: smartwire.load_arrow(None, 'T', None)),
-        ('load_dataframe', lambda: smartwire.load_dataframe(None, 'T', None)),
+        ('load_arrow', lambda: smartwire.load_arrow(None, None, 'T')),
+        ('load_dataframe', lambda: smartwire.load_dataframe(None, None, 'T')),
         ('fetch_arrow', lambda: C().fetch_arrow()),
         ('fetch_dataframe', lambda: C().fetch_dataframe())):
     try:

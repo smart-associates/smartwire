@@ -136,7 +136,7 @@ def _arrow_table(pa, data, label):
         % (label, type(data).__name__))
 
 
-def load_arrow(table, target, conn, schema=None, create="if_missing",
+def load_arrow(conn, table, target, schema=None, create="if_missing",
                max_errors=0):
     """Load a pyarrow Table (or RecordBatch, or RecordBatchReader) into the
     NPS table `target` with the bulk load (load_rows, section 7). A new
@@ -171,7 +171,7 @@ def load_arrow(table, target, conn, schema=None, create="if_missing",
                           create=create, max_errors=max_errors)
 
 
-def load_dataframe(df, target, conn, schema=None, create="if_missing",
+def load_dataframe(conn, df, target, schema=None, create="if_missing",
                    max_errors=0):
     """Load a pandas DataFrame into the NPS table `target` (see load_arrow
     for the type map). The index is not loaded: call df.reset_index() first
@@ -199,7 +199,7 @@ def load_dataframe(df, target, conn, schema=None, create="if_missing",
         raise core.ProgrammingError(
             "load_dataframe: a column has values of no single type that "
             "Arrow can read (%s)" % exc) from None
-    return load_arrow(data, target, conn, schema=schema, create=create,
+    return load_arrow(conn, data, target, schema=schema, create=create,
                       max_errors=max_errors)
 
 

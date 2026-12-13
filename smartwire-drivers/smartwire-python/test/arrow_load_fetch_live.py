@@ -115,7 +115,7 @@ def run(label, host):
     drop()
     try:
         tbl = make_table()
-        res = smartwire.load_arrow(tbl, "ICX_ARROW_RT", conn)
+        res = smartwire.load_arrow(conn, tbl, "ICX_ARROW_RT")
         check(label, "load_arrow: %d rows inserted" % N, res.inserted == N,
               repr(res))
         cur.execute("SELECT * FROM ICX_ARROW_RT ORDER BY id")
@@ -140,9 +140,9 @@ def run(label, host):
 
         # existing table: the table's own types decide
         cur.execute("CREATE TABLE ICX_ARROW_EXIST (a BIGINT, b NVARCHAR(20))")
-        r = smartwire.load_arrow(pa.table({"a": pa.array([1, None], pa.int32()),
-                                           "b": ["x", None]}),
-                                 "ICX_ARROW_EXIST", conn, create="never")
+        r = smartwire.load_arrow(conn, pa.table({"a": pa.array([1, None], pa.int32()),
+                                                "b": ["x", None]}),
+                                 "ICX_ARROW_EXIST", create="never")
         cur.execute("SELECT a, b FROM ICX_ARROW_EXIST")
         check(label, "load into an existing table (create=never)",
               r.inserted == 2 and set(tuple(x) for x in cur.fetchall())
@@ -153,7 +153,7 @@ def run(label, host):
             "id": range(5), "n": pd.array([1, None, 3, 4, 5], dtype="Int64"),
             "f": [0.5, None, 2.5, 3.5, 4.5], "s": list("abcd") + [None],
             "t": pd.to_datetime(["2026-01-02 03:04:05.000006"] * 5)})
-        smartwire.load_dataframe(frame, "ICX_ARROW_DF", conn)
+        smartwire.load_dataframe(conn, frame, "ICX_ARROW_DF")
         cur.execute("SELECT * FROM ICX_ARROW_DF ORDER BY id")
         back = cur.fetch_dataframe()
         check(label, "load_dataframe then fetch_dataframe equal",
@@ -168,7 +168,7 @@ def run(label, host):
         # empty table: the table is created, no row
         e = pa.table({"i": pa.array([], pa.int32()),
                       "s": pa.array([], pa.string())})
-        r = smartwire.load_arrow(e, "ICX_ARROW_EMPTY", conn)
+        r = smartwire.load_arrow(conn, e, "ICX_ARROW_EMPTY")
         cur.execute("SELECT * FROM ICX_ARROW_EMPTY")
         back = cur.fetch_arrow()
         check(label, "empty table: created, zero rows, typed columns",
@@ -176,8 +176,8 @@ def run(label, host):
               and [str(f.type) for f in back.schema] == ["int32", "string"])
         # refusal: nothing is created
         try:
-            smartwire.load_arrow(pa.table({"u": pa.array([1], pa.uint32())}),
-                                 "ICX_ARROW_REFUSED", conn)
+            smartwire.load_arrow(conn, pa.table({"u": pa.array([1], pa.uint32())}),
+                                 "ICX_ARROW_REFUSED")
             check(label, "uint32 is refused", False, "no error")
         except smartwire.ProgrammingError as exc:
             cur.execute("SELECT count(*) FROM _v_table WHERE tablename = "

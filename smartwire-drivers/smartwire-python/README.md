@@ -841,8 +841,8 @@ command.
 ```python
 import smartwire, pyarrow as pa
 
-smartwire.load_arrow(table, "SALES", conn)            # pyarrow Table, RecordBatch or RecordBatchReader
-smartwire.load_dataframe(df, "SALES", conn)           # pandas DataFrame
+smartwire.load_arrow(conn, table, "SALES")            # pyarrow Table, RecordBatch or RecordBatchReader
+smartwire.load_dataframe(conn, df, "SALES")           # pandas DataFrame
 
 cur.execute("SELECT * FROM SALES")
 table = cur.fetch_arrow()                             # pyarrow Table, one typed column per column
