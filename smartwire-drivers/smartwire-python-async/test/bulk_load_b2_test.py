@@ -165,10 +165,12 @@ class LoadNps:
         self.data[(schema, table)] = []
         self.kinds[(schema, table)] = kind
 
-    async def serve(self, reader, writer):
+    async def serve(self, reader, writer, head=b""):
+        # head: bytes of the first message that a subclass read already.
         try:
             while True:
-                await reader.readexactly(5)
+                await reader.readexactly(5 - len(head))
+                head = b""
                 sql = (await reader.readuntil(b"\0"))[:-1].decode("utf-8")
                 self.sent.append(sql)
                 out = await self._run(sql, reader, writer)
@@ -609,9 +611,7 @@ class CancelAskNps(LoadNps):
             self.cancel_seen.set()
             writer.close()
             return
-        # A normal session: give the byte back to the stream.
-        reader._buffer[0:0] = first
-        await LoadNps.serve(self, reader, writer)
+        await LoadNps.serve(self, reader, writer, head=first)
 
     async def _insert(self, m, reader, writer):
         await self.cancel_seen.wait()

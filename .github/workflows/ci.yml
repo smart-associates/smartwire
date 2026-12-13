@@ -148,6 +148,12 @@ jobs:
           python test/catalog_1011_test.py
           python test/pool_session_dirty_test.py
           python test/decode_speed_1112_test.py
+          python test/placeholder_scan_80_test.py
+          python test/nested_comment_b1_test.py
+          python test/api_items_b1_test.py
+          python test/cr_line_end_b2_test.py
+          python test/datestyle_comment_b2_test.py
+          python test/bulk_load_b2_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
@@ -303,6 +309,7 @@ jobs:
           # install command of smartwire-async.
           python smartwire-arrow/test/missing_async_785_test.py
           python smartwire-singer/test/missing_async_785_test.py
+          python smartwire-singer/test/sigterm_991_test.py
       - name: rebuild the Python packages from source
         # #941: the same build as .github/workflows/pypi-publish.yml: each
         # wheel is built from its sdist, so a file missing from an sdist
