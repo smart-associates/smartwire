@@ -170,9 +170,9 @@ public class CatalogExtTest {
             Map<String, String> ext = extRow();
             ext.put("schema", "MY_S"); ext.put("tablename", "EXT_E1");
             ddlRows.put("external_table EXT_E1", rows(ext));
-            ddlRows.put("view VIEW_A", rows(row("schema", "MY_S", "viewname", "VIEW_A", "description", null, "definition", "SELECT ID FROM MY_S.VIEW_B;")));
-            ddlRows.put("view VIEW_B", rows(row("schema", "MY_S", "viewname", "VIEW_B", "description", null, "definition", "SELECT ID FROM MY_S.PARENT_T;")));
-            ddlRows.put("view VIEW_C", rows(row("schema", "MY_S", "viewname", "VIEW_C", "description", null, "definition", "SELECT ID FROM MY_S.VIEW_A;")));
+            ddlRows.put("view VIEW_A", rows(row("schema", "MY_S", "viewname", "VIEW_A", "objtype", "VIEW", "description", null, "definition", "SELECT ID FROM MY_S.VIEW_B;")));
+            ddlRows.put("view VIEW_B", rows(row("schema", "MY_S", "viewname", "VIEW_B", "objtype", "VIEW", "description", null, "definition", "SELECT ID FROM MY_S.PARENT_T;")));
+            ddlRows.put("view VIEW_C", rows(row("schema", "MY_S", "viewname", "VIEW_C", "objtype", "VIEW", "description", null, "definition", "SELECT ID FROM MY_S.VIEW_A;")));
             ddlRows.put("procedure_definition PROC_P", rows(row("schema", "MY_S", "procedure", "PROC_P", "arguments", "(INTEGER)", "returns", "INTEGER",
                 "varargs", "f", "executedasowner", "f", "description", null, "proceduresource", "\nBEGIN\n  RETURN 1;\nEND;\n")));
             ddlRows.put("synonym SYN_S", rows(row("schema", "MY_S", "synonym_name", "SYN_S", "refdatabase", "DB1", "refschema", "MY_S", "refobjname", "PARENT_T")));
