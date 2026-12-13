@@ -2775,37 +2775,40 @@ def _tx_end_statements(sql, rollback_fast_path=False):
     return (commits, rollbacks)
 
 
-_SET_DATESTYLE_RE = re.compile(
-    r"SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b", re.IGNORECASE)
 _DATESTYLE_REFUSED = (
     "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
     "the ISO style only, and another DateStyle makes it decode dates wrongly "
     "or return them as text (#488). Format a date in SQL with TO_CHAR.")
+_DATESTYLE_QUALIFIERS = frozenset(("SESSION", "LOCAL"))
 
 
 def _sets_datestyle(sql):
     """#488: True when a statement of the SQL text is SET DATESTYLE. After
     it the server sends dates in another text form, and the driver would
-    return a str or a wrong value. A statement start is a position after a
-    ';' outside literals, quoted identifiers and comments. When the text
-    cannot be split, any SET DATESTYLE text counts, so the check can only
-    refuse too much, never too little."""
+    return a str or a wrong value.
+
+    The words come from _statement_words, the comment-aware scanner of the
+    other checks. NPS reads a comment as a blank, so 'SET /* c */
+    DATESTYLE', 'SET --c<CR>DATESTYLE' and 'SET --c<LF>DATESTYLE' all set
+    the DateStyle. Before, a regular expression wanted blanks only between
+    the words, and these texts reached the server. Block comments nest and
+    a '--' comment ends at CR or LF, as on the server. When the text cannot
+    be split, a text with the words SET and DATESTYLE counts, so the check
+    can only refuse too much, never too little."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
-    if not isinstance(sql, str) or not _SET_DATESTYLE_RE.search(sql):
+    if not isinstance(sql, str) or "DATESTYLE" not in sql.upper():
         return False
     try:
-        code = _code_positions(sql)
+        statements = _statement_words(sql)
     except ProgrammingError:
-        return True
-    start = True
-    for i in code:
-        if sql[i] == ";":
-            start = True
-        elif start:
-            start = False
-            if _SET_DATESTYLE_RE.match(sql, i):
-                return True
+        return re.search(r"\bSET\b", sql, re.IGNORECASE) is not None
+    for words in statements:
+        if words[0] != "SET":
+            continue
+        k = 2 if len(words) > 2 and words[1] in _DATESTYLE_QUALIFIERS else 1
+        if len(words) > k and words[k] == "DATESTYLE":
+            return True
     return False
 
 
