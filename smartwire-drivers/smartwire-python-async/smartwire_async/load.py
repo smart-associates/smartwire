@@ -185,7 +185,117 @@ def _check_document(doc, path):
     for name in ("escape_rules", "csv_rules"):
         if not isinstance(doc.get(name), dict):
             raise LoadRulesError("%s: %r must be an object" % (path, name))
+    _check_rule_keys(doc, path)
     return doc
+
+
+# RULE KEYS: what this reader implements. A key or a value of bulk-load.json
+# that is not here is an error when the file loads.
+_CSV_KEYS = frozenset(("encoding", "strip_bom", "unquoted_empty",
+                       "quoted_empty", "record_ends", "skip_empty_lines",
+                       "conflict_kind", "about"))
+_ESCAPE_KEYS = frozenset(("delimiter", "escape", "null_marker", "record_end",
+                          "escaped_characters", "refused_characters", "about",
+                          "proof"))
+_RECORD_ENDS = frozenset(("\r\n", "\n", "\r"))
+_FLOAT_FORMS = frozenset(("positional", "shortest"))
+_STATS = frozenset(("min_value", "max_value", "precision", "scale",
+                    "max_chars", "max_bytes"))
+_OPTION_PLACEHOLDERS = frozenset(("maxerrors", "logdir"))
+
+
+def _check_rule_keys(doc, path):
+    """RULE KEYS (review of jdbc #1117): every key of csv_rules and
+    escape_rules, and every encoding, form, kind, limit and placeholder of
+    the rule rows, is one that this reader implements. Any other key or
+    value is a LoadRulesError when the file loads. Before, the reader read
+    an unknown value with a hard-coded behaviour in silence (for example a
+    csv_rules.unquoted_empty other than null still gave NULL)."""
+    def bad(what):
+        return LoadRulesError("%s: %s; this driver does not implement it"
+                              % (path, what))
+    def on(rows):
+        # RULE KEYS AND is_active (7.5 rule 11): the strict check applies
+        # to active rows. A row that is switched off may name a value that
+        # this driver does not implement yet.
+        return [r for r in rows if r.get("is_active")]
+    csv = doc["csv_rules"]
+    for key in csv:
+        if key not in _CSV_KEYS:
+            raise bad("csv_rules has the key %r" % key)
+    # The reader opens the file as UTF-8 and reads the record ends of
+    # _csv_records only.
+    if csv.get("encoding") != "utf-8":
+        raise bad("csv_rules.encoding is %r (only utf-8 is known)"
+                  % (csv.get("encoding"),))
+    if csv.get("unquoted_empty") != "null":
+        raise bad("csv_rules.unquoted_empty is %r (only null is known)"
+                  % (csv.get("unquoted_empty"),))
+    if csv.get("quoted_empty") != "empty_string":
+        raise bad("csv_rules.quoted_empty is %r (only empty_string is known)"
+                  % (csv.get("quoted_empty"),))
+    for key in ("strip_bom", "skip_empty_lines"):
+        if not isinstance(csv.get(key), bool):
+            raise bad("csv_rules.%s is not true or false" % key)
+    ends = csv.get("record_ends")
+    if not isinstance(ends, list) or set(ends) != _RECORD_ENDS or \
+            len(ends) != len(_RECORD_ENDS):
+        raise bad("csv_rules.record_ends is not [CR LF, LF, CR] (the only "
+                  "record ends that the reader knows)")
+    kinds = set(r.get("kind") for r in doc.get("value_kinds") or ()
+                if isinstance(r, dict))
+    for where, kind in (("csv_rules.conflict_kind", csv.get("conflict_kind")),
+                        ("null_kind", doc.get("null_kind"))):
+        if kind not in kinds:
+            raise bad("%s is %r, not a value kind" % (where, kind))
+    esc = doc["escape_rules"]
+    for key in esc:
+        if key not in _ESCAPE_KEYS:
+            raise bad("escape_rules has the key %r" % key)
+    for key in ("delimiter", "escape", "null_marker", "record_end"):
+        v = esc.get(key)
+        if not isinstance(v, str) or not v or not v.isascii():
+            raise bad("escape_rules.%s is not an ASCII text" % key)
+    if len(esc["escape"]) != 1:
+        raise bad("escape_rules.escape is not one character")
+    for key in ("escaped_characters", "refused_characters"):
+        v = esc.get(key)
+        if not isinstance(v, list) or not all(
+                isinstance(c, str) and len(c) == 1 for c in v):
+            raise bad("escape_rules.%s is not a list of single characters"
+                      % key)
+    for row in on(doc["column_encodings"]):
+        if row.get("encoding") not in _CODECS and \
+                row.get("encoding") != "binary":
+            raise bad("column_encodings has the encoding %r (known: %s, "
+                      "binary)" % (row.get("encoding"),
+                                   ", ".join(sorted(_CODECS))))
+    for row in on(doc["float_text_rules"]):
+        if row.get("form") not in _FLOAT_FORMS:
+            raise bad("float_text_rules has the form %r (known: %s)"
+                      % (row.get("form"), ", ".join(sorted(_FLOAT_FORMS))))
+    for row in on(doc["text_rules"]):
+        if row.get("kind") not in _TEXT_CHECKS:
+            raise bad("text_rules has the kind %r, which cannot come from "
+                      "CSV text" % (row.get("kind"),))
+    for row in on(doc["value_refusals"]):
+        if not isinstance(row.get("ignore_case"), bool):
+            raise bad("value_refusals.ignore_case is not true or false")
+    for row in on(doc["type_rules"]):
+        for lim in row.get("limits") or ():
+            if not isinstance(lim, dict) or lim.get("stat") not in _STATS or \
+                    not set(lim) <= {"stat", "min", "max"}:
+                raise bad("type_rules has the limit %r (known stats: %s; "
+                          "keys stat, min, max)"
+                          % (lim, ", ".join(sorted(_STATS))))
+        for name in _PLACEHOLDER_RE.findall(row.get("template") or ""):
+            if name not in _STATS:
+                raise bad("type_rules has the template placeholder {%s}"
+                          % name)
+    for row in on(doc["using_options"]):
+        for name in _PLACEHOLDER_RE.findall(str(row.get("value", ""))):
+            if name not in _OPTION_PLACEHOLDERS:
+                raise bad("using_options has the placeholder {%s}" % name)
 
 
 def document(path=None):
@@ -333,12 +443,8 @@ def _sql_path(path):
     \\\\?\\UNC\\host\\share\\...) for a long path, and the server
     gives that text back in its file request. Rule from the review of PR
     #1118: the SQL holds the plain form (C:\\... or \\\\host\\share\\...);
-    the driver compares paths after realpath, so both forms match."""
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
+    the driver compares paths in the same form (smartwire_async._realpath)."""
+    return _sa._no_verbatim(path)
 
 
 def _literal(text):
@@ -487,7 +593,9 @@ class _TextRules(object):
                 except (ValueError, ArithmeticError, KeyError):
                     continue
                 return kind
-        raise LoadRulesError("text_rules: no rule reads the value %r" % text)
+        # EXCEPTION PRIVACY: the length, not the value.
+        raise LoadRulesError("text_rules: no rule reads a value of %d "
+                             "characters" % len(text))
 
 
 # ---------------------------------------------------------------- columns
@@ -641,18 +749,20 @@ class _Writer(object):
                                  "server refuses it)" % ord(c))
         for pattern, reason in col.refusals:
             if pattern.fullmatch(value):
-                raise ValueError("%r cannot load into %s: %s"
-                                 % (value, col.sql_type, reason))
+                # EXCEPTION PRIVACY: the rule's reason, not the value.
+                raise ValueError("the value cannot load into %s: %s"
+                                 % (col.sql_type, reason))
         text = self.text_sub(value)
         try:
             return text.encode(_CODECS[col.encoding])
         except UnicodeEncodeError as exc:
             # Never replace a character: the caller must see the value.
-            bad = exc.object[exc.start:exc.end]
+            # EXCEPTION PRIVACY: the code point and the position name it;
+            # the text of the value stays out of the message.
             raise ValueError(
-                "%s cannot hold the character %s (U+%04X)"
-                % (col.encoding.upper(), bad[:1], ord(bad[:1])
-                   if bad else 0)) from None
+                "%s cannot hold the character U+%04X at character %d of the "
+                "value" % (col.encoding.upper(), ord(exc.object[exc.start]),
+                           exc.start + 1)) from None
 
 
 # ---------------------------------------------------------------- CSV reader
@@ -711,8 +821,8 @@ def _csv_records(path, delimiter, quote, rules):
                         continue
                     if state == after_quote:
                         raise ProgrammingError(
-                            "load_csv: line %d: the character %r follows a "
-                            "closing quote" % (line_no, ch))
+                            "load_csv: line %d: the character U+%04X follows "
+                            "a closing quote" % (line_no, ord(ch)))
                     if state == start_field and ch == quote:
                         state, was_quoted = quoted, True
                         continue
@@ -870,11 +980,21 @@ def _bad_rows(work, cols, line_of):
     return bad
 
 
-def _describe_bad(bad):
-    shown = "; ".join(
-        "row %d%s (column %s, %s): %s" % (
+def _describe_bad(bad, reasons=False):
+    """The first 10 bad rows as text: row, CSV line, column, type and the
+    error class. LOG PRIVACY and EXCEPTION PRIVACY (security review of jdbc
+    #1117): the server reason can quote the field content, so a WARNING or
+    INFO line and an exception text never hold it. reasons=True gives the
+    full reason, for DEBUG only; the caller has it in bad_rows."""
+    def one(b):
+        # SERVER REASON CLASS (7.5 rule 8): no part of the reason, not even
+        # a letters-only prefix, goes into a message. A letters-only prefix
+        # still leaks a letters-only field value such as a name.
+        why = ": " + b["reason"] if reasons else " refused by the server"
+        return "row %d%s (column %s, %s)%s" % (
             b["row"], " line %d" % b["line"] if "line" in b else "",
-            b["column"], b["type"], b["reason"]) for b in bad[:10])
+            b["column"], b["type"], why)
+    shown = "; ".join(one(b) for b in bad[:10])
     return shown + ("; and %d more" % (len(bad) - 10) if len(bad) > 10 else "")
 
 
@@ -977,12 +1097,15 @@ async def _load(conn, label, table, schema, create, max_errors, given, names,
         # A private directory (mode 0700), inside local_data_dir when it
         # is set, so that the driver's containment checks pass unchanged.
         work = tempfile.mkdtemp(prefix="smartwire-load-",
-                                dir=os.path.realpath(root) if root else None)
+                                dir=_sa._realpath(root) if root else None)
     except OSError as exc:
         raise ClientFileError("%s: cannot create the temporary directory: %s"
                               % (label, exc), exc) from exc
     try:
-        data = os.path.join(os.path.realpath(work), "rows.txt")
+        # WINDOWS CONTAINMENT: the work directory in the one form that the
+        # SQL, the file rule and the containment checks share.
+        work = _sa._realpath(work)
+        data = os.path.join(work, "rows.txt")
 
         def write(stop):
             try:
@@ -1034,7 +1157,7 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
         "options": " ".join(
             "%s %s" % (r["option"], _PLACEHOLDER_RE.sub(
                 lambda m: {"maxerrors": str(max_errors + 1),
-                           "logdir": _literal(_sql_path(os.path.realpath(work)))}[m.group(1)],
+                           "logdir": _literal(_sql_path(work))}[m.group(1)],
                 r["value"]))
             for r in _first_per_option(doc["using_options"], version)),
     })
@@ -1043,6 +1166,7 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
     # rows. In the caller's transaction it never commits.
     own_tx = not conn.in_transaction and not conn.transaction_failed
     created = False
+    insert_sent = False
     bad = []
     try:
         async with conn.transaction() if own_tx else _no_transaction():
@@ -1057,6 +1181,7 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
                 # starts (conn.query() waits for it too).
                 await conn._wait_recovery()
                 token = conn._ext_expect(data)
+                insert_sent = True
                 try:
                     res = await conn.query(insert_sql)
                 except _sa.SmartWireError as exc:
@@ -1118,6 +1243,14 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
                             _kept(own_tx)),
                         bad, sent)
     except BaseException as exc:
+        if insert_sent and not own_tx and not getattr(conn, "_closed", False):
+            # FAILED LOAD IN CALLER TX (7.5 rule 18): the server's INSERT
+            # may have run in the caller's open transaction, and the driver
+            # fails the load (log outside the work dir, MAXERRORS ignored,
+            # file never read, count above rows sent). The transaction must
+            # not commit those rows by accident: only ROLLBACK may end it.
+            conn._in_tx = True
+            conn._tx_failed = True
         if created and not own_tx:
             await _drop_created(conn, _statement(doc, "drop_table", version,
                                                  {"table": qualified}),
@@ -1127,9 +1260,14 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
     _log.info("%s: %s: %d rows sent, %d inserted, %d rejected", label,
               qualified, sent, inserted, result.rejected)
     if result.rejected:
+        # LOG PRIVACY: the row, the column, the type and the error class at
+        # WARNING; the server reason (it can quote the field) at DEBUG.
         _log.warning("%s: %s: %d rows rejected (max_errors %d): %s",
                      label, qualified, result.rejected, max_errors,
                      _describe_bad(bad) or "no bad row is logged")
+        if bad:
+            _log.debug("%s: %s: the server reasons: %s", label, qualified,
+                       _describe_bad(bad, reasons=True))
     return result
 
 

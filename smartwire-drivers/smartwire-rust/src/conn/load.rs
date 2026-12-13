@@ -489,6 +489,9 @@ impl Connection {
         let kept = if own_tx { "; the load is rolled back" }
                    else { "; the INSERT ran in your open transaction: call rollback()" };
         let mut created = false;
+        // True once the INSERT was sent: from then on the server may have
+        // inserted rows.
+        let insert_ran = std::cell::Cell::new(false);
         // Warnings of the body are written after the transaction ends: the
         // COMMIT or ROLLBACK is a new call and clears notices().
         let mut warns: Vec<String> = Vec::new();
@@ -510,14 +513,20 @@ impl Connection {
                 None => None,
             };
             c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false,
-                                              warnings: Vec::new(), #[cfg(windows)] work: work_dir });
+                                              warnings: Vec::new(), #[cfg(windows)] work: work_dir,
+                                              memory_logs: Vec::new() });
+            insert_ran.set(true);
             let r = c.query(&insert_sql);
             let expect = c.load_expect.take();
             let served = expect.as_ref().is_some_and(|e| e.served);
             // A log file that could not be written is a WARNING of the load.
-            if let Some(e) = expect { warns.extend(e.warnings.into_iter().map(|w| format!("{label}: {w}"))); }
+            let mut memory_logs = Vec::new();
+            if let Some(e) = expect {
+                warns.extend(e.warnings.into_iter().map(|w| format!("{label}: {w}")));
+                memory_logs = e.memory_logs;
+            }
             if let Err(mut e) = r {
-                let bad = logged_bad_rows(label, work, cols, src, warns);
+                let bad = logged_bad_rows(label, work, &memory_logs, cols, src, warns);
                 // MAXERRORS is max_errors + 1, so only more bad rows than
                 // max_errors identify the MAXERRORS failure. Any other
                 // server error (a cancel, a disk full) keeps its own text and
@@ -526,6 +535,8 @@ impl Connection {
                     e.bad_rows = bad;
                     return Err(e);
                 }
+                #[cfg(feature = "log")]
+                log::debug!(target: "smartwire", "{label}: bad rows: {}", describe_full(&bad));
                 let mut err = fail(E_DATA, format!(
                     "{label}: the server refused {} of {sent} rows, and max_errors is {max_errors}, so nothing is \
                      loaded: {}; server: {}", bad.len(), describe(&bad), e.message()));
@@ -542,7 +553,7 @@ impl Connection {
             if inserted > sent {
                 return Err(fail(E_PROTOCOL, format!("{label}: the server inserted {inserted} rows, but {sent} were sent{kept}")));
             }
-            let bad = logged_bad_rows(label, work, cols, src, warns);
+            let bad = logged_bad_rows(label, work, &memory_logs, cols, src, warns);
             if sent - inserted > max_errors {
                 // MAXERRORS should have failed the statement; a load never
                 // drops a row in silence.
@@ -571,6 +582,15 @@ impl Connection {
                 let drop_sql = statement(doc, version, "drop_table", &[("table", qualified)])?;
                 self.drop_created(label, qualified, &drop_sql);
             }
+            // (FAILED LOAD IN CALLER TX, contract 7.5 rule 18) The driver
+            // failed the load after the server's INSERT may have run (the log
+            // outside the work directory, MAXERRORS ignored, the file never
+            // read, a count above the rows sent, any other check). Rows may
+            // be in the table, so the caller's transaction must not commit:
+            // only ROLLBACK may run, and COMMIT throws. WHY: the error alone
+            // is easy to ignore, and a later COMMIT would keep the rows of a
+            // load that the driver called failed.
+            if r.is_err() && insert_ran.get() && self.in_tx { self.tx_failed = true; }
             r
         };
         for w in warns { self.load_warning(w); }
@@ -581,6 +601,10 @@ impl Connection {
         if rejected > 0 {
             let shown = if bad.is_empty() { "no bad row is logged".to_string() } else { describe(&bad) };
             self.load_warning(format!("{label}: {qualified}: {rejected} rows rejected (max_errors {max_errors}): {shown}"));
+            // The full server reason (it can quote the field) goes to DEBUG
+            // only; the result holds it in bad_rows.
+            #[cfg(feature = "log")]
+            if !bad.is_empty() { log::debug!(target: "smartwire", "{label}: {qualified}: bad rows: {}", describe_full(&bad)); }
         }
         Ok(LoadResult { table: qualified.to_string(), sent, inserted, rejected, created, bad_rows: bad })
     }
@@ -628,6 +652,108 @@ fn check_document(doc: &Json) -> Result<()> {
     }
     for name in ["escape_rules", "csv_rules"] {
         if !matches!(doc.get(name), Some(Json::Obj(_))) { return Err(rules_err(format!("{name:?} must be an object"))); }
+    }
+    check_rule_keys(doc)
+}
+
+/// (RULE KEYS, contract 7.5 rule 11) The statistics that a type rule may
+/// name: the only ones that `Col::stat` knows.
+const STATS: [&str; 6] = ["min_value", "max_value", "precision", "scale", "max_chars", "max_bytes"];
+
+/// Every key and value of the rules file that this reader depends on is one
+/// that it implements; anything else is an error when the file loads. WHY:
+/// a typo such as the stat `min_valu` or the placeholder `{precison}` would
+/// otherwise give a silent wrong type or no limit at all. The checks of the
+/// rows apply to ACTIVE rows only: a row that is switched off may name a
+/// value that this driver does not implement yet. The same five checks as
+/// the Python `_check_rule_keys`: (a) limit stats and keys, (b) template
+/// placeholders, (c) using_options placeholders, (d) ignore_case is a
+/// boolean, (e) escape is one character.
+fn check_rule_keys(doc: &Json) -> Result<()> {
+    let bad = |what: String| rules_err(format!("{what}; this driver does not implement it"));
+    let on = |name: &str| jarr(doc, name).iter()
+        .filter(|r| matches!(r.get("is_active"), Some(Json::Bool(true)))).collect::<Vec<_>>();
+    // The placeholders {name} of a text.
+    let holes = |t: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = t;
+        while let Some(open) = rest.find('{') {
+            let tail = &rest[open + 1..];
+            let end = tail.find(|c: char| !(c.is_ascii_lowercase() || c == '_')).unwrap_or(tail.len());
+            if end > 0 && tail[end..].starts_with('}') { out.push(tail[..end].to_string()); rest = &tail[end + 1..]; }
+            else { rest = tail; }
+        }
+        out
+    };
+    if let Some(Json::Obj(csv)) = doc.get("csv_rules") {
+        for (k, _) in csv {
+            if !["encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends", "skip_empty_lines",
+                 "conflict_kind", "about"].contains(&k.as_str()) {
+                return Err(bad(format!("csv_rules has the key {k:?}")));
+            }
+        }
+        for k in ["strip_bom", "skip_empty_lines"] {
+            if !matches!(csv.iter().find(|(n, _)| n == k).map(|(_, v)| v), Some(Json::Bool(_))) {
+                return Err(bad(format!("csv_rules.{k} is not true or false")));
+            }
+        }
+        let ends: Vec<&str> = jarr(doc.get("csv_rules").unwrap_or(&Json::Null), "record_ends").iter()
+            .filter_map(|e| if let Json::Str(s) = e { Some(s.as_str()) } else { None }).collect();
+        let mut sorted = ends.clone();
+        sorted.sort_unstable();
+        if ends.len() != 3 || sorted != ["\n", "\r", "\r\n"] {
+            return Err(bad("csv_rules.record_ends is not [CR LF, LF, CR]".to_string()));
+        }
+    }
+    if let Some(Json::Obj(esc)) = doc.get("escape_rules") {
+        for (k, _) in esc {
+            if !["delimiter", "escape", "null_marker", "record_end", "escaped_characters", "refused_characters",
+                 "about", "proof"].contains(&k.as_str()) {
+                return Err(bad(format!("escape_rules has the key {k:?}")));
+            }
+        }
+        let e = doc.get("escape_rules").and_then(|r| jstr(r, "escape"));
+        if e.is_none_or(|e| e.chars().count() != 1) { return Err(bad("escape_rules.escape is not one character".to_string())); }
+    }
+    for r in on("column_encodings") {
+        if !matches!(jstr(r, "encoding"), Some("latin9" | "utf-8" | "ascii" | "binary")) {
+            return Err(bad(format!("column_encodings has the encoding {:?}", jstr(r, "encoding"))));
+        }
+    }
+    for r in on("float_text_rules") {
+        if !matches!(jstr(r, "form"), Some("positional" | "shortest")) {
+            return Err(bad(format!("float_text_rules has the form {:?}", jstr(r, "form"))));
+        }
+    }
+    for r in on("text_rules") {
+        let k = jstr(r, "kind").unwrap_or("");
+        if Kind::from_name(k).is_none_or(|k| k == Kind::Bytes) {
+            return Err(bad(format!("text_rules has the kind {k:?}, which cannot come from CSV text")));
+        }
+    }
+    for r in on("value_refusals") {
+        if !matches!(r.get("ignore_case"), Some(Json::Bool(_))) {
+            return Err(bad("value_refusals.ignore_case is not true or false".to_string()));
+        }
+    }
+    for r in on("type_rules") {
+        for lim in jarr(r, "limits") {
+            let ok_keys = matches!(lim, Json::Obj(m) if m.iter().all(|(k, _)| ["stat", "min", "max"].contains(&k.as_str())));
+            if !ok_keys || !jstr(lim, "stat").is_some_and(|s| STATS.contains(&s)) {
+                return Err(bad(format!("type_rules has a limit on the stat {:?} (known stats: {}; keys stat, min, max)",
+                                       jstr(lim, "stat"), STATS.join(", "))));
+            }
+        }
+        for name in holes(jstr(r, "template").unwrap_or("")) {
+            if !STATS.contains(&name.as_str()) { return Err(bad(format!("type_rules has the template placeholder {{{name}}}"))); }
+        }
+    }
+    for r in on("using_options") {
+        for name in holes(jstr(r, "value").unwrap_or("")) {
+            if name != "maxerrors" && name != "logdir" {
+                return Err(bad(format!("using_options has the placeholder {{{name}}}")));
+            }
+        }
     }
     Ok(())
 }
@@ -869,7 +995,7 @@ fn date_text(d: crate::Date) -> std::result::Result<String, String> {
     // DATESTYLE 'YMD' reads a 4-digit year; a BC date or a year after 9999
     // has no such form.
     if !(1..=9999).contains(&d.year()) {
-        return Err(format!("the date {d} cannot load: the load writes YYYY-MM-DD with a year from 1 to 9999"));
+        return Err("the date cannot load: the load writes YYYY-MM-DD with a year from 1 to 9999".to_string());
     }
     Ok(format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day()))
 }
@@ -1111,7 +1237,8 @@ fn type_for(doc: &Json, version: &[u32], col: &Col, kind: &str, label: &str) -> 
             return fill(template, "type_rules", &pairs);
         }
     }
-    let stats: Vec<String> = ["max_bytes", "max_chars", "max_value", "min_value", "precision", "scale"].iter()
+    // (TYPE-RULE MESSAGE) min_value and max_value are field values: they stay out.
+    let stats: Vec<String> = ["max_bytes", "max_chars", "precision", "scale"].iter()
         .map(|s| format!("{s}={}", col.stat(s).map_or("None".to_string(), |v| v.to_string()))).collect();
     Err(rules_err(format!("{label}: no type rule fits the {kind} values of column {} ({}); give its type in columns",
                           col.name, stats.join(", "))))
@@ -1179,7 +1306,7 @@ impl Writer {
                     return Err((format!("the character U+{:04X} cannot load (the server refuses it)", c as u32), E_DATA));
                 }
                 for (re, reason) in &col.refusals {
-                    if re.full_match(&t) { return Err((format!("{t:?} cannot load into {ty}: {reason}"), E_DATA)); }
+                    if re.full_match(&t) { return Err((format!("the value cannot load into {ty}: {reason}"), E_DATA)); }
                 }
                 let mut out = Vec::with_capacity(t.len() + 8);
                 for c in t.chars() {
@@ -1189,10 +1316,10 @@ impl Writer {
                         Encoding::Latin9 => match crate::latin9::encode_char(c) {
                             Some(b) => out.push(b),
                             // Never replace a character: the caller must see the value.
-                            None => return Err((format!("LATIN9 cannot hold the character {c} (U+{:04X})", c as u32), E_ENCODE)),
+                            None => return Err((format!("LATIN9 cannot hold the character {}", char_at(&t, c)), E_ENCODE)),
                         },
                         Encoding::Ascii if c.is_ascii() => out.push(c as u8),
-                        _ => return Err((format!("ASCII cannot hold the character {c} (U+{:04X})", c as u32), E_ENCODE)),
+                        _ => return Err((format!("ASCII cannot hold the character {}", char_at(&t, c)), E_ENCODE)),
                     }
                 }
                 Ok(out)
@@ -1404,7 +1531,7 @@ impl CsvReader {
                     continue;
                 }
                 if state == CsvState::AfterQuote {
-                    return Err(fail(E_CSV, format!("{label}: line {line_no}: the character {ch:?} follows a closing quote")));
+                    return Err(fail(E_CSV, format!("{label}: line {line_no}: the character U+{:04X} follows a closing quote", ch as u32)));
                 }
                 if state == CsvState::Start && Some(ch) == self.quote {
                     state = CsvState::Quoted;
@@ -1445,7 +1572,7 @@ impl TextRules {
     /// converts the value.
     fn kind(&self, text: &str) -> Result<Kind> {
         self.0.iter().find(|(re, k)| re.full_match(text) && text_converts(*k, text)).map(|(_, k)| *k)
-            .ok_or_else(|| rules_err(format!("text_rules: no rule reads the value {text:?}")))
+            .ok_or_else(|| rules_err(format!("text_rules: no rule reads a value of {} characters", text.chars().count())))
     }
 }
 
@@ -1556,32 +1683,39 @@ fn parse_bad_line(line: &str) -> Option<(u64, usize, String, String)> {
 /// The bad rows that the server logged in the work directory. A log that
 /// cannot be read gives a WARNING with the I/O error: it is never the same
 /// as "no bad row".
-fn logged_bad_rows(label: &str, work: &Path, cols: &[Col], src: &dyn Source, warns: &mut Vec<String>) -> Vec<BadRow> {
-    let (bad, errors) = bad_rows(work, cols, src);
+fn logged_bad_rows(label: &str, work: &Path, memory_logs: &[(String, Vec<u8>)], cols: &[Col], src: &dyn Source,
+                   warns: &mut Vec<String>) -> Vec<BadRow> {
+    let (bad, errors) = bad_rows(work, memory_logs, cols, src);
     warns.extend(errors.into_iter().map(|e| format!("{label}: cannot read the server log of the load: {e}")));
     bad
 }
 
-fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<String>) {
+fn bad_rows(work: &Path, memory_logs: &[(String, Vec<u8>)], cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<String>) {
     let mut out = Vec::new();
     let mut errors = Vec::new();
-    let dir = match std::fs::read_dir(work) {
-        Ok(d) => d,
-        Err(e) => { errors.push(format!("{work:?}: {e}")); return (out, errors); }
-    };
-    let mut names: Vec<PathBuf> = dir.filter_map(|e| match e {
-            Ok(e) => Some(e.path()),
-            Err(e) => { errors.push(format!("{work:?}: {e}")); None }
-        })
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".nzlog") || n.contains(".nzlog.")))
-        .collect();
-    names.sort();
-    for p in names {
-        let bytes = match std::fs::read(&p) {
-            Ok(b) => b,
-            Err(e) => { errors.push(format!("{p:?}: {e}")); continue; }
-        };
-        for line in String::from_utf8_lossy(&bytes).lines() {
+    let is_log = |n: &str| n.ends_with(".nzlog") || n.contains(".nzlog.");
+    let mut logs: Vec<(String, std::borrow::Cow<'_, [u8]>)> = memory_logs.iter()
+        .filter(|(n, _)| is_log(n)).map(|(n, b)| (n.clone(), std::borrow::Cow::Borrowed(b.as_slice()))).collect();
+    match std::fs::read_dir(work) {
+        Ok(dir) => {
+            let mut names: Vec<PathBuf> = dir.filter_map(|e| match e {
+                    Ok(e) => Some(e.path()),
+                    Err(e) => { errors.push(format!("{work:?}: {e}")); None }
+                })
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_log))
+                .collect();
+            names.sort();
+            for p in names {
+                match std::fs::read(&p) {
+                    Ok(b) => logs.push((p.to_string_lossy().into_owned(), std::borrow::Cow::Owned(b))),
+                    Err(e) => errors.push(format!("{p:?}: {e}")),
+                }
+            }
+        }
+        Err(e) => errors.push(format!("{work:?}: {e}")),
+    }
+    for (_, bytes) in &logs {
+        for line in String::from_utf8_lossy(bytes).lines() {
             if let Some((row, colno, ty, reason)) = parse_bad_line(line) {
                 let column = cols.get(colno.wrapping_sub(1)).map_or(colno.to_string(), |c| c.name.clone());
                 out.push(BadRow { row, line: src.line_of(row), column, column_type: ty, reason });
@@ -1591,12 +1725,36 @@ fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<St
     (out, errors)
 }
 
+/// The bad rows for a WARNING line or an error message (LOG PRIVACY and
+/// EXCEPTION PRIVACY, security review of jdbc #1117): the row, the line,
+/// the column and its type. The server reason can quote
+/// the field, so the full reason stays in `bad_rows` and in DEBUG.
 fn describe(bad: &[BadRow]) -> String {
+    // (SERVER REASON CLASS, contract 7.5 rule 8) No part of the reason, not
+    // even a letters-only prefix, goes into a message: the prefix of "Bad
+    // numeric value Smith in column 3" still holds the value Smith.
+    describe_with(bad, |_| " refused by the server".to_string())
+}
+
+/// The bad rows with the full server reason: for DEBUG only.
+#[cfg_attr(not(feature = "log"), allow(dead_code))]
+fn describe_full(bad: &[BadRow]) -> String {
+    describe_with(bad, |b| format!(": {}", b.reason))
+}
+
+fn describe_with(bad: &[BadRow], reason: impl Fn(&BadRow) -> String) -> String {
     let mut s: Vec<String> = bad.iter().take(10).map(|b| format!(
-        "row {}{} (column {}, {}): {}", b.row, b.line.map_or(String::new(), |l| format!(" line {l}")),
-        b.column, b.column_type, b.reason)).collect();
+        "row {}{} (column {}, {}){}", b.row, b.line.map_or(String::new(), |l| format!(" line {l}")),
+        b.column, b.column_type, reason(b))).collect();
     if bad.len() > 10 { s.push(format!("and {} more", bad.len() - 10)); }
     s.join("; ")
+}
+
+/// A character of a value for an error message: its code point and its
+/// position, never the text of the value (EXCEPTION PRIVACY).
+fn char_at(text: &str, c: char) -> String {
+    let pos = text.chars().position(|x| x == c).map_or(0, |p| p + 1);
+    format!("U+{:04X} at character {pos} of the value", c as u32)
 }
 
 /// The data file: new (never an existing file), mode 0600, no link follow.
@@ -1610,3 +1768,8 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
     o.open(path)
 }
+
+/// Unit tests of the private parts (rules after PR #1118 and PR #1127).
+#[cfg(test)]
+#[path = "tests/load_internal_fu.rs"]
+mod internal_fu;
