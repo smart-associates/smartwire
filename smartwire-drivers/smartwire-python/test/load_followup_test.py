@@ -66,6 +66,38 @@ def test_cursor_refuses_commented_datestyle_before_send():
     print("ok   SET DATESTYLE with a comment: refused, nothing sent")
 
 
+# ------------------------------------------------------- 2. dotted name
+
+def test_plain_dotted_name_is_refused_before_any_file_or_statement():
+    srv, c = _conn()
+    srv.add_table("SALES", "ORDERS", [("ID", "INTEGER")])
+    sent, before = len(srv.sent), bl._leftovers()
+    # NPS reads sales.orders as the schema SALES and the table ORDERS; the
+    # load would quote it as ONE name and create the table "SALES.ORDERS".
+    for table, schema in (("sales.orders", None), ("a.b.c", None),
+                          ("orders", "db.sales"), ("t.", None)):
+        exc = _raises(core.ProgrammingError, load.load_rows, c, table,
+                      [(1,)], columns=["id"], schema=schema)
+        assert "'.'" in str(exc) and "double quotes" in str(exc), exc
+    # load_csv refuses it before it opens the file: the path does not exist.
+    missing = os.path.join(bl.tempfile.gettempdir(), "no-such-dir-x", "a.csv")
+    exc = _raises(core.ProgrammingError, load.load_csv, c, "sales.orders",
+                  missing)
+    assert "'.'" in str(exc), exc
+    assert len(srv.sent) == sent, srv.sent[sent:]
+    assert not srv.created_sql and not srv.inserts
+    assert bl._leftovers() == before
+    assert srv.data[("SALES", "ORDERS")] == []
+    # A quoted name with a dot is one name and loads.
+    res = load.load_rows(c, '"icx.a.b"', [(1,)], columns=["id"])
+    assert res.created and res.inserted == 1, res
+    assert res.table == '"ADMIN"."icx.a.b"', res.table
+    assert srv.data[("ADMIN", "icx.a.b")] == [(1,)]
+    print("ok   a plain dotted name: refused before any file or statement; "
+          "a quoted one loads")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
+    test_plain_dotted_name_is_refused_before_any_file_or_statement()

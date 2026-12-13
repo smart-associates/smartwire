@@ -305,6 +305,12 @@ Owner name rule for the load helper (the table, the schema and each column):
    complete (a lone quote). A port copies this one rule and has no quote
    parser of its own. An `identifier_case` that no row knows is the error
    of the catalog (`CatalogError`), before any CREATE, INSERT or BEGIN.
+6. The fourth load refusal: a plain table name or schema name that holds
+   `.` (for example `sales.orders`) is a programming error, before any
+   file or statement. SQL reads it as a schema and a table, but the load
+   quotes it as one name. The caller passes the schema in `schema`, or
+   writes the name in double quotes. A quoted `"a.b"` is one name and
+   stays allowed.
 
 NPS block comments nest. This is proven live. Every statement scanner (the
 `;` check of a DDL fragment, the check of a view definition and the check of a

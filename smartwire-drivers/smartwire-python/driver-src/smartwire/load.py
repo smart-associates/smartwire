@@ -660,10 +660,27 @@ def _csv_records(path, delimiter, quote, rules):
 
 # ---------------------------------------------------------------- the load
 
+def _check_dotted(what, name):
+    """Review of the Rust port #1118 (the fourth load refusal of
+    CATALOG-AND-LOAD.md 7.2): SQL reads the plain name sales.orders as the
+    schema SALES and the table ORDERS, but the load quotes a name as ONE
+    name. It would look for, or create, the table "SALES.ORDERS" in the
+    current schema. So a plain name with '.' is a programming error, before
+    any file or statement. A quoted name ("a.b") is one name and stays
+    allowed."""
+    if not name.startswith('"') and "." in name:
+        raise core.ProgrammingError(
+            "%s %r: a plain name must not hold '.'; pass the schema in "
+            "schema=, or write the name in double quotes if '.' is part of "
+            "it" % (what, name))
+
+
 def _check_common(table, schema, create, max_errors):
     _check_name("table", table)
+    _check_dotted("table", table)
     if schema is not None:
         _check_name("schema", schema)
+        _check_dotted("schema", schema)
     if create not in _CREATE_VALUES:
         raise core.ProgrammingError("create must be one of %s (got %r)"
                                     % (", ".join(_CREATE_VALUES), create))
