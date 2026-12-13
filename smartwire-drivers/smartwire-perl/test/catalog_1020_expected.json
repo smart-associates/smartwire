@@ -3668,6 +3668,7 @@
        "database": "DB",
        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
        "description": null,
+       "objtype": "VIEW",
        "owner": "ADMIN",
        "schema": "ADMIN",
        "viewname": "I1020_V1"
@@ -3686,6 +3687,7 @@
        "database": "DB",
        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
        "description": null,
+       "objtype": "VIEW",
        "owner": "ADMIN",
        "schema": "ADMIN",
        "viewname": "I1020_V2"
@@ -4334,6 +4336,7 @@
        "database": "DB",
        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
        "description": null,
+       "objtype": "VIEW",
        "owner": "ADMIN",
        "schema": "ADMIN",
        "viewname": "I1020_V1"
@@ -4352,6 +4355,7 @@
        "database": "DB",
        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
        "description": null,
+       "objtype": "VIEW",
        "owner": "ADMIN",
        "schema": "ADMIN",
        "viewname": "I1020_V2"
@@ -4861,6 +4865,7 @@
        "database": "DB",
        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
        "description": null,
+       "objtype": "VIEW",
        "owner": "ADMIN",
        "schema": "ADMIN",
        "viewname": "I1020_V1"
@@ -4879,6 +4884,7 @@
        "database": "DB",
        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
        "description": null,
+       "objtype": "VIEW",
        "owner": "ADMIN",
        "schema": "ADMIN",
        "viewname": "I1020_V2"
