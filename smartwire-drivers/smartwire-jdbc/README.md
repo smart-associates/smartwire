@@ -339,13 +339,13 @@ What is not implemented throws a clear exception naming the method, never a
 silent wrong answer. The main edges are scrollable cursors and updatable
 result sets. Each other method that is not implemented throws
 `SQLFeatureNotSupportedException` with the method name. Batches (`addBatch`, `executeBatch`) run one statement at a
-time by default. For a large INSERT batch, see the opt-in fast path below.
+time by default. A large INSERT batch (1000 rows or more) loads through one external table by default, see the batch fast path below.
 
 - **REAL denormals.** NPS accepts no SQL text form of a REAL denormal, for
   example `Float.MIN_VALUE` (1.4E-45). Every form gives "underflow" (live,
   NPS 7.2 and 11.2), so `setFloat` of such a value fails in a REAL column.
   Use a DOUBLE PRECISION column, or the batch fast path
-  (`batchExternalTable=true`), which stores the value exactly.
+  (a batch of 1000 rows or more, or a lower `batchLoadThreshold`), which stores the value exactly.
 - **Result column sizes (#281).** `ResultSetMetaData.getPrecision`,
   `getScale` and `getColumnDisplaySize` come from the row descriptor: the
   declared NUMERIC(p,s) and the CHAR, VARCHAR, NCHAR, NVARCHAR and VARBINARY
@@ -457,17 +457,22 @@ driver never replaces or follows an existing file:
   log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
   `SQLWarning` names the new file. The load does not fail.
 
-## Batch fast path (opt-in, `batchExternalTable=true`)
+## Batch fast path (automatic from 1000 rows)
 
-By default a `PreparedStatement` batch runs one INSERT per row (#138). With
-the connection property `batchExternalTable=true`, the driver sends a batch
-of `INSERT INTO t [(cols)] VALUES (?, ..., ?)` as ONE external-table load
-(#184). The rows go from memory over the session socket. The driver reads
-and writes no file, also not the `.nzlog` and `.nzbad` files.
+By default a `PreparedStatement` batch of `INSERT INTO t [(cols)] VALUES (?, ..., ?)`
+with at least `batchLoadThreshold` rows (default 1000) goes as ONE external-table
+load (#184). Smaller batches run one INSERT per row (#138), as before. The rows
+go from memory over the session socket. The driver reads and writes no file.
 
 ```
-jdbc:smartwire://nps-host:5480/DEV?user=u&batchExternalTable=true
+jdbc:smartwire://nps-host:5480/DEV?user=u&batchLoadThreshold=500
+jdbc:smartwire://nps-host:5480/DEV?user=u&batchLoad=false
 ```
+
+`batchLoad=false` turns the fast path off. `batchLoadThreshold` is the
+smallest batch that uses it (1 or more). The old name `batchExternalTable=true`
+still works: it means a threshold of 1 unless `batchLoadThreshold` is given;
+`batchExternalTable=false` turns the fast path off.
 
 Measured on the lab appliances (2026-12-08), narrow rows (INTEGER,
 VARCHAR(20), NUMERIC(12,3)):
@@ -477,7 +482,7 @@ VARCHAR(20), NUMERIC(12,3)):
 | 200 | auto-commit | 7.0 s | 0.42 s | 13.2 s | 0.78 s |
 | 10 000 | one transaction | 83.5 s | 0.22 s | 274.9 s | 0.24 s |
 
-What changes with the property on:
+What differs from the row-by-row loop:
 
 - **All or nothing.** One bad row loads no row of the batch (MAXERRORS 1).
   `executeBatch` throws `BatchUpdateException` with no update counts. The
@@ -1023,7 +1028,9 @@ Give a property in the URL query or in the `Properties` object. The driver match
 | `unloadOverwrite` | boolean | `false` | `true` lets an external-table unload replace an existing local file. |
 | `unloadTimestamp` | boolean | `false` | `true` writes an unload whose file name is taken to `NAME.YYYYMMDD-HHMMSS`. See [External-table files](#external-table-files-no-overwrite-656). |
 | `remoteSourceRewrite` | boolean | `true` | `true` rewrites `REMOTESOURCE 'jdbc'` or `'dotnet'` to `'odbc'`. See [Client type and REMOTESOURCE](#client-type-and-remotesource-107). |
-| `batchExternalTable` | boolean | `false` | `true` sends an `INSERT ... VALUES` batch as one external-table load. See [Batch fast path](#batch-fast-path-opt-in-batchexternaltabletrue). |
+| `batchLoad` | boolean | `true` | `false` turns off the automatic external-table load of a large `INSERT ... VALUES` batch. See [Batch fast path](#batch-fast-path-automatic-from-1000-rows). |
+| `batchLoadThreshold` | integer | `1000` | A batch of at least this many rows uses the load. |
+| `batchExternalTable` | boolean | `false` | Old name: `true` means a threshold of 1; `false` turns the fast path off. |
 | `tcpKeepAlive` | boolean | `true` | TCP keepalive on the session socket. |
 | `tcpKeepAliveIdle` | integer, 1..32767 | `60` | Seconds of silence before the first probe. |
 | `tcpKeepAliveInterval` | integer, 1..32767 | `15` | Seconds between probes. |

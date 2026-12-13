@@ -285,10 +285,12 @@ try (Connection c = DriverManager.getConnection(url);
 - External-table high-speed load AND unload (`REMOTESOURCE 'jdbc'`),
   including `.nzlog`/`.nzbad` log-file retrieval.
 
+**Batch inserts:** DBeaver data transfer and Spark write through
+`addBatch`/`executeBatch`. A batch of 1000 rows or more loads through one
+external table by default (property `batchLoad`, `batchLoadThreshold`).
+
 **On the roadmap (throws a clear "not supported yet" until then):**
 - Scrollable/updatable result sets.
-- An external-table fast path for large batches (batches run one statement
-  at a time today).
 - CallableStatement (stored procedures).
 - Maven Central publication (coming soon — for now the jar ships from this
   repository and with Smart Associates platforms).

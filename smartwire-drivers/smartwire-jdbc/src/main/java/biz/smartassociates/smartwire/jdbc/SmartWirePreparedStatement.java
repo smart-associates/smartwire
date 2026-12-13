@@ -614,6 +614,9 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         java.util.List<Object[]> rows = new java.util.ArrayList<>(fastRows);
         fastRows.clear();
         if (rows.isEmpty() || wireRef == null || conn.transactionFailed()) return super.executeBatch();
+        // A small batch is not worth a catalog read and a load; the loop stays the
+        // path there, so its behaviour does not change for ordinary callers.
+        if (rows.size() < conn.batchLoadThreshold) return super.executeBatch();
         java.util.List<ExtBatch.Col> cols;
         try {
             cols = ExtBatch.targets(conn, fastShape);

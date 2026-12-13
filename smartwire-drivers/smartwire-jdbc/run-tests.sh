@@ -153,6 +153,7 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.CatalogB1E2E:SMARTWIRE_TEST_HOSTS"
 # CATALOG-AND-LOAD.md 7.4: the bulk load. Also needs SMARTWIRE_TEST_DB. Objects ICX_JDBC_B2_*, dropped at the end.
 "biz.smartassociates.smartwire.jdbc.BulkLoadB2E2E:SMARTWIRE_TEST_HOSTS"
+"biz.smartassociates.smartwire.jdbc.BatchLoadAutoE2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
   "TlsTest:SMARTWIRE_TEST_HOSTS"
   # Proves sslVerify actually verifies, which TlsTest does not: it only shows
