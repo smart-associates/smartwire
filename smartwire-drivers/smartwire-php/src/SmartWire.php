@@ -295,6 +295,16 @@ final class SmartWire
     /** True while transaction() runs its callable: only the end of the block commits or rolls back. */
     private bool $txBlock = false;
 
+    /**
+     * (B2) True after a load failed in the caller's open transaction once
+     * its INSERT was sent. The server can have inserted the rows although a
+     * check of the driver failed (a count above the rows sent, rows dropped
+     * with no error). Those rows must never be committed: until the
+     * transaction ends, only ROLLBACK runs, and commit() rolls back and
+     * throws 40000. It is cleared when no transaction is open.
+     */
+    private bool $loadFailedTx = false;
+
     /** (B2) The local_data_dir of the connect: the load puts its private directory inside it. */
     private ?string $localDataDir = null;
 
@@ -1370,6 +1380,7 @@ final class SmartWire
     public function commit(): void
     {
         $this->refuseInBlock('commit()');
+        $this->refuseCommitAfterFailedLoad();
         $this->txCall('smartwire_commit', 'COMMIT');
     }
 
@@ -1430,6 +1441,7 @@ final class SmartWire
             throw $e;
         }
         $this->txBlock = false;
+        $this->refuseCommitAfterFailedLoad();
         $this->txCall('smartwire_commit', 'COMMIT');
         return $result;
     }
@@ -1440,12 +1452,19 @@ final class SmartWire
         $this->notices = [];
         $this->lastTag = null;
         $this->requireOpen();
-        $this->afterCall(function () use ($fn, $what): void {
-            if ((int) self::$ffi->$fn($this->conn) !== 0) {
-                throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $what, [],
-                                    $this->libSqlState());
-            }
-        });
+        // (B2) The mark of a failed load belongs to one transaction: read
+        // the state before and after, so that it ends with that transaction.
+        $this->transactionStatus();
+        try {
+            $this->afterCall(function () use ($fn, $what): void {
+                if ((int) self::$ffi->$fn($this->conn) !== 0) {
+                    throw self::failure((string) self::cstr(self::$ffi->smartwire_error($this->conn)), $what, [],
+                                        $this->libSqlState());
+                }
+            });
+        } finally {
+            $this->transactionStatus();
+        }
     }
 
     /**
@@ -1459,9 +1478,42 @@ final class SmartWire
     public function transactionStatus(): int
     {
         if ($this->conn === null) {
+            $this->loadFailedTx = false;
             return self::TX_IDLE;
         }
-        return (int) self::$ffi->smartwire_transaction_status($this->conn);
+        $status = (int) self::$ffi->smartwire_transaction_status($this->conn);
+        if ($status === self::TX_IDLE) {
+            $this->loadFailedTx = false;
+        }
+        // (B2) A load that failed in this transaction failed it, also when
+        // the server finished the INSERT.
+        return $this->loadFailedTx ? self::TX_FAILED : $status;
+    }
+
+    /** (B2) SmartWireLoad calls this after a failed load in the caller's transaction (see $loadFailedTx). */
+    private function failTransactionAfterLoad(): void
+    {
+        if ($this->inTransaction()) {
+            $this->loadFailedTx = true;
+        }
+    }
+
+    /**
+     * (B2) With $loadFailedTx set, roll back and throw 40000 in place of a
+     * COMMIT: the rows of the failed load must not be committed.
+     */
+    private function refuseCommitAfterFailedLoad(): void
+    {
+        if ($this->transactionStatus() === self::TX_IDLE || !$this->loadFailedTx) {
+            return;
+        }
+        try {
+            $this->txCall('smartwire_rollback', 'ROLLBACK');
+        } finally {
+            $this->loadFailedTx = false;
+        }
+        throw new SmartWireException('the transaction was rolled back, not committed: a load in it failed '
+                                     . '(SQLSTATE 40000)', '40000');
     }
 
     /**
@@ -1803,7 +1855,9 @@ final class SmartWire
      *   fails the load). A row is never dropped in silence.
      * - Transactions: with no transaction open the load runs CREATE TABLE
      *   and the INSERT in one transaction of its own. In your transaction it
-     *   never commits; after a failure call rollBack().
+     *   never commits. A failure after the INSERT was sent marks your
+     *   transaction failed: only ROLLBACK runs, and commit() rolls back and
+     *   throws 40000. Call rollBack().
      * - The rows go through a private temporary directory (mode 0700, inside
      *   local_data_dir when it is set) that is deleted in every case.
      * @param iterable<array<int|string, mixed>> $rows
@@ -2424,6 +2478,15 @@ final class SmartWire
                 'COMMIT or ROLLBACK in the SQL text inside transaction(): the block commits or rolls back '
                 . 'at its end; nothing was sent', '25000');
         }
+        // (B2) After a failed load in this transaction only ROLLBACK (or
+        // ABORT) may run: a COMMIT in the SQL text would store the rows of
+        // the failed load. The server does not know that the load failed.
+        if ($this->loadFailedTx && $this->transactionStatus() !== self::TX_IDLE
+            && !in_array(self::firstWord($sql), ['ROLLBACK', 'ABORT'], true)) {
+            throw new SmartWireException(
+                'the transaction failed: a load in it failed after its INSERT ran; call rollBack(); nothing was sent',
+                '25P02');
+        }
         // (B2) The SET DATESTYLE guard of libsmartwire ends a "--" comment
         // only at LF, does not count nested block comments and reads only a
         // plain word. NPS accepts SET "DATESTYLE" and SET "datestyle" too
@@ -2461,6 +2524,20 @@ final class SmartWire
      * literal or comment), the first keyword and every ROLLBACK or ABORT
      * word count, so that the check may refuse more, never less.
      */
+    /** (B2) The first word of the SQL text in upper case, after blanks and comments; '' when there is none. */
+    private static function firstWord(string $sql): string
+    {
+        try {
+            $code = SmartWireCatalog::codePositions($sql);
+        } catch (SmartWireException $e) {
+            return '';
+        }
+        foreach ($code as $i) {
+            return preg_match('/\G[A-Za-z_]+/', $sql, $m, 0, $i) ? strtoupper($m[0]) : '';
+        }
+        return '';
+    }
+
     private static function endsTransaction(string $sql): bool
     {
         // Most SQL has no such word: skip the scan of a long statement.
@@ -9604,7 +9681,8 @@ final class SmartWireLoad
      */
     private static function kept(bool $ownTx): string
     {
-        return $ownTx ? '; the load is rolled back' : '; the INSERT ran in your open transaction: call rollBack()';
+        return $ownTx ? '; the load is rolled back' : '; the INSERT ran in your open transaction, and the driver marked it failed: '
+                                                    . 'call rollBack() (commit() rolls back and throws 40000)';
     }
 
     private static function execute(SmartWire $nz, array $doc, array $version, string $label, string $qualified,
@@ -9636,6 +9714,7 @@ final class SmartWireLoad
         $ownTx = !$nz->inTransaction();
         $created = false;
         $commitTried = false;
+        $insertSent = false;
         $bad = [];
         $inserted = 0;
         try {
@@ -9650,6 +9729,7 @@ final class SmartWireLoad
                 if (self::$beforeInsertHook !== null) {
                     (self::$beforeInsertHook)($work);
                 }
+                $insertSent = true;
                 try {
                     $tag = $nz->queryResult($insertSql)->getTag();
                 } catch (SmartWireException $e) {
@@ -9702,6 +9782,12 @@ final class SmartWireLoad
                 }
             } elseif ($created && !$ownTx) {
                 self::dropCreated($nz, self::statement($doc, 'drop_table', $version, ['table' => $qualified]), $qualified, $label);
+            }
+            if (!$ownTx && $insertSent) {
+                // The server can have inserted the rows of this failed load
+                // into the caller's transaction. Fail that transaction, so
+                // that commit() rolls back and never stores them.
+                (fn() => $this->failTransactionAfterLoad())->call($nz);
             }
             throw $e;
         }

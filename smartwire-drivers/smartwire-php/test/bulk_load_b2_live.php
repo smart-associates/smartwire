@@ -21,6 +21,7 @@ require_once __DIR__ . '/../src/SmartWire.php';
 use SmartAssociates\SmartWire\SmartWire;
 use SmartAssociates\SmartWire\SmartWireBadRowsException;
 use SmartAssociates\SmartWire\SmartWireException;
+use SmartAssociates\SmartWire\SmartWireLoad;
 use SmartAssociates\SmartWire\SmartWireValue;
 
 $failed = 0;
@@ -130,6 +131,30 @@ foreach (array_filter(explode(',', getenv('SMARTWIRE_TEST_HOSTS'))) as $i => $ho
         $nz->rollBack();
         check((int) $nz->query('SELECT COUNT(*) AS N FROM "' . $S . '".ICX_PHP_B2_EX WHERE ID = 7')[0]['N'] === 0,
               'rollBack() removes the rows that the load inserted into an existing table');
+
+        /* 6b. A load that fails a check of the driver AFTER the server
+         * inserted rows, in the caller's transaction: the hook removes the
+         * last record from the file, so the server inserts 2 of 3 rows with
+         * no error. commit() must roll back, and no row may stay. */
+        SmartWireLoad::$beforeInsertHook = function (string $work): void {
+            foreach (glob($work . '/*') as $f) {
+                if (is_file($f)) {
+                    $lines = explode("\n", rtrim((string) file_get_contents($f), "\n"));
+                    array_pop($lines);
+                    file_put_contents($f, implode("\n", $lines) . "\n");
+                }
+            }
+        };
+        $nz->beginTransaction();
+        $e = thrown(fn() => $nz->loadRows('icx_php_b2_ex', [[81, 'a', 'b'], [82, 'c', 'd'], [83, 'e', 'f']]));
+        SmartWireLoad::$beforeInsertHook = null;
+        check($e instanceof SmartWireBadRowsException && str_contains($e->getMessage(), 'inserted 2 of 3'),
+              'the server dropped a row with no error: the load fails', $e ? $e->getMessage() : 'no error');
+        check($nz->transactionStatus() === SmartWire::TX_FAILED, 'the driver marked the caller\'s transaction failed');
+        $c = thrown(fn() => $nz->commit());
+        check($c instanceof SmartWireException && $c->getSqlState() === '40000', 'commit() rolls back and throws 40000');
+        check((int) $nz->query('SELECT COUNT(*) AS N FROM "' . $S . '".ICX_PHP_B2_EX WHERE ID BETWEEN 81 AND 83')[0]['N'] === 0,
+              'no row of the failed load was committed');
 
         /* 7. A plain lower-case name with ß loads into the upper-case table. */
         $r = $nz->loadRows("icx_php_b2_stra\u{DF}e", [[1]], ['id']);

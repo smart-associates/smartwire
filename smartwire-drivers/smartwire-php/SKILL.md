@@ -79,7 +79,8 @@ Names fold with `foldName()` (plain names trimmed; a plain dotted name is
 refused). `MAXERRORS` is `$maxErrors + 1`. More logged bad rows than
 `$maxErrors` throws `SmartWireBadRowsException` (22000); else the server
 SQLSTATE. No transaction open: BEGIN, CREATE, INSERT, COMMIT (ROLLBACK on
-failure). In the caller's transaction: no COMMIT, caller calls `rollBack()`.
+failure). In the caller's transaction: no COMMIT; a failure after the INSERT marks
+the transaction failed (only ROLLBACK runs; `commit()` rolls back, 40000).
 Work dir 0700, file 0600, deleted always (WARNING when the delete fails).
 Messages and logs never show a field value. Every `--` scanner ends a
 comment at CR or LF; for libsmartwire the driver adds an LF after a CR

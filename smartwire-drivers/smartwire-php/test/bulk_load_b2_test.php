@@ -461,6 +461,51 @@ try {
     $e = thrown(fn() => $nz->loadRows('over', [[1]]));
     check($e instanceof SmartWireLoadException && str_contains($e->getMessage(), 'call rollBack()') && !in_array('ROLLBACK', $since($m), true),
           'a failure in the caller\'s transaction names rollBack() and does not roll back by itself');
+    // The server inserted the rows of the failed load (OVER answers more
+    // rows than sent). They must never be committed.
+    check($nz->transactionStatus() === SmartWire::TX_FAILED, 'a failed load marks the caller\'s transaction failed');
+    $m = $mark();
+    foreach (['SELECT 1', 'COMMIT', 'END', "/* x */ commit", 'INSERT INTO T VALUES (1); ROLLBACK'] as $q) {
+        $e = thrown(fn() => $nz->query($q));
+        check($e instanceof SmartWireException && $e->getSqlState() === '25P02', 'after the failed load the text ' . json_encode($q) . ' is refused (25P02)');
+    }
+    $e = thrown(fn() => $nz->prepare('COMMIT'));
+    check($e instanceof SmartWireException && $e->getSqlState() === '25P02', 'after the failed load prepare("COMMIT") is refused');
+    check($since($m) === [], 'nothing was sent for the refused texts');
+    $e = thrown(fn() => $nz->commit());
+    $s = $since($m);
+    check($e instanceof SmartWireException && $e->getSqlState() === '40000' && $s === ['ROLLBACK'],
+          'commit() after the failed load sends ROLLBACK, not COMMIT, and throws 40000 (' . json_encode($s) . ')');
+    check($nz->transactionStatus() === SmartWire::TX_IDLE && $nz->queryResult('SELECT 2')->getTag() === 'SELECT', 'after it no transaction is open and the connection works');
+    // ROLLBACK in the SQL text ends the failed transaction too.
+    $nz->beginTransaction();
+    thrown(fn() => $nz->loadRows('short', [[1], [2]]));
+    $m = $mark();
+    check($nz->transactionStatus() === SmartWire::TX_FAILED, 'rows dropped with no error mark the caller\'s transaction failed');
+    $nz->execute('ROLLBACK');
+    check($since($m) === ['ROLLBACK'] && $nz->transactionStatus() === SmartWire::TX_IDLE, 'ROLLBACK in the SQL text runs and ends the failed transaction');
+    // The mark ends with its transaction: ROLLBACK in the text, then a new
+    // transaction at once (no state read between them).
+    $nz->beginTransaction();
+    thrown(fn() => $nz->loadRows('over', [[1]]));
+    $nz->execute('ROLLBACK');
+    $nz->beginTransaction();
+    $e = thrown(fn() => $nz->loadRows('in_tx', [[1]], ['a']));
+    check($e === null && $nz->transactionStatus() === SmartWire::TX_ACTIVE,
+          'a new transaction after ROLLBACK in the text is not failed; a good load leaves it active' . ($e ? ' (' . $e->getMessage() . ')' : ''));
+    // A block that catches the load error: the end of transaction() rolls back.
+    $nz->rollBack();
+    $m = $mark();
+    $e = thrown(fn() => $nz->transaction(function (SmartWire $c) {
+        try {
+            $c->loadRows('over', [[1]]);
+        } catch (SmartWireLoadException $ignored) {
+        }
+    }));
+    $s = $since($m);
+    check($e instanceof SmartWireException && $e->getSqlState() === '40000' && !in_array('COMMIT', $s, true) && end($s) === 'ROLLBACK',
+          'transaction(): a caught load error still rolls the block back and throws 40000 (' . json_encode($s) . ')');
+    $nz->beginTransaction();
     $nz->rollBack();
     $nz->beginTransaction();
     $m = $mark();
