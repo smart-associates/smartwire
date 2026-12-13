@@ -1,5 +1,7 @@
 package smartwire
 
+import "strings"
+
 // #488: the driver sets DateStyle ISO at connect and parses ISO date text
 // only. A SQL SET DATESTYLE changes the text of every later DATE and
 // TIMESTAMP, and the reads then fail with an unclear error, also for the next
@@ -11,7 +13,7 @@ var errSetDatestyle = &Error{Severity: "ERROR", Code: "0A000",
 	Message: "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in the ISO style only, and another DateStyle makes it decode dates wrongly (#488); format a date in SQL with TO_CHAR"}
 
 // setsDatestyle reports whether a statement of q is SET [SESSION | LOCAL]
-// DATESTYLE. Statements are split at a ';' outside literals, quoted
+// DATESTYLE. The name may be in double quotes (SET "datestyle"). Statements are split at a ';' outside literals, quoted
 // identifiers and comments.
 func setsDatestyle(q string) bool {
 	start := true
@@ -24,9 +26,9 @@ func setsDatestyle(q string) bool {
 			start = false
 			w, j := nextWord(q, i)
 			if w == "SET" {
-				w, j = nextWord(q, j)
+				w, j = setName(q, j)
 				if w == "SESSION" || w == "LOCAL" {
-					w, _ = nextWord(q, j)
+					w, _ = setName(q, j)
 				}
 				if w == "DATESTYLE" {
 					return true
@@ -60,4 +62,36 @@ func setsDatestyle(q string) bool {
 		}
 	}
 	return false
+}
+
+// setName returns the word after SET (or after SET SESSION) in upper case,
+// and the index after it. QUOTED SET NAME (review of #1126): NPS accepts
+// SET "DATESTYLE" TO 'SQL' and SET "datestyle" TO 'SQL' (proven live on
+// 7.2 and 11.2), and the date reads then break. So a double-quoted name is
+// read by its content ("" is one quote) and compared without case, like
+// the plain word. A quoted SESSION or LOCAL is a parameter name, not the
+// keyword, so it comes back with a leading quote mark.
+func setName(q string, i int) (string, int) {
+	w, j := nextWord(q, i)
+	if w != "" || j >= len(q) || q[j] != '"' {
+		return w, j
+	}
+	var b strings.Builder
+	for k := j + 1; k < len(q); k++ {
+		if q[k] != '"' {
+			b.WriteByte(q[k])
+			continue
+		}
+		if k+1 < len(q) && q[k+1] == '"' {
+			b.WriteByte('"')
+			k++
+			continue
+		}
+		name := strings.ToUpper(b.String())
+		if name == "SESSION" || name == "LOCAL" {
+			name = `"` + name
+		}
+		return name, k + 1
+	}
+	return "", len(q) // an unterminated quote: the server refuses the text
 }

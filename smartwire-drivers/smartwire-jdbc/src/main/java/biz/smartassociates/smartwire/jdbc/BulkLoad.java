@@ -107,7 +107,108 @@ final class BulkLoad {
             if (!(doc.get(n) instanceof List)) throw new SQLException("bulk-load.json: '" + n + "' must be a list", RULES);
         for (String n : new String[]{"escape_rules", "csv_rules"})
             if (!(doc.get(n) instanceof Map)) throw new SQLException("bulk-load.json: '" + n + "' must be an object", RULES);
+        checkRuleKeys(doc);
         return doc;
+    }
+
+    /** The column encodings that the Writer implements. */
+    static final Set<String> ENCODINGS = Set.of("latin9", "utf-8", "ascii", "binary");
+    /** The float text forms that valueText implements. */
+    static final Set<String> FLOAT_FORMS = Set.of("positional", "shortest");
+    private static final Set<String> STATS = Set.of("min_value", "max_value", "precision", "scale", "max_chars", "max_bytes");
+    private static final Set<String> OPTION_PLACEHOLDERS = Set.of("maxerrors", "logdir");
+    private static final Set<String> CSV_KEYS = Set.of("encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends",
+        "skip_empty_lines", "conflict_kind", "about");
+    private static final Set<String> ESCAPE_KEYS = Set.of("delimiter", "escape", "null_marker", "record_end", "escaped_characters",
+        "refused_characters", "about", "proof");
+
+    private static SQLException unknownRule(String what) {
+        return new SQLException("bulk-load.json: " + what + "; this driver does not implement it", RULES);
+    }
+
+    private static boolean ascii(Object v) {
+        return v instanceof String && !((String) v).isEmpty() && ((String) v).chars().allMatch(c -> c < 0x80);
+    }
+
+    /**
+     * RULE KEYS (review of #1117, N4): every key of csv_rules and
+     * escape_rules, and every encoding, form and kind value, is one that this
+     * reader implements. CsvReader reads an unquoted empty field as NULL, a
+     * quoted empty field as the empty string, and CR LF, LF and CR as record
+     * ends; a file that asks for another behaviour is refused, never read
+     * with the hard-coded one. An unknown encoding was read as ASCII.
+     */
+    @SuppressWarnings("unchecked")
+    static void checkRuleKeys(Map<String, Object> doc) throws SQLException {
+        Map<String, Object> csv = map(doc, "csv_rules");
+        for (String k : csv.keySet()) if (!CSV_KEYS.contains(k)) throw unknownRule("csv_rules has the key '" + k + "'");
+        if (!"utf-8".equals(csv.get("encoding"))) throw unknownRule("csv_rules.encoding is '" + csv.get("encoding") + "' (only utf-8 is known)");
+        if (!"null".equals(csv.get("unquoted_empty")))
+            throw unknownRule("csv_rules.unquoted_empty is '" + csv.get("unquoted_empty") + "' (only null is known)");
+        if (!"empty_string".equals(csv.get("quoted_empty")))
+            throw unknownRule("csv_rules.quoted_empty is '" + csv.get("quoted_empty") + "' (only empty_string is known)");
+        for (String k : new String[]{"strip_bom", "skip_empty_lines"})
+            if (!(csv.get(k) instanceof Boolean)) throw unknownRule("csv_rules." + k + " is not true or false");
+        Object ends = csv.get("record_ends");
+        if (!(ends instanceof List) || ((List<?>) ends).size() != 3 || !new HashSet<>((List<?>) ends).equals(Set.of("\r\n", "\n", "\r")))
+            throw unknownRule("csv_rules.record_ends is not [CR LF, LF, CR] (the only record ends that the reader knows)");
+        Set<Object> kinds = new HashSet<>();
+        if (doc.get("value_kinds") instanceof List)
+            for (Object r : (List<?>) doc.get("value_kinds")) if (r instanceof Map) kinds.add(((Map<?, ?>) r).get("kind"));
+        if (!kinds.contains(csv.get("conflict_kind")))
+            throw unknownRule("csv_rules.conflict_kind is '" + csv.get("conflict_kind") + "', not a value kind");
+
+        Map<String, Object> esc = map(doc, "escape_rules");
+        for (String k : esc.keySet()) if (!ESCAPE_KEYS.contains(k)) throw unknownRule("escape_rules has the key '" + k + "'");
+        for (String k : new String[]{"delimiter", "escape", "null_marker", "record_end"})
+            if (!ascii(esc.get(k))) throw unknownRule("escape_rules." + k + " is not an ASCII text");
+        if (((String) esc.get("escape")).length() != 1) throw unknownRule("escape_rules.escape is not one character");
+        for (String k : new String[]{"escaped_characters", "refused_characters"}) {
+            Object l = esc.get(k);
+            boolean ok = l instanceof List;
+            if (ok) for (Object c : (List<?>) l) ok &= c instanceof String && ((String) c).length() == 1;
+            if (!ok) throw unknownRule("escape_rules." + k + " is not a list of single characters");
+        }
+
+        for (Map<String, Object> r : on(list(doc, "column_encodings")))
+            if (!ENCODINGS.contains(r.get("encoding")))
+                throw unknownRule("column_encodings has the encoding '" + r.get("encoding") + "' (known: " + new TreeSet<>(ENCODINGS) + ")");
+        for (Map<String, Object> r : on(list(doc, "float_text_rules")))
+            if (!FLOAT_FORMS.contains(r.get("form")))
+                throw unknownRule("float_text_rules has the form '" + r.get("form") + "' (known: " + new TreeSet<>(FLOAT_FORMS) + ")");
+        for (Map<String, Object> r : on(list(doc, "text_rules")))
+            if (!TextRules.KNOWN.contains(r.get("kind")))
+                throw unknownRule("text_rules has the kind '" + r.get("kind") + "', which cannot come from CSV text");
+        for (Map<String, Object> r : on(list(doc, "value_refusals")))
+            if (!(r.get("ignore_case") instanceof Boolean)) throw unknownRule("value_refusals.ignore_case is not true or false");
+        // (a) a limit names a known stat, with the keys stat, min and max only;
+        // (b) a template names known stats. A misspelt name would otherwise
+        // fail at the first load that needs the row, or pick the wrong type.
+        for (Map<String, Object> r : on(list(doc, "type_rules"))) {
+            if (r.get("limits") instanceof List)
+                for (Object o : (List<?>) r.get("limits")) {
+                    if (!(o instanceof Map) || !STATS.contains(((Map<?, ?>) o).get("stat"))
+                            || !Set.of("stat", "min", "max").containsAll(((Map<?, ?>) o).keySet()))
+                        throw unknownRule("type_rules has a limit with an unknown stat or key (known stats: " + new TreeSet<>(STATS)
+                            + "; keys stat, min, max)");
+                }
+            Matcher m = PLACEHOLDER.matcher(String.valueOf(r.get("template") == null ? "" : r.get("template")));
+            while (m.find())
+                if (!STATS.contains(m.group(1))) throw unknownRule("type_rules has the template placeholder {" + m.group(1) + "}");
+        }
+        // (c) using_options names only maxerrors and logdir.
+        for (Map<String, Object> r : on(list(doc, "using_options"))) {
+            Matcher m = PLACEHOLDER.matcher(String.valueOf(r.get("value") == null ? "" : r.get("value")));
+            while (m.find())
+                if (!OPTION_PLACEHOLDERS.contains(m.group(1))) throw unknownRule("using_options has the placeholder {" + m.group(1) + "}");
+        }
+    }
+
+    /** Active rows only (7.5 rule 11): a row that is switched off may name a value that this driver does not know yet. */
+    private static List<Map<String, Object>> on(List<Map<String, Object>> rows) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> r : rows) if (Boolean.TRUE.equals(r.get("is_active"))) out.add(r);
+        return out;
     }
 
     @SuppressWarnings("unchecked")
@@ -278,7 +379,8 @@ final class BulkLoad {
 
     private static String dateText(LocalDate d) throws BadValue {
         int y = d.getYear();
-        if (y < 1 || y > 9999) throw new BadValue("the year " + y + " is outside 1 to 9999");
+        // EXCEPTION PRIVACY: the year is a part of the value, so the message does not give it.
+        if (y < 1 || y > 9999) throw new BadValue("the year is outside 1 to 9999");
         String ys = Integer.toString(y);
         return "0000".substring(ys.length()) + ys + "-" + twoDigits(d.getMonthValue()) + "-" + twoDigits(d.getDayOfMonth());
     }
@@ -366,7 +468,7 @@ final class BulkLoad {
     static final class TextRules {
         final List<Pattern> patterns = new ArrayList<>();
         final List<String> kinds = new ArrayList<>();
-        private static final Set<String> KNOWN = Set.of("integer", "decimal", "float", "boolean", "date", "timestamp", "time", "text");
+        static final Set<String> KNOWN = Set.of("integer", "decimal", "float", "boolean", "date", "timestamp", "time", "text");
 
         TextRules(Map<String, Object> doc, int[] version) throws SQLException {
             for (Map<String, Object> r : active(list(doc, "text_rules"), version)) {
@@ -380,7 +482,8 @@ final class BulkLoad {
         String kind(String text) throws SQLException {
             for (int i = 0; i < patterns.size(); i++)
                 if (patterns.get(i).matcher(text).matches() && converts(kinds.get(i), text)) return kinds.get(i);
-            throw new SQLException("text_rules: no rule reads the value '" + text + "'", RULES);
+            // EXCEPTION PRIVACY: the length, never the value; the caller adds the line and the column.
+            throw new SQLException("text_rules: no rule reads a value of " + text.codePointCount(0, text.length()) + " characters", RULES);
         }
     }
 
@@ -446,6 +549,11 @@ final class BulkLoad {
             String t = sqlType.toUpperCase(Locale.ROOT);
             encoding = String.valueOf(firstMatch(list(doc, "column_encodings"), version, "format_type_pattern", t, "column_encodings").get("encoding"));
             floatForm = String.valueOf(firstMatch(list(doc, "float_text_rules"), version, "format_type_pattern", t, "float_text_rules").get("form"));
+            // RULE KEYS: a value that the Writer does not implement is an error
+            // here, before the CREATE and the INSERT, also for a document that
+            // did not pass check().
+            if (!ENCODINGS.contains(encoding)) throw unknownRule("column_encodings has the encoding '" + encoding + "' for " + t);
+            if (!FLOAT_FORMS.contains(floatForm)) throw unknownRule("float_text_rules has the form '" + floatForm + "' for " + t);
             for (Map<String, Object> r : active(list(doc, "value_refusals"), version)) {
                 if (!Pattern.compile(String.valueOf(r.get("format_type_pattern")), Pattern.DOTALL).matcher(t).lookingAt()) continue;
                 int flags = Pattern.DOTALL | (Boolean.TRUE.equals(r.get("ignore_case")) ? Pattern.CASE_INSENSITIVE : 0);
@@ -534,7 +642,9 @@ final class BulkLoad {
             switch (encoding) {
                 case "latin9": return Charset.forName("ISO-8859-15");
                 case "utf-8": return StandardCharsets.UTF_8;
-                default: return StandardCharsets.US_ASCII;
+                case "ascii": return StandardCharsets.US_ASCII;
+                // RULE KEYS: bindRules refuses an unknown encoding first; it is never read as ASCII.
+                default: throw new IllegalStateException("unknown column encoding '" + encoding + "'");
             }
         }
 
@@ -560,7 +670,8 @@ final class BulkLoad {
                     throw new BadValue(String.format(Locale.ROOT, "the character U+%04X cannot load (the server refuses it)", (int) s.charAt(i)));
             for (int i = 0; i < col.refusals.size(); i++)
                 if (col.refusals.get(i).matcher(s).matches())
-                    throw new BadValue("'" + s + "' cannot load into " + col.sqlType + ": " + col.refusalReasons.get(i));
+                    // EXCEPTION PRIVACY (review of #1117, N5): the rule's reason, never the value.
+                    throw new BadValue("the value cannot load into " + col.sqlType + ": " + col.refusalReasons.get(i));
             StringBuilder t = new StringBuilder(s.length() + 8);
             for (int i = 0; i < s.length(); i++) {
                 char c = s.charAt(i);
@@ -575,22 +686,26 @@ final class BulkLoad {
                 bb.get(out);
                 return out;
             } catch (CharacterCodingException e) {
-                // Never replace a character: the caller must see the value.
-                int bad = firstUnencodable(t, col.encoding);
+                // Never replace a character. EXCEPTION PRIVACY: the message gives
+                // the code point and its place, not the character of the value.
+                int[] bad = firstUnencodable(s, col.encoding);
                 throw new BadValue(col.encoding.toUpperCase(Locale.ROOT) + " cannot hold the character "
-                    + (bad < 0 ? "?" : new String(Character.toChars(bad)) + String.format(Locale.ROOT, " (U+%04X)", bad)));
+                    + (bad == null ? "of the value" : String.format(Locale.ROOT, "U+%04X at character %d of the value", bad[0], bad[1])));
             }
         }
 
-        private static int firstUnencodable(CharSequence t, String encoding) {
+        /** {code point, 1-based character number} of the first character that the encoding cannot hold, or null. */
+        private static int[] firstUnencodable(CharSequence t, String encoding) {
             CharsetEncoder enc = charset(encoding).newEncoder();
+            int k = 0;
             for (int i = 0; i < t.length(); ) {
                 int cp = Character.codePointAt(t, i);
+                k++;
                 String one = new String(Character.toChars(cp));
-                if (!enc.canEncode(one)) return cp;
+                if (!enc.canEncode(one)) return new int[]{cp, k};
                 i += Character.charCount(cp);
             }
-            return -1;
+            return null;
         }
     }
 
@@ -702,7 +817,9 @@ final class BulkLoad {
                     continue;
                 }
                 if (state == AFTER_QUOTE)
-                    throw new SQLException("loadCsv: line " + lineNo + ": the character '" + (char) c + "' follows a closing quote", ARG);
+                    // EXCEPTION PRIVACY: the code point, not the character of the field.
+                    throw new SQLException("loadCsv: line " + lineNo + String.format(Locale.ROOT, ": the character U+%04X", c)
+                        + " follows a closing quote", ARG);
                 if (state == START && quote != null && c == quote) { state = QUOTED; wasQuoted = true; continue; }
                 state = UNQUOTED;
                 buf.append((char) c);
@@ -807,8 +924,9 @@ final class BulkLoad {
     }
 
     /**
-     * The bad rows for a WARNING or INFO log line: the row, the CSV line, the
-     * column and the error class, never the reason text (it can quote the field).
+     * The bad rows for a WARNING or INFO log line and for an exception
+     * message: the row, the CSV line, the column and the error class, never
+     * the reason text (it can quote the field). LOG and EXCEPTION PRIVACY.
      */
     static String describeForLog(List<SmartWireLoad.BadRow> bad) {
         StringBuilder s = new StringBuilder();
@@ -840,8 +958,50 @@ final class BulkLoad {
         return k.isEmpty() ? "no reason class" : k;
     }
 
+    /**
+     * SPARSE CSV LINE MAP (review of #1117, S2): the file line of each CSV
+     * record. A long[] per record took 8 bytes a row (1.6 GB at 200M rows)
+     * and an int index overflowed at 2^31 rows. This map keeps an entry only
+     * where a record does not start on the line of the last entry plus the
+     * record distance: after a skipped empty line or a quoted line break.
+     */
+    static final class LineMap {
+        private long[] recs = new long[8], lines = new long[8];
+        private int n;
+        private long count;
+
+        void clear() { n = 0; count = 0; }
+
+        /** Record count+1 starts on line. */
+        void add(long line) {
+            count++;
+            if (n > 0 && lines[n - 1] + (count - recs[n - 1]) == line) return;
+            if (n == recs.length) {
+                recs = java.util.Arrays.copyOf(recs, n * 2);
+                lines = java.util.Arrays.copyOf(lines, n * 2);
+            }
+            recs[n] = count;
+            lines[n] = line;
+            n++;
+        }
+
+        /** The line of the 1-based record, or 0 when it is unknown. */
+        long lineOf(long record) {
+            if (record < 1 || record > count || n == 0) return 0;
+            int lo = 0, hi = n - 1;
+            while (lo < hi) {
+                int mid = (lo + hi + 1) >>> 1;
+                if (recs[mid] <= record) lo = mid; else hi = mid - 1;
+            }
+            return lines[lo] + (record - recs[lo]);
+        }
+
+        /** The number of kept entries (tests). */
+        int entries() { return n; }
+    }
+
     /** The bad rows that the server logged in the .nzlog files of the work directory. */
-    static List<SmartWireLoad.BadRow> badRows(Path work, List<Col> cols, long[] lineOf) {
+    static List<SmartWireLoad.BadRow> badRows(Path work, List<Col> cols, LineMap lineOf) {
         List<SmartWireLoad.BadRow> bad = new ArrayList<>();
         List<Path> logs = new ArrayList<>();
         try (java.util.stream.Stream<Path> s = Files.list(work)) {
@@ -865,7 +1025,7 @@ final class BulkLoad {
                 try { row = Long.parseLong(m.group(1)); colNo = Integer.parseInt(m.group(2)); }
                 catch (NumberFormatException e) { continue; }
                 String col = colNo > 0 && colNo <= cols.size() ? cols.get(colNo - 1).name : Integer.toString(colNo);
-                long line2 = lineOf != null && row > 0 && row <= lineOf.length ? lineOf[(int) row - 1] : 0;
+                long line2 = lineOf == null ? 0 : lineOf.lineOf(row);
                 bad.add(new SmartWireLoad.BadRow(row, line2, col, m.group(3).trim(), m.group(4).trim()));
             }
         }
@@ -909,7 +1069,7 @@ final class BulkLoad {
      */
     static SmartWireLoad.Result load(SmartWireConnection conn, String label, String table, SmartWireLoad.Options o,
                                      List<String[]> given, List<String> names, Pass1 pass1, Pass2 pass2,
-                                     String conflictKind, long[][] lineOf) throws SQLException {
+                                     String conflictKind, LineMap lineOf) throws SQLException {
         Map<String, Object> doc = document();
         int[] version = conn.loadVersion();
         // Owner rule (review of #1110): names follow the SQL identifier rules.
@@ -984,8 +1144,7 @@ final class BulkLoad {
             }
             java.util.function.Consumer<Path> hook = afterFileForTests;
             if (hook != null) hook.accept(work);
-            return execute(conn, doc, version, label, qualified, cols, createSql, data, work, sent, o.maxErrors,
-                lineOf == null ? null : lineOf[0], o);
+            return execute(conn, doc, version, label, qualified, cols, createSql, data, work, sent, o.maxErrors, lineOf, o);
         } finally {
             removeTree(work, label);
         }
@@ -1023,7 +1182,7 @@ final class BulkLoad {
 
     private static SmartWireLoad.Result execute(SmartWireConnection conn, Map<String, Object> doc, int[] version, String label,
                                                 String qualified, List<Col> cols, String createSql, Path data, Path work,
-                                                long sent, int maxErrors, long[] lineOf, SmartWireLoad.Options o) throws SQLException {
+                                                long sent, int maxErrors, LineMap lineOf, SmartWireLoad.Options o) throws SQLException {
         StringBuilder target = new StringBuilder(), ext = new StringBuilder(), options = new StringBuilder();
         for (Col c : cols) {
             target.append(target.length() == 0 ? "" : ", ").append(ident(c.name));
@@ -1049,6 +1208,7 @@ final class BulkLoad {
         boolean ownTx = conn.getAutoCommit();
         boolean[] created = {false};
         long[] inserted = {0};
+        boolean[] ran = {false};
         List<SmartWireLoad.BadRow> bad = new ArrayList<>();
         SmartWireSession.Work<Void> work1 = c -> {
             try (Statement st = conn.createStatement()) {
@@ -1079,18 +1239,22 @@ final class BulkLoad {
                     // rows than max_errors allows; any other server error (a
                     // cancel, a lost link) keeps its own SQLSTATE, with the bad
                     // rows attached as the next exception.
+                    // EXCEPTION PRIVACY (review of #1117, N5): the message names the
+                    // row, the line, the column and the error class. The server
+                    // reason quotes the field; it stays in getBadRows().
                     if (bad.size() > maxErrors)
                         throw new SmartWireLoad.BadRowsException(label + ": the server refused " + bad.size() + " of " + sent
-                            + " rows, and maxErrors is " + maxErrors + ", so nothing is loaded: " + describe(bad), bad, sent, e);
+                            + " rows, and maxErrors is " + maxErrors + ", so nothing is loaded: " + describeForLog(bad), bad, sent, e);
                     if (!bad.isEmpty())
                         e.setNextException(new SmartWireLoad.BadRowsException(label + ": the server logged these bad rows: "
-                            + describe(bad), bad, sent, null));
+                            + describeForLog(bad), bad, sent, null));
                     throw e;
                 } finally {
                     conn.wire().setFileLoad(null);
                     if (SmartWireConnection.LOG.isLoggable(java.util.logging.Level.FINE))
                         SmartWireConnection.LOG.fine(label + ": the server asked for the load file " + guard.asked());
                 }
+                ran[0] = true;   // the server answered the INSERT: any failure below is the driver's own
                 if (!guard.served())
                     // A count from a file that the driver did not send is no proof of a load.
                     throw new SQLException(label + ": the server did not read the client file of the load" + kept(ownTx), STATE);
@@ -1105,7 +1269,7 @@ final class BulkLoad {
                 if (sent - inserted[0] > maxErrors)
                     // MAXERRORS should have failed the statement; a load never drops a row in silence.
                     throw new SmartWireLoad.BadRowsException(label + ": the server inserted " + inserted[0] + " of " + sent
-                        + " rows, and maxErrors is " + maxErrors + ": " + (bad.isEmpty() ? "no bad row is logged" : describe(bad))
+                        + " rows, and maxErrors is " + maxErrors + ": " + (bad.isEmpty() ? "no bad row is logged" : describeForLog(bad))
                         + kept(ownTx), bad, sent, null);
                 return null;
             }
@@ -1114,8 +1278,12 @@ final class BulkLoad {
             if (ownTx) conn.runTransaction(conn, work1);
             else work1.run(conn);
         } catch (SQLException | RuntimeException e) {
+            // 7.5 rule 18: the server's INSERT ran and the driver failed the load (file
+            // never read, count above the rows sent, MAXERRORS ignored). Only ROLLBACK
+            // may follow: a COMMIT would keep rows of a load that the caller saw fail.
             if (created[0] && !ownTx)
                 dropCreated(conn, statement(doc, "drop_table", version, Map.of("table", qualified)), qualified, label);
+            if (ran[0] && !ownTx) conn.markTransactionFailed();
             throw e;
         }
         SmartWireLoad.Result result = new SmartWireLoad.Result(qualified, sent, inserted[0], created[0], bad);
@@ -1248,7 +1416,7 @@ final class BulkLoad {
                 }
             }
         }
-        long[][] lineOf = {new long[16]};
+        LineMap lineOf = new LineMap();
         TextRules[] textRules = {null};
         int[] version = conn.loadVersion();
 
@@ -1276,7 +1444,12 @@ final class BulkLoad {
                     for (int i = 0; i < f.size(); i++) {
                         String text = f.get(i);
                         if (text == null) continue;
-                        String kind = textRules[0].kind(text);
+                        String kind;
+                        try { kind = textRules[0].kind(text); }
+                        catch (SQLException e) {
+                            throw new SQLException(label + ": line " + rec.line + ", column " + cols.get(i).name + ": " + e.getMessage(),
+                                e.getSQLState(), e);
+                        }
                         Object value = kind.equals("integer") ? new BigInteger(text) : kind.equals("decimal") ? new BigDecimal(text) : text;
                         cols.get(i).observe(kind, value, text);
                     }
@@ -1286,6 +1459,7 @@ final class BulkLoad {
         };
         Pass2 pass2 = (cols, w, out) -> {
             long n = 0;
+            lineOf.clear();
             try (CsvReader rd = csv.open()) {
                 for (Record rec = rd.next(); rec != null; rec = rd.next()) {
                     List<String> f = csv.checked(rec, cols);
@@ -1297,12 +1471,10 @@ final class BulkLoad {
                         out.write(b);
                     }
                     out.write(w.end);
-                    if (n == lineOf[0].length) lineOf[0] = java.util.Arrays.copyOf(lineOf[0], lineOf[0].length * 2);
-                    lineOf[0][(int) n] = rec.line;
+                    lineOf.add(rec.line);
                     n++;
                 }
             }
-            lineOf[0] = java.util.Arrays.copyOf(lineOf[0], (int) n);
             return n;
         };
         return load(conn, label, table, o, given, names, pass1, pass2, String.valueOf(rules.get("conflict_kind")), lineOf);
