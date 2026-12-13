@@ -2723,9 +2723,26 @@ def _bulk_text(v, col=None):
     raise _NotBulk(type(v).__name__)
 
 
+def _no_verbatim_prefix(p):
+    """A Windows path without the verbatim prefix \\\\?\\ (or \\\\?\\UNC\\).
+    On Windows os.path.realpath can give a path with this prefix, for
+    example a long path or a path under a prefixed local_data_dir. The
+    driver puts the path into SQL, NPS sends it back in its file request,
+    and the driver compares the two. The prefix is for the Win32 API only:
+    it must not go into SQL, and both sides of a compare must have the
+    same form (review of the Rust port #1118). A POSIX path never starts
+    with a backslash, so this is the same on every platform."""
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
 def _sql_literal_path(p):
-    """#842: a client path as an SQL string literal body."""
-    return p.replace("'", "''")
+    """#842: a client path as an SQL string literal body, without the
+    Windows verbatim prefix (_no_verbatim_prefix)."""
+    return _no_verbatim_prefix(p).replace("'", "''")
 
 
 def _tx_end_statements(sql, rollback_fast_path=False):
@@ -4710,7 +4727,9 @@ class Connection():
         server may read only this file, and write its log files only into
         the directory of the file (CATALOG-AND-LOAD.md section 7; review
         of PR #1110, N1 and N2). _ext_expect_end() ends it."""
-        real = os.path.realpath(path)
+        # The same form as the path in the SQL and as the compare of the
+        # file request (_is_expected_load): no Windows verbatim prefix.
+        real = _no_verbatim_prefix(os.path.realpath(path))
         self._ext_expected_load = real
         self._ext_expected_dir = os.path.dirname(real)
         self._ext_expected_served = False
@@ -7634,7 +7653,7 @@ class Connection():
                       blockSize, hostversion)
 
         expected = self._ext_expected_load
-        if expected is not None and os.path.realpath(filename) != expected:
+        if expected is not None and not self._is_expected_load(filename):
             # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly
             # one file for this statement. Any other file that the server
             # names is refused, also when local_data_dir is not set: a
@@ -7913,6 +7932,12 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
+    def _is_expected_load(self, filename):
+        """True when the file that the server asks for is the file of
+        _ext_expect(). Both sides have no Windows verbatim prefix."""
+        return _no_verbatim_prefix(os.path.realpath(filename)) == \
+            self._ext_expected_load
+
     def _in_expected_dir(self, path):
         """True when the file `path` is directly in the work directory of
         _ext_expect(), after the directory part is resolved."""
@@ -7920,7 +7945,8 @@ class Connection():
         if not base or base in (".", ".."):
             return False
         try:
-            parent = os.path.realpath(os.path.dirname(path) or ".")
+            parent = _no_verbatim_prefix(
+                os.path.realpath(os.path.dirname(path) or "."))
         except OSError:
             return False
         return parent == self._ext_expected_dir

@@ -271,10 +271,6 @@ def _ident(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-def _literal(text):
-    return "'" + text.replace("'", "''") + "'"
-
-
 def _parse_columns(columns):
     """None, or [(name, TYPE or None)] from names and (name, type) pairs."""
     if columns is None:
@@ -908,7 +904,8 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
         raise core.ClientFileError("%s: cannot create the temporary "
                                    "directory: %s" % (label, exc), exc) from exc
     try:
-        data = os.path.join(os.path.realpath(work), "rows.txt")
+        work = os.path.realpath(work)
+        data = os.path.join(work, "rows.txt")
         try:
             fd = os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                          getattr(os, "O_NOFOLLOW", 0) |
@@ -930,21 +927,37 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
     return result
 
 
-def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
-             work, sent, max_errors, line_of):
-    insert_sql = _statement(doc, "insert", version, {
+def _sql_path(path):
+    """A client path as an SQL literal. Review of the Rust port #1118: on
+    Windows os.path.realpath can give a path with the verbatim prefix
+    \\\\?\\. The prefix must not go into the SQL; the driver's file guard
+    compares the server's file request in the same form
+    (core._no_verbatim_prefix)."""
+    return "'" + core._sql_literal_path(path) + "'"
+
+
+def _insert_sql(doc, version, qualified, cols, data, work, max_errors):
+    """The INSERT of the load. data is the file and work its directory,
+    both already resolved (os.path.realpath) by _load."""
+    return _statement(doc, "insert", version, {
         "table": qualified,
         "target_columns": ", ".join(_ident(c.name) for c in cols),
-        "file": _literal(data),
+        "file": _sql_path(data),
         "external_columns": ", ".join(_ident(c.name) + " " + c.sql_type
                                       for c in cols),
         "options": " ".join(
             "%s %s" % (r["option"], _PLACEHOLDER_RE.sub(
                 lambda m: {"maxerrors": str(max_errors + 1),
-                           "logdir": _literal(os.path.realpath(work))}[m.group(1)],
+                           "logdir": _sql_path(work)}[m.group(1)],
                 r["value"]))
             for r in _first_per_option(doc["using_options"], version)),
     })
+
+
+def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
+             work, sent, max_errors, line_of):
+    insert_sql = _insert_sql(doc, version, qualified, cols, data, work,
+                             max_errors)
     # Under autocommit the helper owns one transaction for CREATE TABLE and
     # the INSERT, so that a failure leaves neither a table nor rows. With
     # autocommit off it runs in the caller's transaction and never commits.

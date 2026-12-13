@@ -12,8 +12,11 @@
 Each test makes its guard fire and asserts the dangerous action did not
 happen. Run: python3 test/load_followup_test.py
 """
+import ntpath
 import os
+import re
 import sys
+import types
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,8 +153,84 @@ def test_server_error_keeps_its_sqlstate_below_max_errors():
           "SQLSTATE stays (57014)")
 
 
+# ------------------------------------------------------- 4. Windows paths
+
+WIN_WORK = "\\\\?\\C:\\Users\\a\\AppData\\Local\\Temp\\smartwire-load-1"
+WIN_DATA = WIN_WORK + "\\rows.txt"
+
+
+def _windows_path_module():
+    """ntpath, with a realpath that gives the verbatim prefix, as Windows
+    does for a long path or under a prefixed local_data_dir."""
+    def realpath(p):
+        p = p if p.startswith("\\\\?\\") else ntpath.normpath(p)
+        return p if p.startswith("\\\\?\\") else "\\\\?\\" + p
+    return types.SimpleNamespace(
+        join=ntpath.join, dirname=ntpath.dirname, basename=ntpath.basename,
+        realpath=realpath, sep="\\")
+
+
+def test_no_verbatim_prefix_in_sql_paths():
+    nv = core._no_verbatim_prefix
+    assert nv("\\\\?\\C:\\t\\rows.txt") == "C:\\t\\rows.txt"
+    assert nv("\\\\?\\UNC\\srv\\share\\t") == "\\\\srv\\share\\t"
+    assert nv("C:\\t") == "C:\\t" and nv("/tmp/t") == "/tmp/t"
+    # The load INSERT: the file and the LOGDIR without the prefix.
+    srv, c = _conn()
+    doc = load.document()
+    version = load.catalog.server_version(c)
+    cols = [load._Col("ID", "INTEGER")]
+    sql = load._insert_sql(doc, version, '"ADMIN"."T"', cols, WIN_DATA,
+                           WIN_WORK, 0)
+    assert "\\\\?\\" not in sql, sql
+    assert "EXTERNAL 'C:\\Users\\a\\AppData\\Local\\Temp\\smartwire-load-1" \
+           "\\rows.txt'" in sql, sql
+    assert "LOGDIR 'C:\\Users\\a\\AppData\\Local\\Temp\\smartwire-load-1'" \
+           in sql, sql
+    # The executemany bulk path builds its SQL with the same helper.
+    assert core._sql_literal_path("\\\\?\\C:\\it's") == "C:\\it''s"
+    print("ok   Windows: no \\\\?\\ prefix in the SQL of the load")
+
+
+def test_file_guard_compares_one_form_on_windows():
+    # The SQL holds C:\...\rows.txt, so NPS asks for C:\...\rows.txt and
+    # writes its log into C:\...; realpath gives the prefixed form. Before,
+    # the guard compared the two forms and refused the load's own file.
+    srv, c = _conn()
+    with mock.patch.object(core.os, "path", _windows_path_module()):
+        c._ext_expect(WIN_DATA)
+        try:
+            plain_data = WIN_DATA[4:]
+            assert c._ext_expected_load == plain_data, c._ext_expected_load
+            assert c._is_expected_load(plain_data)
+            assert c._is_expected_load(WIN_DATA)
+            assert not c._is_expected_load(WIN_WORK[4:] + "\\other.txt")
+            assert c._in_expected_dir(WIN_WORK[4:] + "\\T.nzlog")
+            assert not c._in_expected_dir("C:\\Windows\\T.nzlog")
+        finally:
+            c._ext_expect_end()
+    print("ok   Windows: the file guard compares the paths in one form")
+
+
+def test_no_hard_coded_posix_paths():
+    # A refused server write goes to os.devnull (NUL on Windows); every
+    # file path is built with os.path.join.
+    src = os.path.join(HERE, "..", "driver-src", "smartwire")
+    for name in ("core.py", "load.py"):
+        with open(os.path.join(src, name), encoding="utf-8") as f:
+            text = f.read()
+        assert "/dev/null" not in text, name
+        joins = re.findall(r"""\+ *['"]/['"]|['"]/['"] *\+|['"]%s/%s['"]""",
+                           text)
+        assert not joins, (name, joins)
+    print("ok   no hard-coded /dev/null and no '/' path joins")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
     test_plain_dotted_name_is_refused_before_any_file_or_statement()
     test_server_error_keeps_its_sqlstate_below_max_errors()
+    test_no_verbatim_prefix_in_sql_paths()
+    test_file_guard_compares_one_form_on_windows()
+    test_no_hard_coded_posix_paths()
