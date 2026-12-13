@@ -1081,7 +1081,9 @@ sub _sets_datestyle {
     my $code = '';
     pos($sql) = 0;
     while (pos($sql) < length $sql) {
-        if ($sql =~ m{\G(?:'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*)}gc) { $code .= ' '; next }
+        # A '--' comment ends at the first CR or LF, as on NPS: after a bare
+        # CR the server runs the text as code, so the check must read it too.
+        if ($sql =~ m{\G(?:'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\r\n]*)}gc) { $code .= ' '; next }
         if ($sql =~ m{\G/\*}gc) {
             my $at = pos($sql) - 2;
             my $end = _block_comment_end($sql, $at);
@@ -1105,7 +1107,7 @@ sub _first_keyword_is {
     pos($s) = 0;
     while (1) {
         $s =~ m{\G[\s;]+}gc;
-        next if $s =~ m{\G--[^\n]*}gc;
+        next if $s =~ m{\G--[^\r\n]*}gc;    # NPS ends '--' at CR or LF
         if ($s =~ m{\G/\*}gc) {
             my $end = _block_comment_end($s, pos($s) - 2);
             return 0 if $end < 0;
@@ -1157,8 +1159,10 @@ sub _statement_heads {
     # One alternation per step. A pattern with a required substring (such as
     # /\G--/ alone) makes perl search the rest of the text for that
     # substring at every step: quadratic, and every query runs this lexer.
+    # A '--' comment ends at the first CR or LF, as NPS ends it (live on 7.2
+    # and 11.2): a statement after a bare CR is a statement of the text.
     pos($sql) = 0;
-    while ($sql =~ m{\G(?:(\s+|--[^\n]*)|(/\*)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*")|(['"])|(;)
+    while ($sql =~ m{\G(?:(\s+|--[^\r\n]*)|(/\*)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*")|(['"])|(;)
                          |([A-Za-z_][A-Za-z0-9_\$]*)|([^\sA-Za-z_'";/\-]+|.))}gcsx) {
         next if defined $1;
         if (defined $2) {
@@ -2446,8 +2450,13 @@ sub _code_positions {
             }
         }
         elsif ($c eq '-' && substr($sql, $i, 2) eq '--') {
-            my $k = index($sql, "\n", $i);
-            $i = $k < 0 ? $n : $k + 1;
+            # NPS ends a '--' comment at the first CR or LF (live on NPS 7.2
+            # and 11.2: 'SELECT 1 AS a --x' CR ', 2 AS b' gives two columns).
+            # A scan to LF alone would read the code after a bare CR as
+            # comment: a '?' there would not be bound, and a quote there
+            # would hide a bound value from the literal scan.
+            pos($sql) = $i;
+            $i = $sql =~ /\G--[^\r\n]*[\r\n]?/gc ? pos($sql) : $n;
         }
         elsif ($c eq '/' && substr($sql, $i, 2) eq '/*') {
             my $end = _block_comment_end($sql, $i);
