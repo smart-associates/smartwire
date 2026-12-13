@@ -4028,8 +4028,7 @@ class SmartWirePDO extends \PDO
                 $out .= substr($sql, $i, $j - $i + 1);
                 $i = $j + 1;
             } elseif ($ch === '-' && ($sql[$i + 1] ?? '') === '-') {
-                $j = strpos($sql, "\n", $i);
-                $j = $j === false ? $len : $j;
+                $j = SmartWireCatalog::lineCommentEnd($sql, $i);
                 $out .= substr($sql, $i, $j - $i);
                 $i = $j;
             } elseif ($ch === '/' && ($sql[$i + 1] ?? '') === '*') {
@@ -4193,6 +4192,18 @@ final class SmartWireCatalog
     }
 
     /**
+     * The end of a "--" comment that starts at $i: the position of the first
+     * "\r" or "\n" after it, or the length of the text. A bare "\r" ends the
+     * comment too. A scanner that ended it only at "\n" would read the text
+     * after a "\r" as comment, while a server that takes "\r" as a line end
+     * reads it as SQL: a ';' there would pass a check and still run.
+     */
+    public static function lineCommentEnd(string $text, int $i): int
+    {
+        return $i + strcspn($text, "\r\n", $i);
+    }
+
+    /**
      * The end of a block comment that starts at $i (the position of its
      * "/*"): the position after its closing "*" and "/". NPS block comments
      * NEST (live on NPS 7.2 and 11.2): "/* a /* b *\/ c *\/" is ONE comment.
@@ -4254,8 +4265,7 @@ final class SmartWireCatalog
                 $out[] = $i;
                 $i = $k + 1;
             } elseif ($ch === '-' && ($text[$i + 1] ?? '') === '-') {
-                $k = strpos($text, "\n", $i);
-                $i = $k === false ? $n : $k + 1;
+                $i = self::lineCommentEnd($text, $i);
             } elseif ($ch === '/' && ($text[$i + 1] ?? '') === '*') {
                 $end = self::skipBlockComment($text, $i);
                 if ($end === null) {
@@ -4454,8 +4464,7 @@ final class SmartWireCatalog
                 continue;
             }
             if ($ch === '-' && ($sql[$i + 1] ?? '') === '-') {         // a comment holds no placeholder
-                $k = strpos($sql, "\n", $i);
-                $i = $k === false ? $n : $k + 1;
+                $i = self::lineCommentEnd($sql, $i);
                 continue;
             }
             if ($ch === '/' && ($sql[$i + 1] ?? '') === '*') {         // block comments nest
