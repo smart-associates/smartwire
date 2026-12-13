@@ -58,6 +58,16 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   by default, `char_varchar_encoding:` latin1 or utf8 (#954);
   UTF-8 n-types); error-drain on 'E'.
 - Injection-safe `?` params (hostile input inert); real update counts.
+- Catalog names (section 5.1): a named catalog function folds a plain name
+  and a LIKE pattern with the `identifier_case` of the server (`admin` finds
+  ADMIN; per character, so `straße` stays `STRAßE`); a double-quoted name
+  keeps its case; `Catalog.fold_name/2` is the one fold function.
+  `Catalog.fetch/3` does not fold. `Catalog.keys/2` of a missing table raises.
+- DDL render hardening (#944): a `;` outside a literal, text that does not
+  end, a trailing `--` comment and `END_PROC` in a body are refused. NPS
+  nests `/* */` and ends `--` at `\r` or `\n`: all scanners follow it.
+- Section 6: `SmartWire.transaction/2`, `connect(on_connect: fun)`,
+  `Result.command_tag`, `SmartWire.callproc/3`. No cursor, no own pool.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
 - TLS security_level 2/3 via `:ssl`. TWO OTP gotchas solved: (1)
   `Application.ensure_all_started(:ssl)` needed in plain-script runs

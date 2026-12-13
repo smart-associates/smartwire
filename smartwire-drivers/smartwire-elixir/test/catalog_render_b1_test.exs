@@ -20,6 +20,7 @@ System.put_env("SMARTWIRE_SESSION_MACHINE_FILE", "")
 System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 Code.require_file("support/scripted_nps.exs", __DIR__)
+Code.require_file("support/ext_ddl_shape.exs", __DIR__)
 
 defmodule CatalogRenderB1Test do
   import ScriptedNps
@@ -203,6 +204,23 @@ defmodule CatalogRenderB1Test do
     end))
     m = raised(fn -> render(tail, "view", vp, vrows) end)
     check("a clause that adds text after the end of a statement is refused", is_binary(m) and m =~ "adds text after the end of a statement", inspect(m))
+
+    # The shape check of an external table DDL (the live scripts use it too).
+    {ep, erows} = rows_of("external_table")
+    ext = render("external_table", ep, erows)
+    check("the external table DDL of the recorded rows has columns and USING options", ExtDdlShape.problems(hd(ext)) == [], inspect(ExtDdlShape.problems(hd(ext))))
+    check("the full external table DDL text", hd(ext) =~ "CREATE EXTERNAL TABLE \"ADMIN\".\"E1\"\n(\n    \"ID\" INTEGER,\n" and hd(ext) =~ "USING\n(\n    DATAOBJECT ('/tmp/e 1.csv')\n    DELIMITER '|'\n", hd(ext))
+    for {what, text, word} <- [
+          {"an empty column list", "CREATE EXTERNAL TABLE \"A\".\"B\"\n(\n\n)\nUSING\n(\n    DATAOBJECT ('/x')\n    DELIMITER '|'\n);", "column list is empty"},
+          {"no column list", "CREATE EXTERNAL TABLE \"A\".\"B\"\nUSING\n(\n    DATAOBJECT ('/x')\n    DELIMITER '|'\n);", "not the shape"},
+          {"an empty USING list", "CREATE EXTERNAL TABLE \"A\".\"B\"\n(\n    \"ID\" INTEGER\n)\nUSING\n(\n\n);", "USING list is empty"},
+          {"a USING list with no DATAOBJECT", "CREATE EXTERNAL TABLE \"A\".\"B\"\n(\n    \"ID\" INTEGER\n)\nUSING\n(\n    DELIMITER '|'\n    MAXERRORS 5\n);", "no DATAOBJECT"},
+          {"a USING list with one option", "CREATE EXTERNAL TABLE \"A\".\"B\"\n(\n    \"ID\" INTEGER\n)\nUSING\n(\n    DATAOBJECT ('/x')\n);", "only one option"}
+        ] do
+      check("the shape check fails on #{what}", Enum.any?(ExtDdlShape.problems(text), &(&1 =~ word)), inspect(ExtDdlShape.problems(text)))
+    end
+    m = raised(fn -> render("external_table", ep, Map.put(erows, "columns", [])) end)
+    check("an external table with no column rows raises: never an empty column list", is_binary(m) and m =~ "no such object", inspect(m))
 
     IO.puts("pass render")
   end

@@ -180,10 +180,10 @@ defmodule CatalogNamesB1Test do
     {c, st} = server([["UPPERCASE"]])
     raised(fn -> Catalog.ddl(c, :view, schema: "admin", view: "v1") end)
     check("ddl/3 folds the schema and the object name", List.last(seen(st)) =~ "'ADMIN'" and List.last(seen(st)) =~ "'V1'", List.last(seen(st)))
-    m = raised(fn -> Catalog.export_ddl(c, "admin", database: "swtest") end)
+    m = raised(fn -> Catalog.export_ddl(c, "admin", database: "sales") end)
     sent = List.last(seen(st))
     check("export_ddl/3 folds the schema and the database (the export of admin is the export of ADMIN)",
-          sent =~ "\"SWTEST\".._v_schema" and sent =~ "'ADMIN'" and m =~ "found no schema \"ADMIN\"", inspect({sent, m}))
+          sent =~ "\"SALES\".._v_schema" and sent =~ "'ADMIN'" and m =~ "found no schema \"ADMIN\"", inspect({sent, m}))
     m = raised(fn -> Catalog.export_ddl(c, ~s("admin")) end)
     check("export_ddl/3 of a quoted lower-case schema is not found on an UPPERCASE system", m =~ "found no schema \"admin\"", inspect(m))
     clear(st)

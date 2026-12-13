@@ -653,8 +653,10 @@ Catalog.export_ddl(conn, "ADMIN", database: "SALES", objects: [:table, :view])
 - The export holds six kinds: sequence, table, external_table, view,
   procedure and synonym. It does not export functions, aggregates,
   libraries or materialized views. A schema that holds them is not an error.
-- A schema that does not exist raises `SmartWire.Error`. The name is the
-  text that NPS stores, so `"admin"` does not find `ADMIN`.
+- A schema that does not exist raises `SmartWire.Error`. The schema is a
+  name as SQL reads it (see the rule of names below): `"admin"` exports
+  `ADMIN`, and the quoted `~s("admin")` finds no schema on an UPPERCASE
+  system.
 - `objects:` is a list of kinds. A plain text, an empty list and an unknown
   kind raise.
 - A rule that refuses an object (for example a fixed-length external table)
@@ -665,8 +667,31 @@ Catalog.export_ddl(conn, "ADMIN", database: "SALES", objects: [:table, :view])
   value; `nil` is SQL NULL.
 - A failed read raises `SmartWire.Error`. It never returns an empty list.
   A lookup of one object that does not exist raises too.
-- A name is the text that NPS stores: `ORDERS` for an unquoted name, the
-  exact text for a quoted name. The driver does not fold the case.
+- Names (the rule of the named functions). A named function (a list, `columns`,
+  `keys`, `external_table`, `ddl`, `export_ddl`) reads a name and a LIKE
+  pattern as an SQL statement reads it. The driver reads the
+  `identifier_case` of the server once for each connection (`UPPERCASE` on
+  NPS) and folds a plain name with it: `admin` finds `ADMIN`, and
+  `"icx_straße"` finds `ICX_STRAßE` (the fold works on each character). A
+  name in double quotes keeps its case: `~s("MixedCase")` finds `MixedCase`,
+  `""` is one quote, and `~s("O'Brien")` is `O'Brien`. A quote that is not
+  closed, and a lone quote inside a quoted name, raise. A call with only
+  quoted names reads no `identifier_case`. `Catalog.fetch/3` (the generic
+  call) does not fold: it takes a name as NPS stores it. A tool that lists
+  objects and then asks for the DDL of each one passes the stored name in
+  double quotes. `Catalog.fold_name/2` is the one fold function (for a
+  connection and a name); the bulk load uses it too.
+- `Catalog.keys/2` of a table that does not exist raises: "no keys" never
+  hides a wrong name.
+- The DDL render does not trust catalog text. A column default, a view
+  definition, a type text or a procedure body can be written by another user.
+  The driver refuses a `;` outside a literal, a quoted name or a comment
+  (a view definition may end with one), a literal, quoted name or block
+  comment that does not end, a `--` comment that runs to the end of the text,
+  a NUL, and `END_PROC` inside a procedure body. A NULL value in a literal or
+  name placeholder of a DDL rule is an error, never empty text. NPS nests
+  `/* */` comments and ends a `--` comment at `\r` or `\n`; every scanner of
+  the driver follows both rules.
 - A `*_pattern` parameter is a LIKE pattern. `Catalog.like_escape/1` makes
   a pattern that matches one name as it is (`_` and `%` are wildcards).
 - `database:` reads the catalog of another database.
@@ -677,6 +702,49 @@ Catalog.export_ddl(conn, "ADMIN", database: "SALES", objects: [:table, :view])
   permanent table. The `:external_table` DDL has the columns and the USING
   options. A fixed-length, compressed or cloud external table raises, because
   the file does not rebuild it.
+
+## Transactions, on_connect and the command tag (section 6)
+
+```elixir
+{:ok, n} = SmartWire.transaction(conn, fn c ->
+  SmartWire.execute!(c, "INSERT INTO t VALUES (1)")
+  SmartWire.execute!(c, "INSERT INTO t VALUES (2)")
+end)
+
+{:ok, conn} = SmartWire.connect(host: "nps-host", database: "DEV", user: "u", password: "p",
+                                on_connect: fn c -> SmartWire.execute!(c, "SET ...") end)
+
+{:ok, res} = SmartWire.query(conn, "INSERT INTO t VALUES (3)")
+res.command_tag    # "INSERT 0 1"
+{:ok, _} = SmartWire.callproc(conn, "ADMIN.MY_PROC", [1, "text"])
+```
+
+- `transaction/2` sends `BEGIN`, calls the function, and sends `COMMIT`. It
+  returns `{:ok, result}`. An exception, throw or exit in the function
+  sends `ROLLBACK` and goes on unchanged; a failed `ROLLBACK` is a warning
+  and never hides that error. When a statement failed and the function
+  caught the error, the end raises `SmartWire.Error` (SQLSTATE 40000) and
+  never reports success. NPS has no savepoints: a nested block and a block
+  inside an open or failed transaction raise and send nothing. `BEGIN`,
+  `START`, `COMMIT`, `END`, `ROLLBACK` and `ABORT` as SQL text inside the
+  block return an error and send nothing. For a pool, use
+  `SmartWire.DB.transaction/3`.
+- `:on_connect` is a function of one argument, the new connection. It runs
+  after the login and before `connect/1` returns. It raises: the driver
+  closes the connection and raises again. It returns `{:error, reason}`
+  (for example the result of a failed `query/2`): the driver closes the
+  connection and `connect/1` returns `{:error, message}`. It leaves a
+  transaction open: the driver closes the connection and returns an error.
+  A value that is no one-argument function returns an error before any
+  network I/O. A `SmartWire.DB` pool passes it on to each connection.
+- `%SmartWire.Result{}.command_tag` is the tag of the statement (`"INSERT 0
+  5"`, `"SELECT"`, ...), or `nil`. For `query/2` of several statements it is
+  the tag of the last one.
+- `callproc/3` runs `CALL name(?, ...)` with the values bound. `name` is
+  `NAME`, `SCHEMA.NAME` or a quoted part; another text returns an error and
+  sends nothing.
+- There is no cursor row number (results are lists or streams) and no pool
+  of its own to give statistics: the pool is `DBConnection`.
 
 ## Kerberos
 

@@ -12,6 +12,7 @@
 #   SMARTWIRE_TEST_PASSWORD=... SMARTWIRE_TEST_DB=... \
 #     elixir test/catalog_ext_live.exs
 Code.require_file("../lib/smart_wire.ex", __DIR__)
+Code.require_file("support/ext_ddl_shape.exs", __DIR__)
 
 defmodule CatalogExtLive do
   alias SmartWire.Catalog
@@ -103,6 +104,10 @@ defmodule CatalogExtLive do
   def ddl(label, c, db, schema) do
     stm = Catalog.ddl(c, :external_table, schema: schema, relation: "ICX_ELIXIR_EXT")
     IO.puts("--- external table DDL ---\n" <> Enum.join(stm, "\n") <> "\n--- end ---")
+    # An earlier run printed empty column and USING lists and still passed:
+    # the shape check fails on an empty column list or an empty USING list.
+    check(label, "the external table DDL has a column list and a USING list (shape check)",
+          ExtDdlShape.problems(hd(stm)) == [], inspect(ExtDdlShape.problems(hd(stm))))
     check(label, "the external table DDL has DATAOBJECT, DELIMITER, MAXERRORS and SKIPROWS",
           Enum.all?(["DATAOBJECT ('/tmp/icx_elixir.csv')", "DELIMITER '|'", "MAXERRORS 5", "SKIPROWS 1"], &String.contains?(hd(stm), &1)), inspect(stm))
 
