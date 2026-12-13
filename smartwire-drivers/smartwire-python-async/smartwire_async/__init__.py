@@ -1779,6 +1779,13 @@ class Connection:
     _hold_bytes = 0
     _ext_sending = False
     _late_cancel_text: Optional[str] = None
+    # CATALOG-AND-LOAD.md section 7: during a statement of the load helper
+    # (smartwire_async.load), the server may read only the helper's own
+    # temporary file and write its log files only into the directory of
+    # that file. _ext_expect() sets these; _ext_expect_end() clears them.
+    _ext_expected_load: Optional[str] = None
+    _ext_expected_dir: Optional[str] = None
+    _ext_expected_served = False
     # _late_unread: a cancel request went out and nothing has waited for its
     #   late answer yet (see _absorb_late_cancel).
     _late_unread = False
@@ -3685,6 +3692,38 @@ class Connection:
             return None
         return resolved
 
+    def _ext_expect(self, path: str) -> None:
+        """Before the INSERT of the load helper: the server may read only
+        the file `path` and write its log files only into the directory of
+        that file. Any other file request and any unload is refused, and
+        the statement fails after 'Z'. _ext_expect_end() ends the rule."""
+        real = _os.path.realpath(path)
+        self._ext_expected_load = real
+        self._ext_expected_dir = _os.path.dirname(real)
+        self._ext_expected_served = False
+
+    def _ext_expect_end(self) -> bool:
+        """End _ext_expect(). True when the server read the file to its end
+        (the driver sent DONE). A count from a file that the driver did not
+        send is no proof of a load."""
+        served = bool(self._ext_expected_served)
+        self._ext_expected_load = None
+        self._ext_expected_dir = None
+        self._ext_expected_served = False
+        return served
+
+    def _in_expected_dir(self, path: str) -> bool:
+        """True when the file `path` is directly in the work directory of
+        _ext_expect(), after the directory part is resolved."""
+        base = _os.path.basename(path)
+        if not base or base in (".", ".."):
+            return False
+        try:
+            parent = _os.path.realpath(_os.path.dirname(path) or ".")
+        except OSError:
+            return False
+        return parent == self._ext_expected_dir
+
     def _inside_root(self, resolved: str) -> bool:
         root = _os.path.realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(root.rstrip(_os.sep) + _os.sep)
@@ -3838,6 +3877,19 @@ class Connection:
                 _add_notices(res.notices, [note])
             _add_notices(self.notices, [note])
 
+        if self._ext_expected_dir is not None and not self._in_expected_dir(asked):
+            # CATALOG-AND-LOAD.md section 7: during a load of the helper the
+            # server writes its log files only into the private work
+            # directory of the load (the LOGDIR of the statement). Another
+            # path is refused: the stream is read to nowhere, and the
+            # statement fails after 'Z', so the load fails and its own
+            # transaction rolls back. The #513 rule (a log problem is never
+            # an error) does not apply: the helper chose the directory.
+            self._ext_refuse(f"external table: the server asked to write the log file {asked!r}"
+                             f" outside the work directory {self._ext_expected_dir!r} of the"
+                             " load; the driver refuses it")
+            return open(_os.devnull, "ab")
+
         if not getattr(self, "_local_data_dir", None):
             # #656 (owner decision): the server names this file. Open it
             # exclusively and never follow a link. When the name exists,
@@ -3976,6 +4028,16 @@ class Connection:
         raw = await self._read_n(await self._read_i32())
         # path may arrive NUL-terminated with the NUL counted — strip it
         path = raw.split(b"\0")[0].decode().strip()
+        if self._ext_expected_load is not None:
+            # CATALOG-AND-LOAD.md section 7: the statement of the load helper
+            # writes no client file. A server that asks for an unload in it
+            # gets nothing written: ack, discard, and fail after 'Z'.
+            self._ext_refuse(f"unload refused: the server asked to write {path!r} during a"
+                             " load from the driver's own temporary file; that statement"
+                             " writes no client file")
+            self._w.write(b"\0\0\0\0")
+            await self._drain()
+            return open(_os.devnull, "ab")
         # Refused: keep speaking the protocol -- ack and stream as usual -- but
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
@@ -4061,7 +4123,18 @@ class Connection:
         await self._drain()
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
-        load_from = self._checked_ext_path(bytes(name).decode())
+        asked = bytes(name).decode()
+        expected = self._ext_expected_load
+        if expected is not None and _os.path.realpath(asked) != expected:
+            # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly one
+            # file for this statement. Any other file that the server names
+            # is refused, also when local_data_dir is not set: a server must
+            # not read other client files through the helper.
+            self._ext_refuse(f"external-table path refused: the load helper sent the file"
+                             f" {expected!r}, and the server asked for {asked!r}")
+            await self._ext_send_load_error()
+            return
+        load_from = self._checked_ext_path(asked)
         if load_from is not None and not 1 <= block <= _MAX_EXT_BLOCK:
             # #71: a block size of 0 or less never gives a short read, so the
             # loop below never ended and never awaited: it froze the event
@@ -4121,8 +4194,15 @@ class Connection:
                 await self._drain()
                 if len(data) < block:
                     break                         # short block = EOF
+                # drain() does not yield while the socket takes the bytes at
+                # once, so a large file held the event loop for the whole
+                # send. Give the other tasks a turn after each block.
+                await asyncio.sleep(0)
         self._w.write(struct.pack(">i", _EXTAB_DONE))
         await self._drain()
+        if expected is not None:
+            # The load helper checks that the server read its file.
+            self._ext_expected_served = True
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
         # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,

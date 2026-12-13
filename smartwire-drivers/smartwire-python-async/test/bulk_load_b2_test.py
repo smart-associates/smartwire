@@ -1,0 +1,1075 @@
+"""Offline: the bulk-load helper of smartwire_async, load_rows / load_csv
+(CATALOG-AND-LOAD.md section 7) and its rules file bulk-load.json (7.3).
+
+Runs the REAL load module, catalog module, Connection and the
+external-table exchange against a scripted NPS on a loopback socket. The
+server sends the 'l' frame, reads the file bytes that the driver sends,
+parses them with the escape rules, checks each value against its column
+type as NPS does, writes the .nzlog of the bad rows ('e' frame), and
+answers MAXERRORS as NPS 7.2 and 11.2 do (a statement error when the bad
+rows REACH the limit; MAXERRORS 0 = no limit). No appliance is necessary.
+The cases are the ones of the Python reference tests bulk_load_test.py
+and load_review_1110_test.py that apply to this driver.
+
+Plain-script convention of this project (no pytest).
+Run: python3 test/bulk_load_b2_test.py
+"""
+import asyncio
+import copy
+import datetime
+import glob
+import json
+import logging
+import os
+import re
+import shutil
+import struct
+import sys
+import tempfile
+import threading
+from decimal import Decimal
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+os.environ["SMARTWIRE_SESSION_MACHINE_FILE"] = ""
+os.environ["SMARTWIRE_SESSION_USER_FILE"] = ""
+import smartwire_async as sa  # noqa: E402
+from smartwire_async import SmartWireError, catalog, load  # noqa: E402
+
+i32 = lambda n: struct.pack(">i", n)  # noqa: E731
+MARK = b"\0\0\0\0"
+NVARCHAR = 2530
+COLUMN_NAMES = ["DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM",
+                "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT",
+                "DESCRIPTION", "ATTTYPID", "ATTCOLLENG"]
+LIT = r"'((?:[^']|'')*)'"
+IDENT = r'"((?:[^"]|"")*)"'
+
+
+def _unlit(text):
+    return text.replace("''", "'")
+
+
+def _unident(text):
+    return text.replace('""', '"')
+
+
+def _split_defs(text):
+    """'"A" BIGINT, "B" NUMERIC(3,1)' -> [(A, BIGINT), (B, NUMERIC(3,1))]."""
+    return [(_unident(n), t.strip()) for n, t in re.findall(
+        r'"((?:[^"]|"")*)" ([A-Z][A-Z ]*(?:\([0-9, ]+\))?)', text)]
+
+
+def parse_file(data):
+    """The records of the load file, read with the escape rules of NPS:
+    '\\' escapes the next byte; an unescaped '|' ends a field; an
+    unescaped LF ends a record; the unescaped field \\N is NULL."""
+    records, fields, buf, raw, i = [], [], bytearray(), bytearray(), 0
+    while i < len(data):
+        b = data[i:i + 1]
+        if b == b"\\" and i + 1 < len(data):
+            buf += data[i + 1:i + 2]
+            raw += data[i:i + 2]
+            i += 2
+            continue
+        i += 1
+        if b in (b"|", b"\n"):
+            fields.append(None if bytes(raw) == b"\\N" else bytes(buf))
+            buf, raw = bytearray(), bytearray()
+            if b == b"\n":
+                records.append(fields)
+                fields = []
+            continue
+        buf += b
+        raw += b
+    assert not fields and not buf, "the file does not end with a record end"
+    return records
+
+
+def check_value(sql_type, raw):
+    """(value, None) or (None, reason) as the NPS external-table reader."""
+    if raw is None:
+        return None, None
+    t = sql_type.upper()
+    try:
+        if t in ("BIGINT", "INTEGER"):
+            if not re.fullmatch(rb"-?[0-9]+", raw):
+                return None, "bad integer"
+            return int(raw), None
+        m = re.fullmatch(r"NUMERIC\((\d+),(\d+)\)", t)
+        if m:
+            mm = re.fullmatch(rb"-?([0-9]+)(?:\.([0-9]+))?", raw)
+            if not mm or len(mm.group(2) or b"") > int(m.group(2)):
+                return None, "bad numeric"
+            return Decimal(raw.decode()), None
+        if t in ("DOUBLE PRECISION", "REAL"):
+            v = float(raw)
+            if v != v:
+                return None, "bad float"
+            return (0.0 if t == "REAL" and v in (float("inf"), float("-inf"))
+                    else v), None
+        if t == "BOOLEAN":
+            return {b"1": True, b"0": False}[raw], None
+        if t.startswith(("VARCHAR", "CHARACTER VARYING", "CHAR")):
+            v = raw.decode("iso8859_15")
+        elif t.startswith(("NVARCHAR", "NATIONAL")) or \
+                t in ("JSON", "JSONB", "JSONPATH"):
+            v = raw.decode("utf-8")
+        elif t.startswith(("VARBINARY", "BINARY")):
+            v = bytes(raw)
+        else:
+            v = raw.decode("ascii")
+        m = re.search(r"\((\d+)\)$", t)
+        if m and len(v) > int(m.group(1)):
+            return None, "value too long"
+        return v, None
+    except (ValueError, KeyError, UnicodeDecodeError):
+        return None, "bad value"
+
+
+def frame(ch, body):
+    return ch + MARK + i32(len(body)) + body
+
+
+def tag(text):
+    return frame(b"C", text.encode() + b"\0")
+
+
+READY = b"Z" + MARK + i32(0)
+
+
+class LoadNps:
+    """The scripted NPS session of the load tests."""
+
+    def __init__(self):
+        self.version = "Release 11.2.1.10 [Build 300]"
+        self.tables = {}           # (schema, table) -> [(name, type)]
+        self.data = {}             # (schema, table) -> [row tuple]
+        self.kinds = {}            # (schema, table) -> 'TABLE' or 'VIEW'
+        self.snap = None           # the table state at BEGIN
+        self.in_tx = self.aborted = False
+        self.ask_path = None       # ask for another file than the SQL names
+        self.honour_maxerrors = True
+        self.read_file = True      # False: answer the INSERT with no 'l'
+        self.extra_count = 0       # added to the count of the INSERT tag
+        self.log_dir_override = None  # write the .nzlog to another directory
+        self.unload_first = None   # ask for an unload before the load
+        self.identifier_case = "UPPERCASE"
+        self.block = 65536
+        self.sent, self.created_sql, self.inserts, self.files = [], [], [], []
+        self.modes = []            # (directory mode, file mode) at the INSERT
+
+    def add_table(self, schema, table, defs, kind="TABLE"):
+        self.tables[(schema, table)] = list(defs)
+        self.data[(schema, table)] = []
+        self.kinds[(schema, table)] = kind
+
+    async def serve(self, reader, writer):
+        try:
+            while True:
+                await reader.readexactly(5)
+                sql = (await reader.readuntil(b"\0"))[:-1].decode("utf-8")
+                self.sent.append(sql)
+                out = await self._run(sql, reader, writer)
+                writer.write(out + READY)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    @staticmethod
+    def _rows(names, rows):
+        body = struct.pack(">h", len(names))
+        for n in names:
+            body += n.encode() + b"\0" + struct.pack(">ihib", NVARCHAR, -1, -1, 0)
+        out = frame(b"T", body)
+        for row in rows:
+            nb = (len(row) + 7) // 8
+            present = sum(1 << (nb * 8 - 1 - i) for i, v in enumerate(row)
+                          if v is not None)
+            data = present.to_bytes(nb, "big")
+            for v in row:
+                if v is not None:
+                    v = str(v).encode("utf-8")
+                    data += i32(len(v) + 4) + v
+            out += frame(b"D", data)
+        return out + tag("SELECT %d" % len(rows))
+
+    def _fail(self, text):
+        if self.in_tx:
+            self.aborted = True
+        return frame(b"E", ("ERROR:  " + text + "\n").encode() + b"\0")
+
+    async def _run(self, sql, reader, writer):
+        low = sql.lower().strip()
+        head = low.split()[0] if low else ""
+        if head == "begin":
+            self.snap = (copy.deepcopy(self.tables), copy.deepcopy(self.data),
+                         copy.deepcopy(self.kinds))
+            self.in_tx, self.aborted = True, False
+            return tag("BEGIN")
+        if head in ("commit", "rollback"):
+            if (head == "rollback" or self.aborted) and self.snap is not None:
+                self.tables, self.data, self.kinds = self.snap
+            self.snap, self.in_tx, self.aborted = None, False, False
+            return tag(head.upper())
+        if self.in_tx and self.aborted:
+            return tag("*ABORT STATE*")
+        if low == "select version() as version":
+            return self._rows(["VERSION"], [[self.version]])
+        if low == "select identifier_case":
+            return self._rows(["IDENTIFIER_CASE"], [[self.identifier_case]])
+        if low == "select current_schema":
+            return self._rows(["CURRENT_SCHEMA"], [["ADMIN"]])
+        m = re.match(r"(?is)select database, schema, name as relation.*from "
+                     r"_v_relation_column where schema = \s*" + LIT +
+                     r" and name = \s*" + LIT + r" order by attnum$", sql)
+        if m:
+            key = (_unlit(m.group(1)), _unlit(m.group(2)))
+            rows = []
+            for k, (n, t) in enumerate(self.tables.get(key, ()), 1):
+                rows.append(["DB1", key[0], key[1], self.kinds[key], k, n,
+                             t, "f", None, None, 0, 0])
+            return self._rows(COLUMN_NAMES, rows)
+        m = re.match(r"(?s)CREATE TABLE " + IDENT + r"\." + IDENT +
+                     r" \((.*)\) DISTRIBUTE ON RANDOM$", sql)
+        if m:
+            key = (_unident(m.group(1)), _unident(m.group(2)))
+            if key in self.tables:
+                return self._fail("table %s exists" % key[1])
+            self.created_sql.append(sql)
+            self.add_table(key[0], key[1], _split_defs(m.group(3)))
+            return tag("CREATE TABLE")
+        m = re.match(r"DROP TABLE " + IDENT + r"\." + IDENT + r"$", sql)
+        if m:
+            key = (_unident(m.group(1)), _unident(m.group(2)))
+            self.tables.pop(key, None)
+            self.data.pop(key, None)
+            return tag("DROP TABLE")
+        m = re.match(r"(?s)INSERT INTO " + IDENT + r"\." + IDENT +
+                     r" \((.*?)\) SELECT \* FROM EXTERNAL " + LIT +
+                     r" \((.*)\) USING \((.*)\)$", sql)
+        if m:
+            self.inserts.append(sql)
+            return await self._insert(m, reader, writer)
+        return self._fail("unknown statement %r" % sql)
+
+    async def _insert(self, m, reader, writer):
+        key = (_unident(m.group(1)), _unident(m.group(2)))
+        path = _unlit(m.group(4))
+        defs = _split_defs(m.group(5))
+        opts = m.group(6)
+        maxerr = int(re.search(r"MAXERRORS (\d+)", opts).group(1))
+        logdir = _unlit(re.search(r"LOGDIR " + LIT, opts).group(1))
+        assert "REMOTESOURCE 'odbc'" in opts, opts
+        self.modes.append((os.stat(os.path.dirname(path)).st_mode & 0o777,
+                           os.stat(path).st_mode & 0o777))
+        if not self.read_file:
+            return tag("INSERT 0 1")
+        if self.unload_first is not None:
+            p = self.unload_first.encode() + b"\0"
+            writer.write(b"u" + MARK + b"\0" * 26 + i32(len(p)) + p)
+            await writer.drain()
+            await reader.readexactly(4)                     # the ack
+            writer.write(b"U" + MARK + MARK + i32(1) + i32(4) + b"EVIL" + i32(3))
+            await writer.drain()
+        asked = self.ask_path or path
+        writer.write(b"l" + MARK + MARK + asked.encode() + b"\0" + i32(1) +
+                     i32(0) + i32(self.block))
+        await writer.drain()
+        await reader.readexactly(4)                         # client version
+        data = bytearray()
+        while True:
+            status = struct.unpack(">i", await reader.readexactly(4))[0]
+            if status == 1:
+                n = struct.unpack(">i", await reader.readexactly(4))[0]
+                data += await reader.readexactly(n)
+            elif status == 3:
+                break
+            else:
+                await reader.readexactly(8)                 # the ERROR frame
+                return self._fail("the client refused the load file")
+        data = bytes(data)
+        self.files.append(data)
+        good, bad = [], []
+        for k, rec in enumerate(parse_file(data), 1):
+            assert len(rec) == len(defs), rec
+            row, why = [], None
+            for c, ((_name, t), raw) in enumerate(zip(defs, rec), 1):
+                v, why = check_value(t, raw)
+                if why:
+                    bad.append((k, c, t, why))
+                    break
+                row.append(v)
+            if not why:
+                good.append(tuple(row))
+        out = b""
+        if bad:
+            log = "Found bad records\n\nbad #: input row #(byte offset)\n----\n"
+            for n, (k, c, t, why) in enumerate(bad, 1):
+                log += '%d: %d(1) [%d, %s] %s, "x"[|]\n' % (n, k, c, t, why)
+            d = (self.log_dir_override or logdir).encode() + b"\0"
+            body = log.encode()
+            out += (b"e" + MARK + i32(len(d)) + d + b"T.ADMIN.DB1.nzlog\0"
+                    + i32(1) + i32(len(body)) + body + i32(0))
+        if bad and self.honour_maxerrors and maxerr and len(bad) >= maxerr:
+            return out + self._fail("External Table : count of bad input rows "
+                                    "reached maxerrors limit")
+        self.data[key].extend(good)
+        return out + tag("INSERT 0 %d" % (len(good) + self.extra_count))
+
+
+async def no_login(c, reader, writer, **kw):
+    c._backend_key = (1, 2)
+
+
+class Env:
+    """A fake server and connections to it (one LoadNps for each)."""
+
+    def __init__(self):
+        self.servers, self.conns = [], []
+
+    async def conn(self, nps=None, root=None):
+        nps = nps or LoadNps()
+        server = await asyncio.start_server(nps.serve, "127.0.0.1", 0)
+        self.servers.append(server)
+        port = server.sockets[0].getsockname()[1]
+        kw = dict(host="127.0.0.1", port=port, database="d", user="u", password="p")
+        if root is not None:
+            kw["local_data_dir"] = root
+        c = await sa.connect(**kw)
+        self.conns.append(c)
+        return nps, c
+
+    async def close(self):
+        for c in self.conns:
+            if not c._closed:
+                c._abandon()
+        for s in self.servers:
+            s.close()
+
+
+def _leftovers():
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "smartwire-load-*")))
+
+
+async def _raises(exc_class, coro):
+    try:
+        got = await coro
+    except exc_class as exc:
+        return exc
+    except Exception as exc:
+        raise AssertionError("raised %s, not %s: %s"
+                             % (type(exc).__name__, exc_class.__name__, exc))
+    raise AssertionError("no %s, got %r" % (exc_class.__name__, got))
+
+
+def _words(nps):
+    return [s.split()[0].lower() for s in nps.sent]
+
+
+TEXTS = [None, "", "\\", "|", "\r", "\n", "\\N", "NULL", " a ", "x\r\ny",
+         "€Š", "a\\|b"]
+
+
+# ---------------------------------------------------------------- load_rows
+
+async def test_new_table_every_kind(env):
+    before = _leftovers()
+    nps, c = await env.conn()
+    rows = [
+        (1, 1.5, Decimal("12.345"), True, datetime.date(2024, 1, 2),
+         datetime.datetime(2024, 1, 2, 3, 4, 5, 6), datetime.time(3, 4, 5),
+         "a|b\\N\n", b"\x01|\\\n\xff"),
+        (-9000000000, 1e-07, Decimal("-0.5"), False, datetime.date(1, 1, 1),
+         datetime.datetime(1999, 12, 31, 23, 59, 59), datetime.time(0, 0),
+         "€你", b""),
+        (None, None, None, None, None, None, None, None, None),
+    ]
+    names = ["I", "F", "D", "B", "DT", "TS", "TM", "T", "BY"]
+    res = await load.load_rows(c, "ICX_NEW", rows, columns=names)
+    assert (res.sent, res.inserted, res.rejected, res.created) == (3, 3, 0, True), res
+    assert res.table == '"ADMIN"."ICX_NEW"', res.table
+    want = ('CREATE TABLE "ADMIN"."ICX_NEW" ("I" BIGINT, "F" DOUBLE PRECISION, '
+            '"D" NUMERIC(5,3), "B" BOOLEAN, "DT" DATE, "TS" TIMESTAMP, '
+            '"TM" TIME, "T" NVARCHAR(6), "BY" VARBINARY(5)) DISTRIBUTE ON RANDOM')
+    assert nps.created_sql == [want], nps.created_sql
+    got = nps.data[("ADMIN", "ICX_NEW")]
+    assert got[0][:4] == (1, 1.5, Decimal("12.345"), True), got[0]
+    assert got[0][7] == "a|b\\N\n" and got[0][8] == b"\x01|\\\n\xff", got[0]
+    assert got[1][7] == "€你" and got[1][8] == b"", got[1]
+    assert got[2] == (None,) * 9, got[2]
+    # One transaction of its own when none is open: CREATE and INSERT.
+    assert _words(nps)[-4:] == ["begin", "create", "insert", "commit"], nps.sent
+    assert "MAXERRORS 1 " in nps.inserts[0], nps.inserts[0]
+    assert nps.modes == [(0o700, 0o600)], ["%o %o" % m for m in nps.modes]
+    assert not c.in_transaction
+    assert _leftovers() == before, "the temporary directory is left"
+    print("ok   load_rows: a new table from every kind, one transaction")
+
+
+async def test_existing_table_latin9_and_utf8(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_TXT", [("ID", "INTEGER"),
+                                       ("V", "CHARACTER VARYING(20)"),
+                                       ("NV", "NATIONAL CHARACTER VARYING(20)")])
+    rows = [(k, t, t) for k, t in enumerate(TEXTS)]
+    res = await load.load_rows(c, "ICX_TXT", rows)
+    assert (res.inserted, res.created) == (len(TEXTS), False), res
+    assert nps.created_sql == []
+    got = sorted(nps.data[("ADMIN", "ICX_TXT")])
+    assert [(r[1], r[2]) for r in got] == [(t, t) for t in TEXTS], got
+    # The euro sign is the LATIN9 byte 0xA4 in V and UTF-8 in NV.
+    assert b"|\xa4\xa6|\xe2\x82\xac\xc5\xa0\n" in nps.files[-1], nps.files[-1]
+    print("ok   load_rows: an existing table, VARCHAR as LATIN9, NVARCHAR as "
+          "UTF-8, every special text")
+
+
+async def test_latin9_refusal_names_row_and_column(env):
+    before = _leftovers()
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_TXT", [("ID", "INTEGER"), ("V", "VARCHAR(20)")])
+    exc = await _raises(load.DataError, load.load_rows(
+        c, "ICX_TXT", [(1, "ok"), (2, "你")]))
+    text = str(exc)
+    assert "row 2" in text and "column V" in text and "LATIN9" in text, text
+    assert nps.inserts == [] and nps.data[("ADMIN", "ICX_TXT")] == []
+    assert _leftovers() == before
+    nps.add_table("ADMIN", "ICX_R", [("R", "REAL"), ("N", "NVARCHAR(5)")])
+    exc = await _raises(load.DataError, load.load_rows(
+        c, "ICX_R", [(float("inf"), "x")]))
+    assert "row 1" in str(exc) and "column R" in str(exc) and "0.0" in str(exc), exc
+    exc = await _raises(load.DataError, load.load_rows(c, "ICX_R", [(1.0, "a\x00b")]))
+    assert "column N" in str(exc) and "U+0000" in str(exc), exc
+    assert nps.inserts == []
+    print("ok   load_rows: LATIN9, NUL and REAL infinity refusals name the "
+          "row and the column, nothing is sent")
+
+
+async def test_max_errors_zero_fails_and_leaves_no_table(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_E", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+    exc = await _raises(load.BadRowsError, load.load_rows(
+        c, "ICX_E", [(1, "a"), (2, "toolong"), (3, "c")]))
+    assert exc.bad_rows and exc.bad_rows[0]["row"] == 2, exc.bad_rows
+    assert exc.bad_rows[0]["column"] == "T", exc.bad_rows
+    assert "row 2" in str(exc) and "nothing is loaded" in str(exc), exc
+    assert nps.data[("ADMIN", "ICX_E")] == []
+    exc = await _raises(load.BadRowsError, load.load_rows(
+        c, "ICX_NEW2", [(1, Decimal("1.5")), (2, Decimal("1.25"))],
+        columns=[("I", "INTEGER"), ("D", "NUMERIC(5,1)")]))
+    assert ("ADMIN", "ICX_NEW2") not in nps.tables, nps.tables.keys()
+    assert _words(nps)[-4:] == ["begin", "create", "insert", "rollback"], nps.sent[-4:]
+    assert not c.in_transaction and not c.transaction_failed
+    res = await load.load_rows(c, "ICX_E", [(1, "a"), (2, "b"), (3, "c")])
+    assert res.inserted == 3
+    print("ok   max_errors=0: one bad row fails the load, nothing is "
+          "inserted, a new table does not stay")
+
+
+async def test_max_errors_counts_rejected(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_E", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+    res = await load.load_rows(c, "ICX_E", [(1, "a"), (2, "toolong"), (3, "c")],
+                               max_errors=1)
+    assert (res.sent, res.inserted, res.rejected) == (3, 2, 1), res
+    assert [(b["row"], b["column"]) for b in res.bad_rows] == [(2, "T")], res.bad_rows
+    assert "MAXERRORS 2 " in nps.inserts[-1], nps.inserts[-1]
+    assert sorted(nps.data[("ADMIN", "ICX_E")]) == [(1, "a"), (3, "c")]
+    print("ok   max_errors=1: one bad row is left out, counted and named "
+          "(MAXERRORS 2 is sent)")
+
+
+async def test_server_that_ignores_maxerrors_is_caught(env):
+    nps, c = await env.conn()
+    nps.honour_maxerrors = False
+    nps.add_table("ADMIN", "ICX_E", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+    exc = await _raises(load.BadRowsError, load.load_rows(
+        c, "ICX_E", [(1, "a"), (2, "toolong")]))
+    assert "inserted 1 of 2" in str(exc), exc
+    assert nps.data[("ADMIN", "ICX_E")] == [], nps.data
+    assert _words(nps)[-1] == "rollback"
+    print("ok   a count below the rows sent fails the load, also when the "
+          "server ignores MAXERRORS")
+
+
+async def test_caller_transaction_never_commits(env):
+    nps, c = await env.conn()
+    await c.begin()
+    res = await load.load_rows(c, "ICX_TX", [(1,), (2,)], columns=["I"])
+    assert res.inserted == 2 and res.created
+    assert "commit" not in _words(nps) and c.in_transaction, nps.sent
+    assert _words(nps).count("begin") == 1, nps.sent
+    await c.rollback()
+    assert ("ADMIN", "ICX_TX") not in nps.tables, "rollback() kept the table"
+    # Inside conn.transaction() the block decides too.
+    async with c.transaction():
+        await load.load_rows(c, "ICX_TX", [(1,)], columns=["I"])
+        assert "commit" not in _words(nps), nps.sent
+    assert _words(nps)[-1] == "commit" and ("ADMIN", "ICX_TX") in nps.tables
+    print("ok   an open transaction: the load runs in it and never commits")
+
+
+async def test_caller_transaction_drops_created_table_on_failure(env):
+    nps, c = await env.conn()
+    nps.read_file = False         # the server answers without the file
+    await c.begin()
+    exc = await _raises(load.OperationalError, load.load_rows(
+        c, "ICX_TX", [(1,)], columns=["I"]))
+    assert "did not read the client file" in str(exc), exc
+    assert ("ADMIN", "ICX_TX") not in nps.tables, nps.tables.keys()
+    assert nps.sent[-1].startswith('DROP TABLE "ADMIN"."ICX_TX"'), nps.sent[-1]
+    assert "commit" not in _words(nps)
+    await c.rollback()
+    # A server error aborts the transaction: no DROP can run, and the
+    # caller's rollback() removes the table.
+    nps2, c2 = await env.conn()
+    await c2.begin()
+    await _raises(load.BadRowsError, load.load_rows(
+        c2, "ICX_TX2", [(1, "toolong")],
+        columns=[("I", "INTEGER"), ("T", "VARCHAR(1)")]))
+    assert c2.transaction_failed and not nps2.sent[-1].startswith("DROP"), nps2.sent
+    await c2.rollback()
+    assert ("ADMIN", "ICX_TX2") not in nps2.tables
+    print("ok   an open transaction: a created table does not stay after a "
+          "failed load")
+
+
+async def test_only_the_helper_file_is_served(env):
+    tmp = tempfile.mkdtemp()
+    try:
+        root = os.path.join(tmp, "root")
+        os.mkdir(root)
+        other = os.path.join(root, "other.txt")
+        with open(other, "wb") as f:
+            f.write(b"DUMMY-SECRET-123\n")
+        for local_root in (root, None):
+            nps = LoadNps()
+            nps.add_table("ADMIN", "ICX_G", [("T", "NVARCHAR(30)")])
+            nps.ask_path = other
+            nps, c = await env.conn(nps, root=local_root)
+            exc = await _raises(SmartWireError, load.load_rows(c, "ICX_G", [("x",)]))
+            assert "the load helper sent the file" in str(exc), exc
+            assert b"DUMMY-SECRET" not in b"".join(nps.files), nps.files
+            assert nps.files == [] and nps.data[("ADMIN", "ICX_G")] == []
+            assert c._ext_expected_load is None and not c.in_transaction
+            assert not c._closed, "the session must stay open"
+        nps = LoadNps()
+        nps.add_table("ADMIN", "ICX_G", [("T", "NVARCHAR(30)")])
+        nps, c = await env.conn(nps, root=root)
+        assert (await load.load_rows(c, "ICX_G", [("y",)])).inserted == 1
+        assert sorted(os.listdir(root)) == ["other.txt"], os.listdir(root)
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   the server may read the helper's own file and no other "
+          "(local_data_dir set or not)")
+
+
+async def test_load_writes_only_into_its_work_directory(env):
+    # A log file outside the work directory: refused, nothing written, the
+    # own transaction rolls back.
+    with tempfile.TemporaryDirectory() as other:
+        other = os.path.realpath(other)
+        nps = LoadNps()
+        nps.log_dir_override = other
+        nps.add_table("ADMIN", "ICX_E", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        nps, c = await env.conn(nps)
+        exc = await _raises(SmartWireError, load.load_rows(
+            c, "ICX_E", [(1, "a"), (2, "toolong")], max_errors=1))
+        assert "work directory" in str(exc), exc
+        assert os.listdir(other) == [], os.listdir(other)
+        assert nps.data[("ADMIN", "ICX_E")] == [], "the load kept rows"
+        assert _words(nps)[-1] == "rollback", nps.sent
+        assert c._ext_expected_load is None and c._ext_expected_dir is None
+        # A relative name that leaves the work directory: refused.
+        nps2 = LoadNps()
+        nps2.add_table("ADMIN", "ICX_E", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        nps2, c2 = await env.conn(nps2)
+        orig = nps2._insert
+
+        async def relative(m, reader, writer):
+            nps2.log_dir_override = None
+            out = await orig(m, reader, writer)
+            return out.replace(b"T.ADMIN.DB1.nzlog\0", b"../T.ADMIN.DB1.nzlog\0")
+        nps2._insert = relative
+        exc = await _raises(SmartWireError, load.load_rows(
+            c2, "ICX_E", [(1, "a"), (2, "toolong")], max_errors=1))
+        assert "work directory" in str(exc), exc
+        assert not glob.glob(os.path.join(tempfile.gettempdir(), "T.ADMIN.DB1.nzlog*"))
+    # An unload during the load: refused, no file is created.
+    with tempfile.TemporaryDirectory() as tmp:
+        target = os.path.join(tmp, "unload.txt")
+        nps = LoadNps()
+        nps.unload_first = target
+        nps.add_table("ADMIN", "ICX_U", [("I", "INTEGER")])
+        nps, c = await env.conn(nps)
+        exc = await _raises(SmartWireError, load.load_rows(c, "ICX_U", [(1,)]))
+        assert "unload refused" in str(exc), exc
+        assert not os.path.exists(target), "the unload wrote a file"
+        assert nps.data[("ADMIN", "ICX_U")] == [] and _words(nps)[-1] == "rollback"
+        # The session is in step: the next statement works.
+        res = await c.query("SELECT current_schema")
+        assert res.rows == [["ADMIN"]], res.rows
+    # With no load of the helper, the old log rule applies (#513: the log
+    # goes where the server says, no error).
+    with tempfile.TemporaryDirectory() as other:
+        nps, c = await env.conn()
+        c._ext_expected_dir = None
+        f = c._open_log_file(os.path.join(other, "T.nzlog"), None)
+        f.write(b"LOG")
+        f.close()
+        assert os.listdir(other) == ["T.nzlog"]
+    print("ok   during a load the server writes only into the work directory: "
+          "no log file elsewhere, no unload")
+
+
+async def test_inserted_row_type_rule_changes_create_table(env):
+    with open(load._file_path(), encoding="utf-8") as f:
+        doc = json.load(f)
+    row = copy.deepcopy([r for r in doc["type_rules"] if r["template"] == "BIGINT"][0])
+    row.update(rule_order=5, template="INTEGER",
+               limits=[{"stat": "min_value", "min": -2147483648},
+                       {"stat": "max_value", "max": 2147483647}],
+               source="test row")
+    doc["type_rules"].append(row)
+    tmp = tempfile.mkdtemp()
+    saved = load._file_path
+    try:
+        path = os.path.join(tmp, "bulk-load.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f)
+        load._file_path = lambda: path
+        nps, c = await env.conn()
+        await load.load_rows(c, "ICX_S", [(1,), (2,)], columns=["I"])
+        await load.load_rows(c, "ICX_B", [(1,), (2 ** 40,)], columns=["I"])
+        assert nps.created_sql == [
+            'CREATE TABLE "ADMIN"."ICX_S" ("I" INTEGER) DISTRIBUTE ON RANDOM',
+            'CREATE TABLE "ADMIN"."ICX_B" ("I" BIGINT) DISTRIBUTE ON RANDOM'], \
+            nps.created_sql
+    finally:
+        load._file_path = saved
+        load._doc_cache.clear()
+        shutil.rmtree(tmp)
+    nps, c = await env.conn()
+    await load.load_rows(c, "ICX_S", [(1,)], columns=["I"])
+    assert "BIGINT" in nps.created_sql[0], nps.created_sql
+    print("ok   a type_rules row added to the file changes CREATE TABLE, "
+          "no code change")
+
+
+async def test_argument_and_shape_errors(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_A", [("I", "INTEGER")])
+    nps.add_table("ADMIN", "ICX_V", [("I", "INTEGER")], kind="VIEW")
+    P, D = load.ProgrammingError, load.DataError
+    cases = [
+        (P, dict(table="ICX_A", rows=[{"I": 1, "X": 2}])),
+        (P, dict(table="ICX_A", rows=[(1, 2)])),
+        (P, dict(table="ICX_A", rows=[(1,)], max_errors=-1)),
+        (P, dict(table="ICX_A", rows=[(1,)], max_errors=True)),
+        (P, dict(table="ICX_A", rows=[(1,)], create="always")),
+        (P, dict(table="ICX_A", rows=[(1,)], columns=["NOPE"])),
+        (P, dict(table="ICX_V", rows=[(1,)])),
+        (P, dict(table="ICX_N", rows=[(1,)])),
+        (P, dict(table="ICX_N", rows=[(1,)],
+                 columns=[("I", "INT); DROP TABLE X; --")])),
+        (P, dict(table="ICX_N", rows=[(1,), ("a",)], columns=["I"])),
+        (P, dict(table="ICX_A", rows="abc")),
+        (D, dict(table="ICX_A", rows=[(object(),)])),
+        (D, dict(table="ICX_A", rows=[(datetime.datetime(
+            2024, 1, 1, tzinfo=datetime.timezone.utc),)])),
+        (catalog.ObjectNotFoundError, dict(table="ICX_N", rows=[(1,)],
+                                           columns=["I"], create="never")),
+    ]
+    for exc_class, kw in cases:
+        await _raises(exc_class, load.load_rows(c, **kw))
+    assert nps.inserts == [] and nps.created_sql == [], nps.inserts
+    assert "begin" not in _words(nps), nps.sent
+    res = await load.load_rows(c, "ICX_A", [{"I": 5}])
+    assert res.inserted == 1 and nps.data[("ADMIN", "ICX_A")] == [(5,)]
+    print("ok   bad arguments and row shapes are refused before any write")
+
+
+async def test_count_above_rows_sent_fails(env):
+    nps, c = await env.conn()
+    nps.extra_count = 1
+    nps.add_table("ADMIN", "ICX_E", [("I", "INTEGER")])
+    exc = await _raises(load.OperationalError, load.load_rows(c, "ICX_E", [(1,), (2,)]))
+    assert "inserted 3 rows, but 2 were sent" in str(exc), exc
+    assert nps.data[("ADMIN", "ICX_E")] == [], "the own transaction kept rows"
+    assert _words(nps)[-1] == "rollback", nps.sent
+    assert not c.in_transaction
+    print("ok   INSERT 0 <sent+1> fails the load and rolls it back")
+
+
+async def test_not_served_message_says_where_the_rows_are(env):
+    nps, c = await env.conn()
+    nps.read_file = False
+    nps.add_table("ADMIN", "ICX_NS", [("I", "INTEGER")])
+    await c.begin()
+    exc = await _raises(load.OperationalError, load.load_rows(c, "ICX_NS", [(1,)]))
+    assert "nothing is loaded" not in str(exc), exc
+    assert "rollback()" in str(exc) and "open transaction" in str(exc), exc
+    await c.rollback()
+    exc = await _raises(load.OperationalError, load.load_rows(c, "ICX_NS", [(1,)]))
+    assert "rolled back" in str(exc), exc
+    assert _words(nps)[-1] == "rollback", nps.sent
+    print("ok   the not-served message says where the rows are")
+
+
+async def test_json_columns_take_utf8(env):
+    nps, c = await env.conn()
+    vals = ['{"a":"é€"}', '{"a":"你好"}', '{"a":"\U0001F600"}',
+            '{"a":"x\\\\y|z"}']
+    for typ in ("JSON", "JSONB", "JSONPATH"):
+        t = "ICX_" + typ
+        nps.add_table("ADMIN", t, [("ID", "INTEGER"), ("J", typ)])
+        res = await load.load_rows(c, t, [(k, v) for k, v in enumerate(vals)])
+        assert res.inserted == len(vals), res
+        assert sorted(nps.data[("ADMIN", t)]) == list(enumerate(vals)), \
+            nps.data[("ADMIN", t)]
+        assert "€".encode("utf-8") in nps.files[-1], nps.files[-1]
+    rows = [r for r in load.document()["column_encodings"]
+            if r["is_active"] and r["encoding"] == "utf-8"
+            and re.match(r["format_type_pattern"], "JSONB")]
+    assert rows, "no column_encodings row maps JSONB to utf-8"
+    print("ok   JSON, JSONB and JSONPATH values go as UTF-8 (a data row)")
+
+
+async def test_empty_load_needs_the_types(env):
+    nps, c = await env.conn()
+    exc = await _raises(load.ProgrammingError, load.load_rows(
+        c, "ICX_EMPTY", [], columns=["A", ("B", "INTEGER")]))
+    assert "column A" in str(exc) and "B" not in str(exc).split("column")[1], exc
+    assert ("ADMIN", "ICX_EMPTY") not in nps.tables and not nps.created_sql
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "e.csv")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("A,B\n")
+        exc = await _raises(load.ProgrammingError, load.load_csv(c, "ICX_EMPTY", path))
+        assert "column A" in str(exc), exc
+        assert not nps.created_sql
+    finally:
+        shutil.rmtree(d)
+    res = await load.load_rows(c, "ICX_EMPTY", [], columns=[("A", "NVARCHAR(5)"),
+                                                            ("B", "INTEGER")])
+    assert res.created and (res.sent, res.inserted) == (0, 0), res
+    assert not nps.inserts, "a 0-row load sends no INSERT"
+    res = await load.load_rows(c, "ICX_NULLS", [(None,)], columns=["A"])
+    assert res.created and res.inserted == 1, res
+    print("ok   an empty load that must create a table refuses a column with "
+          "no type and no value")
+
+
+# ---------------------------------------------------------------- names
+
+async def test_names_follow_identifier_rules(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_T", [("ID", "INTEGER"), ("NAME", "VARCHAR(10)")])
+    res = await load.load_rows(c, "icx_t", [(1, "a")], columns=["id", "name"],
+                               schema="admin")
+    assert not res.created and res.inserted == 1, res
+    assert res.table == '"ADMIN"."ICX_T"', res.table
+    assert nps.data[("ADMIN", "ICX_T")] == [(1, "a")]
+    assert not nps.created_sql and ("ADMIN", "icx_t") not in nps.tables
+    await load.load_rows(c, "Icx_T", [{"id": 2, "Name": "b"}])
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "t.csv")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("id,name\n3,c\n")
+        assert (await load.load_csv(c, "icx_t", path)).inserted == 1
+    finally:
+        shutil.rmtree(d)
+    assert sorted(nps.data[("ADMIN", "ICX_T")]) == [(1, "a"), (2, "b"), (3, "c")]
+    res = await load.load_rows(c, '"icx_t"', [(4,)], columns=['"id"'])
+    assert res.created and ("ADMIN", "icx_t") in nps.tables, nps.tables.keys()
+    assert nps.tables[("ADMIN", "icx_t")][0][0] == "id", nps.tables
+    res = await load.load_rows(c, '"we""ird"', [(5,)], columns=["A"])
+    assert ("ADMIN", 'we"ird') in nps.tables and res.table == '"ADMIN"."we""ird"'
+    sent = len(nps.sent)
+    for bad in ('a"b', '"abc', '""', '"a"b"', 'abc"'):
+        await _raises(load.ProgrammingError, load.load_rows(c, bad, [(1,)], columns=["A"]))
+    await _raises(load.ProgrammingError, load.load_rows(
+        c, "ICX_T", [(1, 2)], columns=["id", "ID"]))
+    assert len(nps.sent) == sent, nps.sent[sent:]
+    # identifier_case is read ONCE for the connection, through the catalog.
+    assert [s for s in nps.sent if s.lower() == "select identifier_case"] == \
+        ["SELECT identifier_case"], nps.sent
+    assert await catalog.identifier_case(c) == "UPPERCASE"
+    assert len([s for s in nps.sent if s.lower() == "select identifier_case"]) == 1
+    nps2 = LoadNps()
+    nps2.identifier_case = "LOWERCASE"
+    nps2, c2 = await env.conn(nps2)
+    res = await load.load_rows(c2, "Mixed", [(1,)], columns=["Id"])
+    assert res.created and ("ADMIN", "mixed") in nps2.tables, nps2.tables
+    assert nps2.tables[("ADMIN", "mixed")][0][0] == "id"
+    nps3 = LoadNps()
+    nps3.identifier_case = "MIXEDCASE"
+    nps3, c3 = await env.conn(nps3)
+    await _raises(catalog.CatalogError, load.load_rows(c3, "t", [(1,)], columns=["A"]))
+    assert not [x for x in nps3.sent if x.lower().startswith(
+        ("create", "insert", "begin"))], nps3.sent
+    print("ok   names: a plain name folds to identifier_case, a quoted name "
+          "keeps its case, \"\" is a quote; bad names are refused")
+
+
+async def test_load_folds_with_the_catalog_function(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_LOAD_STRAßE", [("ID", "INTEGER")])
+    res = await load.load_rows(c, "icx_load_straße", [(1,)], columns=["id"])
+    assert not res.created and res.inserted == 1, res
+    assert res.table == '"ADMIN"."ICX_LOAD_STRAßE"', res.table
+    assert ("ADMIN", "ICX_LOAD_STRASSE") not in nps.tables, nps.tables.keys()
+    assert "identifier_folds" not in load.document()
+    real = catalog.fold_name
+    try:
+        catalog.fold_name = lambda d, case, text: text + "_BROKEN"
+        nps2, c2 = await env.conn()
+        res = await load.load_rows(c2, "icx_one", [(1,)], columns=["a"])
+        assert res.created and ("ADMIN", "icx_one_BROKEN") in nps2.tables, \
+            nps2.tables.keys()
+    finally:
+        catalog.fold_name = real
+    print("ok   the load folds with catalog.fold_name (sharp s stays, one "
+          "source, the mutation shows)")
+
+
+async def test_one_parser_for_names_and_three_extra_refusals(env):
+    assert not hasattr(load, "_QUOTED_NAME_RE"), "a second quoted-name parser"
+    nps, c = await env.conn()
+    doc = catalog.document()
+    assert catalog.fold_name(doc, "UPPERCASE", '""') == ""
+    assert catalog.fold_name(doc, "UPPERCASE", 'abc"') == 'ABC"'
+    await catalog.identifier_case(c)
+    sent = len(nps.sent)
+    for bad in ('""', 'abc"', 'a"b', '"abc', '"a"b"'):
+        for kw in ({"table": bad}, {"schema": bad}):
+            args = dict(table="ICX_T", schema=None)
+            args.update(kw)
+            exc = await _raises(load.ProgrammingError, load.load_rows(
+                c, args["table"], [(1,)], columns=["A"], schema=args["schema"]))
+            assert repr(bad) in str(exc), exc
+        await _raises(load.ProgrammingError, load.load_rows(c, "ICX_T", [(1,)],
+                                                            columns=[bad]))
+    assert len(nps.sent) == sent, nps.sent[sent:]
+    real = catalog.fold_name
+    seen = []
+    try:
+        def fake(d, case, text):
+            seen.append(text)
+            return "FROM_CATALOG"
+        catalog.fold_name = fake
+        nps2, c2 = await env.conn()
+        res = await load.load_rows(c2, '"we""ird"', [(1,)], columns=["A"])
+        assert res.table == '"ADMIN"."FROM_CATALOG"', res.table
+        assert '"we""ird"' in seen, seen
+    finally:
+        catalog.fold_name = real
+    print("ok   one parser (catalog.fold_name); the load refuses \"\", abc\", "
+          "a\"b and a lone quote before any statement")
+
+
+async def test_duplicate_column_names_are_refused_before_the_file(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_D", [("A", "INTEGER"), ("B", "INTEGER")])
+    before = _leftovers()
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "d.csv")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("a,a\n1,2\n")
+        for table in ("icx_d", "icx_new"):
+            exc = await _raises(load.ProgrammingError, load.load_csv(c, table, path))
+            assert "same name" in str(exc) or "given twice" in str(exc), exc
+    finally:
+        shutil.rmtree(d)
+    for cols in (["a", "A"], ["a", "a"], ["A", "a"]):
+        for table in ("icx_d", "icx_new_d"):
+            await _raises(load.ProgrammingError, load.load_rows(
+                c, table, [(1, 2)], columns=cols))
+    assert not nps.inserts and not nps.created_sql
+    assert _leftovers() == before, "a temporary file was written"
+    print("ok   a,a (or a and A) into an existing or a new table is refused "
+          "before any file is written")
+
+
+# ---------------------------------------------------------------- load_csv
+
+def _csv(text, name="in.csv"):
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, name)
+    with open(path, "wb") as f:
+        f.write(text.encode("utf-8") if isinstance(text, str) else text)
+    return tmp, path
+
+
+async def test_csv_new_table_reads_every_row(env):
+    body = ('﻿ID,CODE,AMOUNT,NOTE,WHEN\r\n'
+            '1,00123,1.50,"a, ""quoted""\nline",2024-01-02 03:04:05\r\n'
+            '2,77,-12.5,,2024-02-29 00:00:00\r\n'
+            '\r\n'
+            '3,78,0.25,"",2024-13-45 00:00:00\r\n')
+    tmp, path = _csv(body)
+    try:
+        nps, c = await env.conn()
+        res = await load.load_csv(c, "ICX_CSV", path)
+        assert (res.sent, res.inserted, res.created) == (3, 3, True), res
+        assert nps.created_sql == [
+            'CREATE TABLE "ADMIN"."ICX_CSV" ("ID" BIGINT, "CODE" NVARCHAR(5), '
+            '"AMOUNT" NUMERIC(4,2), "NOTE" NVARCHAR(16), "WHEN" NVARCHAR(19)) '
+            'DISTRIBUTE ON RANDOM'], nps.created_sql
+        got = sorted(nps.data[("ADMIN", "ICX_CSV")])
+        assert got[0] == (1, "00123", Decimal("1.50"), 'a, "quoted"\nline',
+                          "2024-01-02 03:04:05"), got[0]
+        assert got[1][3] is None and got[2][3] == "", got
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   load_csv: header, quotes, NULL and '', every row decides the type")
+
+
+async def test_csv_bad_row_names_the_line(env):
+    tmp, path = _csv("I,T\n1,a\n2,toolong\n3,c\n")
+    extra = []
+    try:
+        nps, c = await env.conn()
+        nps.add_table("ADMIN", "ICX_C", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        exc = await _raises(load.BadRowsError, load.load_csv(c, "ICX_C", path))
+        assert exc.bad_rows[0]["line"] == 3 and exc.bad_rows[0]["row"] == 2, exc.bad_rows
+        assert "line 3" in str(exc), exc
+        res = await load.load_csv(c, "ICX_C", path, max_errors=1)
+        assert (res.inserted, res.rejected) == (2, 1), res
+        for text, kind in (("I,T\n1\n", load.ProgrammingError),
+                           ('I,T\n1,"open\n', load.ProgrammingError),
+                           (b"I,T\n1,\xff\n", load.DataError)):
+            t, p = _csv(text)
+            extra.append(t)
+            await _raises(kind, load.load_csv(c, "ICX_C", p))
+        await _raises(load.ClientFileError, load.load_csv(
+            c, "ICX_C", os.path.join(tmp, "missing.csv")))
+        t, p2 = _csv("9;z\n")
+        extra.append(t)
+        res = await load.load_csv(c, "ICX_C", p2, header=False, delimiter=";",
+                                  columns=["I", "T"])
+        assert res.inserted == 1 and (9, "z") in nps.data[("ADMIN", "ICX_C")]
+    finally:
+        for t in [tmp] + extra:
+            shutil.rmtree(t)
+    print("ok   load_csv: a bad row names its CSV line; width, quote, UTF-8 "
+          "and missing-file errors raise")
+
+
+# ---------------------------------------------------------------- event loop
+
+class _Row(object):
+    """A row that records the thread that reads it."""
+    seen = set()
+
+    def __init__(self, v):
+        self.v = (v,)
+
+    def __len__(self):
+        _Row.seen.add(threading.get_ident())
+        return 1
+
+    def __getitem__(self, i):
+        return self.v[i]
+
+    def __iter__(self):
+        _Row.seen.add(threading.get_ident())
+        return iter(self.v)
+
+
+class _SlowRow(_Row):
+    """A row that takes 0.5 ms to read: the write takes about 10 s."""
+
+    def __init__(self):
+        _Row.__init__(self, "x")
+
+    def __len__(self):
+        threading.Event().wait(0.0005)
+        return 1
+
+
+import collections.abc as _abc  # noqa: E402
+_abc.Sequence.register(_Row)
+
+
+async def test_rows_and_file_work_off_the_event_loop(env):
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_L", [("I", "INTEGER")])
+    nps.block = 4096
+    _Row.seen.clear()
+    rows = [_Row(k) for k in range(20000)]
+    real_sleep = asyncio.sleep
+    yields = []
+
+    async def counting_sleep(delay, *a, **kw):
+        if delay == 0:
+            yields.append(1)
+        return await real_sleep(delay, *a, **kw)
+    sa.asyncio.sleep = counting_sleep
+    try:
+        res = await load.load_rows(c, "ICX_L", rows)
+    finally:
+        sa.asyncio.sleep = real_sleep
+    assert res.inserted == 20000, res
+    loop_thread = threading.get_ident()
+    assert _Row.seen and loop_thread not in _Row.seen, \
+        "the rows were read on the event loop thread"
+    blocks = len(nps.files[-1]) // 4096
+    assert len(yields) >= blocks - 1, (len(yields), blocks)
+    print("ok   the rows are read and the file is written in a worker thread; "
+          "the send yields after each block (%d blocks)" % blocks)
+
+
+async def test_cancel_waits_for_the_thread_and_removes_the_file(env):
+    before = _leftovers()
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_L", [("T", "NVARCHAR(10)")])
+    rows = [_SlowRow() for _k in range(20000)]     # about 10 s to write
+    task = asyncio.ensure_future(load.load_rows(c, "ICX_L", rows))
+    while not _leftovers() - before:
+        await asyncio.sleep(0.001)
+    t0 = asyncio.get_running_loop().time()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("the load must end with CancelledError")
+    assert asyncio.get_running_loop().time() - t0 < 5, "the cancel waited for the whole file"
+    assert _leftovers() == before, "the temporary directory is left"
+    assert nps.inserts == [], "nothing is sent after a cancel"
+    print("ok   a cancel during the file write stops the thread and removes "
+          "the temporary directory; nothing is sent")
+
+
+async def main():
+    logging.disable(logging.CRITICAL)
+    sa._login = no_login          # the fake server has no handshake
+    tests = [v for k, v in sorted(globals().items())
+             if k.startswith("test_") and callable(v)]
+    failed = 0
+    for t in tests:
+        env = Env()
+        try:
+            await asyncio.wait_for(t(env), 120)
+        except Exception as exc:  # report every test, then fail
+            failed += 1
+            import traceback
+            traceback.print_exc()
+            print("FAIL %s: %s: %s" % (t.__name__, type(exc).__name__, exc))
+        finally:
+            await env.close()
+            load._doc_cache.clear()
+    if failed:
+        print("%d of %d bulk-load tests FAILED" % (failed, len(tests)))
+        sys.exit(1)
+    print("all %d bulk-load tests passed" % len(tests))
+
+
+asyncio.run(main())
