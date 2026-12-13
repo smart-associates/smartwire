@@ -264,6 +264,9 @@ static int float_text(double v, int single, sw_out *out) {
         back = R_strtod(o, NULL);
         if (single ? ((double)(float)back == v) : (back == v)) break;
     }
+    /* A value below 1e-4 that rounds up to 1e-4: C99 prints "0.0001", but
+     * R's sprintf() on Windows prints "1e-04". R decodes it on each platform. */
+    if (v != 0 && fabs(v) < 1e-4 && !memchr(o, 'e', (size_t)n)) return V_FALLBACK;
     if (memchr(o, 'e', (size_t)n) && fabs(v) >= 1e-4 && fabs(v) < 1e15) {
         if (back != floor(back) || fabs(back) >= 1e16) return V_FALLBACK;
         n = snprintf(o, 64, "%.0f", back);

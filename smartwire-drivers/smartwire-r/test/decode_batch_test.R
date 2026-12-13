@@ -72,6 +72,19 @@ local({
     check(identical(r$rows[[1]], want) && identical(Encoding(r$rows[[1]][5]), "UTF-8"),
           sprintf("a known row decodes as expected (compiled = %s)", compiled))
   }
+  # A REAL (FLOAT4) just below 1e-4 that "%.1g" rounds up to 1e-4: R's
+  # sprintf() prints "1e-04" on Windows and "0.0001" on Linux. The compiled
+  # decoder must give that row to R on every platform (row 2 here).
+  x1 <- c(env$dec_be32(0), env$dec_be32(1), rep(env$dec_be32(0), 4), env$dec_be32(7),
+          env$dec_be32(0), env$dec_be32(1), fld(4, 4, 3, 0, 1))
+  fbody <- function(v) {
+    rec <- c(as.raw(c(0, 0)), as.raw(0), writeBin(v, raw(), size = 4L, endian = "little"))
+    c(env$dec_be32(length(rec)), rec)
+  }
+  r <- .Call("sw_r_dbos_rows", ns$.dbos_parse(x1), list(fbody(0.5), fbody(1e-4), fbody(0.25)),
+             1L, 1L, "latin9", "auto", PACKAGE = "smartwire")
+  check(identical(r$stop, 2L) && identical(unlist(r$rows), "0.5"),
+        "the compiled decoder gives a REAL that rounds up to 1e-4 to the R decoder")
 })
 
 # ---- 2. the answer path ----------------------------------------------------------
