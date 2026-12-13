@@ -96,7 +96,7 @@ cat("ok windows_configure_mode\n")
 csrc <- readLines(file.path(here, "src", "smartwire.c"))
 init <- grep("OPENSSL_init_ssl(OPENSSL_INIT_NO_LOAD_CONFIG", csrc, fixed = TRUE)
 dflt <- grep("SSL_CTX_set_default_verify_paths(", csrc, fixed = TRUE)
-roots <- grep("sw_load_windows_roots(io->ctx)", csrc, fixed = TRUE)
+roots <- grep("sw_load_windows_roots(io->ctx, &no_filter)", csrc, fixed = TRUE)
 win_if <- grep("^#(if|ifdef) .*_WIN32", csrc)
 stopifnot(length(init) == 1L, length(dflt) == 1L, length(roots) == 1L,
           # the default paths sit in the #else branch of the Windows check
@@ -132,6 +132,26 @@ ossl <- grep("\\b(SSL|ERR|X509|OPENSSL|BIO|EVP)_[A-Za-z0-9_]+\\(", init_body)
 stopifnot(!is.na(i), !is.na(w), !is.na(win), win < w, win < i, min(ossl) == i,
           length(grep("OPENSSL_init_ssl(", csrc[!grepl("^\\s*(/\\*|\\*)", csrc)],
                       fixed = TRUE)) == 1L)
+# (PR #1105 review L-6) A "Disallowed" store that cannot be opened gives a
+# warning after the roots load: the fail-open is visible.
+nf <- first(tls_body, "if (no_filter)")
+stopifnot(!is.na(nf), nf > first(tls_body, "sw_load_windows_roots(io->ctx, &no_filter)"),
+          grepl("Rf_warning(", tls_body[nf + 1L], fixed = TRUE))
+# (PR #1105 review L-8) A failed wait (select() or poll() error) is -1, never
+# "ready": sw_poll() returns 1 only when the socket is ready, once for each
+# platform. Each caller handles -1 within a few lines with an error, so no
+# caller reads it as 0 bytes or as success.
+poll_body <- fn_body("^static int sw_poll\\(")
+stopifnot(sum(grepl("return 1;", poll_body, fixed = TRUE)) == 2L,
+          sum(grepl("return -1;", poll_body, fixed = TRUE)) == 2L)
+calls <- setdiff(grep("sw_poll(", csrc, fixed = TRUE), grep("^static int sw_poll\\(", csrc))
+stopifnot(length(calls) == 5L)
+for (k in calls) {
+  near <- csrc[k:(k + 3L)]
+  stopifnot(any(grepl("&werr", near, fixed = TRUE)),
+            any(grepl("== -1", near, fixed = TRUE)) ||
+              any(grepl("pr == -1", csrc[k:(k + 5L)], fixed = TRUE)))
+}
 cat("ok windows_tls_rules_in_source\n")
 
 # 8. (PR #1105) An OpenSSL folder with static libraries only: configure must

@@ -58,8 +58,11 @@ unsecured session needs no system library.
 On Windows (`configure.win`) the package links the static OpenSSL of Rtools
 (Rtools 4.5 or later), so TLS works there too. The transport uses Winsock.
 For `ssl_verify` without `ssl_root_cert` the Windows build trusts the "ROOT"
-certificate store of the current user, without the certificates of the
-"Disallowed" store. Windows downloads public roots on demand; a root that
+certificate store of the current user. It skips a root certificate that is
+also in the "Disallowed" store. This filter applies to root certificates
+only: an intermediate or server certificate in "Disallowed" is not refused.
+When the "Disallowed" store cannot be opened, the driver warns and loads
+the roots without the filter. Windows downloads public roots on demand; a root that
 Windows did not download yet is not in that store, so the verification
 then fails closed. The Windows build never reads an OpenSSL configuration
 file or the default certificate folder of OpenSSL, because on Windows any

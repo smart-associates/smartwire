@@ -117,25 +117,37 @@ static int sw_sock_retry(int e)
 }
 
 /* The text of a socket error number. Windows: the system text comes as
- * UTF-16 and goes to R as UTF-8 (the ANSI text of FormatMessageA depends on
- * the code page of the host), and the text always ends with the number, so
- * that a reader can look it up when the text is missing or localised. */
+ * UTF-16 and goes to R in the ANSI code page (CP_ACP), which is the native
+ * encoding of R on Windows (UTF-8 in R 4.2 and later). The text always ends
+ * with the number, so that a reader can look it up when the text is missing
+ * or localised. */
 static const char *sw_sock_strerror(int e, char *buf, size_t len)
 {
 #ifdef _WIN32
     WCHAR w[256];
-    char u8[512];
+    char mb[512];
     DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                              NULL, (DWORD)e, 0, w, (DWORD)(sizeof w / sizeof w[0]), NULL);
     while (n > 0 && (w[n - 1] == L'\r' || w[n - 1] == L'\n' || w[n - 1] == L'.'))
         w[--n] = 0;
-    int m = n > 0 ? WideCharToMultiByte(CP_UTF8, 0, w, (int)n, u8, (int)sizeof u8 - 1,
-                                        NULL, NULL) : 0;
     /* The system text gets the room that the number leaves: a long text is
-     * cut, the number never is. */
-    size_t room = len > 48 ? len - 48 : 0;
-    size_t k = m > 0 ? ((size_t)m < room ? (size_t)m : room) : 0;
-    if (k > 0) memcpy(buf, u8, k);
+     * cut, the number never is. The cut is made in UTF-16, one character at
+     * a time (two for a surrogate pair), and the text is converted again.
+     * So the cut never splits a multibyte character of the result, in UTF-8
+     * or in a double-byte code page. */
+    int room = len > 48 ? (int)(len - 48) : 0;
+    if (room > (int)sizeof mb - 1) room = (int)sizeof mb - 1;
+    int m = 0;
+    while (n > 0) {
+        m = WideCharToMultiByte(CP_ACP, 0, w, (int)n, NULL, 0, NULL, NULL);
+        if (m > 0 && m <= room) break;
+        n--;
+        if (n > 0 && w[n - 1] >= 0xD800 && w[n - 1] <= 0xDBFF) n--;
+        m = 0;
+    }
+    if (m > 0) m = WideCharToMultiByte(CP_ACP, 0, w, (int)n, mb, room, NULL, NULL);
+    size_t k = m > 0 ? (size_t)m : 0;
+    if (k > 0) memcpy(buf, mb, k);
     snprintf(buf + k, len - k, k > 0 ? " (Windows socket error %d)" : "Windows socket error %d", e);
     return buf;
 #else
@@ -157,17 +169,26 @@ static int sw_ssl_init_ok = 0;
  * that folder. So this build never uses the OpenSSL default paths. It loads
  * the "ROOT" store of the current user. That store shows the roots of the
  * machine (which only an administrator can change) and the roots that this
- * user added (Windows asks the user to confirm each one). A certificate
- * that is also in the "Disallowed" store is skipped. Windows downloads
- * public roots on demand, when its own TLS code first needs one; a root
- * that Windows did not download yet is not in the store, so ssl_verify
- * "ca" or "full" then fails closed with a verify error. The result is the
- * count of certificates added. */
-static int sw_load_windows_roots(SSL_CTX *ctx)
+ * user added (Windows asks the user to confirm each one). A root
+ * certificate that is also in the "Disallowed" store is skipped. The filter
+ * applies to these roots only: OpenSSL does not look up an intermediate or
+ * a server certificate in "Disallowed". When "Disallowed" cannot be opened,
+ * *no_filter is set to 1 and the caller warns: the roots then load without
+ * the filter, and the user must see that. Windows downloads public roots
+ * on demand, when its own TLS code first needs one; a root that Windows did
+ * not download yet is not in the store, so ssl_verify "ca" or "full" then
+ * fails closed with a verify error. The result is the count of certificates
+ * added. */
+static int sw_load_windows_roots(SSL_CTX *ctx, int *no_filter)
 {
+    *no_filter = 0;
     HCERTSTORE st = CertOpenSystemStoreW(0, L"ROOT");
     if (!st) return 0;
     HCERTSTORE bad = CertOpenSystemStoreW(0, L"Disallowed");
+    if (!bad) {
+        DWORD le = GetLastError();
+        *no_filter = le ? (int)le : -1;
+    }
     X509_STORE *xs = SSL_CTX_get_cert_store(ctx);
     PCCERT_CONTEXT c = NULL;
     int n = 0;
@@ -212,14 +233,17 @@ static int64_t sw_now_ms(void)
 #endif
 }
 
-/* Wait for the event on fd, at most ms. 1 = ready (also after an error or a
- * hangup: the next read or write reports it), 0 = time is over, -2 = a
- * signal came (the caller goes back to R, which then handles an interrupt).
- * Windows has no signals that cut a wait, so it never gives -2; the wait of
- * sw_r_io_wait() is cut into slices instead (SW_WAIT_SLICE_MS). A ready
- * socket does not promise progress (a partial TLS record, a select()
- * error), so each caller also checks its deadline after a 1. */
-static int sw_poll(sw_sock fd, int want, int64_t ms)
+/* Wait for the event on fd, at most ms. 1 = ready (also after a hangup:
+ * the next read or write reports it), 0 = time is over, -2 = a signal came
+ * (the caller goes back to R, which then handles an interrupt), -1 = the
+ * wait itself failed: *err gets the error number, and the caller raises an
+ * error with it. A failed wait is no answer: read as "ready", the caller
+ * would spin until its deadline and then report a timeout. Windows has no
+ * signals that cut a wait, so it never gives -2; the wait of sw_r_io_wait()
+ * is cut into slices instead (SW_WAIT_SLICE_MS). A ready socket does not
+ * promise progress (a partial TLS record), so each caller also checks its
+ * deadline after a 1. */
+static int sw_poll(sw_sock fd, int want, int64_t ms, int *err)
 {
     if (ms < 0) ms = 0;
     if (ms > 2000000000) ms = 2000000000;
@@ -237,14 +261,17 @@ static int sw_poll(sw_sock fd, int want, int64_t ms)
     int r = select(0, &rd, &wr, &ex, &tv);
     if (r > 0) return 1;
     if (r == 0) return 0;
-    return 1;
+    *err = WSAGetLastError();
+    return -1;
 #else
     struct pollfd p;
     p.fd = fd; p.events = want == SW_WANT_READ ? POLLIN : POLLOUT; p.revents = 0;  /* POLLOUT also for SW_WANT_CONNECT */
     int r = poll(&p, 1, (int)ms);
     if (r > 0) return 1;
     if (r == 0) return 0;
-    return errno == EINTR ? -2 : 1;
+    if (errno == EINTR) return -2;
+    *err = errno;
+    return -1;
 #endif
 }
 
@@ -421,9 +448,15 @@ SEXP sw_r_io_connect(SEXP host_, SEXP port_, SEXP timeout_)
         int rc = connect(s, a->ai_addr, a->ai_addrlen);
         int cerr = rc < 0 ? sw_sock_errno() : 0;
         if (rc < 0 && cerr == SW_E_INPROGRESS) {
-            int pr;
-            do { pr = sw_poll(s, SW_WANT_CONNECT, end - sw_now_ms()); }
+            int pr, werr = 0;
+            do { pr = sw_poll(s, SW_WANT_CONNECT, end - sw_now_ms(), &werr); }
             while (pr == -2 && sw_now_ms() < end);
+            if (pr == -1) {
+                snprintf(why, sizeof why, "the wait for the connect failed: %s",
+                         sw_sock_strerror(werr, ebuf, sizeof ebuf));
+                sw_sock_close(s);
+                continue;
+            }
             if (pr != 1) {
                 snprintf(why, sizeof why, "no answer within %d s", timeout / 1000);
                 sw_sock_close(s);
@@ -551,6 +584,7 @@ SEXP sw_r_io_tls(SEXP ptr, SEXP host_, SEXP port_, SEXP verify_, SEXP root_, SEX
 
 #ifdef _WIN32
     if (!sw_ssl_init_ok) Rf_error("OpenSSL could not be initialised; no TLS session was started");
+    int no_filter = 0;      /* set by sw_load_windows_roots() */
 #endif
     ERR_clear_error();
     io->ctx = SSL_CTX_new(TLS_client_method());
@@ -589,7 +623,7 @@ SEXP sw_r_io_tls(SEXP ptr, SEXP host_, SEXP port_, SEXP verify_, SEXP root_, SEX
             X509_VERIFY_PARAM *cp = SSL_CTX_get0_param(io->ctx);
             X509_VERIFY_PARAM_set_flags(cp, X509_V_FLAG_PARTIAL_CHAIN);
 #ifdef _WIN32
-        } else if (sw_load_windows_roots(io->ctx) < 1) {
+        } else if (sw_load_windows_roots(io->ctx, &no_filter) < 1) {
 #else
         } else if (SSL_CTX_set_default_verify_paths(io->ctx) != 1) {
 #endif
@@ -598,6 +632,14 @@ SEXP sw_r_io_tls(SEXP ptr, SEXP host_, SEXP port_, SEXP verify_, SEXP root_, SEX
                      sw_verify_name(verify_mode));
         }
     }
+#ifdef _WIN32
+    /* Fail-open must be visible: the roots loaded, but a root that Windows
+     * marks as untrusted was not filtered out. */
+    if (no_filter)
+        Rf_warning("the Windows \"Disallowed\" certificate store could not be opened "
+                   "(Windows error %d): the trusted roots were loaded without that filter",
+                   no_filter);
+#endif
     io->ssl = SSL_new(io->ctx);
     if (!io->ssl) Rf_error("SSL_new failed");
     SSL_set_tlsext_host_name(io->ssl, host);
@@ -622,8 +664,14 @@ SEXP sw_r_io_tls(SEXP ptr, SEXP host_, SEXP port_, SEXP verify_, SEXP root_, SEX
         if (rc == 1) break;
         int e = SSL_get_error(io->ssl, rc);
         if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) break;
+        int werr = 0;
         int pr = sw_poll(io->fd, e == SSL_ERROR_WANT_READ ? SW_WANT_READ : SW_WANT_WRITE,
-                         end - sw_now_ms());
+                         end - sw_now_ms(), &werr);
+        if (pr == -1) {
+            char wbuf[200];
+            Rf_error("TLS handshake failed with %s: the wait for the socket failed: %s",
+                     host, sw_sock_strerror(werr, wbuf, sizeof wbuf));
+        }
         if (pr == 0 || sw_now_ms() >= end) { timed_out = 1; break; }
     }
     if (timed_out)
@@ -758,7 +806,13 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
         if (last) return Rf_ScalarLogical(0);
         int64_t left = end - sw_now_ms();
         if (left < 0) left = 0;
-        int pr = sw_poll(io->fd, want, left > SW_WAIT_SLICE_MS ? SW_WAIT_SLICE_MS : left);
+        int werr = 0;
+        int pr = sw_poll(io->fd, want, left > SW_WAIT_SLICE_MS ? SW_WAIT_SLICE_MS : left, &werr);
+        if (pr == -1) {
+            char wbuf[200];
+            Rf_error("the wait for the socket failed: %s",
+                     sw_sock_strerror(werr, wbuf, sizeof wbuf));
+        }
         if (pr == 1 && !io->ssl) return Rf_ScalarLogical(1);
         /* (Windows) The end of a slice with time left is a point to check
          * for a Ctrl-C, as a signal is on the other platforms. */
@@ -772,7 +826,7 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
             if (sw_now_ms() < end) continue;
         }
         /* pr == 1 on a TLS session: the socket is ready, but it can give no
-         * whole record (a partial record, or a select() error on Windows).
+         * whole record (a partial record).
          * Then the loop must not spin past the deadline: after it, one more
          * peek decides. While time is left, a Ctrl-C is still checked once
          * in each slice (Windows). */
@@ -822,7 +876,18 @@ SEXP sw_r_io_read(SEXP ptr, SEXP n_, SEXP timeout_)
         /* A signal: with no byte read, go back to R (its next wait raises a
          * pending interrupt). With bytes in hand, go on: they must not be
          * lost in the middle of a message. */
-        if (sw_poll(io->fd, want, left) == -2 && got == 0) break;
+        int werr = 0;
+        int pr = sw_poll(io->fd, want, left, &werr);
+        if (pr == -1) {
+            /* A failed wait ends the stream with an error: never 0 bytes
+             * that read as "no data yet". The error is raised now (no byte
+             * read) or at the next read (bytes in hand). */
+            char wbuf[200];
+            snprintf(io->err, sizeof io->err, "read failed: the wait for the socket failed: %s",
+                     sw_sock_strerror(werr, wbuf, sizeof wbuf));
+            io->dead = 1; eof = 1; break;
+        }
+        if (pr == -2 && got == 0) break;
     }
     if (eof && got == 0 && io->err[0]) {
         /* Raise the TLS error once; later reads give end of file. */
@@ -883,7 +948,12 @@ SEXP sw_r_io_write(SEXP ptr, SEXP bytes, SEXP timeout_)
         int64_t left = end - sw_now_ms();
         if (left <= 0)
             Rf_error("write failed: the server took no data for %d s", timeout / 1000);
-        (void)sw_poll(io->fd, want, left > 1000 ? 1000 : left);
+        int werr = 0;
+        if (sw_poll(io->fd, want, left > 1000 ? 1000 : left, &werr) == -1) {
+            char wbuf[200];
+            Rf_error("write failed: the wait for the socket failed: %s",
+                     sw_sock_strerror(werr, wbuf, sizeof wbuf));
+        }
     }
     return R_NilValue;
 }

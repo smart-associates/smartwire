@@ -27,3 +27,18 @@ test_that("a macOS build with the CRAN OpenSSL has TLS", {
   skip_if_not(file.exists(ssl_h), paste("no", ssl_h))
   expect_true(isTRUE(smartwire:::.sw_caps()[["tls"]]))
 })
+
+test_that("a Windows socket error has its system text and its number", {
+  # The compiled transport takes the text of a Winsock error from
+  # FormatMessageW() and converts it to the native encoding of R. The number
+  # must always be there. Port 1 of the loopback address has no listener,
+  # so the connect gets error 10061 (WSAECONNREFUSED). No network is used.
+  skip_if_not(.Platform$OS.type == "windows", "not Windows")
+  skip_if_not(isTRUE(smartwire:::.sw_caps()[["tls"]]), "a build without TLS")
+  e <- tryCatch(.Call("sw_r_io_connect", "127.0.0.1", 1L, 10000L, PACKAGE = "smartwire"),
+                error = function(e) e)
+  expect_s3_class(e, "error")
+  m <- conditionMessage(e)
+  expect_match(m, "^connect 127\\.0\\.0\\.1:1: .+ \\(Windows socket error 10061\\)$")
+  expect_true(validEnc(m))
+})
