@@ -186,7 +186,7 @@ func (cn *conn) releaseCancelLocked() {
 func (cn *conn) cancelNowOrWait() (run bool, wake chan struct{}) {
 	cn.cancelMu.Lock()
 	defer cn.cancelMu.Unlock()
-	if !cn.stmtRunning.Load() {
+	if !cn.stmtRunning.Load() || cn.rollingBack.Load() {
 		return false, nil
 	}
 	if cn.sockWaiting || cn.cancelSent || cn.extLoading {

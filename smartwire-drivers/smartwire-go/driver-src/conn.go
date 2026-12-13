@@ -633,6 +633,10 @@ type conn struct {
 	// so that a cancel request goes out only while a statement runs.
 	haveCancelKey bool
 	stmtRunning   atomic.Bool
+	// rollingBack is true while the driver sends its own ROLLBACK (the end of
+	// a transaction whose context ended). The cancel watcher must not cancel
+	// that ROLLBACK: a cancelled cleanup fails and marks the connection bad.
+	rollingBack atomic.Bool
 	// PR #1034 review M1 (late_cancel.go): cancelMu guards sockWaiting and
 	// cancelWake. sockWaiting is true while the statement reader waits in
 	// a socket read. cancelWake is set while an ended context waits for
@@ -1381,6 +1385,8 @@ func (cn *conn) rollback() (err error) {
 	if err := cn.checkIsInTransaction(true); err != nil {
 		return err
 	}
+	cn.rollingBack.Store(true)
+	defer cn.rollingBack.Store(false)
 	_, commandTag, err := cn.simpleExec("ROLLBACK")
 	if err != nil {
 		if cn.isInTransaction() {
