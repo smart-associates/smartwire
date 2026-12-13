@@ -394,6 +394,8 @@ mutable struct Connection
     # read once by SmartWire.Catalog.
     nps_version::Union{Vector{Int},Nothing}
     catalog_db::Union{String,Nothing}
+    # (Contract 5.1) The identifier_case of the server, read once.
+    catalog_case::Union{String,Nothing}
     late_pending::Bool     # a late 'E' can still arrive (in a transaction)
     late_abort::Bool       # a late cancel aborted the transaction
 
@@ -404,7 +406,7 @@ mutable struct Connection
             nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing,
             :latin9, String[], :auto, ReentrantLock(),
             0, 0.0, 0.0, 0, nothing, 0, false, 0, false, 0, false, 0, nothing,
-            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, false, false)
+            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, nothing, false, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -1856,10 +1858,9 @@ sql_blank(sql::AbstractString) = all(isspace, sql)
 
 # (#253 review N3) The index after the /* */ comment that starts at b[i],
 # or `nothing` when it does not end. Comments nest: NPS accepts
-# "/* a /* b */ */". first_keyword_is and statement_heads use this one
-# grammar. placeholder_positions (#80) refuses a nested comment instead: it
-# builds SQL from bound values, so it refuses text that a reader can parse in
-# two ways.
+# "/* a /* b */ */" (live on NPS 7.2 and 11.2). Every statement scanner
+# (first_keyword_is, statement_heads, scan_code, blank_non_code) uses this one
+# grammar.
 function block_comment_end(b::AbstractVector{UInt8}, i::Int)
     n = length(b)
     depth = 1
@@ -1877,6 +1878,97 @@ function block_comment_end(b::AbstractVector{UInt8}, i::Int)
     i
 end
 
+# (#944, live on NPS 7.2 and 11.2) The index after the '--' comment that starts
+# at b[i]. NPS ends it at the first "\n" or at a bare "\r" ('SELECT 1 AS a --x\r,
+# 2 AS b' gives two columns). A scanner that ends it at "\n" only would hide
+# code after a "\r" inside the comment, so every scanner uses this one rule.
+function line_comment_end(b::AbstractVector{UInt8}, i::Int)
+    k = findnext(x -> x == 0x0a || x == 0x0d, b, i)
+    k === nothing ? length(b) + 1 : k + 1
+end
+
+# (#944) Calls visit(i) for the byte index of each code byte of the SQL text:
+# every non-blank byte outside comments. A '...' literal or "..." name counts
+# once, at its opening quote. A '--' comment ends at "\r" or "\n", a /* */
+# comment nests (NPS reads it so). An unterminated literal, name or block
+# comment throws. All delimiters are ASCII, so a scan over the UTF-8 code
+# units is exact.
+function scan_code(visit, sql::AbstractString)
+    b = codeunits(sql)
+    n = length(b)
+    i = 1
+    while i <= n
+        ch = b[i]
+        if ch == UInt8('\'') || ch == UInt8('"')
+            j = i + 1
+            while true
+                k = findnext(==(ch), b, j)
+                if k === nothing
+                    kind = ch == UInt8('\'') ? "string literal" : "quoted identifier"
+                    throw(SmartWireError("unterminated $kind at offset $(i - 1)"))
+                end
+                if k < n && b[k + 1] == ch
+                    j = k + 2
+                    continue
+                end
+                visit(i)
+                i = k + 1
+                break
+            end
+        elseif ch == UInt8('-') && i < n && b[i + 1] == UInt8('-')
+            i = line_comment_end(b, i)
+        elseif ch == UInt8('/') && i < n && b[i + 1] == UInt8('*')
+            e = block_comment_end(b, i)
+            e === nothing && throw(SmartWireError("unterminated /* comment at offset $(i - 1)"))
+            i = e
+        else
+            ch in (0x20, 0x09, 0x0a, 0x0b, 0x0c, 0x0d) || visit(i)
+            i += 1
+        end
+    end
+    nothing
+end
+
+# (#944) The SQL text with each literal, quoted name and comment (nested
+# /* */ and '--' to "\r" or "\n") replaced by one blank. A part that does not
+# end is left as it is: the caller then reads more as code, never less.
+function blank_non_code(sql::AbstractString)::String
+    b = codeunits(sql)
+    n = length(b)
+    out = IOBuffer()
+    i = 1
+    while i <= n
+        ch = b[i]
+        stop = 0
+        if ch == UInt8('\'') || ch == UInt8('"')
+            j = i + 1
+            while true
+                k = findnext(==(ch), b, j)
+                k === nothing && break
+                if k < n && b[k + 1] == ch
+                    j = k + 2
+                    continue
+                end
+                stop = k + 1
+                break
+            end
+        elseif ch == UInt8('-') && i < n && b[i + 1] == UInt8('-')
+            stop = line_comment_end(b, i)
+        elseif ch == UInt8('/') && i < n && b[i + 1] == UInt8('*')
+            e = block_comment_end(b, i)
+            e === nothing || (stop = e)
+        end
+        if stop == 0
+            write(out, ch)
+            i += 1
+        else
+            write(out, ' ')
+            i = stop
+        end
+    end
+    String(take!(out))
+end
+
 # (#237) True when the first keyword of the SQL text, after blanks, ';', --
 # comments and /* */ comments, is `kw` (any case). Used only to let ROLLBACK
 # through, and to turn COMMIT into ROLLBACK, in a failed transaction: the
@@ -1892,9 +1984,7 @@ function first_keyword_is(sql::AbstractString, kw::AbstractString)::Bool
             i += 1
         end
         if i < n && b[i] == UInt8('-') && b[i+1] == UInt8('-')
-            while i <= n && b[i] != UInt8('\n')
-                i += 1
-            end
+            i = line_comment_end(b, i)     # ends at "\r" or "\n"
         elseif i < n && b[i] == UInt8('/') && b[i+1] == UInt8('*')
             # (#253 review N3) Comments nest, as in statement_heads.
             i = block_comment_end(b, i)
@@ -1922,7 +2012,6 @@ end
 const DATESTYLE_REFUSED = "SET DATESTYLE is refused: the driver reads DATE and " *
     "TIMESTAMP text in the ISO style only, and another DateStyle makes it decode " *
     "dates wrongly (#488); format a date in SQL with TO_CHAR"
-const _SQL_NOT_CODE = r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/"s
 const _SET_DATESTYLE = r"(?:\A|;)\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE(?![A-Za-z0-9_])"i
 
 """
@@ -1934,7 +2023,7 @@ literal or comment keeps its text, so the check can only refuse too much.
 """
 function sets_datestyle(sql::AbstractString)::Bool
     occursin(r"DATESTYLE"i, sql) || return false
-    occursin(_SET_DATESTYLE, replace(sql, _SQL_NOT_CODE => " "))
+    occursin(_SET_DATESTYLE, blank_non_code(sql))
 end
 
 function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=nothing,
@@ -2673,8 +2762,7 @@ function statement_heads(sql::AbstractString)
             need = true
             i += 1
         elseif ch == UInt8('-') && i < n && b[i+1] == UInt8('-')
-            k = findnext(==(UInt8('\n')), b, i)
-            i = k === nothing ? n + 1 : k + 1
+            i = line_comment_end(b, i)     # ends at "\r" or "\n"
         elseif ch == UInt8('/') && i < n && b[i+1] == UInt8('*')
             i = block_comment_end(b, i)
             i === nothing && return nothing
@@ -3113,48 +3201,15 @@ query_params(c::Connection, sql::String, params::Vector; timeout=nothing)::Resul
 """
 Byte indexes of each `?` outside '...' literals, "..." identifiers (both
 with doubled-quote escapes), -- comments and /* */ comments (#80). An
-unterminated literal, identifier or block comment, or a nested /*, throws.
-NPS accepts nested comments, and first_keyword_is and statement_heads read
-them so (block_comment_end). This function refuses them on purpose: it
-builds SQL from bound values, so it refuses text that it could misread.
-All delimiters are ASCII, so a scan over the UTF-8 code units is exact.
+unterminated literal, identifier or block comment throws. A /* */ comment
+nests, as on NPS (live on 7.2 and 11.2), and a -- comment ends at "\r" or "\n"
+(`scan_code`).
 """
 function placeholder_positions(sql::AbstractString)::Vector{Int}
     b = codeunits(sql)
-    n = length(b)
     pos = Int[]
-    i = 1
-    while i <= n
-        ch = b[i]
-        if ch == UInt8('\'') || ch == UInt8('"')
-            j = i + 1
-            while true
-                k = findnext(==(ch), b, j)
-                if k === nothing
-                    kind = ch == UInt8('\'') ? "string literal" : "quoted identifier"
-                    throw(SmartWireError("unterminated $kind at offset $(i - 1)"))
-                end
-                if k < n && b[k + 1] == ch
-                    j = k + 2
-                    continue
-                end
-                i = k + 1
-                break
-            end
-        elseif ch == UInt8('-') && i < n && b[i + 1] == UInt8('-')
-            k = findnext(==(UInt8('\n')), b, i)
-            i = k === nothing ? n + 1 : k + 1
-        elseif ch == UInt8('/') && i < n && b[i + 1] == UInt8('*')
-            k = findnext(codeunits("*/"), b, i + 2)
-            k === nothing && throw(SmartWireError("unterminated /* comment at offset $(i - 1)"))
-            inner = findnext(codeunits("/*"), b, i + 2)
-            inner !== nothing && first(inner) < first(k) &&
-                throw(SmartWireError("nested /* comment at offset $(i - 1)"))
-            i = last(k) + 1
-        else
-            ch == UInt8('?') && push!(pos, i)
-            i += 1
-        end
+    scan_code(sql) do i
+        b[i] == UInt8('?') && push!(pos, i)
     end
     pos
 end

@@ -177,9 +177,12 @@ function trow_msg(vals...)
 end
 const VERSION_ASKED = Ref(0)
 const FAIL = Ref(false)
+const CASE = Ref("UPPERCASE")
 f = fake_nps() do f, s, sql
     out = if FAIL[]
         vcat(errmsg("ERROR:  Permission denied on \"_V_TABLE\"."), ready())
+    elseif sql == "SELECT identifier_case"
+        vcat(tdesc(("IDENTIFIER_CASE", 25)), trow_msg(CASE[]), tagmsg("SELECT 1"), ready())
     elseif occursin("version()", sql)
         VERSION_ASKED[] += 1
         vcat(tdesc(("VERSION", 25)), trow_msg("Release 11.2.1.10 [Build 300]"), tagmsg("SELECT 1"), ready())
@@ -214,8 +217,8 @@ check(length(t) == 2 && t[1].tablename == "T1" && t[1].description === missing &
       "tables gives typed rows with the column names of the file ($(t))")
 check(occursin("schema LIKE 'ADMIN' AND tablename LIKE 'T%' AND objtype LIKE '%' AND objid >  200000", f.seen[end]),
       "the values go through the literal API, with the defaults of the file ($(f.seen[end]))")
-Cat.tables(c; database="Other", system=true)
-check(occursin("FROM \"Other\".._v_table", f.seen[end]) && occursin("objid >  0", f.seen[end]), "database is a quoted identifier; system=true lists all")
+Cat.tables(c; database="\"Other\"", system=true)
+check(occursin("FROM \"Other\".._v_table", f.seen[end]) && occursin("objid >  0", f.seen[end]), "database in double quotes keeps its case and is a quoted identifier; system=true lists all")
 check(errs(() -> Cat.keys(c, "ADMIN", "NONE"), "found no row: no such object"), "keys of a table that does not exist is an error, never 'no keys'")
 check(errs(() -> Cat.ddl(c, "table", "ADMIN", "NONE"), "no table", "no such object"), "the DDL of a table that does not exist is an error")
 check(errs(() -> Cat.views(c), "gave 1 columns, and the catalog file lists 6"), "an answer with other columns is refused")
@@ -251,6 +254,8 @@ end
 f2 = fake_nps() do f, s, sql
     out = if occursin("version()", sql)
         vcat(tdesc(("VERSION", 25)), trow_msg("Release 11.2.1.10 [Build 300]"), tagmsg("SELECT 1"), ready())
+    elseif sql == "SELECT identifier_case"
+        vcat(tdesc(("IDENTIFIER_CASE", 25)), trow_msg("UPPERCASE"), tagmsg("SELECT 1"), ready())
     else
         v = view_of(sql)
         qrow = query_row_for_sql(sql)
@@ -268,7 +273,7 @@ wrappers = [
     ("table_sizes default", () -> Cat.table_sizes(c2), ["_v_table_storage_stat", "objid >  200000"]),
     ("sessions", () -> Cat.sessions(c2; user="AD%", database="SW%"), ["_v_session", "'AD%'", "'SW%'"]),
     ("running_queries", () -> Cat.running_queries(c2), ["_v_qrystat"]),
-    ("query_history", () -> Cat.query_history(c2; user="x' OR '1'='1"), ["_v_qryhist", "'x'' OR ''1''=''1'", "ORDER BY qh_tsubmit DESC"]),
+    ("query_history", () -> Cat.query_history(c2; user="\"x' OR '1'='1\""), ["_v_qryhist", "'x'' OR ''1''=''1'", "ORDER BY qh_tsubmit DESC"]),
     ("users", () -> Cat.users(c2; pattern="A%"), ["_v_user", "'A%'"]),
     ("groups", () -> Cat.groups(c2; pattern="G%"), ["_v_group", "'G%'"]),
     ("group_members", () -> Cat.group_members(c2; group="G%", user="U%"), ["_v_groupusers", "'G%'", "'U%'"]),
@@ -297,7 +302,7 @@ n0 = length(f2.seen)
 check(Cat.export_ddl(c2, "MY_S"; database="SWDB") == String[], "export_ddl of a schema with no object of the six kinds is an empty list")
 check(any(q -> occursin("_v_schema", q) && occursin("schema LIKE 'MY\\_S'", q), f2.seen[n0+1:end]) &&
       any(q -> occursin("_v_sequence", q), f2.seen[n0+1:end]), "export_ddl runs the schema check with the escaped schema, then every list query")
-check(errs(() -> Cat.export_ddl(c2, "my_s"), "no such schema"), "export_ddl: a schema in the wrong case is not found")
+check(errs(() -> Cat.export_ddl(c2, "\"my_s\""), "no such schema"), "export_ddl: a quoted schema in the wrong case is not found")
 n1 = length(f2.seen)
 check(errs(() -> Cat.export_ddl(c2, "MY_S"; objects="view"), "objects must be a list") &&
       errs(() -> Cat.export_ddl(c2, "MY_S"; objects=String[]), "objects is empty") &&
