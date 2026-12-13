@@ -322,8 +322,10 @@ fn exchange(st: &Arc<Mutex<St>>, sock: &mut TcpStream, key: Key, ext_defs: Vec<(
     let (mut good, mut bad) = (Vec::new(), Vec::new());
     for (k, rec) in parse_file(&data).into_iter().enumerate() {
         assert_eq!(rec.len(), ext_defs.len(), "{rec:?}");
-        match rec.iter().zip(&ext_defs).enumerate().find_map(|(c, (raw, (_, t)))| check_value(t, raw.as_deref()).err().map(|w| (c, t, w))) {
-            Some((c, t, why)) => bad.push((k + 1, c + 1, t.clone(), why)),
+        match rec.iter().zip(&ext_defs).enumerate().find_map(|(c, (raw, (_, t)))| check_value(t, raw.as_deref()).err()
+                .map(|w| (c, t, w, String::from_utf8_lossy(raw.as_deref().unwrap_or_default()).into_owned()))) {
+            // NPS quotes the field content in the reason, as the fake does.
+            Some((c, t, why, field)) => bad.push((k + 1, c + 1, t.clone(), format!("{why}, \"{field}\"[|]"))),
             None => good.push(rec),
         }
     }
@@ -337,7 +339,7 @@ fn exchange(st: &Arc<Mutex<St>>, sock: &mut TcpStream, key: Key, ext_defs: Vec<(
     if !bad.is_empty() {
         let mut log = String::from("Found bad records\n\nbad #: input row #(byte offset)\n----\n");
         for (n, (k, c, t, why)) in bad.iter().enumerate() {
-            log += &format!("{}: {k}(1) [{c}, {t}] {why}, \"x\"[|]\n", n + 1);
+            log += &format!("{}: {k}(1) [{c}, {t}] {why}\n", n + 1);
         }
         let mut d = s.log_dir_override.clone().unwrap_or(logdir).into_bytes();
         d.push(0);
@@ -1227,4 +1229,58 @@ fn log_failure_in_a_good_load_is_a_warning() {
     assert!(c.query("SELECT CURRENT_SCHEMA").is_ok());
     assert_eq!(entries(&root), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---- LOG PRIVACY and EXCEPTION PRIVACY (security review of jdbc #1117) ----
+// A WARNING line and an error message name the row, the column and the error
+// class only. The server reason can quote the field, so the full reason goes
+// to the bad_rows of the result or of the error, never into the text.
+
+const SECRET: &str = "SECRET_FIELD_VALUE_7";
+
+#[test]
+fn bad_row_field_stays_out_of_errors_and_warnings() {
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn();
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t(SECRET)]];
+    // max_errors 0: the bad-rows error.
+    let e = c.load_rows("ICX_E", &rows, &opts()).unwrap_err();
+    assert!(e.message().contains("row 2") && e.message().contains("column T"), "{e}");
+    assert!(e.message().contains("value too long"), "the error class must stay: {e}");
+    assert!(!e.message().contains(SECRET), "the field value is in the error: {e}");
+    assert!(e.bad_rows()[0].reason.contains(SECRET), "the full reason must stay in bad_rows: {:?}", e.bad_rows());
+    assert!(!format!("{e:?}").replace(&format!("{:?}", e.bad_rows()), "").contains(SECRET), "{e:?}");
+    // max_errors 1: the WARNING of the rejected row.
+    let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+    assert_eq!(res.rejected, 1);
+    assert!(res.bad_rows[0].reason.contains(SECRET), "{res:?}");
+    let warned: Vec<&String> = c.notices().iter().filter(|x| x.contains("rows rejected")).collect();
+    assert_eq!(warned.len(), 1, "{:?}", c.notices());
+    assert!(warned[0].contains("row 2") && warned[0].contains("value too long"), "{warned:?}");
+    assert!(!c.notices().iter().any(|x| x.contains(SECRET)), "the field value is in a WARNING: {:?}", c.notices());
+}
+
+/// The client-side refusals of a value name the row, the column and the
+/// problem, never the value.
+#[test]
+fn refused_value_stays_out_of_the_error() {
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_P", &[("V", "VARCHAR(40)"), ("A", "CHAR(40)"), ("R", "REAL"), ("B", "BIGINT")], "TABLE");
+    let mut c = n.conn();
+    let cases: [(Vec<Value>, &str); 3] = [
+        // LATIN9 cannot hold the CJK character.
+        (vec![t(&format!("{SECRET}\u{4f60}")), t("a"), Value::Null, Value::Null], "U+4F60"),
+        // value_refusals: infinity into REAL.
+        (vec![t("a"), t("a"), t("Infinity"), Value::Null], "cannot load into REAL"),
+        // The server refuses the character NUL.
+        (vec![t(&format!("{SECRET}\0")), t("a"), Value::Null, Value::Null], "U+0000"),
+    ];
+    for (row, want) in cases {
+        let e = c.load_rows("ICX_P", &[row.clone()], &opts()).unwrap_err();
+        assert!(e.message().contains(want) && e.message().contains("row 1"), "{e}");
+        assert!(!e.message().contains(SECRET) && !e.message().contains("Infinity") && !e.message().contains('\u{4f60}'),
+                "a value is in the error: {e}");
+    }
+    assert!(n.st().inserts.is_empty(), "a refused value must stop the load before the INSERT");
 }

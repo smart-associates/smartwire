@@ -526,6 +526,8 @@ impl Connection {
                     e.bad_rows = bad;
                     return Err(e);
                 }
+                #[cfg(feature = "log")]
+                log::debug!(target: "smartwire", "{label}: bad rows: {}", describe_full(&bad));
                 let mut err = fail(E_DATA, format!(
                     "{label}: the server refused {} of {sent} rows, and max_errors is {max_errors}, so nothing is \
                      loaded: {}; server: {}", bad.len(), describe(&bad), e.message()));
@@ -581,6 +583,10 @@ impl Connection {
         if rejected > 0 {
             let shown = if bad.is_empty() { "no bad row is logged".to_string() } else { describe(&bad) };
             self.load_warning(format!("{label}: {qualified}: {rejected} rows rejected (max_errors {max_errors}): {shown}"));
+            // The full server reason (it can quote the field) goes to DEBUG
+            // only; the result holds it in bad_rows.
+            #[cfg(feature = "log")]
+            if !bad.is_empty() { log::debug!(target: "smartwire", "{label}: {qualified}: bad rows: {}", describe_full(&bad)); }
         }
         Ok(LoadResult { table: qualified.to_string(), sent, inserted, rejected, created, bad_rows: bad })
     }
@@ -1179,7 +1185,7 @@ impl Writer {
                     return Err((format!("the character U+{:04X} cannot load (the server refuses it)", c as u32), E_DATA));
                 }
                 for (re, reason) in &col.refusals {
-                    if re.full_match(&t) { return Err((format!("{t:?} cannot load into {ty}: {reason}"), E_DATA)); }
+                    if re.full_match(&t) { return Err((format!("the value cannot load into {ty}: {reason}"), E_DATA)); }
                 }
                 let mut out = Vec::with_capacity(t.len() + 8);
                 for c in t.chars() {
@@ -1189,10 +1195,10 @@ impl Writer {
                         Encoding::Latin9 => match crate::latin9::encode_char(c) {
                             Some(b) => out.push(b),
                             // Never replace a character: the caller must see the value.
-                            None => return Err((format!("LATIN9 cannot hold the character {c} (U+{:04X})", c as u32), E_ENCODE)),
+                            None => return Err((format!("LATIN9 cannot hold the character {}", char_at(&t, c)), E_ENCODE)),
                         },
                         Encoding::Ascii if c.is_ascii() => out.push(c as u8),
-                        _ => return Err((format!("ASCII cannot hold the character {c} (U+{:04X})", c as u32), E_ENCODE)),
+                        _ => return Err((format!("ASCII cannot hold the character {}", char_at(&t, c)), E_ENCODE)),
                     }
                 }
                 Ok(out)
@@ -1404,7 +1410,7 @@ impl CsvReader {
                     continue;
                 }
                 if state == CsvState::AfterQuote {
-                    return Err(fail(E_CSV, format!("{label}: line {line_no}: the character {ch:?} follows a closing quote")));
+                    return Err(fail(E_CSV, format!("{label}: line {line_no}: the character U+{:04X} follows a closing quote", ch as u32)));
                 }
                 if state == CsvState::Start && Some(ch) == self.quote {
                     state = CsvState::Quoted;
@@ -1445,7 +1451,7 @@ impl TextRules {
     /// converts the value.
     fn kind(&self, text: &str) -> Result<Kind> {
         self.0.iter().find(|(re, k)| re.full_match(text) && text_converts(*k, text)).map(|(_, k)| *k)
-            .ok_or_else(|| rules_err(format!("text_rules: no rule reads the value {text:?}")))
+            .ok_or_else(|| rules_err(format!("text_rules: no rule reads a value of {} characters", text.chars().count())))
     }
 }
 
@@ -1591,12 +1597,44 @@ fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<St
     (out, errors)
 }
 
+/// The bad rows for a WARNING line or an error message (LOG PRIVACY and
+/// EXCEPTION PRIVACY, security review of jdbc #1117): the row, the line,
+/// the column, its type and the error class. The server reason can quote
+/// the field, so the full reason stays in `bad_rows` and in DEBUG.
 fn describe(bad: &[BadRow]) -> String {
+    describe_with(bad, |b| {
+        let class = error_class(&b.reason);
+        if class.is_empty() { String::new() } else { format!(": {class}") }
+    })
+}
+
+/// The bad rows with the full server reason: for DEBUG only.
+#[cfg_attr(not(feature = "log"), allow(dead_code))]
+fn describe_full(bad: &[BadRow]) -> String {
+    describe_with(bad, |b| format!(": {}", b.reason))
+}
+
+fn describe_with(bad: &[BadRow], reason: impl Fn(&BadRow) -> String) -> String {
     let mut s: Vec<String> = bad.iter().take(10).map(|b| format!(
-        "row {}{} (column {}, {}): {}", b.row, b.line.map_or(String::new(), |l| format!(" line {l}")),
-        b.column, b.column_type, b.reason)).collect();
+        "row {}{} (column {}, {}){}", b.row, b.line.map_or(String::new(), |l| format!(" line {l}")),
+        b.column, b.column_type, reason(b))).collect();
     if bad.len() > 10 { s.push(format!("and {} more", bad.len() - 10)); }
     s.join("; ")
+}
+
+/// The error class of an NPS bad-row reason: the text before the quoted
+/// field content ('month greater than 12, "2024-13-45"' gives 'month
+/// greater than 12').
+fn error_class(reason: &str) -> &str {
+    let end = reason.find(['"', '\'', '[']).unwrap_or(reason.len());
+    reason[..end].trim_end_matches([' ', ',', ':'])
+}
+
+/// A character of a value for an error message: its code point and its
+/// position, never the text of the value (EXCEPTION PRIVACY).
+fn char_at(text: &str, c: char) -> String {
+    let pos = text.chars().position(|x| x == c).map_or(0, |p| p + 1);
+    format!("U+{:04X} at character {pos} of the value", c as u32)
 }
 
 /// The data file: new (never an existing file), mode 0600, no link follow.
@@ -1610,3 +1648,8 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     }
     o.open(path)
 }
+
+/// Unit tests of the private parts (rules after PR #1118 and PR #1127).
+#[cfg(test)]
+#[path = "tests/load_internal_fu.rs"]
+mod internal_fu;
