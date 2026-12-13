@@ -1179,7 +1179,9 @@ sw_close <- function(con) {
   b[b >= as.raw(0x80) | b == as.raw(0)] <- as.raw(0x5F)  # one ASCII char per byte
   s <- rawToChar(b)
   if (grepl("begin_proc", s, ignore.case = TRUE)) return(NULL)
-  m <- gregexpr("'|\"|/\\*|\\*/|--|;|\n", s, perl = TRUE)[[1]]
+  # (PR #1105, CR-1) NPS ends a "--" comment at a bare CR too (live on
+  # NPS 7.2 and 11.2), so "\r" is a token as "\n" is.
+  m <- gregexpr("'|\"|/\\*|\\*/|--|;|\n|\r", s, perl = TRUE)[[1]]
   pos <- if (m[1] == -1L) integer(0) else as.integer(m)
   tok <- if (length(pos)) regmatches(s, list(m))[[1]] else character(0)
   kws <- character(0)
@@ -1215,7 +1217,7 @@ sw_close <- function(con) {
         seg(p - 1L); state <- "block"; depth <- 1L
       }                                  # "*/" or a new line in code: no change
     } else if (state == "line") {
-      if (t == "\n") { state <- "code"; from <- p + 1L }
+      if (t == "\n" || t == "\r") { state <- "code"; from <- p + 1L }
     } else if (state == "block") {
       if (t == "/*") depth <- depth + 1L
       else if (t == "*/") {
@@ -2552,7 +2554,12 @@ sw_query_params <- function(con, sql, params) {
       }
       i <- j + 1L
     } else if (ch == "-" && nxt(i) == "-") {
-      while (i <= n && chars[i] != "\n") i <- i + 1L
+      # (PR #1105, CR-1) NPS ends a "--" comment at a bare CR as well as at
+      # LF (live on NPS 7.2 and 11.2). A scanner that ends it only at LF
+      # takes code after the CR for comment: a '?' there would not be
+      # replaced, and a '?' that it sees as code could sit inside a string
+      # literal of the server, where the bound literal becomes SQL.
+      while (i <= n && chars[i] != "\n" && chars[i] != "\r") i <- i + 1L
       i <- i + 1L
     } else if (ch == "/" && nxt(i) == "*") {
       j <- i + 2L
