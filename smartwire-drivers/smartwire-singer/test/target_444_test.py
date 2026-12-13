@@ -90,7 +90,7 @@ def creates():
 
 def inserts():
     # #991: the rows that reached the target table through the load file.
-    return [r for table, rows in LOADS if not table.startswith("SW_SINGER_STAGE") for r in rows]
+    return [r for table, rows in LOADS if "SW_SINGER_STAGE" not in table for r in rows]
 
 
 S = {"type": ["string", "null"]}
@@ -128,7 +128,7 @@ assert 'SELECT "ID", "A" FROM s1 LIMIT 0' in LOG, LOG
 # #991: one load; the last record of a key wins, as with DELETE + INSERT.
 dels = [x for x in LOG if isinstance(x, str) and x.startswith("DELETE")]
 assert len(dels) == 1 and re.fullmatch(
-    r'DELETE FROM s1 WHERE EXISTS \(SELECT 1 FROM (SW_SINGER_STAGE_\w+) WHERE \1\."ID" = s1\."ID"\)',
+    r'DELETE FROM s1 WHERE EXISTS \(SELECT 1 FROM ("SW_SINGER_STAGE_\w+") WHERE \1\."ID" = s1\."ID"\)',
     dels[0]), dels
 assert inserts() == [["1", "y"]], inserts()
 assert LOG[-1] == "COMMIT"

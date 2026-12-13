@@ -275,6 +275,7 @@ class Target:
         # #991: the load files go below work_dir, one directory per batch.
         # The connection must accept files there (local_data_dir).
         self._work = work_dir
+        self._split(self._prefix + "x")      # a prefix the load cannot take fails at once
 
     def _qualified(self, name: str) -> str:
         # Netezza folds unquoted identifiers to upper case; keep tables
@@ -369,12 +370,30 @@ class Target:
         await self._load(st, rows)
         st.batch = []
 
-    def _split(self, name: str):
+    @staticmethod
+    def _split(name: str):
         """The (schema, table) pair of a name that carries the schema prefix.
-        The bulk load takes them apart; a prefix with no dot is part of the
-        table name."""
-        head, dot, tail = name.rpartition(".")
-        return (head or None, tail) if dot else (None, name)
+        The bulk load takes them apart. The split is at the last dot that is
+        outside double quotes, so a quoted schema ("My Schema". or "a.b".)
+        stays whole; a prefix with no dot is part of the table name. The
+        bulk load takes one schema name only: a database part (DB.SCHEMA.)
+        has no place in its call, so it fails here with a clear text."""
+        def last_dot(text):
+            quoted, cut = False, -1
+            for i, ch in enumerate(text):
+                if ch == '"':
+                    quoted = not quoted
+                elif ch == "." and not quoted:
+                    cut = i
+            return cut
+        cut = last_dot(name)
+        if cut < 0:
+            return None, name
+        schema, table = name[:cut], name[cut + 1:]
+        if last_dot(schema) >= 0:
+            raise ValueError(f"schema prefix {schema + '.'!r}: the bulk load takes one schema "
+                             "name, with no database part (DB.SCHEMA.); name the schema only")
+        return schema, table
 
     async def _load(self, st: _Stream, rows: List[List[Any]]) -> None:
         """Load the rows with the bulk load of smartwire_async (contract
@@ -397,10 +416,12 @@ class Target:
         if not st.keys and not dated:
             await self._bulk(st, schema, table, rows, None)
             return
-        stage = "SW_SINGER_STAGE_" + uuid.uuid4().hex[:12].upper()
+        # Quoted, in upper case: the stage is the same table for the load and
+        # for the SQL below, whatever identifier case the server folds to.
+        stage = '"SW_SINGER_STAGE_%s"' % uuid.uuid4().hex[:12].upper()
         # A real table, created in this transaction: a rollback removes it.
         await self._bulk(st, schema, stage, rows, [
-            (c, "nvarchar(40)" if c in dated else st.types[c]) for c in st.cols])
+            (_col(c), "nvarchar(40)" if c in dated else st.types[c]) for c in st.cols])
         quoted = f"{schema}.{stage}" if schema else stage
         try:
             if st.keys:
@@ -408,13 +429,13 @@ class Target:
                     return (f"CAST({quoted}.{_col(k)} AS {st.types[k]})" if k in dated
                             else f"{quoted}.{_col(k)}")
                 match = " AND ".join(f"{mine(k)} = {st.table}.{_col(k)}" for k in st.keys)
-                await self._conn.execute(
-                    f"DELETE FROM {st.table} WHERE EXISTS (SELECT 1 FROM {quoted} WHERE {match})")
+                await self._stmt(st, f"DELETE FROM {st.table} WHERE EXISTS "
+                                     f"(SELECT 1 FROM {quoted} WHERE {match})")
             collist = ", ".join(_col(c) for c in st.cols)
             picks = ", ".join(f"CAST({_col(c)} AS {st.types[c]})" if c in dated else _col(c)
                               for c in st.cols)
-            res = await self._conn.query(
-                f"INSERT INTO {st.table} ({collist}) SELECT {picks} FROM {quoted}")
+            res = await self._stmt(
+                st, f"INSERT INTO {st.table} ({collist}) SELECT {picks} FROM {quoted}")
             self._check_count(st, len(rows), getattr(res, "update_count", -1))
         finally:
             # The public flag of the driver: a DROP inside a failed
@@ -423,7 +444,8 @@ class Target:
                 await self._conn.execute(f"DROP TABLE {quoted}")
 
     async def _bulk(self, st: _Stream, schema, table, rows, columns) -> None:
-        names = columns if columns is not None else list(st.cols)
+        # Quoted upper-case names, as the CREATE TABLE of the stream wrote them.
+        names = columns if columns is not None else [_col(c) for c in st.cols]
         try:
             # max_errors=0: the first bad row fails the load, as before.
             res = await smartwire_async.load.load_rows(
@@ -435,6 +457,15 @@ class Target:
             raise RuntimeError(f"stream {st.table}: the load of {len(rows)} rows failed: "
                                f"{_server_text(e)}") from None
         self._check_count(st, len(rows), res.inserted)
+
+    async def _stmt(self, st: _Stream, sql: str):
+        """A statement of the keyed or dated path. The CAST of a bad date text
+        fails on the server, and its error text quotes the value. Same rule as
+        _bulk: cut the text, and drop the cause with "from None"."""
+        try:
+            return await self._conn.query(sql)
+        except Exception as e:
+            raise RuntimeError(f"stream {st.table}: the load failed: {_server_text(e)}") from None
 
     @staticmethod
     def _check_count(st: _Stream, want: int, got: int) -> None:

@@ -58,6 +58,10 @@ class _Conn:
         if sql.startswith("INSERT INTO") and "SW_SINGER_STAGE" in sql:
             rows = LOADS[-1][1]
             LOADS.append((sql.split()[2], rows))
+            if MODE.get("fail_cast"):
+                self._failed = True
+                raise smartwire_async.SmartWireError(
+                    'ERROR:  Bad date external representation "%s"' % SECRET)
             if MODE.get("fail_insert"):
                 self._failed = True
                 raise smartwire_async.SmartWireError("ERROR:  insert failed")
@@ -115,7 +119,7 @@ def rec(r, stream="s1"):
 
 
 def table_rows():
-    return [r for t, rows in LOADS if not t.startswith("SW_SINGER_STAGE") for r in rows]
+    return [r for t, rows in LOADS if "SW_SINGER_STAGE" not in t for r in rows]
 
 
 S = {"type": ["string", "null"]}
@@ -139,7 +143,7 @@ check("rows in column order; JSON as text; missing as NULL",
                        ["2", None, "false", "[1, 2]"]], table_rows())
 c = CALLS[0] if CALLS else {}
 check("load_rows call: table, column names, never create, max_errors 0, in the tx",
-      c.get("table") == "s1" and c.get("columns") == ["id", "s", "b", "j"]
+      c.get("table") == "s1" and c.get("columns") == ['"ID"', '"S"', '"B"', '"J"']
       and c.get("create") == "never" and c.get("max_errors") == 0 and c.get("in_tx") is True
       and c.get("schema") is None, c)
 check("the run commits once, after the load", LOG.count("COMMIT") == 1
@@ -234,8 +238,8 @@ check("keyed: last record of a key wins", err is None
       and sorted(table_rows()) == [["1", "last"], ["2", "two"]], (repr(err), table_rows()))
 c = CALLS[0] if CALLS else {}
 check("keyed: stage made by load_rows with the column types, in the tx",
-      c.get("table", "").startswith("SW_SINGER_STAGE_") and c.get("create") == "if_missing"
-      and c.get("columns") == [("id", "bigint"), ("a", "nvarchar(4000)")]
+      c.get("table", "").startswith('"SW_SINGER_STAGE_') and c.get("create") == "if_missing"
+      and c.get("columns") == [('"ID"', "bigint"), ('"A"', "nvarchar(4000)")]
       and c.get("in_tx") is True and c.get("max_errors") == 0, c)
 check("keyed: DELETE EXISTS, INSERT SELECT, DROP stage, COMMIT",
       [str(x).split()[0] for x in LOG if str(x).split()[0] in ("DELETE", "INSERT", "DROP", "COMMIT")]
@@ -255,10 +259,38 @@ TS = {"type": ["string", "null"], "format": "date-time"}
 err = run([schema({"id": I, "d": D, "t": TS}), rec({"id": 1, "d": "-0043-03-15", "t": None})])
 ins = [x for x in LOG if isinstance(x, str) and x.startswith("INSERT INTO s1")]
 check("date columns: stage with text columns, INSERT casts", err is None
-      and CALLS[0]["table"].startswith("SW_SINGER_STAGE_")
-      and CALLS[0]["columns"] == [("id", "bigint"), ("d", "nvarchar(40)"), ("t", "nvarchar(40)")]
+      and CALLS[0]["table"].startswith('"SW_SINGER_STAGE_')
+      and CALLS[0]["columns"] == [('"ID"', "bigint"), ('"D"', "nvarchar(40)"), ('"T"', "nvarchar(40)")]
       and len(ins) == 1 and 'CAST("D" AS date)' in ins[0] and 'CAST("T" AS timestamp)' in ins[0]
       and table_rows() == [["1", "0044-03-15 BC", None]], (repr(err), CALLS, ins))
+
+# 9. The CAST of a bad date text fails on the server and the server quotes
+#    the value: the error text must not carry it.
+MODE["fail_cast"] = True
+err = run([schema({"id": I, "d": D}), rec({"id": 1, "d": "garbage"})])
+MODE["fail_cast"] = False
+check("CAST error quoting the value: cut, no value in text or traceback", err is not None
+      and "Bad date external representation" in str(err) and not leaks(err), repr(err))
+MODE["fail_cast"] = True
+err = run([schema({"id": I, "a": S}, keys=["id"]), rec({"id": 1, "a": "x"})])
+MODE["fail_cast"] = False
+check("keyed INSERT error quoting the value: no value", err is not None and not leaks(err),
+      repr(err))
+
+# 10. Names reach load_rows quoted and in upper case, so a server that folds
+#     to lower case still finds the columns that the CREATE TABLE made.
+run([schema({"mixedCase": I}), rec({"mixedCase": 1})])
+check("column names quoted upper", CALLS and CALLS[0]["columns"] == ['"MIXEDCASE"'], CALLS)
+
+# 11. The schema prefix: one schema, quoted or not; a database part fails at start.
+for prefix, want in (("myschema.", ("myschema", "s1")), ('"My Schema".', ('"My Schema"', "s1")),
+                     ('"a.b".', ('"a.b"', "s1")), ("pre_", (None, "pre_s1")), ("", (None, "s1"))):
+    run([schema({"id": I}), rec({"id": 1})], schema=prefix)
+    got = (CALLS[0]["schema"], CALLS[0]["table"]) if CALLS else None
+    check("prefix %r -> schema/table" % prefix, got == want, got)
+err = run([schema({"id": I}), rec({"id": 1})], schema="DB.SCH.")
+check("DB.SCHEMA. prefix: clear error before any load", isinstance(err, ValueError)
+      and "database part" in str(err) and not CALLS, repr(err))
 
 print("%d failure(s)" % failures)
 sys.exit(1 if failures else 0)
