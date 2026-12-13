@@ -982,7 +982,7 @@ fn date_text(d: crate::Date) -> std::result::Result<String, String> {
     // DATESTYLE 'YMD' reads a 4-digit year; a BC date or a year after 9999
     // has no such form.
     if !(1..=9999).contains(&d.year()) {
-        return Err(format!("the date {d} cannot load: the load writes YYYY-MM-DD with a year from 1 to 9999"));
+        return Err("the date cannot load: the load writes YYYY-MM-DD with a year from 1 to 9999".to_string());
     }
     Ok(format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day()))
 }

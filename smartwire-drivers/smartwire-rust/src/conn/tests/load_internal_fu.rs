@@ -103,3 +103,12 @@ fn no_type_rule_message_holds_a_value() {
                 "{}", e.message());
     }
 }
+
+/// (EXCEPTION PRIVACY) A date outside the years 1 to 9999 is refused, and the
+/// message holds no part of the date (the year 12345 is a value).
+#[test]
+fn date_error_holds_no_year() {
+    let d = crate::Date::new(12345, 6, 7).expect("a date with a large year");
+    let e = date_text(d).unwrap_err();
+    assert!(!e.contains("12345") && !e.contains("06") , "{e}");
+}
