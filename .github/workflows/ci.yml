@@ -1154,6 +1154,9 @@ jobs:
           x86_64-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Werror -DSW_HAVE_TLS \
             -I"$(R RHOME)/include" -I/usr/share/R/include -I"$inc" \
             -c src/smartwire.c -o "$inc/smartwire.o"
+          x86_64-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Werror \
+            -I"$(R RHOME)/include" -I/usr/share/R/include \
+            -c src/decode.c -o "$inc/decode.o"
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
@@ -1231,6 +1234,11 @@ jobs:
       # (#988) a build without OpenSSL and krb5 refuses TLS and Kerberos
       # before any I/O, and never gives an unsecured session instead
       - run: Rscript test/build_features_988_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (perf) The compiled batch decoder of data rows against the R decoder
+      # (identical values, errors and frames), and the batched read on the
+      # base R socket, the compiled transport and TLS (fake_tls_nps.py REPLAY)
+      - run: Rscript test/decode_batch_test.R
         working-directory: smartwire-drivers/smartwire-r
       # (#988) the package: build, then R CMD check with the testthat tests
       # (the DBI backend offline; the DBItest live suite skips with no lab
