@@ -18,7 +18,7 @@ appliance directly, so it needs no 'ODBC' or 'Java' layer.
 
 ## R CMD check results
 
-All three checks ran on the same tarball, built from commit b599f45b of
+All three checks ran on the same tarball, built from commit 6f2b2397 of
 https://github.com/smart-associates/smartwire. The later commits change
 only this file and the developer tests in test/; neither is in the tarball.
 
