@@ -340,10 +340,31 @@ def test_render_table_refuses(doc, relation, text):
 
 
 def test_render_view_keeps_one_terminator(doc):
-    row = {"schema": "ADMIN", "viewname": "V", "description": None,
+    row = {"schema": "ADMIN", "viewname": "V", "description": None, "objtype": "VIEW",
            "definition": "SELECT T.\"ID\" FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"}
     stmts = cq.render_ddl(doc, "view", V72, {"schema": "ADMIN", "view": "V"}, lambda k, p: [row])
     assert stmts == ['CREATE OR REPLACE VIEW "ADMIN"."V" AS\n' + row["definition"]]
+
+
+@pytest.mark.parametrize("objtype", ["MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW", None])
+def test_render_view_guard_refuses_a_view_that_is_not_plain(doc, objtype):
+    # _v_view also lists a materialized, system and management view for an ADMIN user. The renderer must
+    # refuse them, and give no CREATE VIEW (a NULL objtype is refused too: no guard passes on a missing value).
+    row = {"schema": "ADMIN", "viewname": "M", "description": None, "objtype": objtype,
+           "definition": "SELECT A FROM ADMIN.T;"}
+    with pytest.raises(cq.CatalogError, match="not rendered as CREATE VIEW"):
+        cq.render_ddl(doc, "view", V112, {"schema": "ADMIN", "view": "M"}, lambda k, p: [row])
+
+
+@pytest.mark.parametrize("spec, text", [(":literal", "a literal"), (":ident", "an identifier")])
+def test_render_refuses_a_null_in_a_literal_or_identifier_placeholder(doc, spec, text):
+    # A NULL must never become the text 'None' in DDL. A rule that can meet a NULL uses if_set.
+    rule = next(o for o in doc["ddl"]["objects"] if o["object"] == "view")
+    del rule["clauses"]["comment"]["if_set"]
+    rule["clauses"]["comment"]["template"] = "COMMENT ON VIEW {schema:ident} IS {description%s}" % spec
+    row = {"schema": "ADMIN", "viewname": "V", "description": None, "objtype": "VIEW", "definition": "SELECT 1;"}
+    with pytest.raises(cq.CatalogError, match="description' is NULL and cannot be " + text):
+        cq.render_ddl(doc, "view", V72, {"schema": "ADMIN", "view": "V"}, lambda k, p: [row])
 
 
 def test_render_procedure(doc):
@@ -383,7 +404,7 @@ def test_render_synonym(doc):
 # ---------------------------------------------------------------- catalog extension (CATALOG-AND-LOAD.md 3 to 5)
 
 NEW_KEYS = ("table_sizes", "sessions", "running_queries", "query_history", "users", "groups", "group_members",
-            "functions", "aggregates", "objects", "external_table")
+            "functions", "aggregates", "objects", "external_table", "plain_views")
 
 
 def test_master_has_every_query_of_the_extension(doc):
@@ -420,11 +441,29 @@ def test_external_table_rows_by_version(doc):
             assert "COALESCE(e.%s, '') AS %s" % (c, c) in q["sql"], c
         assert "CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim" in q["sql"]
         assert "e.nullvalue IS NOT NULL AS nullvalue_given" in q["sql"]
-    # 11.0 and 11.1 are not live-checked: no row, not a guess.
-    with pytest.raises(cq.CatalogError, match="no active row"):
-        cq.query(doc, "external_table", "11.1.0.0")
     sql, values = cq.build(q112, {"database": "DB1", "schema": "ADMIN", "relation": "E"})
     assert 'FROM "DB1".._v_external e JOIN "DB1".._v_extobject o' in sql and values == ["ADMIN", "E"]
+
+
+def test_every_nps_11_release_takes_the_row_of_11_2(doc):
+    # Owner rule: NPS 11.0, 11.1, 11.2 and 11.3 are one version. A row that names a minor
+    # release would give an 11.x server "no active row", so every 11.x must get the row of 11.2.
+    others = ("11.0.0", "11.1.0.0", "11.3.0", "11.3.2.1")
+    for key in sorted({r["key"] for r in doc["queries"]}):
+        ref = cq.query(doc, key, V112)
+        for v in others:
+            assert cq.query(doc, key, v) is ref, (key, v)
+    for name in sorted({o["object"] for o in doc["ddl"]["objects"]}):
+        ref = cq.ddl_object(doc, name, V112)
+        for v in others:
+            assert cq.ddl_object(doc, name, v) is ref, (name, v)
+    for v in others:
+        assert cq.export_rows(doc, v) == cq.export_rows(doc, V112), v
+    # The rows of this extension: the external_table query has its own 11 row.
+    assert cq.query(doc, "external_table", "11.0.0")["min_nps"] == "11"
+    for row in doc["queries"] + doc["ddl"]["objects"] + doc["ddl"]["export"]["order"]:
+        for bound in ("min_nps", "max_nps"):
+            assert row[bound] is None or not row[bound].startswith("11."), (row.get("key", row.get("object")), bound)
 
 
 # Rows of the external_table query as the live run read them (11.2), with neutral names.
@@ -526,10 +565,12 @@ def _export_catalog():
                    "EXTERNAL TABLE": [{"database": "DB1", "schema": "MY_S", "tablename": "E1",
                                        "objtype": "EXTERNAL TABLE", "owner": "U", "description": None,
                                        "objid": 8}]},
-        "views": [{"database": "DB1", "schema": "MY_S", "viewname": "VA", "owner": "U", "description": None,
-                   "objid": 12},
-                  {"database": "DB1", "schema": "MY_S", "viewname": "VB", "owner": "U", "description": None,
-                   "objid": 11}],
+        "plain_views": [{"database": "DB1", "schema": "MY_S", "viewname": "VA", "objtype": "VIEW", "owner": "U",
+                         "description": None, "objid": 12},
+                        {"database": "DB1", "schema": "MY_S", "viewname": "VB", "objtype": "VIEW", "owner": "U",
+                         "description": None, "objid": 11}],
+        # schema_check: this fake LIKE ignores case, so only the exact compare refuses 'my_s'.
+        "schemas": [{"database": "DB1", "schema": "MY_S", "owner": "U", "schemaid": 3}],
         "procedures": [{"database": "DB1", "schema": "MY_S", "procedure": "P", "arguments": "(INTEGER)",
                         "objid": 13}],
         "synonyms": [{"database": "DB1", "schema": "MY_S", "synonym_name": "SYN", "refdatabase": "DB1",
@@ -545,9 +586,9 @@ def _export_catalog():
         ("table", "CHILD"): [tab("CHILD")], ("table", "PARENT"): [tab("PARENT")],
         ("columns", "CHILD"): col, ("columns", "PARENT"): col, ("columns", "E1"): EXT_COLS,
         ("external_table", "E1"): [dict(EXT_ROW, schema="MY_S")],
-        ("view", "VA"): [{"schema": "MY_S", "viewname": "VA", "description": None,
+        ("view", "VA"): [{"schema": "MY_S", "viewname": "VA", "description": None, "objtype": "VIEW",
                           "definition": "SELECT ID FROM MY_S.VB;"}],
-        ("view", "VB"): [{"schema": "MY_S", "viewname": "VB", "description": None,
+        ("view", "VB"): [{"schema": "MY_S", "viewname": "VB", "description": None, "objtype": "VIEW",
                           "definition": "SELECT ID FROM MY_S.PARENT;"}],
         ("procedure_definition", "P"): [{"schema": "MY_S", "procedure": "P", "arguments": "(INTEGER)",
                                          "returns": "INTEGER", "varargs": False, "executedasowner": False,
@@ -560,7 +601,11 @@ def _export_catalog():
         if key in lists:
             calls.append((key, dict(params)))
             got = lists[key]
-            return got[params["objtype_pattern"]] if key == "tables" else got
+            if key == "tables":
+                return got[params["objtype_pattern"]]
+            if key == "schemas":
+                return [r for r in got if params.get("schema_pattern", "%").upper() in ("%", "MY\\_S")]
+            return got
         name = params.get("relation") or params.get("view") or params.get("procedure") or params.get("synonym") \
             or params.get("sequence")
         return [] if key not in ("sequence_attributes", "table", "columns", "external_table", "view",
@@ -601,6 +646,45 @@ def test_export_objects_filter(doc):
         cq.export_ddl(doc, V72, "", _export_catalog())
 
 
+def test_export_refuses_a_schema_that_does_not_exist(doc):
+    fetch = _export_catalog()
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, "NO_S", fetch)
+    # The check runs first, with the escaped name and min_schemaid 0, and nothing else is listed.
+    assert fetch.calls == [("schemas", {"schema_pattern": "NO\\_S", "min_schemaid": 0})], fetch.calls
+    # A name in the wrong case: the list query (this fake ignores case) gives MY_S, the exact compare refuses.
+    with pytest.raises(cq.CatalogError, match="no such schema 'my_s'|found no schema 'my_s'"):
+        cq.export_ddl(doc, V112, "my_s", _export_catalog())
+    with pytest.raises(cq.CatalogError, match="in database 'DB1'"):
+        cq.export_ddl(doc, V112, "NO_S", _export_catalog(), database="DB1")
+    # A schema that exists with no object of the six kinds is an empty export, not an error.
+    def empty(key, params):
+        return [{"database": "DB1", "schema": "MY_S", "owner": "U", "schemaid": 3}] if key == "schemas" else []
+    assert cq.export_ddl(doc, V112, "MY_S", empty) == []
+
+
+def test_export_objects_rules(doc):
+    fetch = _export_catalog()
+    # Kinds fold to lower case.
+    assert _heads(cq.export_ddl(doc, V112, "MY_S", fetch, objects=["VIEW"])) == [
+        'CREATE OR REPLACE VIEW "MY_S"."VB"', 'CREATE OR REPLACE VIEW "MY_S"."VA"']
+    for bad, text in (("view", "must be a list"), (["view", 1], "must be a list"), ([], "objects is empty"),
+                      ((), "objects is empty")):
+        with pytest.raises(cq.CatalogError, match=text):
+            cq.export_ddl(doc, V112, "MY_S", _export_catalog(), objects=bad)
+
+
+def test_export_lists_views_with_plain_views(doc):
+    # The view rule renders CREATE VIEW: the export must list only OBJTYPE 'VIEW', never a materialized view.
+    row = _export_row(doc, "view")
+    assert row["list_query"] == "plain_views"
+    for v in (V72, V112):
+        assert "objtype = 'VIEW'" in cq.query(doc, "plain_views", v)["sql"]
+    fetch = _export_catalog()
+    cq.export_ddl(doc, V112, "MY_S", fetch)
+    assert "views" not in [k for k, _ in fetch.calls]
+
+
 def test_export_stops_at_a_refused_object(doc):
     fetch = _export_catalog()
 
@@ -634,7 +718,7 @@ def _export_row(d, obj):
     (lambda d: d["ddl"]["export"]["order"].append(dict(_export_row(d, "view"), rule_order=99)), "twice"),
     (lambda d: _export_row(d, "view").update(rule_order=10), "rule_order is not unique"),
     (lambda d: _export_row(d, "view").update(list_query="nothing"), "unknown query"),
-    (lambda d: _export_row(d, "view")["list_args"].update(nothing="schema"), "not a param of views"),
+    (lambda d: _export_row(d, "view")["list_args"].update(nothing="schema"), "not a param of plain_views"),
     (lambda d: _export_row(d, "view")["list_args"].update(view_pattern="owner"), "must give one of"),
     (lambda d: _export_row(d, "view").update(list_args={"database": "database"}), "must pass the schema"),
     (lambda d: _export_row(d, "table")["list_values"].update(nothing="X"), "list_values names"),
@@ -642,13 +726,109 @@ def _export_row(d, obj):
     (lambda d: _export_row(d, "table")["list_values"].update(schema_pattern="X"), "in list_args and in list_values"),
     (lambda d: _export_row(d, "view")["ddl_params"].update(colour="owner"), "not a param of DDL object"),
     (lambda d: _export_row(d, "view")["ddl_params"].pop("view"), "misses the required param 'view'"),
-    (lambda d: _export_row(d, "view")["ddl_params"].update(view="nothing"), "not a column of views"),
+    (lambda d: _export_row(d, "view")["ddl_params"].update(view="nothing"), "not a column of plain_views"),
     (lambda d: _export_row(d, "view").update(sort_field="nothing"), "sort_field"),
     (lambda d: _export_row(d, "view").update(is_active=False, status="disabled"), "reason_excluded"),
     (lambda d: _export_row(d, "view").pop("source"), "provenance"),
+    (lambda d: d["ddl"]["export"].pop("schema_check"), "schema_check must be an object"),
+    (lambda d: d["ddl"]["export"]["schema_check"].update(match_field="nothing"), "match_field"),
+    (lambda d: d["ddl"]["export"]["schema_check"].update(list_query="nothing"), "schema_check: list_query names"),
+    (lambda d: d["ddl"]["export"]["schema_check"].update(list_args={"database": "database"}),
+     "schema_check: list_args must pass the schema"),
 ])
 def test_validate_export_fires(doc, change, text):
     bad = copy.deepcopy(doc)
     change(bad)
     errors = cq.validate(bad)
     assert any(text in e for e in errors), errors
+
+
+# ---------------------------------------------------------------- identifier_folds
+
+@pytest.mark.parametrize("case, name, want", [
+    ("UPPERCASE", "admin", "ADMIN"),
+    ("UPPERCASE", "My_Table", "MY_TABLE"),
+    ("LOWERCASE", "ADMIN", "admin"),
+    ("UPPERCASE", '"MixedCase"', "MixedCase"),
+    ("LOWERCASE", '"MixedCase"', "MixedCase"),
+    ("UPPERCASE", '"a""b c-d"', 'a"b c-d'),
+    ("UPPERCASE", '"lower"', "lower"),
+    ("UPPERCASE", "I944\\_%", "I944\\_%"),
+    # An apostrophe is a normal character in a quoted name: only a lone double quote is an error.
+    ("UPPERCASE", '"O\'Brien"', "O'Brien"),
+    ("UPPERCASE", "o'brien", "O'BRIEN"),
+])
+def test_fold_name(doc, case, name, want):
+    assert cq.fold_name(doc, case, name) == want
+
+
+@pytest.mark.parametrize("case, name, want", [
+    # NPS folds each character on its own: it stores icx_straße as ICX_STRAßE (live 7.2 and 11.2), and
+    # Python's str.upper() on the whole text gives ICX_STRASSE.
+    ("UPPERCASE", "icx_straße", "ICX_STRAßE"),
+    ("UPPERCASE", "ß", "ß"),
+    # The lower case of a dotted capital I is two characters in Python: the capital stays.
+    ("LOWERCASE", "ICX_İ", "icx_İ"),
+    ("LOWERCASE", "ICX_ÄB", "icx_äb"),
+    ("UPPERCASE", "äöü", "ÄÖÜ"),
+])
+def test_fold_name_folds_each_character_on_its_own(doc, case, name, want):
+    assert cq.fold_name(doc, case, name) == want
+
+
+@pytest.mark.parametrize("bad", ['"abc', '"a"b"', '"', '"a""'])
+def test_fold_name_refuses_a_quoted_name_that_is_not_complete(doc, bad):
+    with pytest.raises(cq.CatalogError, match="not complete"):
+        cq.fold_name(doc, "UPPERCASE", bad)
+
+
+@pytest.mark.parametrize("case", ["MIXEDCASE", "", None, "uppercase"])
+def test_fold_name_refuses_an_unknown_identifier_case(doc, case):
+    with pytest.raises(cq.CatalogError, match="no active identifier_folds row"):
+        cq.fold_name(doc, case, "admin")
+
+
+def test_fold_params_reads_names_and_patterns_and_leaves_the_rest(doc):
+    got = cq.fold_params(doc, "UPPERCASE", {"schema": "my_s", "view_pattern": "v%", "database": '"Db"',
+                                            "min_objid": 5, "objtype_pattern": "view",
+                                            "arguments": "(integer)", "table_pattern": None})
+    assert got == {"schema": "MY_S", "view_pattern": "V%", "database": "Db", "min_objid": 5,
+                   "objtype_pattern": "view", "arguments": "(integer)", "table_pattern": None}
+
+
+def test_a_new_fold_row_changes_the_behaviour_with_no_code(doc):
+    # The fold is data: a row for another case works with no new code.
+    doc["identifier_folds"]["rows"].append({"rule_order": 30, "is_active": True, "identifier_case": "SHOUT",
+                                            "fold": "upper", "source": "test", "first_seen": "2026-12-13"})
+    assert cq.fold_name(doc, "SHOUT", "x") == "X"
+    for row in doc["identifier_folds"]["rows"]:
+        row["is_active"] = False
+    with pytest.raises(cq.CatalogError, match="no active identifier_folds row"):
+        cq.fold_name(doc, "UPPERCASE", "x")
+
+
+def test_export_folds_a_plain_schema_and_a_quoted_one_keeps_its_case(doc):
+    plain = cq.export_ddl(doc, V112, "my_s", _export_catalog(), objects=["view"], identifier_case="UPPERCASE")
+    assert plain == cq.export_ddl(doc, V112, "MY_S", _export_catalog(), objects=["view"])
+    # No fold, no identifier_case: the name is as NPS stores it, so 'my_s' is not a schema.
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, "my_s", _export_catalog(), objects=["view"])
+    # A quoted name keeps its case, so it is not found either.
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, '"my_s"', _export_catalog(), objects=["view"], identifier_case="UPPERCASE")
+    # A LOWERCASE server folds to lower case: MY_S is then not found.
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, "MY_S", _export_catalog(), objects=["view"], identifier_case="LOWERCASE")
+
+
+@pytest.mark.parametrize("change, text", [
+    (lambda d: d.pop("identifier_folds"), "identifier_folds is required"),
+    (lambda d: d["identifier_folds"].update(query="nothing"), "must name a query"),
+    (lambda d: d["identifier_folds"]["rows"][0].update(fold="title"), "fold must be one of"),
+    (lambda d: d["identifier_folds"]["rows"].append(dict(d["identifier_folds"]["rows"][0])), "not unique"),
+    (lambda d: d["identifier_folds"].update(name_params=[]), "name_params"),
+    (lambda d: d["identifier_folds"].update(rows=[]), "rows must be a non-empty list"),
+])
+def test_validate_checks_identifier_folds(doc, change, text):
+    change(doc)
+    assert any(text in e for e in cq.validate(doc)), cq.validate(doc)

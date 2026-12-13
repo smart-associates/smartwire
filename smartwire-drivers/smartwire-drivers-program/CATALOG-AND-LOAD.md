@@ -41,7 +41,8 @@ Each row has every field of the existing rows: `key`, `rule_order`,
 `is_active`, `status`, `min_nps`, `max_nps`, `view`, `xdb_view`,
 `empty_means`, `sql`, `params`, `columns`, `used_by`, `source`, `first_seen`,
 `last_confirmed`, `reason_excluded`, `notes`. Every view below exists on NPS
-7.2.1.11 and 11.2.1.10 with the same columns (live check 2026-12-12).
+7.2.1.11 and 11.2.1.10 (live check 2026-12-12). The columns are the same,
+with one exception: 11.2 adds `cloud_connstring` to `_v_external`.
 
 | key | view | result columns (lower case) | params | empty_means |
 |---|---|---|---|---|
@@ -55,6 +56,7 @@ Each row has every field of the existing rows: `key`, `rule_order`,
 | `functions` | `_v_function` | database, schema, function, owner, createdate, description, returns, arguments, functionsignature, deterministic, fenced, externalname, objid | database (identifier), schema_pattern, function_pattern (like), min_objid (int, 200000) | empty |
 | `aggregates` | `_v_aggregate` | database, schema, aggregate, owner, createdate, description, returns, arguments, aggregatesignature, objid | database (identifier), schema_pattern, aggregate_pattern (like), min_objid (int, 200000) | empty |
 | `objects` | `_v_objects` | schema, objname, objtype, objclass, owner, createdate, description, objid | database (identifier), schema_pattern, object_pattern, objtype_pattern (like), min_objid (int, 200000) | empty |
+| `plain_views` | `_v_view` | database, schema, viewname, objtype, owner, description, objid (OBJTYPE `'VIEW'` only) | database (identifier), schema_pattern, view_pattern (like), min_objid (int, 200000) | empty |
 | `external_table` | `_v_external` joined with `{FROM:_v_extobject}` on `relid = objid` | schema, tablename, dataobject (= `extobjname`), and every option column of `_v_external` that section 4 renders | database (identifier), schema, relation (value, required) | not_found |
 
 Rules for these rows:
@@ -69,6 +71,14 @@ Rules for these rows:
   recorddelim END`. Check each normalisation live.
 - An `objtype` filter on `tables` already lists external tables
   (`'EXTERNAL TABLE'`). Do not add a second list query for them.
+- `plain_views` lists only OBJTYPE `'VIEW'`. `_v_view` also holds `'SYSTEM
+  VIEW'` and `'MANAGEMENT VIEW'` rows, and any other OBJTYPE must not reach
+  the view DDL rule, which renders CREATE VIEW. The DDL export lists views
+  with it.
+- NPS 11.0, 11.1, 11.2 and 11.3 are one version (owner rule). A `min_nps` or
+  `max_nps` is `"7.2"` or `"11"`, never an 11 minor release, so every 11.x
+  server gets the row of 11.2. A bound compares on as many numbers as it
+  has: `max_nps` `"7.2"` holds 7.2.1.11.
 
 ## 4. DDL object `external_table`
 
@@ -82,8 +92,19 @@ A new row in `ddl.objects` with `object: external_table`. Sources: the
   only where the column is a number or a fixed keyword.
 - Guards: `format` in `['TEXT']` and `compress` in `['FALSE']`. Reason: "a
   fixed-length or compressed external table needs LAYOUT or the internal
-  format; the file does not reconstruct it".
+  format; the file does not reconstruct it". The shared PR adds two more:
+  `other_options` in `['NONE']` (an option that the rule does not render,
+  such as a cloud connection string, LAYOUT or RECORDLENGTH) and
+  `dataobject_quote` in `['NO']` (NPS stores a DATAOBJECT path with a single
+  quote one character short).
 - A table comment, if any, renders as for a table.
+- The `view` rule has a guard too: the `view` query returns `objtype`, and
+  the guard `objtype` in `['VIEW']` refuses any other row. Reason: "a
+  materialized view, system view or management view is not rendered as CREATE
+  VIEW". An ADMIN user sees these rows in `_v_view` (live proof on NPS 11:
+  `MATERIALIZED VIEW`, `SYSTEM VIEW` and `MANAGEMENT VIEW`). A missing
+  `objtype` is refused as well. The DDL export is safe already, because
+  `plain_views` lists only `VIEW`.
 - The live proof renders the DDL of two test external tables with many
   options, drops them, runs the DDL, and compares the `_v_external` rows and
   the columns before and after. The test objects are named `ICX_*`.
@@ -94,30 +115,127 @@ then implement it.
 
 ## 5. DDL export (`ddl.export` in `catalog-queries.json`)
 
-A new section of the file, so the order of an export is data:
+A section of the file, so the order of an export is data. The shared PR
+(#1111) fixed this shape:
 
 ```json
 "export": {
   "_about": "...",
+  "schema_check": {"list_query": "schemas",
+                   "list_args": {"database": "database", "schema_pattern": "schema"},
+                   "list_values": {"min_schemaid": 0},
+                   "match_field": "schema"},
   "order": [
-    {"rule_order": 10, "is_active": true, "object": "sequence",       "list_query": "sequences", "list_params": {"schema_pattern": "schema"}, "name_field": "seqname"},
-    {"rule_order": 20, "is_active": true, "object": "table",          "list_query": "tables",    "list_params": {"schema_pattern": "schema", "objtype_pattern": "'TABLE'"}, "name_field": "tablename"},
-    {"rule_order": 30, "is_active": true, "object": "external_table", "list_query": "tables",    "list_params": {"schema_pattern": "schema", "objtype_pattern": "'EXTERNAL TABLE'"}, "name_field": "tablename"},
-    {"rule_order": 40, "is_active": true, "object": "view",           "list_query": "views",     "list_params": {"schema_pattern": "schema"}, "name_field": "viewname", "sort_field": "objid"},
-    {"rule_order": 50, "is_active": true, "object": "procedure",      "list_query": "procedures","list_params": {"schema_pattern": "schema"}, "name_field": "procedure"},
-    {"rule_order": 60, "is_active": true, "object": "synonym",        "list_query": "synonyms",  "list_params": {"schema_pattern": "schema"}, "name_field": "synonym_name"}
+    {"rule_order": 10, "object": "sequence",       "list_query": "sequences",
+     "list_args": {"database": "database", "schema_pattern": "schema"}, "list_values": {},
+     "ddl_params": {"database": "database", "schema": "schema", "sequence": "seqname"}, "sort_field": null},
+    {"rule_order": 20, "object": "table",          "list_query": "tables",
+     "list_args": {"database": "database", "schema_pattern": "schema"}, "list_values": {"objtype_pattern": "TABLE"},
+     "ddl_params": {"database": "database", "schema": "schema", "relation": "tablename"}, "sort_field": "objid"},
+    {"rule_order": 30, "object": "external_table", "list_query": "tables",
+     "list_args": {"database": "database", "schema_pattern": "schema"}, "list_values": {"objtype_pattern": "EXTERNAL TABLE"},
+     "ddl_params": {"database": "database", "schema": "schema", "relation": "tablename"}, "sort_field": null},
+    {"rule_order": 40, "object": "view",           "list_query": "plain_views",
+     "list_args": {"database": "database", "schema_pattern": "schema"}, "list_values": {},
+     "ddl_params": {"database": "database", "schema": "schema", "view": "viewname"}, "sort_field": "objid"},
+    {"rule_order": 50, "object": "procedure",      "list_query": "procedures",
+     "list_args": {"database": "database", "schema_pattern": "schema"}, "list_values": {},
+     "ddl_params": {"database": "database", "schema": "schema", "procedure": "procedure", "arguments": "arguments"}, "sort_field": null},
+    {"rule_order": 60, "object": "synonym",        "list_query": "synonyms",
+     "list_args": {"database": "database", "schema_pattern": "schema"}, "list_values": {},
+     "ddl_params": {"database": "database", "schema": "schema", "synonym": "synonym_name"}, "sort_field": null}
   ]
 }
 ```
 
-The field names above are a sketch: the real `name_field` values are the
-column names of each list query, and the shared PR fixes the exact shape.
-`sort_field: objid` keeps the creation order, so a view that reads another
-view comes after it. An object kind whose DDL rule refuses an object (a
-guard) is an error that names the object, never a silent skip.
+Each `order` row also has `is_active`, `status`, `min_nps`, `max_nps`,
+`source`, `first_seen`, `last_confirmed`, `reason_excluded` and `notes`, as
+the query rows do. The file is the authority; the block above shows the
+fields.
+
+- `list_args` {list param: `"schema"` or `"database"`} gives an export
+  argument to a param of the list query. A schema that goes to a `like`
+  param is escaped with `parameter_contract.like_escape`, so it matches the
+  name exactly. An argument that is None is not given.
+- `list_values` {list param: value} gives a fixed text or integer.
+- `ddl_params` {DDL param: list column} gives the parameters of the DDL rule
+  `object` for each listed row.
+- `sort_field` null keeps the order of the list query. A column name sorts
+  the listed rows by that column, ascending; rows with the same value keep
+  the list order (a stable sort). `objid` keeps the creation order, so a view
+  that reads another view comes after it.
+
+Rules for every reader:
+
+1. An empty or missing schema name is an error.
+2. `objects` None means every kind. Otherwise it is a list of kinds. The
+   reader folds each kind to lower case. A plain string, a value that is not
+   text, and an empty list are errors (an empty filter is a caller error,
+   not an empty schema). A kind with no active row is an error.
+3. The reader runs `schema_check` first: the list query with its
+   `list_args` and `list_values`. It needs a row whose `match_field` equals
+   the schema exactly. No such row raises the not-found error of the
+   language (`ObjectNotFoundError` in Python), never an empty list. The
+   reader has folded a plain name first (section 5.1), so `admin` finds ADMIN
+   and the quoted name `"admin"` does not.
+4. Then it takes the active `order` rows in `rule_order` whose version range
+   holds the server version, lists each kind and renders each listed object.
+5. A DDL rule that refuses a listed object (a guard), or a listed object
+   that is gone, is an error that names the object. The export never skips a
+   listed object and never returns a partial list.
+6. The export holds six kinds: sequence, table, external_table, view,
+   procedure and synonym. It does not export functions, aggregates,
+   libraries, materialized views or other kinds, and a schema that holds
+   them is not an error. An existing schema with no object of the six kinds
+   gives an empty list.
 
 API, in each language's idiom: `export_ddl(conn, schema, database=None,
-objects=None)` returns the statements in order. `objects` limits the kinds.
+objects=None)` returns the statements in order. `schema` and `database` are
+names as section 5.1 says. The reference is
+`export_ddl` in `packaging/catalog_queries.py`; the Python driver has the
+same algorithm.
+
+## 5.1 Names (catalog and load: one rule)
+
+Every named catalog function reads a name the way an SQL statement reads it.
+This holds for a name of a schema, a table or relation, a view, a procedure,
+a synonym, a sequence and a database, for the `schema` and `database` of
+`export_ddl`, and for a LIKE pattern. The bulk load follows the same rule
+(section 7.2). The rows of the section `identifier_folds` of
+`catalog-queries.json` hold the rule as data:
+
+1. The driver runs the query `identifier_case` once for each connection and
+   keeps the value (`UPPERCASE` on both lab appliances).
+2. A plain name folds with the `fold` of the first active row for that value
+   (`upper` or `lower`). So `export_ddl(conn, "admin")` exports ADMIN on an
+   UPPERCASE system. The fold works on each character on its own and keeps
+   a character that has no single-character form: NPS stores `icx_straße`
+   as `ICX_STRAßE`, so a fold of the whole text (`ICX_STRASSE`) is wrong.
+3. A name in double quotes keeps its exact case: the quotes go away and `""`
+   is one quote. `'"O'Brien"'` is the name O'Brien. `'"MixedCase"'` finds
+   MixedCase. A quoted name needs no `identifier_case`.
+4. A name that starts with a double quote must end with one, and every quote
+   inside must be doubled. Else it is an error.
+5. A LIKE pattern follows the same rule: a plain pattern folds and a quoted
+   pattern keeps its case. The escape character stays as it is.
+6. A value that is not a name stays as it is: a number, an object type
+   (`objtype_pattern`), the `arguments` of a procedure and a kind of the
+   `objects` filter. The lists `name_params` and `pattern_params` of the
+   section say which parameters fold.
+7. An `identifier_case` with no active row is an error, never a guess. A
+   schema that does not exist is still an error (`export_ddl(conn,
+   '"admin"')` finds no schema on an UPPERCASE system).
+8. The generic call (`query` in the Python driver) does not fold: it takes a
+   name as NPS stores it. A tool that lists objects and then asks for the
+   DDL of each one passes a name as NPS stores it, so it must put the name
+   in double quotes.
+
+The reference is `fold_name`, `fold_params` and the `identifier_case`
+argument of `export_ddl` in `packaging/catalog_queries.py`. The Python driver
+has `fold_name`, `identifier_case` and the folding of each named function.
+The other ports follow later; each needs a test that a plain lower-case name
+finds the upper-case object, that a quoted name keeps its case, that a
+LOWERCASE server folds to lower case and that an unknown case is an error.
 
 ## 6. Small API items (Python sync reference; ports where the concept exists)
 
@@ -161,6 +279,24 @@ drops a row in silence.
    never commits. If the helper created the table and the load fails, the
    table must not stay.
 6. Log the row count sent and the count inserted.
+
+Owner name rule for the load helper (the table, the schema and each column):
+
+1. A plain name folds to the `identifier_case` of the server. This applies to
+   a table name, a schema name, a column name, a key of a column mapping and a
+   CSV header. The section `identifier_folds` of `catalog-queries.json` gives
+   the fold (see section 5.1). The load must use that section and no rows of
+   its own in `bulk-load.json`.
+2. A name in double quotes keeps its case. Inside the quotes, `""` is one
+   double quote.
+3. The SQL quotes the resolved name.
+4. Two names that resolve to the same name are an error. The helper never
+   drops one of them and never picks one of them.
+
+NPS block comments nest. This is proven live. Every statement scanner (the
+`;` check of a DDL fragment, the check of a view definition and the check of a
+procedure body) must count the nesting depth of `/* ... */`. A scanner that
+ends a comment at the first `*/` reads a second statement as text.
 
 ### 7.3 `smartwire-drivers/bulk-load.json`
 

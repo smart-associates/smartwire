@@ -10,7 +10,7 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `0.2.13`
+## Canonical version: `0.2.14`
 This is THE Python build to use in every Smart Associates project until a
 newer SmartWire release supersedes it. Never `pip install nzpy` from PyPI.
 From 0.2.12 (#941) the distribution is `smartwire` (`pip install smartwire`)
@@ -22,7 +22,7 @@ wrong order pip removes the module and reports success; repair it with
 `pip install --force-reinstall --no-deps smartwire`.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire-0.2.13-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire-0.2.14-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -237,11 +237,19 @@ README.md, "Catalog API and DDL reconstruction", has the full list.
   `synonyms()`, `sequences()`, `table_sizes()`, `sessions()`,
   `running_queries()`, `query_history()`, `users()`, `groups()`,
   `group_members()`, `functions()`, `aggregates()`, `objects()`,
-  `external_table()`.
+  `plain_views()`, `external_table()`.
 - DDL of one object: `ddl_statements(conn, kind, name, schema)` with `kind`
   `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`.
 - DDL of one schema: `export_ddl(conn, schema, database=None, objects=None)`
-  gives the statements in the order to run them.
+  gives the statements in the order to run them. It exports six kinds:
+  sequences, tables, external tables, views, procedures and synonyms. It
+  does not export functions, aggregates, libraries or materialized views.
+- A plain name folds to the `identifier_case` of the server, so "admin"
+  finds ADMIN; a name in double quotes keeps its case (`'"admin"'` finds
+  only a lower-case admin). This holds for every name and LIKE pattern of
+  the named functions; the generic `query()` does not fold. A schema that
+  does not exist raises `ObjectNotFoundError`. `objects` must be a
+  non-empty list of kinds; a plain string raises `CatalogError`.
 - A failed read raises. A refused or missing object raises an error that
   names it. No call returns an empty or partial answer for a failure.
 - A user without ADMIN sees only some rows of the session, user, group and
