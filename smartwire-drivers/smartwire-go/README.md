@@ -520,6 +520,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | CHANGED | Table column `INTEGER`, `SMALLINT`, `BYTEINT` | `int32`, `int16`, `int8` | `int64` |
 | CHANGED | Table column `BOOLEAN` | `byte` | `bool` |
 | CHANGED | Table column `CHAR`, `VARCHAR` text | Invalid UTF-8 for LATIN9 characters | Decoded as LATIN9 |
+| CHANGED | Row decode speed | A disabled log level still ran a `runtime.Caller` lookup and formatted a Debug line for every field of every row | The level is checked first. Measured on a real NPS 7.2 appliance, 1,500,160 rows of 10 types, median of 3 runs: `SELECT *` 123.4 s to 9.4 s wall (126 s to 8.1 s CPU), `SELECT id` 17.6 s to 6.7 s wall |
 | NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy`, `char_varchar_encoding`, `json_encoding` |
 | NEW | `Connector.SetNoticeHandler()`, `NoticeReader` | None | Server notices |
 | NEW | `Error.SQLState()`, `Error.Is()` | None | SQLSTATE from `error-rules.json`; `errors.Is(err, ErrInFailedTransaction)` |
