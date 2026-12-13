@@ -46,6 +46,15 @@ cargo run --example live_e2e                # full live matrix, both gens
 cargo run --features tls --example tls_e2e  # TLS live, both gens
 ```
 
+## Catalog extension (CATALOG-AND-LOAD.md sections 3 to 5)
+`conn.catalog()` has `table_sizes`, `sessions`, `running_queries`,
+`query_history`, `users`, `groups`, `group_members`, `functions`,
+`aggregates`, `objects`, `plain_views`, `external_table`,
+`ddl_external_table` and `export_ddl(schema, database, objects)`. All SQL and
+the export order are rows of `src/catalog-queries.json`; the code holds no
+catalog SQL. Offline tests: `src/conn/tests/catalog_ext.rs`. Live check:
+`cargo run --example catalog_ext_e2e` (objects `ICX_RUST_*`).
+
 ## Layout
 - `src/conn.rs` — protocol: handshake/auth/query/dbos/exttab (the core)
 - `src/hash.rs` — in-crate MD5/SHA-256/base64 (RFC/FIPS test vectors)

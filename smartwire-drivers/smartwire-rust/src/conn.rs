@@ -8784,6 +8784,8 @@ END_PROC;";
     mod json_1063;
     /// (#1013) The catalog reader and the DDL renderer.
     mod catalog_1013;
+    /// The catalog extension and the DDL export (CATALOG-AND-LOAD.md sections 3 to 5).
+    mod catalog_ext;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping

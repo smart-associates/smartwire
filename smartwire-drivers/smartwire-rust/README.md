@@ -242,6 +242,17 @@ for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
 | `keys(database, schema, relation)` | `Keys`: the primary key, the unique keys, the foreign keys, and the foreign keys that refer to the table. |
 | `ddl_table`, `ddl_view`, `ddl_procedure`, `ddl_synonym`, `ddl_sequence` | The CREATE statements of one object, and its COMMENT statements, each with its terminator. |
 | `ddl(kind, params)` | The same for a rule of the file, by name. |
+| `ddl_external_table(database, schema, table)` | The CREATE EXTERNAL TABLE statement and the table comment. It refuses a fixed-length or compressed table, and one with an option that the rule does not render. |
+| `table_sizes(database, schema_pattern, table_pattern, include_system)` | `allocated_bytes`, `used_bytes` and `skew` of each table. NULL means "no storage". |
+| `sessions(user_pattern, database_pattern)` | The sessions. Without the ADMIN privilege the list is short: that is valid. |
+| `running_queries()` | The queries that run now. An empty list is valid. |
+| `query_history(user_pattern, database_pattern)` | The recent queries, newest first. |
+| `users(pattern)`, `groups(pattern)`, `group_members(group_pattern, user_pattern)` | The users, the groups and their members. |
+| `functions(database, schema_pattern, function_pattern, include_system)`, `aggregates(...)` | The user-defined functions and aggregates, one row for each signature. |
+| `objects(database, schema_pattern, object_pattern, objtype_pattern, include_system)` | A search across all object types. |
+| `plain_views(database, schema_pattern, view_pattern)` | The plain views only (no materialized, system or management view). |
+| `external_table(database, schema, relation)` | The options of one external table. No such table is an error. |
+| `export_ddl(schema, database, objects)` | The DDL of one schema, in the order of the file. See below. |
 | `query(key, params)` | Any query of the file, by key, for example `distribution_columns`. |
 | `query_all_databases(key, params)` | A list query for all databases. When NPS refuses the cross-database view, the driver reads each database in turn. |
 
@@ -252,6 +263,23 @@ for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
 - A failed read is an error, never an empty list. A lookup of one object that finds no row is an error (`no such object`). A list with no match is an empty list.
 - `ddl_table` renders a permanent table: columns, types, NOT NULL, DEFAULT, constraints, `DISTRIBUTE ON` and `ORGANIZE ON`. It refuses an external table and a temporary table.
 - NPS keeps the text of a procedure signature as the CREATE statement wrote it. The rendered DDL quotes the name, so the `proceduresignature` column of a recreated procedure holds the quotes.
+
+### Catalog lists and DDL export
+
+```rust
+let mut cat = conn.catalog();
+let big = cat.table_sizes(None, Some("ADMIN"), None, false)?;   // allocated_bytes, used_bytes, skew
+let who = cat.sessions(None, None)?;                           // a user without ADMIN sees few rows
+let ext = cat.ddl_external_table(None, "ADMIN", "SALES_EXT")?;
+let all = cat.export_ddl("ADMIN", None, None)?;                // every kind, in order
+let some = cat.export_ddl("ADMIN", None, Some(&["table", "view"]))?;
+```
+
+- `export_ddl` exports six kinds: sequence, table, external_table, view, procedure and synonym. The order is the `ddl.export` order of the shared file. It does not export functions, aggregates, libraries or materialized views, and a schema that holds them is not an error.
+- The schema name must be exact. `"admin"` does not find `ADMIN`: the call returns an error, not an empty list. An existing schema with no object of the six kinds gives an empty list.
+- `objects` limits the kinds. Case does not matter. An empty list and an unknown kind are errors.
+- A rule that refuses a listed object, or a listed object that is gone, is an error that names the object. The call never returns a partial export.
+- `include_system: true` also lists the system objects.
 
 **Review the DDL of objects that another user owns.** A column default, a
 view definition, a type text and a procedure body come from the catalog as
