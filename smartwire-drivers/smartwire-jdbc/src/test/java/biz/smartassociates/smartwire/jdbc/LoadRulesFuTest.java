@@ -31,6 +31,7 @@ public class LoadRulesFuTest {
         localDataDirLogWithoutSecureWalk();
         sparseCsvLineMap();
         ruleKeys();
+        exceptionPrivacy();
         System.out.println("[OK] LoadRulesFuTest: " + BulkLoadB2Test.checks + " checks passed");
     }
 
@@ -162,6 +163,79 @@ public class LoadRulesFuTest {
             check(srv.createdSql.isEmpty() && !srv.words().contains("insert"), "no CREATE and no INSERT: " + srv.words());
         } finally {
             BulkLoad.docForTests = null;
+        }
+    }
+
+    /** No exception in the chain holds the text. */
+    static void noValue(SQLException e, String text, String what) {
+        for (Throwable t = e; t != null; t = t instanceof SQLException && ((SQLException) t).getNextException() != null
+                ? ((SQLException) t).getNextException() : t.getCause())
+            check(t.getMessage() == null || !t.getMessage().contains(text), what + ": the message holds no field value: " + t.getMessage());
+    }
+
+    /**
+     * EXCEPTION PRIVACY: an exception message names the row, the line, the
+     * column and the error class, never a field value. The full server
+     * reason (NPS quotes the field) stays in getBadRows().
+     */
+    @SuppressWarnings("unchecked")
+    static void exceptionPrivacy() throws Exception {
+        String secret = "SeCrEt";
+        try (LoadNps srv = new LoadNps()) {
+            srv.addTable("ADMIN", "ICX_FU", "TABLE", "I", "INTEGER", "T", "VARCHAR(1)", "R", "REAL", "N", "VARCHAR(9)");
+            SmartWireConnection c = srv.connection();
+            // The bad-rows error (more bad rows than maxErrors).
+            SmartWireLoad.BadRowsException e = raises(SmartWireLoad.BadRowsException.class, "a bad row that quotes the field",
+                () -> c.loadRows("ICX_FU", rows(row(1, secret, 1.0f, "a"))));
+            noValue(e, secret, "the bad-rows error");
+            check(e.getMessage().contains("row 1") && e.getMessage().contains("column T"), "the message names row and column: " + e.getMessage());
+            check(e.getBadRows().get(0).getReason().contains(secret), "getBadRows() keeps the full reason: " + e.getBadRows());
+            // A value refusal of bulk-load.json (REAL infinity).
+            SQLException r = raises(SQLException.class, "a refused value",
+                () -> c.loadRows("ICX_FU", rows(row(1, "a", Float.POSITIVE_INFINITY, "a"))));
+            // The value text is "inf"; the reason of the rule says "infinite".
+            check(!r.getMessage().matches("(?s).*\\binf\\b.*"), "the value refusal holds no field value: " + r.getMessage());
+            check(r.getMessage().contains("column R") && r.getMessage().contains("row 1"), "the row and the column: " + r.getMessage());
+            // A character that LATIN9 cannot hold: the code point, not the character.
+            SQLException l = raises(SQLException.class, "a character outside LATIN9",
+                () -> c.loadRows("ICX_FU", rows(row(1, "a", 1.0f, "x\u4e2dy"))));
+            noValue(l, "\u4e2d", "LATIN9");
+            check(l.getMessage().contains("U+4E2D") && l.getMessage().contains("column N"), "the code point and the column: " + l.getMessage());
+            // A year outside 1 to 9999 (a part of the value).
+            SQLException y = raises(SQLException.class, "a year outside 1 to 9999",
+                () -> c.loadRows("ICX_D", rows(row(java.time.LocalDate.of(12345, 6, 7))), new SmartWireLoad.Options().column("D", "DATE")));
+            noValue(y, "12345", "the year");
+        }
+        // The next exception after a server error (bad rows within maxErrors).
+        try (LoadNps srv = new LoadNps()) {
+            srv.addTable("ADMIN", "ICX_FU", "TABLE", "I", "INTEGER", "T", "VARCHAR(1)");
+            srv.errorAfterFile = "Permission denied on the table";
+            SmartWireConnection c = srv.connection();
+            SQLException e = raises(SQLException.class, "a server error after one logged bad row",
+                () -> c.loadRows("ICX_FU", rows(row(1, secret)), new SmartWireLoad.Options().maxErrors(5)));
+            check(e.getNextException() instanceof SmartWireLoad.BadRowsException, "the bad rows are attached");
+            noValue(e, secret, "the next exception");
+        }
+        // The CSV reader: a character after a closing quote, and no text rule.
+        Path tmp = Files.createTempDirectory("icx-fu-priv");
+        try (LoadNps srv = new LoadNps()) {
+            SmartWireConnection c = srv.connection();
+            Path q = tmp.resolve("q.csv");
+            Files.write(q, "T\n\"a\"\u00a7\n".getBytes(StandardCharsets.UTF_8));
+            SQLException a = raises(SQLException.class, "a character after a closing quote", () -> c.loadCsv("ICX_Q", q));
+            noValue(a, "\u00a7", "after the quote");
+            check(a.getMessage().contains("U+00A7") && a.getMessage().contains("line 2"), "the code point and the line: " + a.getMessage());
+            Map<String, Object> doc = shippedDoc();
+            ((List<Map<String, Object>>) doc.get("text_rules")).removeIf(x -> "text".equals(x.get("kind")));
+            BulkLoad.docForTests = doc;
+            Path t = tmp.resolve("t.csv");
+            Files.write(t, ("T\n" + secret + "\n").getBytes(StandardCharsets.UTF_8));
+            SQLException k = raises(SQLException.class, "no text rule reads the value", () -> c.loadCsv("ICX_T", t));
+            noValue(k, secret, "text_rules");
+            check(k.getMessage().contains("line 2") && k.getMessage().contains("column T"), "the line and the column: " + k.getMessage());
+        } finally {
+            BulkLoad.docForTests = null;
+            BulkLoad.removeTree(tmp, "test");
         }
     }
 }

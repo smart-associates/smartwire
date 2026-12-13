@@ -349,7 +349,8 @@ final class BulkLoad {
 
     private static String dateText(LocalDate d) throws BadValue {
         int y = d.getYear();
-        if (y < 1 || y > 9999) throw new BadValue("the year " + y + " is outside 1 to 9999");
+        // EXCEPTION PRIVACY: the year is a part of the value, so the message does not give it.
+        if (y < 1 || y > 9999) throw new BadValue("the year is outside 1 to 9999");
         String ys = Integer.toString(y);
         return "0000".substring(ys.length()) + ys + "-" + twoDigits(d.getMonthValue()) + "-" + twoDigits(d.getDayOfMonth());
     }
@@ -451,7 +452,8 @@ final class BulkLoad {
         String kind(String text) throws SQLException {
             for (int i = 0; i < patterns.size(); i++)
                 if (patterns.get(i).matcher(text).matches() && converts(kinds.get(i), text)) return kinds.get(i);
-            throw new SQLException("text_rules: no rule reads the value '" + text + "'", RULES);
+            // EXCEPTION PRIVACY: the length, never the value; the caller adds the line and the column.
+            throw new SQLException("text_rules: no rule reads a value of " + text.codePointCount(0, text.length()) + " characters", RULES);
         }
     }
 
@@ -638,7 +640,8 @@ final class BulkLoad {
                     throw new BadValue(String.format(Locale.ROOT, "the character U+%04X cannot load (the server refuses it)", (int) s.charAt(i)));
             for (int i = 0; i < col.refusals.size(); i++)
                 if (col.refusals.get(i).matcher(s).matches())
-                    throw new BadValue("'" + s + "' cannot load into " + col.sqlType + ": " + col.refusalReasons.get(i));
+                    // EXCEPTION PRIVACY (review of #1117, N5): the rule's reason, never the value.
+                    throw new BadValue("the value cannot load into " + col.sqlType + ": " + col.refusalReasons.get(i));
             StringBuilder t = new StringBuilder(s.length() + 8);
             for (int i = 0; i < s.length(); i++) {
                 char c = s.charAt(i);
@@ -653,22 +656,26 @@ final class BulkLoad {
                 bb.get(out);
                 return out;
             } catch (CharacterCodingException e) {
-                // Never replace a character: the caller must see the value.
-                int bad = firstUnencodable(t, col.encoding);
+                // Never replace a character. EXCEPTION PRIVACY: the message gives
+                // the code point and its place, not the character of the value.
+                int[] bad = firstUnencodable(s, col.encoding);
                 throw new BadValue(col.encoding.toUpperCase(Locale.ROOT) + " cannot hold the character "
-                    + (bad < 0 ? "?" : new String(Character.toChars(bad)) + String.format(Locale.ROOT, " (U+%04X)", bad)));
+                    + (bad == null ? "of the value" : String.format(Locale.ROOT, "U+%04X at character %d of the value", bad[0], bad[1])));
             }
         }
 
-        private static int firstUnencodable(CharSequence t, String encoding) {
+        /** {code point, 1-based character number} of the first character that the encoding cannot hold, or null. */
+        private static int[] firstUnencodable(CharSequence t, String encoding) {
             CharsetEncoder enc = charset(encoding).newEncoder();
+            int k = 0;
             for (int i = 0; i < t.length(); ) {
                 int cp = Character.codePointAt(t, i);
+                k++;
                 String one = new String(Character.toChars(cp));
-                if (!enc.canEncode(one)) return cp;
+                if (!enc.canEncode(one)) return new int[]{cp, k};
                 i += Character.charCount(cp);
             }
-            return -1;
+            return null;
         }
     }
 
@@ -780,7 +787,9 @@ final class BulkLoad {
                     continue;
                 }
                 if (state == AFTER_QUOTE)
-                    throw new SQLException("loadCsv: line " + lineNo + ": the character '" + (char) c + "' follows a closing quote", ARG);
+                    // EXCEPTION PRIVACY: the code point, not the character of the field.
+                    throw new SQLException("loadCsv: line " + lineNo + String.format(Locale.ROOT, ": the character U+%04X", c)
+                        + " follows a closing quote", ARG);
                 if (state == START && quote != null && c == quote) { state = QUOTED; wasQuoted = true; continue; }
                 state = UNQUOTED;
                 buf.append((char) c);
@@ -885,8 +894,9 @@ final class BulkLoad {
     }
 
     /**
-     * The bad rows for a WARNING or INFO log line: the row, the CSV line, the
-     * column and the error class, never the reason text (it can quote the field).
+     * The bad rows for a WARNING or INFO log line and for an exception
+     * message: the row, the CSV line, the column and the error class, never
+     * the reason text (it can quote the field). LOG and EXCEPTION PRIVACY.
      */
     static String describeForLog(List<SmartWireLoad.BadRow> bad) {
         StringBuilder s = new StringBuilder();
@@ -1198,12 +1208,15 @@ final class BulkLoad {
                     // rows than max_errors allows; any other server error (a
                     // cancel, a lost link) keeps its own SQLSTATE, with the bad
                     // rows attached as the next exception.
+                    // EXCEPTION PRIVACY (review of #1117, N5): the message names the
+                    // row, the line, the column and the error class. The server
+                    // reason quotes the field; it stays in getBadRows().
                     if (bad.size() > maxErrors)
                         throw new SmartWireLoad.BadRowsException(label + ": the server refused " + bad.size() + " of " + sent
-                            + " rows, and maxErrors is " + maxErrors + ", so nothing is loaded: " + describe(bad), bad, sent, e);
+                            + " rows, and maxErrors is " + maxErrors + ", so nothing is loaded: " + describeForLog(bad), bad, sent, e);
                     if (!bad.isEmpty())
                         e.setNextException(new SmartWireLoad.BadRowsException(label + ": the server logged these bad rows: "
-                            + describe(bad), bad, sent, null));
+                            + describeForLog(bad), bad, sent, null));
                     throw e;
                 } finally {
                     conn.wire().setFileLoad(null);
@@ -1224,7 +1237,7 @@ final class BulkLoad {
                 if (sent - inserted[0] > maxErrors)
                     // MAXERRORS should have failed the statement; a load never drops a row in silence.
                     throw new SmartWireLoad.BadRowsException(label + ": the server inserted " + inserted[0] + " of " + sent
-                        + " rows, and maxErrors is " + maxErrors + ": " + (bad.isEmpty() ? "no bad row is logged" : describe(bad))
+                        + " rows, and maxErrors is " + maxErrors + ": " + (bad.isEmpty() ? "no bad row is logged" : describeForLog(bad))
                         + kept(ownTx), bad, sent, null);
                 return null;
             }
@@ -1395,7 +1408,12 @@ final class BulkLoad {
                     for (int i = 0; i < f.size(); i++) {
                         String text = f.get(i);
                         if (text == null) continue;
-                        String kind = textRules[0].kind(text);
+                        String kind;
+                        try { kind = textRules[0].kind(text); }
+                        catch (SQLException e) {
+                            throw new SQLException(label + ": line " + rec.line + ", column " + cols.get(i).name + ": " + e.getMessage(),
+                                e.getSQLState(), e);
+                        }
                         Object value = kind.equals("integer") ? new BigInteger(text) : kind.equals("decimal") ? new BigDecimal(text) : text;
                         cols.get(i).observe(kind, value, text);
                     }
