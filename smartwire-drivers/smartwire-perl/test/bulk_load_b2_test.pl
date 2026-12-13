@@ -451,6 +451,32 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
         });
         check($doc && !$e, "is_active: a switched-off row with $case->[1] loads" . ($e ? " ($e)" : ''));
     }
+    # RULE KEYS DETAIL: one bad copy for each check; the same row switched
+    # off loads.
+    my $idx = sub { my ($list, $want) = @_; my $i = 0; for (@$list) { return $i if $want->($_); $i++ } die 'no row' };
+    for my $case (
+        [type_rules => sub { $_[0]{limits} = [{ stat => 'min_valu', max => 1 }] }, sub { @{ $_[0]{limits} } }, qr/a limit must have a known stat/, 'limit stat min_valu'],
+        [type_rules => sub { $_[0]{limits} = [{ stat => 'precision', max => 38, step => 1 }] }, sub { @{ $_[0]{limits} } }, qr/only the keys stat, min and max/, 'limit key step'],
+        [type_rules => sub { $_[0]{template} = 'NUMERIC({precison},0)' }, sub { ($_[0]{template} // '') =~ /\{/ }, qr/template placeholder \{precison\}/, 'template {precison}'],
+        [using_options => sub { $_[0]{value} = '{log_dir}' }, sub { ($_[0]{value} // '') =~ /\{logdir\}/ }, qr/placeholder \{log_dir\} is not known/, 'option {log_dir}'],
+        [value_refusals => sub { $_[0]{ignore_case} = 'yes' }, sub { 1 }, qr/ignore_case must be true or false/, 'ignore_case yes'],
+    ) {
+        my ($list, $change, $pick, $re, $what) = @$case;
+        my (undef, $e) = $try->(sub { my $d = $_[0]; my $i = $idx->($d->{$list}, $pick); $change->($d->{$list}[$i]) });
+        check($e && "$e" =~ $re, "rule keys detail: $what is an error ($e)");
+        my ($doc, $e2) = $try->(sub {
+            my $d = $_[0];
+            my $i = $idx->($d->{$list}, $pick);
+            my $row = { %{ $d->{$list}[$i] }, is_active => JSON::PP::false, rule_order => 999 };
+            $change->($row);
+            push @{ $d->{$list} }, $row;
+        });
+        check($doc && !$e2, "rule keys detail: $what in a switched-off row loads" . ($e2 ? " ($e2)" : ''));
+    }
+    {
+        my (undef, $e) = $try->(sub { $_[0]{escape_rules}{escape} = "\\\\" });
+        check($e && "$e" =~ /escape_rules.escape must be one ASCII character/, "rule keys detail: an escape of 2 characters is an error ($e)");
+    }
     # csv_rules.strip_bom is honoured for both values.
     {
         my $dir = tempdir(CLEANUP => 1);

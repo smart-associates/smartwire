@@ -86,6 +86,8 @@ my %ENCODINGS = ('latin9' => 'iso-8859-15', 'utf-8' => 'UTF-8', 'ascii' => 'asci
 my %FLOAT_FORMS = map { $_ => 1 } qw(positional shortest);
 # The keys of csv_rules and escape_rules that this reader implements. A key
 # that it does not know is an error, never a value read in silence.
+# The column statistics that type_rules limits and templates may name.
+my %STATS = map { $_ => 1 } qw(min_value max_value precision scale max_chars max_bytes);
 my %CSV_KEYS = map { $_ => 1 } qw(encoding strip_bom unquoted_empty quoted_empty record_ends
                                   skip_empty_lines conflict_kind about);
 my %ESCAPE_KEYS = map { $_ => 1 } qw(delimiter escape null_marker record_end escaped_characters
@@ -215,6 +217,33 @@ sub _check_document {
         for my $k (grep { defined } $r->{kind}, $r->{result}, @{ $r->{kinds} // [] }) {
             _rules("the kind '$k' is not known") unless $KINDS{$k};
         }
+    }
+    # RULE KEYS DETAIL (review of Ruby #1121; the checks of the Python
+    # reference _check_rule_keys), active rows only:
+    # (a) a type_rules limit names a known stat and has only stat, min, max;
+    # (b) a type_rules template names only known stats;
+    # (c) a using_options value names only {maxerrors} or {logdir};
+    # (d) value_refusals.ignore_case is true or false;
+    # (e) escape_rules.escape is one character (checked above).
+    for my $r (grep { $_->{is_active} } @{ $doc->{type_rules} }) {
+        for my $lim (@{ ref $r->{limits} eq 'ARRAY' ? $r->{limits} : defined $r->{limits} ? [$r->{limits}] : [] }) {
+            _rules('type_rules: a limit must have a known stat (' . join(', ', sort keys %STATS)
+                   . ') and only the keys stat, min and max')
+                unless ref $lim eq 'HASH' && defined $lim->{stat} && $STATS{ $lim->{stat} }
+                    && !grep { !/\A(?:stat|min|max)\z/ } keys %$lim;
+        }
+        for my $ph (($r->{template} // '') =~ /\{([a-z_]+)\}/g) {
+            _rules("type_rules: the template placeholder {$ph} is not a known stat") unless $STATS{$ph};
+        }
+    }
+    for my $r (grep { $_->{is_active} } @{ $doc->{using_options} }) {
+        for my $ph (($r->{value} // '') =~ /\{([a-z_]+)\}/g) {
+            _rules("using_options: the placeholder {$ph} is not known (maxerrors or logdir)") unless $ph =~ /\A(?:maxerrors|logdir)\z/;
+        }
+    }
+    _rules("'value_refusals' must be a list") unless ref $doc->{value_refusals} eq 'ARRAY';
+    for my $r (grep { $_->{is_active} } @{ $doc->{value_refusals} }) {
+        _rules('value_refusals.ignore_case must be true or false') unless JSON::PP::is_bool($r->{ignore_case});
     }
     _rules("null_kind '" . ($doc->{null_kind} // 'none') . "' is not a kind")
         unless defined $doc->{null_kind} && $KINDS{ $doc->{null_kind} };
