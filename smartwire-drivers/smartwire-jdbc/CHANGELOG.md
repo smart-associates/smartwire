@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Changed: catalog names follow SQL (CATALOG-AND-LOAD.md 5.1).** Each named
+  method of `SmartWireCatalog` (the lists, `getExternalTable`, `getDdl`,
+  `getDdlStatements` and `exportDdl`) folds a plain name and a plain LIKE
+  pattern to the identifier case of the server. Example:
+  `cat.exportDdl("admin", null, null)` exports ADMIN, and
+  `cat.exportDdl("\"admin\"", null, null)` is 42704. A name in double
+  quotes keeps its case. Before, a lower-case name found nothing. New:
+  `getIdentifierCase()` and `foldName(name)`. `catalogQuery` and
+  `DatabaseMetaData` do not fold.
+- **Fixed: unsafe catalog text in DDL (#944).** A column default, a view
+  definition or a procedure body with a `;` outside a literal, text that
+  does not end, a final `--` comment, or `END_PROC` in a body is refused
+  with 0A000. A NULL in a field that the DDL needs as a name or a literal is
+  an error. Before, a NULL gave the name `"null"`.
+- **Added: `SmartWireSession.transaction(work)`, `SmartWireDataSource.setOnConnect`
+  and `SmartWireStatus.getStatusMessage()` (CATALOG-AND-LOAD.md section 6).**
+  See the README section "Transactions, onConnect and the command tag".
 - **Faster: SELECT * over many column types is 2.0 times faster.** On a real
   appliance (1,500,160 rows of int, bigint, numeric, double, varchar,
   nvarchar, date, timestamp and boolean) the read took 6.0 s, not 12.2 s, and

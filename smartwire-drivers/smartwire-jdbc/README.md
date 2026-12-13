@@ -630,8 +630,17 @@ List<String> kinds = cat.getDdlKinds();   // table, view, procedure, synonym, se
   copy of `catalog-queries.json`, the file that every SmartWire driver
   ships. Each row has a version range, so the driver reads the server
   version once per connection and takes the row for it.
-- A name is the name as NPS stores it: an unquoted name is upper case, and a
-  quoted name keeps its case. The driver does not fold the case.
+- Names (CATALOG-AND-LOAD.md 5.1): each method reads a name as an SQL
+  statement reads it. A plain name folds to the identifier case of the
+  server, so `cat.getDdl("table", "admin", "orders")` finds `ADMIN.ORDERS`
+  on a default (UPPERCASE) system. A name in double quotes keeps its case:
+  `"\"MixedCase\""` finds `MixedCase`, and `""` inside it is one quote. The
+  fold works on each character: `icx_straße` finds `ICX_STRAßE`, as NPS
+  stores it. `getIdentifierCase()` gives the case (read once for each
+  connection), and `foldName(name)` gives the name that a method looks up.
+  An unknown identifier case is an error, never a guess. Only
+  `catalogQuery` does not fold: it takes a name as NPS stores it, so a tool
+  that lists names and then asks for their DDL must quote them.
 - `database`: `null` is the current database. `arguments` is only for a
   procedure: the argument list as the catalog shows it, for example
   `(INTEGER, CHARACTER VARYING(10))`.
@@ -653,9 +662,19 @@ List<String> kinds = cat.getDdlKinds();   // table, view, procedure, synonym, se
 - The driver puts each value into the SQL as a literal with the rules of
   `PreparedStatement` (a quote is doubled, a NUL character is refused), and
   each identifier in double quotes.
+- #944: a column default, a view definition and a procedure body are text
+  of the owner of the object, and that can be another user. The driver
+  refuses the DDL (0A000, the message names the field) when such text has a
+  `;` outside a literal, a literal, quoted name or block comment that does
+  not end, or a `--` comment at its end. Block comments nest, as on NPS.
+  Only a view definition may end with one `;`. A procedure body that holds
+  the word `END_PROC` in any place is refused: NPS ends a body at that word,
+  also inside a name. A NULL in a field that the DDL needs as a name or a
+  literal is an error, never the text `null`.
 
 `DatabaseMetaData` stays the JDBC interface for lists (tables, columns,
-`getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`).
+`getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`). As JDBC requires,
+its names and patterns are names as NPS stores them: it does not fold.
 
 ### DDL export of a schema
 
@@ -663,7 +682,7 @@ List<String> kinds = cat.getDdlKinds();   // table, view, procedure, synonym, se
 schema, as statements in the order to run them.
 
 ```java
-List<String> all = cat.exportDdl("ADMIN", null, null);                    // every kind
+List<String> all = cat.exportDdl("admin", null, null);                    // every kind of ADMIN
 List<String> some = cat.exportDdl("ADMIN", "SALES", List.of("table", "view"));
 ```
 
@@ -673,14 +692,58 @@ List<String> some = cat.exportDdl("ADMIN", "SALES", List.of("table", "view"));
   after it.
 - The export covers these six kinds only. Functions, aggregates, libraries
   and materialized views are not exported.
-- A schema that does not exist is 42704. The driver checks the exact name
-  first, so a wrong name never gives an empty export. An existing schema
-  with no object gives an empty list.
+- A schema that does not exist is 42704. The driver folds a plain name, then
+  checks the exact name, so a wrong name never gives an empty export:
+  `exportDdl("admin", ...)` exports ADMIN, and `exportDdl("\"admin\"", ...)`
+  is 42704 on an UPPERCASE system. An existing schema with no object gives
+  an empty list.
 - `objects`: `null` for every kind, or a list of kinds in any case. An empty
   list, and a kind with no export rule (for example `function`), are errors.
 - An object that a rule refuses, or that is gone between the list and its
   DDL, stops the export. The error names the object. The call never returns
   a partial export.
+
+## Transactions, onConnect and the command tag
+
+CATALOG-AND-LOAD.md section 6 gives each driver a small API. JDBC has a
+standard form for part of it: `callproc` is a `CallableStatement`, and
+`rownumber` is `ResultSet.getRow()`. The driver adds the rest.
+
+```java
+SmartWireSession ses = conn.unwrap(SmartWireSession.class);
+long deleted = ses.transaction(c -> {
+    try (Statement s = c.createStatement()) {
+        s.executeUpdate("INSERT INTO ARCHIVE SELECT * FROM ORDERS WHERE YEAR < 2020");
+        return (long) s.executeUpdate("DELETE FROM ORDERS WHERE YEAR < 2020");
+    }
+});
+```
+
+- `transaction(work)` commits when the work returns. When the work throws,
+  the driver rolls back and throws the same error again. When a statement
+  of the work failed and the work caught the error, NPS rolled the
+  transaction back, so the end of the work is SQLSTATE 40000, never a
+  commit.
+- Under auto-commit the driver switches auto-commit off for the work and
+  back on at its end. NPS has no savepoints: a nested call, and a call
+  while a transaction is open, are 25000 and send nothing.
+- Inside the work, `commit()`, `rollback()`, `setAutoCommit` and COMMIT,
+  END, ROLLBACK or ABORT in SQL text are 25000 and send nothing.
+- On a pooled connection, the work gets the handle, not the physical
+  connection. A work that closes its handle gets 08003, and the
+  transaction is rolled back.
+- `SmartWireDataSource.setOnConnect(c -> ...)` runs on each new physical
+  connection, after the login and before `getConnection` (or
+  `getPooledConnection`) returns. If it throws, the driver closes the
+  connection and throws the same error. A transaction left open by it is
+  25000, and the connection is closed: with auto-commit off, call
+  `commit()` in it.
+- `statement.unwrap(SmartWireStatus.class).getStatusMessage()` gives the
+  last command tag of the last execute, for example `INSERT 0 5` or
+  `UPDATE 3`. It is null before an execute, after a failed execute, after
+  `executeBatch`, and while a row set streams.
+- Pool statistics: the driver has no pool of its own. A pool of the
+  application server (for example HikariCP) gives its own statistics.
 
 ## Catalog lists
 
@@ -688,7 +751,8 @@ The same interface gives lists that `DatabaseMetaData` has no method for.
 Each list is a `ResultSet` in memory, as `DatabaseMetaData` gives. The
 column names are the lower-case names of `catalog-queries.json`, and each
 column has the type of the server. A `...Pattern` argument is a `LIKE`
-pattern, and `null` matches every name. `database` `null` is the current
+pattern, and `null` matches every name. Names and patterns fold as the DDL
+methods say: `"ord%"` matches `ORDERS`, and the escape character stays. `database` `null` is the current
 database. `includeSystem` also lists the built-in objects. An empty list is
 a valid answer. A failed read is an error, never an empty list.
 
@@ -884,7 +948,10 @@ Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVEL
 | `SmartWireDriver.URL_PREFIX` | `String` constant `jdbc:smartwire:`. |
 | `SmartWireDriver.parse(String url, Properties info)` | Returns the public class `SmartWireDriver.Params` (the parsed host, port, database and options). Throws `SQLException` for a bad URL. |
 | `SmartWireDriver.getParentLogger()` | Returns the `java.util.logging` logger `biz.smartassociates.smartwire.jdbc`, the parent of every driver logger. |
-| `SmartWireCatalog` (public interface) | `getDdl`, `getDdlStatements`, `getDdlKinds` through `connection.unwrap(SmartWireCatalog.class)`. See [DDL reconstruction](#ddl-reconstruction-956). |
+| `SmartWireCatalog` (public interface) | `getDdl`, `getDdlStatements`, `getDdlKinds`, `exportDdl`, the catalog lists, `getIdentifierCase` and `foldName` through `connection.unwrap(SmartWireCatalog.class)`. See [DDL reconstruction](#ddl-reconstruction-956). |
+| `SmartWireSession` (public interface) | `transaction(work)` through `connection.unwrap(SmartWireSession.class)`. See [Transactions, onConnect and the command tag](#transactions-onconnect-and-the-command-tag). |
+| `SmartWireStatus` (public interface) | `getStatusMessage()` through `statement.unwrap(SmartWireStatus.class)`: the last command tag, for example `INSERT 0 5`. |
+| `SmartWireDataSource.setOnConnect(OnConnect)` | The set-up of each new physical connection. |
 | `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
 | `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
 | `SmartWireDataSource`, `SmartWireConnectionPoolDataSource`, `SmartWirePooledConnection` | `javax.sql.DataSource`, `ConnectionPoolDataSource` and `PooledConnection`. See [DataSource and connection pools](#datasource-and-connection-pools-989). |

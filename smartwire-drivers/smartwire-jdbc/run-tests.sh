@@ -143,6 +143,9 @@ LIVE_TESTS=(
   "biz.smartassociates.smartwire.jdbc.Unload656E2E:SMARTWIRE_TEST_HOSTS"
   # CATALOG-AND-LOAD.md sections 3 to 5: catalog lists, external-table DDL, exportDdl. Also needs SMARTWIRE_TEST_DB.
   "biz.smartassociates.smartwire.jdbc.CatalogExtE2E:SMARTWIRE_TEST_HOSTS"
+  # CATALOG-AND-LOAD.md batch B1: the name fold, #944 refusals, transaction(work), onConnect, getStatusMessage.
+  # Also needs SMARTWIRE_TEST_DB. Objects ICX_JDBC_B1_*, dropped at the end.
+  "biz.smartassociates.smartwire.jdbc.CatalogB1E2E:SMARTWIRE_TEST_HOSTS"
   "LiveConnectTest:SMARTWIRE_TEST_HOSTS"
   "TlsTest:SMARTWIRE_TEST_HOSTS"
   # Proves sslVerify actually verifies, which TlsTest does not: it only shows
