@@ -233,43 +233,20 @@ const LOAD_DATA_STATE = "22000"
 row_error(label, where_, col, msg) =
     SmartWireError("$label: $where_, column $col: $msg", Result[], LOAD_DATA_STATE, nothing)
 
-# The error class of an NPS bad-row reason, for messages and INFO or WARNING
-# logs (LOG PRIVACY, EXCEPTION PRIVACY; security review of the B2 port). A
-# reason can hold the field value with no quotes ('Bad numeric value 12345abc
-# in column 3'), so the class keeps only the leading run of ASCII letters and
-# spaces: it stops at the first digit or punctuation. A word that runs into
-# that stop is part of a value ('value abc123'), so it is dropped, except
-# before a separator or a quote (', : ; ( " \' [') that ends prose. The class
-# is at most ERROR_CLASS_MAX characters. With no class: "refused by the
-# server". The full reason stays in BadRow.reason and at DEBUG.
-const ERROR_CLASS_MAX = 60
-function error_class(reason::AbstractString)
-    m = match(r"^[A-Za-z ]*", reason)
-    run = m.match
-    stop = ncodeunits(run) < ncodeunits(reason)
-    if stop && !isempty(run) && run[end] != ' ' && !(reason[ncodeunits(run)+1] in (',', ':', ';', '(', '"', '\'', '['))
-        k = findlast(' ', run)
-        run = k === nothing ? "" : run[1:k]
-    end
-    cls = strip(run)
-    if length(cls) > ERROR_CLASS_MAX
-        cls = cls[1:ERROR_CLASS_MAX]
-        k = findlast(' ', cls)
-        cls = k === nothing ? cls : cls[1:k-1]
-    end
-    isempty(cls) ? "refused by the server" : String(cls)
-end
-
-# The first 10 bad rows as text. LOG PRIVACY and EXCEPTION PRIVACY (security
-# review of jdbc #1117): a WARNING, an INFO line and an error message name the
-# row, the line, the column, the type and the error class, never the server
-# reason, which can quote the field. reasons=true is only for DEBUG.
+# The first 10 bad rows as text. LOG PRIVACY and EXCEPTION PRIVACY (SERVER
+# REASON CLASS v2, security review of the B2 port): a WARNING, an INFO line
+# and an error message carry NO part of the server's reject reason, because
+# the reason can hold the field value, quoted or not, letters only or not.
+# They name the row, the CSV line, the column of the driver's own column list
+# and the fixed text "refused by the server". The full reason and the
+# server's column declaration stay in BadRow and go only to DEBUG
+# (reasons=true).
+const REFUSED_TEXT = "refused by the server"
 function describe_bad(bad::Vector{BadRow}; reasons::Bool=false)
     parts = String[]
     for b in bad[1:min(end, 10)]
-        cls = reasons ? b.reason : error_class(b.reason)
-        push!(parts, "row $(b.row)" * (b.line === nothing ? "" : " line $(b.line)") *
-                     " (column $(b.column), $(b.type))" * (isempty(cls) ? "" : ": " * cls))
+        push!(parts, "row $(b.row)" * (b.line === nothing ? "" : " line $(b.line)") * " (column $(b.column)): " *
+                     (reasons ? "[$(b.type)] $(b.reason)" : REFUSED_TEXT))
     end
     join(parts, "; ") * (length(bad) > 10 ? "; and $(length(bad) - 10) more" : "")
 end

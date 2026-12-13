@@ -650,9 +650,10 @@ r.rejected, r.bad_rows                          # rows the server refused, by ro
   into the private work directory of the load. The driver refuses any other
   file and any unload during the load. The driver always deletes the work
   directory; a failed delete is a WARNING.
-- Error messages and INFO or WARNING logs name the row, the column and the
-  error class, never a field value. The server reason is in `bad_rows` and at
-  DEBUG.
+- Error messages and INFO or WARNING logs name the row, the CSV line and the
+  column, with the fixed text "refused by the server". They hold no part of
+  the server's reason, because that reason can hold the field value. The full
+  reason is in `bad_rows` and in the DEBUG log.
 - `local_data_dir` (a `connect` keyword) puts the work directory under that
   directory instead of the system temporary directory.
 

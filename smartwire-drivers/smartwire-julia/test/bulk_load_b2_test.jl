@@ -335,6 +335,12 @@ conn(f; kw...) = SW.connect(host="127.0.0.1", port=f.port, database="D", user="u
 is42(c) = try SW.query(c, "SELECT 42").rows == [["42"]] catch; false end
 statements(f) = [x for x in f.seen if !startswith(lowercase(x), "set ") && !startswith(x, "SELECT version")]
 loads(f) = [x for x in f.seen if startswith(x, "INSERT INTO")]
+# A private temporary directory for this run: other test runs on the host
+# create smartwire-load-* directories in the shared one at the same time.
+const RUN_TMP = mktempdir()
+ENV[Sys.iswindows() ? "TMP" : "TMPDIR"] = RUN_TMP
+tempdir() == RUN_TMP || error("the test cannot move tempdir() to its own directory")
+atexit(() -> rm(RUN_TMP; recursive=true, force=true))
 work_dirs() = filter(n -> startswith(n, "smartwire-load-"), readdir(tempdir()))
 SW.DRAIN_SECONDS[] = 2.0
 @async (sleep(400); println(stderr, "FAILED: watchdog"); exit(1))
@@ -704,29 +710,27 @@ check(e isa SW.SmartWireError && occursin("no type rule fits", e.msg) && occursi
 check(isempty(loads(ft)) && no_new_dirs(), "15: nothing was sent and no work dir is left")
 check(read(SW.LOAD_FILE) == read(joinpath(@__DIR__, "..", "..", "bulk-load.json")), "14: src/bulk-load.json is a byte-equal copy of the master file")
 
-# ---- 18. LOG PRIVACY: a server reason with an UNQUOTED field value -----------------------------------
+# ---- 18. SERVER REASON CLASS v2: no part of the server's reason in a message or a log line ---------
+# The fake gives reasons with an UNQUOTED value: letters only ('Smithers') and mixed ('12345abc').
 fq = fake(mode=:unquoted); cq = conn(fq)
 fq.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER"), ("V", "CHARACTER VARYING(5)")], [])
-e = threw(() -> SW.load_rows(cq, "ICX_M", [(1, "ok"), (2, "12345abc")]))
-check(e isa SW.SmartWireError && e.bad_rows !== nothing && length(e.bad_rows) == 1 &&
-      occursin("12345abc", e.bad_rows[1].reason), "18: the full server reason stays in bad_rows: $(emsg(e))")
-check(e isa SW.SmartWireError && !occursin("12345", e.msg) && !occursin("abc", e.msg) && occursin("Bad numeric value", e.msg),
-      "18: the exception text holds no part of the unquoted value: $(emsg(e))")
+vals = [(1, "ok"), (2, "Smithers"), (3, "12345abc")]
+leaks(m) = any(x -> occursin(x, m), ("Smith", "12345", "abc", "Bad numeric", "numeric value"))
+e = threw(() -> SW.load_rows(cq, "ICX_M", vals))
+check(e isa SW.SmartWireError && e.bad_rows !== nothing && length(e.bad_rows) == 2 &&
+      occursin("Smithers", e.bad_rows[1].reason) && occursin("12345abc", e.bad_rows[2].reason),
+      "18: the full server reasons stay in bad_rows: $(emsg(e))")
+check(e isa SW.SmartWireError && !leaks(e.msg) && occursin("row 2 (column V): refused by the server", e.msg) &&
+      e.sqlstate == "22000", "18: the exception text holds no part of the server reason: $(emsg(e))")
 lq = Test.TestLogger(min_level=Base.CoreLogging.Debug)
 rq = Base.CoreLogging.with_logger(lq) do
-    SW.load_rows(cq, "ICX_M", [(1, "ok"), (2, "12345abc")]; max_errors=1)
+    SW.load_rows(cq, "ICX_M", vals; max_errors=2)
 end
 loud = [string(l.message) for l in lq.logs if l.level >= Base.CoreLogging.Info]
-check(rq.rejected == 1 && !isempty(loud) && !any(m -> occursin("12345", m) || occursin("abc", m), loud),
-      "18: no INFO or WARNING line holds a part of the unquoted value: $loud")
-check(any(l -> l.level == Base.CoreLogging.Debug && occursin("12345abc", string(l.message)), lq.logs),
+check(rq.rejected == 2 && any(m -> occursin("refused by the server", m), loud) && !any(leaks, loud),
+      "18: no INFO or WARNING line holds a part of the server reason: $loud")
+check(any(l -> l.level == Base.CoreLogging.Debug && occursin("Smithers", string(l.message)), lq.logs),
       "18: the full reason is at DEBUG")
-for (reason, cls) in [("Bad numeric value 12345abc in column 3", "Bad numeric value"), ("value abc123 bad", "value"),
-                      ("text field too long for column, \"too\"[l]", "text field too long for column"),
-                      ("12345", "refused by the server"), ("", "refused by the server")]
-    check(SW.error_class(reason) == cls, "18: error_class($(repr(reason))) is $(repr(cls)): $(repr(SW.error_class(reason)))")
-end
-check(length(SW.error_class(repeat("word ", 40))) <= SW.ERROR_CLASS_MAX, "18: the error class has a length cap")
 
 # ---- 16. CANCEL CLEANUP: a log write that fails is a WARNING; the read goes on to 'Z' --------------
 if Sys.islinux() && ispath("/dev/full")
