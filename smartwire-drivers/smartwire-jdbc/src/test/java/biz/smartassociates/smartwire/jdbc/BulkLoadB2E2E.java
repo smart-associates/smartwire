@@ -209,6 +209,28 @@ public class BulkLoadB2E2E {
             && "T".equals(r.getBadRows().get(0).getColumn()), r + " " + r.getBadRows());
         check(label, "maxErrors 1: the good row is in", "1".equals(one(c, "SELECT COUNT(*) FROM ICX_JDBC_B2_BAD WHERE I = 1")), null);
 
+        // ---- 4b. rule 8 (no field value in the message) and rule 18 (a failed load in the caller's transaction) ----
+        List<Object[]> secretBad = rows(row(3, "SeCrEtVaL"));
+        e = null;
+        try { load.loadRows("ICX_JDBC_B2_BAD", secretBad, new SmartWireLoad.Options().columns("I", "T")); }
+        catch (SQLException x) { e = x; }
+        check(label, "rule 8: the message of the bad-rows error holds no field value",
+            e instanceof SmartWireLoad.BadRowsException && !e.getMessage().contains("SeCrEtVaL")
+            && ((SmartWireLoad.BadRowsException) e).getBadRows().size() == 1, e == null ? "no error" : e.getMessage());
+        c.setAutoCommit(false);
+        e = null;
+        try { load.loadRows("ICX_JDBC_B2_BAD", secretBad, new SmartWireLoad.Options().columns("I", "T")); }
+        catch (SQLException x) { e = x; }
+        SQLException ce = null;
+        try { c.commit(); } catch (SQLException x) { ce = x; }
+        check(label, "rule 18: a failed load in the caller's transaction: COMMIT throws (25P02 or 40000)",
+            e != null && ce != null && ("25P02".equals(ce.getSQLState()) || "40000".equals(ce.getSQLState())),
+            ce == null ? "COMMIT passed" : ce.getSQLState() + " " + ce.getMessage());
+        c.rollback();
+        c.setAutoCommit(true);
+        check(label, "rule 18: after ROLLBACK the connection works and the table is unchanged",
+            "1".equals(one(c, "SELECT COUNT(*) FROM ICX_JDBC_B2_BAD")), null);
+
         // ---- 5. rollback ------------------------------------------------------------------------
         c.setAutoCommit(false);
         r = load.loadRows("ICX_JDBC_B2_RB", rows(row(1), row(2)), new SmartWireLoad.Options().columns("X"));
