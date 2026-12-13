@@ -71,6 +71,44 @@ def test_cursor_refuses_commented_datestyle_before_send():
     print("ok   SET DATESTYLE with a comment: refused, nothing sent")
 
 
+def test_datestyle_guard_reads_a_quoted_name():
+    # Review S2 of #1126: NPS accepts SET "DATESTYLE" TO 'SQL' and SET
+    # "datestyle" TO 'SQL' (live on 7.2 and 11.2), and the dates then come
+    # back as text. The guard reads a quoted name by its content, case-
+    # insensitive; "" is one quote.
+    yes = ['SET "DATESTYLE" TO \'SQL\'',
+           'SET "datestyle" TO \'SQL\'',
+           'set "DateStyle" = german',
+           'SET SESSION "DATESTYLE" TO SQL',
+           'SET "SESSION" DATESTYLE TO SQL',
+           'SET /* c */ "datestyle" TO SQL',
+           'SET --c\r"DATESTYLE" TO SQL',
+           'select 1; SET "datestyle" TO SQL',
+           b'SET "datestyle" TO \'SQL\'']
+    no = ['SET "DATE""STYLE" TO SQL',
+          'SET "DATESTYLEX" TO SQL',
+          'SELECT "datestyle" FROM t',
+          'SET x = "datestyle"',
+          'SHOW "datestyle"']
+    for sql in yes:
+        assert core._sets_datestyle(sql), sql
+    for sql in no:
+        assert not core._sets_datestyle(sql), sql
+    # The words of the other checks keep the quote marker.
+    assert core._statement_words('SET "a""b" x') == [["SET", '"', "X"]]
+    assert core._statement_words('SET "a""b" x', quoted_names=True) == \
+        [["SET", 'A"B', "X"]]
+    srv, c = _conn()
+    sent = len(srv.sent)
+    for sql in ('SET "DATESTYLE" TO \'SQL\'', 'SET "datestyle" TO \'SQL\''):
+        cur = c.cursor()
+        exc = _raises(core.NotSupportedError, cur.execute, sql)
+        assert "DATESTYLE" in str(exc), exc
+        cur.close()
+    assert len(srv.sent) == sent, srv.sent[sent:]
+    print("ok   SET \"DATESTYLE\" and SET \"datestyle\": refused, nothing sent")
+
+
 # ------------------------------------------------------- 2. dotted name
 
 def test_plain_dotted_name_is_refused_before_any_file_or_statement():
@@ -496,3 +534,4 @@ if __name__ == "__main__":
     test_dotted_name_is_refused_in_every_position()
     test_warning_line_holds_no_row_value()
     test_verbatim_dotdot_cannot_escape_local_data_dir()
+    test_datestyle_guard_reads_a_quoted_name()

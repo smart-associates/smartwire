@@ -2483,11 +2483,31 @@ _SESSION_CLEAN_KEYWORDS = frozenset((
 _TEMP_WORDS = frozenset(("TEMP", "TEMPORARY", "GLOBAL", "LOCAL"))
 
 
-def _statement_words(sql):
+def _quoted_name_at(sql, i):
+    """The content of the double-quoted identifier that starts at index i,
+    with "" read as one quote. _code_positions has already checked that it
+    is terminated."""
+    out, j = [], i + 1
+    while True:
+        k = sql.find('"', j)
+        out.append(sql[j:k])
+        if k + 1 < len(sql) and sql[k + 1] == '"':
+            out.append('"')
+            j = k + 2
+            continue
+        return "".join(out)
+
+
+def _statement_words(sql, quoted_names=False):
     """#977: the words (upper case) of each statement of the SQL text,
     outside literals and comments. A literal or quoted identifier is the
     word "'" or '"'. Raises ProgrammingError when the text cannot be split
-    (an unterminated literal or block comment)."""
+    (an unterminated literal or block comment).
+
+    quoted_names=True: a quoted identifier is the word of its content in
+    upper case ("" is one quote), so that "DATESTYLE" and "datestyle" read
+    as DATESTYLE. NPS reads a quoted parameter name of SET that way (review
+    S2 of #1126)."""
     statements, words, word, last = [], [], [], -2
     for i in _code_positions(sql):
         c = sql[i]
@@ -2505,6 +2525,8 @@ def _statement_words(sql):
             if words:
                 statements.append(words)
             words = []
+        elif c == '"' and quoted_names:
+            words.append(_quoted_name_at(sql, i).upper())
         elif c in "'\"":
             words.append(c)
     if word:
@@ -2836,7 +2858,11 @@ def _sets_datestyle(sql):
     if not isinstance(sql, str) or "DATESTYLE" not in sql.upper():
         return False
     try:
-        statements = _statement_words(sql)
+        # Review S2 of #1126: NPS accepts SET "DATESTYLE" TO 'SQL' and SET
+        # "datestyle" TO 'SQL' (proven live on 7.2 and 11.2); the dates then
+        # came back as text. A quoted name is read by its content, case-
+        # insensitive, as the server reads it.
+        statements = _statement_words(sql, quoted_names=True)
     except ProgrammingError:
         return re.search(r"\bSET\b", sql, re.IGNORECASE) is not None
     for words in statements:
