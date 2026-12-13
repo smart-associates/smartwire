@@ -563,7 +563,7 @@ defmodule SmartWire.Load do
       {:bytes, b} ->
         case Enum.find(w.refused, &String.contains?(b, &1)) do
           nil -> {:ok, escape(w, b)}
-          c -> {:error, "the byte 0x#{Base.encode16(c)} cannot load (the server refuses it)"}
+          c -> {:error, "the byte 0x#{Base.encode16(c)} at byte position #{byte_pos(b, c)} cannot load (the server refuses it)"}
         end
 
       {:text, _} ->
@@ -576,15 +576,28 @@ defmodule SmartWire.Load do
   defp field(w, col, {:text, t}) do
     cond do
       c = Enum.find(w.refused, &String.contains?(t, &1)) ->
-        {:error, "the character U+#{c |> String.to_charlist() |> hd() |> Integer.to_string(16) |> String.pad_leading(4, "0")} cannot load (the server refuses it)"}
+        cp = c |> String.to_charlist() |> hd()
+        {:error, "the character U+#{hex4(cp)} at position #{char_pos(t, cp)} cannot load (the server refuses it)"}
 
       r = Enum.find(col.refusals, fn {re, _} -> Regex.match?(re, t) end) ->
         {:error, "the value cannot load into #{col.sql_type}: #{elem(r, 1)}"}
 
       true ->
-        encode(col, escape(w, t))
+        # The check runs on the escaped text; the position is that of the
+        # caller's value (contract 7.5 rule 8: code point and position, never
+        # the value itself).
+        case encode(col, escape(w, t)) do
+          {:error, {cp, msg}} -> {:error, "#{msg} at position #{char_pos(t, cp)}"}
+          ok -> ok
+        end
     end
   end
+
+  # The 1-based character position of the first code point cp in t.
+  defp char_pos(t, cp), do: Enum.find_index(String.to_charlist(t), &(&1 == cp)) + 1
+
+  # The 1-based byte position of the first sub in b.
+  defp byte_pos(b, sub), do: elem(:binary.match(b, sub), 0) + 1
 
   # The escape character before each escaped character, in one pass.
   defp escape(w, t), do: String.replace(t, w.escaped, &(w.escape <> &1))
@@ -594,7 +607,7 @@ defmodule SmartWire.Load do
   defp encode(%{encoding: "ascii"} = col, t) do
     case Enum.find(String.to_charlist(t), &(&1 > 127)) do
       nil -> {:ok, t}
-      c -> {:error, "the column type #{col.sql_type} takes ASCII only, and cannot hold the character U+#{hex4(c)}"}
+      c -> {:error, {c, "the column type #{col.sql_type} takes ASCII only, and cannot hold the character U+#{hex4(c)}"}}
     end
   end
 
@@ -602,7 +615,7 @@ defmodule SmartWire.Load do
   defp encode(%{encoding: "latin9"}, t) do
     case latin9(String.to_charlist(t), []) do
       {:ok, b} -> {:ok, b}
-      {:error, c} -> {:error, "LATIN9 cannot hold the character U+#{hex4(c)}"}
+      {:error, c} -> {:error, {c, "LATIN9 cannot hold the character U+#{hex4(c)}"}}
     end
   end
 

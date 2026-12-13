@@ -150,12 +150,14 @@ defmodule BulkLoadB2Test do
     check("3 the table types decide: the INTEGER column goes as INTEGER",
           Enum.any?(seen(st), &(&1 =~ ~s/("ID" INTEGER, "V" CHARACTER VARYING(20), "NV" NATIONAL CHARACTER VARYING(20), "J" JSON)/)))
 
-    # LATIN9 refusal names row and column, no INSERT, no work dir
+    # LATIN9 refusal names row and column, no INSERT, no work dir; the position is that of
+    # the caller's value, not of the escaped text ("a\\|Ж").
     clear(st)
-    e = err!(fn -> SmartWire.load_rows!(c, "ICX_B2_EXIST", [[1, "a", "a", nil], [2, "Ж", "Ж", nil]]) end)
+    e = err!(fn -> SmartWire.load_rows!(c, "ICX_B2_EXIST", [[1, "a", "a", nil], [2, "a|Ж", "Ж", nil]]) end)
     check("3 a character that LATIN9 cannot hold is an error naming row 2 and column V",
-          match?(%LoadError{kind: :data}, e) and e.message =~ "row 2, column V" and e.message =~ "U+0416", inspect(e))
+          match?(%LoadError{kind: :data}, e) and e.message =~ "row 2, column V" and e.message =~ "U+0416 at position 3", inspect(e))
     check("3 the error message holds no field value", not String.contains?(e.message, "Ж"))
+
     check("3 no INSERT was sent and the work directory is gone",
           not Enum.any?(seen(st), &String.starts_with?(&1, "INSERT")) and leftovers(root) == [])
 
@@ -287,7 +289,7 @@ defmodule BulkLoadB2Test do
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_len", [[1, 2], [3]], columns: ["a", "b"]) end)
     check("9 a row with the wrong length is refused", e.message =~ "row 2 has 1 values")
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_nul", [["a\0b"]], columns: ["a"]) end)
-    check("9 NUL in text is refused, naming row and column", match?(%LoadError{kind: :data}, e) and e.message =~ "row 1, column A" and e.message =~ "U+0000")
+    check("9 NUL in text is refused, naming row and column", match?(%LoadError{kind: :data}, e) and e.message =~ "row 1, column A" and e.message =~ "U+0000 at position 2")
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_dt", [[DateTime.utc_now()]], columns: ["a"]) end)
     check("9 a DateTime with a zone is refused", match?(%LoadError{kind: :data}, e) and e.message =~ "time zone")
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_atom", [[:x]], columns: ["a"]) end)
@@ -355,6 +357,22 @@ defmodule BulkLoadB2Test do
     e = err!(fn -> SmartWire.load_csv!(c, "icx_b2_dup", p) end)
     check("12 the CSV header a,a is refused before the file", match?(%LoadError{kind: :programming}, e) and leftovers(root) == [] and
             not Enum.any?(seen(st), &String.starts_with?(&1, "INSERT")), inspect(e))
+    # DOTTED NAME in every position (contract 7.2 rule 6): a plain CSV header
+    # name with a dot is refused before the file; the field "price.usd" in
+    # double quotes inside the CSV field ("""price.usd""") is one name.
+    p = csv.("id,price.usd\n1,2\n")
+    clear(st)
+    e = err!(fn -> SmartWire.load_csv!(c, "icx_b2_dot", p) end)
+    check("12 a dotted plain CSV header name is refused before any statement", match?(%LoadError{kind: :programming}, e) and
+            e.message =~ "must not hold a '.'" and seen(st) == [] and leftovers(root) == [], inspect({e, seen(st)}))
+    p = csv.("id,\"\"\"price.usd\"\"\"\n1,2\n")
+    {:ok, _} = SmartWire.load_csv(c, "icx_b2_dotq", p)
+    check("12 a quoted CSV header name \"price.usd\" is one name", Map.get(LoadNps.tables(ag), {"ADMIN", "ICX_B2_DOTQ"}).cols |> Enum.map(&elem(&1, 0)) == ["ID", "price.usd"])
+    clear(st)
+    e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_dotm", [%{"id" => 1, "a.b" => 2}]) end)
+    check("12 a dotted plain key of a map row is refused before any statement", match?(%LoadError{kind: :programming}, e) and
+            e.message =~ "must not hold a '.'" and seen(st) == [], inspect({e, seen(st)}))
+
     p = csv.("id,x\n1,\"open\n")
     e = err!(fn -> SmartWire.load_csv!(c, "icx_b2_open", p) end)
     check("12 a quoted field with no closing quote names its line", match?(%LoadError{kind: :programming}, e) and e.message =~ "starts on line 2")
