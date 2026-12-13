@@ -251,6 +251,57 @@ def test_local_data_dir_containment_compares_one_form_on_windows():
     print("ok   Windows: the local_data_dir check compares one form")
 
 
+def _windows_39_path_module():
+    """ntpath with the realpath of Python 3.9 and 3.10 on Windows: normpath
+    leaves a \\\\?\\ path as it is, '..' included (3.11 normalises it). A
+    plain path is normalised."""
+    def realpath(p):
+        if p.startswith("\\\\?\\"):
+            return p
+        return ntpath.normpath(p)
+    return types.SimpleNamespace(
+        join=ntpath.join, dirname=ntpath.dirname, basename=ntpath.basename,
+        isabs=ntpath.isabs, realpath=realpath, sep="\\")
+
+
+def test_verbatim_dotdot_cannot_escape_local_data_dir():
+    # Review S1 of #1126: on Python 3.9 and 3.10 the server path
+    # \\?\D:\data\..\..\Users\Public\evil.nzlog kept its '..' through
+    # realpath; the strip after it then gave D:\data\..\..\Users\Public,
+    # which starts with D:\data\. The path passed the check, and the open
+    # (O_CREAT|O_EXCL) made an empty file outside local_data_dir before the
+    # check after the open refused it. Now the prefix goes before the
+    # resolve too, so the '..' is normalised before the inside-root check.
+    srv, c = _conn(root="D:\\data")
+    opened = []
+    real_open = core.os.open
+    evil = ["\\\\?\\D:\\data\\..\\..\\Users\\Public\\evil.nzlog",
+            "\\\\?\\D:\\data\\..\\dataevil\\x.nzlog",
+            "\\\\?\\UNC\\srv\\share\\..\\..\\D:\\data\\x.nzlog"]
+    with mock.patch.object(core.os, "path", _windows_39_path_module()), \
+            mock.patch.object(core.os, "sep", "\\"), \
+            mock.patch.object(core.os, "open",
+                              lambda *a, **k: opened.append(a) or
+                              real_open(*a, **k)):
+        assert core._realpath("\\\\?\\D:\\data\\..\\x") == "D:\\x"
+        for asked in evil:
+            c._extab_refused = None
+            got = c._checked_ext_path(asked)
+            assert got is None, (asked, got)
+            assert "outside the configured local_data_dir" in \
+                c._extab_refused, (asked, c._extab_refused)
+        # A prefixed path inside the root still passes, in the plain form.
+        c._extab_refused = None
+        inside = "\\\\?\\D:\\data\\smartwire-load-1\\..\\smartwire-load-1" \
+                 "\\T.nzlog"
+        got = c._checked_ext_path(inside)
+        assert got == "D:\\data\\smartwire-load-1\\T.nzlog", got
+        assert c._extab_refused is None, c._extab_refused
+    # The check refuses before any open: no file is made.
+    assert opened == [], opened
+    print("ok   Windows: '..' in a \\\\?\\ path cannot leave local_data_dir")
+
+
 # ------------------------------------------------------- 5. cancel cleanup
 
 class _CancelNps(_FailNps):
@@ -444,3 +495,4 @@ if __name__ == "__main__":
     test_log_failure_during_a_load_is_a_warning()
     test_dotted_name_is_refused_in_every_position()
     test_warning_line_holds_no_row_value()
+    test_verbatim_dotdot_cannot_escape_local_data_dir()

@@ -2746,8 +2746,16 @@ def _realpath(p):
     containment and file check resolves its paths here, so both sides of
     each compare have one form. Found live on Windows: with local_data_dir
     \\\\?\\D:\\data the load's own file D:\\data\\...\\rows.txt was "outside
-    local_data_dir"."""
-    return _no_verbatim_prefix(os.path.realpath(p))
+    local_data_dir".
+
+    The prefix goes BEFORE the resolve too (review S1 of #1126). On Python
+    3.9 and 3.10, ntpath.normpath leaves a \\\\?\\ path as it is, '..'
+    included. So the server path \\\\?\\D:\\data\\..\\..\\x resolved to
+    itself, and the strip after it gave D:\\data\\..\\..\\x: it starts with
+    the root D:\\data\\ and passed the inside-root check. Without the prefix
+    realpath removes the '..' first. The strip after the resolve stays,
+    because realpath can add the prefix (a long path)."""
+    return _no_verbatim_prefix(os.path.realpath(_no_verbatim_prefix(p)))
 
 
 def _sql_literal_path(p):
