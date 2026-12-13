@@ -869,6 +869,12 @@ pub struct Connection {
     /// server text. The connection stays open. Only a lost link or the guard
     /// deadline closes it.
     ext_load_error: Option<String>,
+    /// The server aborted an external-table load ('x'), for example when
+    /// the bad rows reach MAXERRORS. Its answer goes on ('e', 'E', 'Z'):
+    /// the reader keeps it and fails the call at 'Z', so the connection
+    /// stays in step. A return at 'x' closed the socket mid-answer, and a
+    /// close mid-query restarts NPS 7.2 (#188).
+    ext_parser_abort: bool,
     /// (#947) ConnectOpts::char_varchar_encoding.
     char_enc: latin9::CharEncoding,
     /// (#1063) ConnectOpts::json_encoding.
@@ -1776,7 +1782,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc, json_enc, nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, ext_parser_abort: false, char_enc, json_enc, nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -2680,6 +2686,7 @@ impl Connection {
         self.tx_failed = false;
         self.ext_refused = None;
         self.ext_load_error = None;
+        self.ext_parser_abort = false;
         self.decode_error = None;
     }
 
@@ -2952,7 +2959,11 @@ impl Connection {
                     // back in sync, and a recorded refusal can now be
                     // surfaced. (#247) So can a rolled-back COMMIT; when both
                     // happened, the error reports both, the COMMIT first.
-                    let other = match (self.commit_answer.take(), self.ext_refused.take()) {
+                    // An 'x' with no 'E' after it: the load did not finish,
+                    // and no tag may read as its success.
+                    let refused = self.ext_refused.take().or_else(|| std::mem::take(&mut self.ext_parser_abort)
+                        .then(|| "external table: the server aborted the load (parser abort)".to_string()));
+                    let other = match (self.commit_answer.take(), refused) {
                         (Some(c), Some(r)) => Some(format!(
                             "{c}; the client also refused an external-table path: {r}")),
                         (Some(c), None) => Some(c),
@@ -3169,6 +3180,8 @@ impl Connection {
                     // not in it: the text stays as the server sent it.
                     let code = crate::sqlstate::for_server_text(&msg);
                     self.server_error = true;
+                    // The server text names the cause of an earlier 'x'.
+                    self.ext_parser_abort = false;
                     // (#158) A path refusal recorded earlier in this statement
                     // belongs to it. Left set, it failed the NEXT query.
                     if let Some(why) = self.ext_refused.take() {
@@ -3218,11 +3231,13 @@ impl Connection {
                 b'x' => {
                     self.read_n(4)?;
                     // (#292) After a failed load the server answers with 'x',
-                    // then the log exchange 'e', then 'E' and 'Z'. Read on to
-                    // 'Z' and keep the connection. Without a failed load,
-                    // 'x' is still a parser abort (#237).
+                    // then the log exchange 'e', then 'E' and 'Z'. The server
+                    // sends the same frames when the bad rows of a good file
+                    // reach MAXERRORS (measured on NPS 11.2). Read on to 'Z'
+                    // in both cases and keep the connection: the call fails
+                    // there (or with the server's 'E').
                     if self.ext_load_error.is_none() {
-                        return Err(Error::new("external table: cancelled by server (parser abort)"));
+                        self.ext_parser_abort = true;
                     }
                 }
                 b'e' => self.ext_receive_log_file()?,
@@ -4442,7 +4457,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, ext_parser_abort: false, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -7041,7 +7056,6 @@ mod tests {
         let cases: Vec<(&str, Vec<u8>)> = vec![
             ("'D' before 'T'", frame(b'D', &[0x80, 0, 0, 0, 5, b'1'])),
             ("unexpected message type", vec![0x01, 0, 0, 0, 0]),
-            ("cancelled by server", vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0]),
             ("io:", Vec::new()),                                  // EOF
             (MALFORMED, { let mut f = vec![b'N', 0, 0, 0, 0]; f.extend_from_slice(&i32::MAX.to_be_bytes()); f }),
         ];
@@ -7058,6 +7072,39 @@ mod tests {
             assert!(!c.in_transaction() && !c.transaction_failed(), "{want}: tx state cleared");
             assert_eq!(c.query("SELECT 1").unwrap_err().message(), "connection closed", "{want}");
         }
+    }
+
+    /// A parser abort ('x') is part of the answer: the server goes on with
+    /// 'e', 'E' and 'Z' (measured on NPS 11.2 when the bad rows of a load
+    /// reach MAXERRORS). The call fails, and the connection stays in step.
+    /// A return at 'x' closed the socket mid-answer, which restarts NPS 7.2.
+    #[test]
+    fn parser_abort_reads_on_to_ready_and_keeps_the_connection() {
+        let x = || vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0];
+        // 'x', then the server error, then 'Z'.
+        let mut input = answer(&["BEGIN"]);
+        input.extend(x());
+        input.extend(error("ERROR:  External Table : count of bad input rows reached maxerrors limit"));
+        input.extend(ready());
+        input.extend(answer(&["ROLLBACK"]));
+        input.extend(select_answer("7"));
+        let (_server, mut c) = scripted(&input);
+        c.begin().unwrap();
+        let e = c.query("INSERT INTO t SELECT * FROM EXTERNAL '/f' USING (REMOTESOURCE 'odbc')").unwrap_err();
+        assert!(e.message().contains("maxerrors"), "{}", e.message());
+        assert!(!c.closed && c.transaction_failed(), "the connection stays open, the transaction is aborted");
+        c.rollback().unwrap();
+        assert_eq!(c.query("SELECT 7").unwrap().unwrap().rows, [[Some("7".to_string())]]);
+        // 'x' and no 'E': a tag after it never reads as success.
+        let mut input = x();
+        input.extend(tag("INSERT 0 2"));
+        input.extend(ready());
+        input.extend(select_answer("8"));
+        let (_server, mut c) = scripted(&input);
+        let e = c.query("INSERT INTO t SELECT * FROM EXTERNAL '/f' USING (REMOTESOURCE 'odbc')").unwrap_err();
+        assert!(e.message().contains("parser abort"), "{}", e.message());
+        assert!(!c.closed);
+        assert_eq!(c.query("SELECT 8").unwrap().unwrap().rows, [[Some("8".to_string())]]);
     }
 
     /// Guard drop when the ROLLBACK fails: the connection closes.
