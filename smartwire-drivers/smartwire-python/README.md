@@ -295,6 +295,29 @@ pip install smartwire                                        # from PyPI, from 0
 pip install wheels/smartwire-0.2.15-py3-none-any.whl         # the wheel in this folder
 ```
 
+### Optional native row decoder: `smartwire-speedups`
+
+```bash
+pip install smartwire smartwire-speedups
+```
+
+`smartwire-speedups` is a separate, optional package. It decodes result rows
+in Rust (`speedups/`). Pure Python stays the default and the fallback:
+
+- `import smartwire` works without it, and every feature works without it.
+- When `smartwire_speedups` imports, the driver uses it. Then
+  `smartwire.core.native_decoder_active()` is true.
+- `SMARTWIRE_NO_NATIVE=1` forces the pure-Python decoder.
+- For an error, a rare type (INTERVAL, TIMETZ, MONEY), DEBUG logging or
+  `text_values=True`, the driver decodes the frame in Python, so every error
+  text comes from one place.
+
+The wheels are abi3: one wheel for each platform serves Python 3.9 and
+later (Linux x86_64 and aarch64 manylinux, macOS Intel and Apple silicon,
+Windows x86_64). On another platform, pip builds the source package and needs
+a Rust toolchain: skip the package there. The tag `py-vspeedups-X.Y.Z`
+publishes it (`.github/workflows/pypi-speedups-publish.yml`).
+
 `smartwire-python` on PyPI is an alias: it installs `smartwire` of the same
 version. From 0.2.12 the version is the SmartWire release number; before, it
 was `1.17.6+smart.N` and the wheel was `smartwire_python-1.17.6+smart.N`.

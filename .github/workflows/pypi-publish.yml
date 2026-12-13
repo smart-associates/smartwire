@@ -70,7 +70,9 @@ name: pypi-publish
 
 on:
   push:
-    tags: ["py-v*"]
+    # The tag py-vspeedups-X.Y.Z belongs to pypi-speedups-publish.yml (the
+    # native package): this workflow must not build for it.
+    tags: ["py-v*", "!py-vspeedups-*"]
   workflow_dispatch:
     inputs:
       index:

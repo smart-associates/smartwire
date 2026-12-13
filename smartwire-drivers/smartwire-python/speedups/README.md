@@ -23,6 +23,17 @@ the Python path.
 `test/native_decode_diff_test.py` runs generated frames of every type through
 both paths and fails on any difference in value, type or error.
 
+## Install and release
+
+    pip install smartwire smartwire-speedups
+
+The PyPI package is `smartwire-speedups`. The page text is `PYPI.md`. The tag
+`py-vspeedups-X.Y.Z` starts `.github/workflows/pypi-speedups-publish.yml`: it
+builds abi3 wheels for Linux (x86_64, aarch64), macOS (x86_64, arm64) and
+Windows (x86_64), runs the differential test on each wheel and publishes only
+when all jobs pass. The version of `pyproject.toml`, `Cargo.toml` and
+`Cargo.lock` must be equal, and the tag must carry it.
+
 ## Build (Linux, local)
 
     pip install maturin

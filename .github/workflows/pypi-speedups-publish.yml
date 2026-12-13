@@ -1,0 +1,218 @@
+# Publish the optional native Python accelerator to PyPI (smartwire-speedups).
+#
+# A tag py-vspeedups-X.Y.Z starts it. Do not rename this file: the owner
+# registers the file name pypi-speedups-publish.yml as the trusted publisher
+# of the PyPI project smartwire-speedups, with the environment pypi-speedups.
+# The tag starts with "py-v", so the environment (tags py-v* only) accepts
+# it. pypi-publish.yml excludes this tag form, so that workflow does not
+# build for it. The tag version X.Y.Z must be the version in
+# smartwire-drivers/smartwire-python/speedups/pyproject.toml and Cargo.toml
+# (scripts/ci/python_packages.py check-native).
+#
+# The package is a PyO3 extension (abi3, Python 3.9 and later). One wheel for
+# each platform, built on a GitHub-hosted runner of that platform:
+#
+#   platform           runner            wheel
+#   linux x86_64       ubuntu-latest     manylinux2014 (maturin with zig)
+#   linux aarch64      ubuntu-24.04-arm  manylinux2014 (maturin with zig)
+#   macOS x86_64       macos-15-intel    macosx x86_64
+#   macOS arm64        macos-latest      macosx arm64
+#   windows x86_64     windows-latest    win_amd64
+#
+# plus one sdist. "smartwire" stays pure Python: it needs this package for
+# nothing, and it falls back to its Python decoder when this package is not
+# installed. pip install smartwire smartwire-speedups
+#
+# 1. The check job refuses a tag whose commit is not on main, and a tag that
+#    is not py-vspeedups-X.Y.Z of the group "speedups".
+# 2. Each build job builds the wheel, installs it in a clean Python, and runs
+#    the differential test (native decoder against the pure-Python decoder)
+#    with SMARTWIRE_REQUIRE_NATIVE=1. A missing or broken extension fails
+#    the job. It runs the same command as the CI job "smartwire-python
+#    native decoder" in ci.yml (a test checks that).
+# 3. The verify job collects every file, checks the platforms, the version,
+#    the tag and the PyPI metadata (python_packages.py check-native) and runs
+#    twine check --strict.
+# 4. The publish job needs every job above. It runs in the environment
+#    pypi-speedups (an admin creates it: tags py-v* only, the owner's
+#    approval) and uses Trusted Publishing. Nothing is uploaded when one
+#    platform fails.
+#
+# workflow_dispatch builds and tests the same files and publishes them to
+# TestPyPI from the environment testpypi-speedups, never to PyPI.
+#
+# After a partial publish, use "Re-run failed jobs" only. PyPI refuses a file
+# name that it already has.
+# scripts/ci/tests/test_speedups_publish.py checks this file.
+name: pypi-speedups-publish
+
+on:
+  push:
+    tags: ["py-vspeedups-*"]
+  workflow_dispatch:
+    inputs:
+      index:
+        description: "Package index of a manual run (PyPI only from a py-vspeedups-* tag)"
+        type: choice
+        options: [testpypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: The tag and the commit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: The tagged commit is on main
+        if: github.event_name == 'push'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on origin/main"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.11"}
+      - name: The tag belongs to the group speedups
+        if: github.event_name == 'push'
+        run: |
+          group=$(python scripts/ci/python_packages.py group --tag "$GITHUB_REF_NAME")
+          test "$group" = speedups
+
+  build:
+    name: Wheel ${{ matrix.label }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Python 3.9 on the first row proves the abi3 floor of the wheel.
+          - {label: linux-x86_64, os: ubuntu-latest, python: "3.9", zig: true}
+          - {label: linux-aarch64, os: ubuntu-24.04-arm, python: "3.12", zig: true}
+          - {label: macos-x86_64, os: macos-15-intel, python: "3.12", zig: false}
+          - {label: macos-arm64, os: macos-latest, python: "3.12", zig: false}
+          - {label: windows-x86_64, os: windows-latest, python: "3.12", zig: false}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "${{ matrix.python }}"}
+      - name: Build the abi3 wheel
+        shell: bash
+        working-directory: smartwire-drivers/smartwire-python/speedups
+        env:
+          ZIG: ${{ matrix.zig }}
+        run: |
+          # The Rust version of each build is in the log (not pinned: the
+          # runner image holds the stable toolchain).
+          rustc -V
+          cargo -V
+          python -m pip install "maturin==1.16.0"
+          cargo fetch --locked
+          if [ "$ZIG" = true ]; then
+            # zig links against the glibc 2.17 symbols: the wheel runs on
+            # every manylinux2014 system, not only on this runner.
+            python -m pip install "ziglang==0.17.1"
+            maturin build --release --locked --zig --compatibility manylinux2014 -o "$RUNNER_TEMP/wheels"
+          else
+            maturin build --release --locked -o "$RUNNER_TEMP/wheels"
+          fi
+          ls -l "$RUNNER_TEMP/wheels"
+      # The same command as the CI job: install the wheel, then run the
+      # differential test with the extension required. The driver comes from
+      # driver-src (the test puts it on sys.path); it needs scramp and
+      # looseversion.
+      - name: smartwire-python native decoder, differential test on this wheel
+        shell: bash
+        working-directory: smartwire-drivers/smartwire-python
+        run: |
+          python -m pip install scramp looseversion
+          pip install --no-deps --no-index --find-links "$RUNNER_TEMP/wheels" smartwire-speedups
+          SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py
+          python test/nchar_pad_376_test.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-speedups-${{ matrix.label }}
+          path: ${{ runner.temp }}/wheels/
+          if-no-files-found: error
+
+  sdist:
+    name: Source package
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.11"}
+      - name: Build the sdist and build a wheel from it
+        working-directory: smartwire-drivers/smartwire-python/speedups
+        run: |
+          python -m pip install "maturin==1.16.0"
+          maturin sdist -o "$RUNNER_TEMP/sdist"
+          mkdir "$RUNNER_TEMP/from-sdist"
+          tar -xzf "$RUNNER_TEMP"/sdist/smartwire_speedups-*.tar.gz -C "$RUNNER_TEMP/from-sdist"
+          (cd "$RUNNER_TEMP"/from-sdist/smartwire_speedups-* && maturin build --release --locked -o "$RUNNER_TEMP/from-sdist-wheel")
+          ls -l "$RUNNER_TEMP/sdist" "$RUNNER_TEMP/from-sdist-wheel"
+      # The wheel built from the sdist must pass the same differential test
+      # as the platform wheels: a sdist that misses a file would build a
+      # different or broken extension.
+      - name: Differential test on the wheel built from the sdist
+        working-directory: smartwire-drivers/smartwire-python
+        run: |
+          python -m pip install scramp looseversion
+          pip install --no-deps --no-index --find-links "$RUNNER_TEMP/from-sdist-wheel" smartwire-speedups
+          SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-speedups-sdist
+          path: ${{ runner.temp }}/sdist/
+          if-no-files-found: error
+
+  verify:
+    name: Check every file
+    needs: [build, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.11"}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: "dist-speedups-*", merge-multiple: true, path: dist}
+      - name: One wheel for each platform, one version, the PyPI metadata rules
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          python -m pip install -c .github/python-build-constraints.txt twine trove-classifiers
+          ls -l dist
+          if [ -n "$TAG" ]; then
+            python scripts/ci/python_packages.py check-native dist --tag "$TAG"
+          else
+            python scripts/ci/python_packages.py check-native dist
+          fi
+          python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: dist-speedups, path: dist/, if-no-files-found: error}
+
+  publish:
+    name: Publish smartwire-speedups
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event_name == 'push' && 'pypi-speedups' || 'testpypi-speedups' }}
+      url: ${{ github.event_name == 'push' && 'https://pypi.org/p/smartwire-speedups' || 'https://test.pypi.org/p/smartwire-speedups' }}
+    # The OIDC token for Trusted Publishing, in this job only.
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: dist-speedups, path: dist}
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: ${{ github.event_name == 'push' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          packages-dir: dist/
