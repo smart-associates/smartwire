@@ -70,13 +70,34 @@ func (cn *conn) adaptRemoteSource(query string) string {
 			target = "golang"
 		}
 	}
-	return remoteSourceRe.ReplaceAllStringFunc(query, func(m string) string {
-		sub := remoteSourceRe.FindStringSubmatch(m)
-		if sub[2] != sub[4] {
-			return m // one quote only: not the option value
+	// Only an option keyword in code counts: the same words in a string
+	// literal, a quoted identifier or a comment stay as they are. The code
+	// scanner is the one of the placeholder scan, so a '--' comment ends at
+	// CR or LF as on NPS. A text that does not scan (an unterminated
+	// literal) stays as it is; the server refuses it.
+	code := map[int]bool{}
+	for _, b := range []byte{'r', 'R'} {
+		if err := scanSQLOutside(query, b, func(i int) error {
+			code[i] = true
+			return nil
+		}); err != nil {
+			return query
 		}
-		return sub[1] + sub[2] + target + sub[4]
-	})
+	}
+	var out strings.Builder
+	last := 0
+	for _, m := range remoteSourceRe.FindAllStringSubmatchIndex(query, -1) {
+		// m: the whole match, then the groups 1 (keyword and space),
+		// 2 (open quote), 3 (value) and 4 (close quote).
+		if !code[m[0]] || query[m[4]:m[5]] != query[m[8]:m[9]] {
+			continue // not code, or one quote only: not the option value
+		}
+		out.WriteString(query[last:m[6]])
+		out.WriteString(target)
+		last = m[7]
+	}
+	out.WriteString(query[last:])
+	return out.String()
 }
 
 // Common error types
