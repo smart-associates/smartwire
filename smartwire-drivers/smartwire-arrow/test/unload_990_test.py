@@ -198,8 +198,13 @@ check("allow_float_rounding=True reads the floats",
 
 # 7. A top-level ORDER BY is refused (the wrap loses the order); an ORDER BY
 #    in parentheses, a literal or a comment is not.
+# NPS ends a '--' comment at a bare CR too (live on 7.2 and 11.2): the
+# ORDER BY after "--c" CR is code. A comment after a subquery keeps the
+# parenthesis depth, so the ORDER BY after the subquery is top level.
 for sql in ("SELECT a FROM t ORDER BY a", "select a from t order\n  by 1;",
-            "SELECT a FROM t /* x */ ORDER /* y */ BY a"):
+            "SELECT a FROM t /* x */ ORDER /* y */ BY a",
+            "SELECT a FROM t --c\rORDER BY a",
+            "SELECT * FROM (SELECT a FROM t /* c */) x ORDER BY 1"):
     conn = FakeConn(COLS, FILE)
     e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_arrow(sql=sql, **CFG)))
     check("top-level ORDER BY refused: %r" % sql, isinstance(e, ValueError)
@@ -217,6 +222,9 @@ check("ORDER BY after a nested comment refused", isinstance(e, ValueError) and "
       and not conn.sql, repr(e))
 for sql in ("SELECT row_number() OVER (ORDER BY a) FROM t",
             "SELECT 'ORDER BY' FROM t", "SELECT a -- ORDER BY a\nFROM t",
+            "SELECT a FROM t --c ORDER BY a",
+            "SELECT * FROM (SELECT a FROM t /* ( */ ORDER BY a) x",
+            "SELECT * FROM (SELECT a FROM t /* ) */ ORDER BY a) x",
             'SELECT "ORDER" BY_X FROM t'):
     conn = FakeConn(COLS, FILE)
     e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_arrow(sql=sql, **CFG)))
