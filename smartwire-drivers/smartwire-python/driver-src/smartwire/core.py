@@ -7981,6 +7981,23 @@ class Connection():
         # end, and execute raises after 'Z' with a text that says what the
         # server did.
         def _failed(what, exc):
+            if self._ext_expected_dir is not None:
+                # CANCEL CLEANUP RULE (review of python-async #1112): during
+                # a load from the driver's own temporary file (the load
+                # helper, the executemany bulk path) a log file that cannot
+                # be opened or written (directory gone, permission, disk
+                # full) is never an error (#513). The rest of the log goes
+                # to nowhere, the read goes on to 'Z', and a WARNING and a
+                # cursor notice say so. The load then reports the server's
+                # own result: a count from the command tag, or the server
+                # error. Before, the log problem failed a good load.
+                note = ("external table: the driver cannot %s the log file "
+                        "%r: %s; the rest of the log is discarded"
+                        % (what, fullpath, exc))
+                self.log.warning("%s", note)
+                if cursor is not None:
+                    _add_notice(cursor, note)
+                return
             self._ext_refuse(
                 "external table: the driver cannot %s the log file %r: %s; "
                 "the server finished the load statement%s, so do not run "

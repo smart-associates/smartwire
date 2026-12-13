@@ -12,6 +12,8 @@
 Each test makes its guard fire and asserts the dangerous action did not
 happen. Run: python3 test/load_followup_test.py
 """
+import errno
+import logging
 import ntpath
 import os
 import re
@@ -249,6 +251,111 @@ def test_local_data_dir_containment_compares_one_form_on_windows():
     print("ok   Windows: the local_data_dir check compares one form")
 
 
+# ------------------------------------------------------- 5. cancel cleanup
+
+class _CancelNps(_FailNps):
+    """The cancel of a load: the server logs the bad rows ('e' frame) and
+    then sends the cancel error. before_log runs just before the 'e' frame
+    and records whether the work directory still exists."""
+    before_log = None
+    dir_at_log = None
+
+    def _ext_done(self, data):
+        self.dir_at_log = os.path.isdir(self.ext["logdir"])
+        if self.before_log is not None:
+            self.before_log(self.ext["logdir"])
+        return _FailNps._ext_done(self, data)
+
+
+class _Warnings(logging.Handler):
+    def __init__(self):
+        logging.Handler.__init__(self, logging.WARNING)
+        self.texts = []
+
+    def emit(self, record):
+        self.texts.append(record.getMessage())
+
+
+def _cancel_load(before_log=None, patch=None, fail_text="Query was cancelled"):
+    srv = _CancelNps()
+    srv, c = _conn(server=srv)
+    srv.add_table("ADMIN", "ICX_C", [("ID", "INTEGER")])
+    srv.fail_text = fail_text
+    srv.before_log = before_log
+    warn = _Warnings()
+    c.log = logging.getLogger("load-followup-test")
+    c.log.propagate = False
+    c.log.setLevel(logging.WARNING)
+    c.log.addHandler(warn)
+    before = bl._leftovers()
+    try:
+        if patch is not None:
+            with patch:
+                out = _raises(Exception, load.load_rows, c, "ICX_C",
+                              [(1,), ("x",), (3,)], max_errors=5) \
+                    if fail_text else load.load_rows(
+                        c, "ICX_C", [(1,), ("x",), (3,)], max_errors=5)
+        else:
+            out = _raises(Exception, load.load_rows, c, "ICX_C",
+                          [(1,), ("x",), (3,)], max_errors=5) \
+                if fail_text else load.load_rows(
+                    c, "ICX_C", [(1,), ("x",), (3,)], max_errors=5)
+    finally:
+        c.log.removeHandler(warn)
+    assert bl._leftovers() == before, "a work directory is left"
+    assert c._sock is not None, "the connection is closed"
+    # The connection stays usable: a second load works.
+    srv.fail_text, srv.before_log = None, None
+    assert load.load_rows(c, "ICX_C", [(7,)]).inserted == 1
+    return srv, out, warn.texts
+
+
+def test_cancel_keeps_the_work_dir_until_the_drain():
+    srv, exc, _w = _cancel_load()
+    assert srv.dir_at_log is True, "the work dir was gone at the log frame"
+    assert exc.sqlstate == "57014", (type(exc), exc)
+    assert [b["row"] for b in exc.bad_rows] == [2], exc.bad_rows
+    print("ok   cancel mid-INSERT: the work dir stays until 'Z', the log is "
+          "read, the connection stays open, no work dir is left")
+
+
+def test_log_failure_during_a_load_is_a_warning():
+    # The cancel error after a log that cannot be written: the caller sees
+    # the server's 57014, never a log error; the read goes on to 'Z'.
+    enospc = OSError(errno.ENOSPC, "No space left on device")
+
+    class _Full(object):
+        def write(self, data):
+            raise enospc
+
+        def close(self):
+            pass
+
+    cases = [
+        ("the work dir is gone", dict(before_log=lambda d: [
+            os.remove(os.path.join(d, n)) for n in os.listdir(d)] and
+            os.rmdir(d))),
+        ("permission", dict(patch=mock.patch.object(
+            core, "_open_unique",
+            side_effect=PermissionError(errno.EACCES, "Permission denied")))),
+        ("disk full", dict(patch=mock.patch.object(
+            core, "_open_unique", return_value=(_Full(), "x.nzlog")))),
+    ]
+    for what, kw in cases:
+        _srv, exc, warns = _cancel_load(**kw)
+        assert getattr(exc, "sqlstate", None) == "57014", (what, type(exc), exc)
+        assert "Query was cancelled" in str(exc), (what, exc)
+        assert any("cannot" in w and "log file" in w for w in warns), \
+            (what, warns)
+        # The same failure when the INSERT succeeds: the load succeeds,
+        # counts the rejected row and warns; it never fails for the log.
+        _srv, res, warns = _cancel_load(fail_text=None, **kw)
+        assert (res.inserted, res.rejected) == (2, 1), (what, res)
+        assert any("log file" in w for w in warns), (what, warns)
+    print("ok   a log that cannot be written during a load: WARNING, the "
+          "read goes on to 'Z', the server result stays")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -258,3 +365,5 @@ if __name__ == "__main__":
     test_file_guard_compares_one_form_on_windows()
     test_no_hard_coded_posix_paths()
     test_local_data_dir_containment_compares_one_form_on_windows()
+    test_cancel_keeps_the_work_dir_until_the_drain()
+    test_log_failure_during_a_load_is_a_warning()
