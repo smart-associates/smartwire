@@ -785,6 +785,23 @@ jobs:
       - run: perl smartwire-perl/test/text_row_types_666_test.pl
       # (#1020) catalog API and DDL from catalog-queries.json, equal to the reference reader
       - run: perl smartwire-perl/test/catalog_1020_test.pl
+      # (batch B1) catalog names, the catalog API and the decode speed path
+      - run: perl smartwire-perl/test/decode_perf_test.pl
+      - run: perl smartwire-perl/test/catalog_names_b1_test.pl
+      - run: perl smartwire-perl/test/api_b1_test.pl
+      # (#80, #87, #115) placeholder scan, DBD connect, external-table name cap
+      - run: perl smartwire-perl/test/placeholder_scan_80_test.pl
+      - run: perl smartwire-perl/test/dbd_connect_87_test.pl
+      - run: perl smartwire-perl/test/exttab_name_cap_115_test.pl
+      # (batch B2) scanners, parser abort, quoted SET name, stream end, name trim, bulk load
+      - run: perl smartwire-perl/test/line_end_b2_test.pl
+      - run: perl smartwire-perl/test/parser_abort_b2_test.pl
+      - run: perl smartwire-perl/test/datestyle_quoted_b2_test.pl
+      - run: perl smartwire-perl/test/stream_settle_b2_test.pl
+      - run: perl smartwire-perl/test/name_trim_b2_test.pl
+      - run: perl smartwire-perl/test/bulk_load_b2_test.pl
+      - run: perl smartwire-perl/test/drain_types_b2_test.pl
+      - run: perl smartwire-perl/test/drain_after_e_b2_test.pl
       - run: make -C smartwire-c all
       # (#1033) every PHP connect reads the session files: the PHP steps
       # below run with both files switched off (an empty path)
