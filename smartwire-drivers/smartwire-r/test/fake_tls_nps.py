@@ -34,11 +34,15 @@ SQL that the helper knows:
   a text with MIDPARTIAL  (TLS) the row stops; 3 s later a part of a TLS record
   a text with LATE   the complete answer at once; after a cancel request,
                      one more 'E' and 'Z' (the late cancel of NPS 11.2)
+  REPLAY <file>      the bytes of the file (a recorded answer), in chunks of
+                     1 to 3000 bytes with short pauses, so that messages are
+                     cut at every place (test/decode_batch_test.R)
   select ...         one row with the value 1
   any other text     a command tag and 'Z'
 """
 import argparse
 import os
+import random
 import socket
 import ssl
 import struct
@@ -251,6 +255,18 @@ def session(args, sock):
                 if cancel_event.wait(3):
                     sock.sendall(frame(b"E", b"ERROR:  Query was cancelled.\n\x00") + frame(b"Z"))
                     log(args, "late-error-sent")
+            elif sql.startswith("REPLAY "):
+                with open(sql.split(" ", 1)[1], "rb") as fh:
+                    data = fh.read()
+                rnd = random.Random(len(data))
+                at = 0
+                while at < len(data):
+                    n = rnd.randint(1, 3000)
+                    sock.sendall(data[at:at + n])
+                    at += n
+                    if rnd.random() < 0.02:
+                        time.sleep(0.01)
+                log(args, "replayed %d" % len(data))
             elif sql.lower().startswith("select"):
                 sock.sendall(row_answer())
             else:
