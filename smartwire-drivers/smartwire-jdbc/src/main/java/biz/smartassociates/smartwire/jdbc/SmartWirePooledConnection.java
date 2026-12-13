@@ -48,7 +48,10 @@ import javax.sql.StatementEventListener;
  * A connection-class error (SQLSTATE 08) of any call through the handle
  * also sends connectionErrorOccurred. The pooled connection sends
  * connectionErrorOccurred once: a later failure of the same dead
- * connection sends no second event, and close() then does not throw.
+ * connection sends no second event. Connection.close() throws the error of
+ * its own failed cleanup, also when another thread (abort()) sent the one
+ * event first. It does not throw only when the connection was already
+ * broken before the close started.
  * The listeners are called with no lock of the driver held, so a listener
  * can hand the connection to another thread.
  *
@@ -91,6 +94,8 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
     static volatile Runnable beforePlaceSetForTests;
     /** Tests: runs in createStatement and prepareStatement before the new statement is registered. */
     static volatile Runnable beforeRegisterForTests;
+    /** Tests: runs in the handle close after a failed cleanup, before the error event. */
+    static volatile Runnable beforeCloseErrorEventForTests;
 
     SmartWirePooledConnection(SmartWireConnection physical) {
         this.physical = physical;
@@ -118,7 +123,7 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
                 }
                 h = new Handle();
                 h.proxy = (Connection) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
-                    new Class<?>[]{Connection.class, SmartWireCatalog.class}, h);   // #956: unwrap(SmartWireCatalog.class) gives the handle
+                    new Class<?>[]{Connection.class, SmartWireCatalog.class, SmartWireSession.class, SmartWireLoad.class}, h);   // #956, section 6: unwrap gives the handle
                 current = h;
             }
         }
@@ -198,16 +203,28 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             if ("close".equals(name) && m.getParameterCount() == 0) {
                 SQLException err = null;
                 boolean done = false;
+                boolean brokenBefore = false;
                 synchronized (SmartWirePooledConnection.this) {
-                    if (!closed) { err = closeHandle(); done = true; }
+                    if (!closed) { brokenBefore = broken; err = closeHandle(); done = true; }
                 }
                 // #1031: the events go out after the monitor is released (a
                 // listener may hand the connection to another thread). JDBC
                 // javadoc of connectionErrorOccurred: the pool hears first, then
-                // the application gets the error. When the pool heard of this dead
-                // connection before (one event per failure), close() does not throw.
+                // the application gets the error.
                 if (err != null) {
-                    if (fireError(err)) throw err;
+                    Runnable hook = beforeCloseErrorEventForTests;
+                    if (hook != null) hook.run();
+                    boolean sent = fireError(err);
+                    // The rule: only the listener event is once-only. close() throws
+                    // the error of its own failed cleanup, also when another thread
+                    // (abort(), a fatal error) sent the one event first. Before, the
+                    // throw depended on which thread won the event, so the same abort
+                    // during the same failed cleanup gave HYT00 or no error at random.
+                    // close() is silent only when the connection was broken BEFORE
+                    // this close started: then the application and the pool already
+                    // got the error that broke it, and the failed cleanup is only its
+                    // result (a close on a dead connection must not mask that error).
+                    if (sent || !brokenBefore) throw err;
                     return null;
                 }
                 if (done) fireClosed();
@@ -239,6 +256,17 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
             if ("unwrap".equals(name) && args != null && args.length == 1 && ((Class<?>) args[0]).isInstance(proxy)) return proxy;
             if (("setCatalog".equals(name) || "setSchema".equals(name)) && m.getParameterCount() == 1)
                 return setPlace(name, m, args);
+            if ("transaction".equals(name) && m.getDeclaringClass() == SmartWireSession.class) {
+                // Section 6 (item 16): the work gets this handle, never the
+                // physical connection: its statements belong to the handle and
+                // close with it, and a close of the work's connection is a handle close.
+                try {
+                    return physical.runTransaction(this.proxy, (SmartWireSession.Work<?>) args[0]);
+                } catch (SQLException e) {
+                    if (fatal(e)) fireError(e);
+                    throw e;
+                }
+            }
             Object r = call(physical, m, args);
             if (r instanceof Statement) {
                 Runnable hook = beforeRegisterForTests;
@@ -271,7 +299,8 @@ public class SmartWirePooledConnection implements javax.sql.PooledConnection {
         private Object statementProxy(Statement s, Class<?> type) throws SQLException {
             Class<?> iface = CallableStatement.class.isAssignableFrom(type) ? CallableStatement.class
                 : PreparedStatement.class.isAssignableFrom(type) ? PreparedStatement.class : Statement.class;
-            Statement p = (Statement) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(), new Class<?>[]{iface},
+            Statement p = (Statement) Proxy.newProxyInstance(SmartWirePooledConnection.class.getClassLoader(),
+                new Class<?>[]{iface, SmartWireStatus.class},   // section 6: unwrap(SmartWireStatus.class) gives this proxy
                 (px, m, a) -> {
                     if (m.getDeclaringClass() == Object.class) {
                         switch (m.getName()) {

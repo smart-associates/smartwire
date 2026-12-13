@@ -1992,6 +1992,8 @@ public final class WireConnection {
                 // pad of the decoded text added one space too many for each
                 // extra byte of a UTF-8 character.
                 int w=(d.type[i]==NZ_VARFIXEDCHAR && n<flen) ? flen : n;
+                // Speed: with no pad and the default decode, read the value in place (no copy of its bytes).
+                if(w==n && charVarcharEncoding==CharEncoding.LATIN9){ row[i]=Latin9.decode(rec,p+2,n); break; }
                 byte[] v=new byte[w]; System.arraycopy(rec,p+2,v,0,n);
                 for(int k=n;k<w;k++) v[k]=' ';
                 row[i]=decodeChar(v,i);
@@ -2007,11 +2009,11 @@ public final class WireConnection {
             }
             case NZ_NCHAR: case NZ_NVARCHAR: {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
-                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 // #996: strict. A lossy decode gave U+FFFD for a damaged
                 // value with no error; the 'Y' handler reports the failure at 'Z'.
+                // Speed: the value is decoded in place (no copy of its bytes).
                 String s;
-                try { s=Latin9.utf8(v); }
+                try { s=Latin9.utf8(rec,p+2,n); }
                 catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(i, utf8TypeName(d.type[i])); }
                 if(d.type[i]==NZ_NCHAR) s=padNchar(s,flen);
                 row[i]=s;
@@ -2047,14 +2049,7 @@ public final class WireConnection {
             case NZ_NUMERIC: {
                 // size packs precision/scale; value is 1/2/4 little-endian
                 // 32-bit words, most-significant word first, two's complement.
-                int prec=(d.size[i]>>8)&0x7F, scale=d.size[i]&0xFF;
-                int words = prec<=9 ? 1 : prec<=18 ? 2 : 4;
-                byte[] be=new byte[words*4];
-                for(int w=0;w<words;w++){
-                    int v=leI32(rec,p+w*4);
-                    be[w*4]=(byte)(v>>>24); be[w*4+1]=(byte)(v>>>16); be[w*4+2]=(byte)(v>>>8); be[w*4+3]=(byte)v;
-                }
-                row[i]=new java.math.BigDecimal(new java.math.BigInteger(be),scale).toPlainString();
+                row[i]=numericText(rec,p,d.size[i]);
                 break;
             }
             case NZ_UNKNOWN: default: {  // untyped literal / unhandled: try varying-text decode
@@ -2065,6 +2060,25 @@ public final class WireConnection {
             }
         }
         return row;
+    }
+
+    /** The text of a NUMERIC field at rec[p]: size packs precision and scale; the value is 1, 2 or 4
+     *  little-endian 32-bit words, most significant word first, two's complement.
+     *  Speed: up to 18 digits (one or two words) the value fits a long, so no BigInteger is built. */
+    static String numericText(byte[] rec,int p,int size){
+        int prec=(size>>8)&0x7F, scale=size&0xFF;
+        int words = prec<=9 ? 1 : prec<=18 ? 2 : 4;
+        if(words<=2){
+            long u = words==1 ? (long)leI32(rec,p)
+                              : (((long)leI32(rec,p))<<32) | (leI32(rec,p+4)&0xFFFFFFFFL);
+            return java.math.BigDecimal.valueOf(u,scale).toPlainString();
+        }
+        byte[] be=new byte[words*4];
+        for(int w=0;w<words;w++){
+            int v=leI32(rec,p+w*4);
+            be[w*4]=(byte)(v>>>24); be[w*4+1]=(byte)(v>>>16); be[w*4+2]=(byte)(v>>>8); be[w*4+3]=(byte)v;
+        }
+        return new java.math.BigDecimal(new java.math.BigInteger(be),scale).toPlainString();
     }
 
     /** #996: the SQL name of a UTF-8 DBOS type, for the decode error text. */
@@ -2111,19 +2125,45 @@ public final class WireConnection {
      *  the " BC" guards of getDate and getTimestamp fire. */
     static String fmtDate(long daysSince2000){
         int[] ymd=j2date(daysSince2000+date2j(2000,1,1));
-        return ymd[0]>0 ? String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
-                        : String.format(java.util.Locale.ROOT, "%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
+        StringBuilder sb=new StringBuilder(16);
+        appendDate(sb, ymd);
+        return sb.toString();
+    }
+
+    /** The date text of {year, month, day}: "yyyy-mm-dd", or "yyyy-mm-dd BC" for a year at or below 0.
+     *  Speed (the SELECT * decode): String.format cost more than the rest of the row. The text is
+     *  the same as "%04d-%02d-%02d"; RowDecodeFmtTest compares both over a wide range. */
+    private static void appendDate(StringBuilder sb, int[] ymd){
+        int y=ymd[0];
+        appendPadded(sb, y>0 ? y : 1-(long)y, 4);
+        sb.append('-'); appendPadded(sb, ymd[1], 2);
+        sb.append('-'); appendPadded(sb, ymd[2], 2);
+        if(y<=0) sb.append(" BC");
+    }
+
+    /** v (not negative) in decimal with at least width digits, zero padded: the text of "%0{width}d". */
+    private static void appendPadded(StringBuilder sb, long v, int width){
+        if(v<0){ sb.append(String.format(java.util.Locale.ROOT, "%0"+width+"d", v)); return; }   // never for a valid value
+        int len=1; for(long t=v; t>=10; t/=10) len++;
+        for(int i=len; i<width; i++) sb.append('0');
+        sb.append(v);
     }
 
     /** #357: a timestamp; the era goes after the time ("... 10:00:00 BC"). */
     static String fmtTimestamp(long us){
         long days=us/86_400_000_000L, rem=us%86_400_000_000L;
         if(rem<0){ rem+=86_400_000_000L; days--; }
-        String d=fmtDate(days);
-        boolean bc=d.endsWith(" BC");
-        if(bc) d=d.substring(0,d.length()-3);
-        // fmtTime already renders the fractional seconds
-        return d+" "+fmtTime(rem)+(bc?" BC":"");
+        int[] ymd=j2date(days+date2j(2000,1,1));
+        boolean bc=ymd[0]<=0;
+        StringBuilder sb=new StringBuilder(32);
+        // The date without its " BC": the era goes after the time.
+        appendPadded(sb, bc ? 1-(long)ymd[0] : ymd[0], 4);
+        sb.append('-'); appendPadded(sb, ymd[1], 2);
+        sb.append('-'); appendPadded(sb, ymd[2], 2);
+        sb.append(' ');
+        appendTime(sb, rem);
+        if(bc) sb.append(" BC");
+        return sb.toString();
     }
 
     /** #357: an interval as NPS prints it ("-1 day -02:00:00", "-04:05:06").
@@ -2142,10 +2182,32 @@ public final class WireConnection {
         return sb.toString().trim();
     }
 
-    private static String fmtTime(long micros){
+    static String fmtTime(long micros){
+        StringBuilder sb=new StringBuilder(16);
+        appendTime(sb, micros);
+        return sb.toString();
+    }
+
+    /** hh:mm:ss, then the fraction with no trailing zeros (the text of "%02d:%02d:%02d" and ".%06d" less "0+$"). */
+    private static void appendTime(StringBuilder sb, long micros){
+        if(micros<0){   // never for a valid time; keeps the old text for any input
+            long s=micros/1_000_000L, frac=micros%1_000_000L;
+            sb.append(String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",s/3600,(s%3600)/60,s%60));
+            if(frac!=0) sb.append(String.format(java.util.Locale.ROOT, ".%06d",frac).replaceAll("0+$",""));
+            return;
+        }
         long s=micros/1_000_000L, frac=micros%1_000_000L;
-        String t=String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
-        return frac!=0 ? t+String.format(java.util.Locale.ROOT, ".%06d",frac).replaceAll("0+$","") : t;
+        appendPadded(sb, s/3600, 2); sb.append(':');
+        appendPadded(sb, (s%3600)/60, 2); sb.append(':');
+        appendPadded(sb, s%60, 2);
+        if(frac!=0){
+            sb.append('.');
+            int start=sb.length();
+            appendPadded(sb, frac, 6);
+            int end=sb.length();
+            while(sb.charAt(end-1)=='0') end--;
+            sb.setLength(end);
+        }
     }
 
     /** Gregorian calendar → Julian day number (PostgreSQL's date2j). */
@@ -2722,7 +2784,12 @@ public final class WireConnection {
         // the data blocks to nowhere, and fail the statement at 'Z' — the
         // same record-and-continue discipline as the C/Go/Rust/.NET ports.
         java.io.OutputStream f=null;
-        if(memLoad!=null){
+        if(fileLoad!=null){
+            // Section 7: a load of the helper's own file writes no client
+            // file. An unload request in that statement gets nothing written.
+            if(extRefused==null) extRefused="external table: unload refused: the server asked to write '"+fname
+                +"' during a load from the driver's own temporary file; that statement writes no client file";
+        } else if(memLoad!=null){
             // #184: a fast-path load never writes a file.
             if(extRefused==null) extRefused="external table: the server asked to unload to '"+fname+"' during an in-memory batch load; refused";
         } else try {
@@ -2961,11 +3028,92 @@ public final class WireConnection {
     /** #184: register (or with null, remove) the in-memory load of the next queries. */
     public synchronized void setMemLoad(MemLoad m) { memLoad = m; }
 
+    /**
+     * CATALOG-AND-LOAD.md section 7 (the bulk load of the driver): the one
+     * client file of a load statement, and its private work directory.
+     * While a FileLoad is registered, the server may read only that file,
+     * once, and may write its log files only directly into the work
+     * directory. Any other file, a second read, an unload, or a log file
+     * in another directory is refused: the refusal is recorded, the answer
+     * is read to 'Z' (#188: never close mid-query), and the statement fails
+     * there, so the load rolls back. Without this guard a hostile or
+     * spoofed server could read any client file through the load statement
+     * (also with localDataDir unset), or write a file anywhere.
+     */
+    public static final class FileLoad {
+        final java.nio.file.Path file, dir;
+        private boolean served;
+        /** file must exist; both paths are made real (no link, no ".."). */
+        public FileLoad(java.nio.file.Path file) throws IOException {
+            this.file = realStripped(file);
+            java.nio.file.Path d = this.file.getParent();
+            if (d == null) throw new IOException("the load file '" + file + "' has no directory");
+            this.dir = d;
+        }
+        /** True once the server read the whole file and the driver sent DONE. */
+        public synchronized boolean served() { return served; }
+        synchronized void markServed() { served = true; }
+        private final java.util.List<String> asked = new java.util.ArrayList<>();
+        /** Each file name that the server asked for in this statement, as the server sent it. */
+        public synchronized java.util.List<String> asked() { return new java.util.ArrayList<>(asked); }
+        synchronized void ask(String name) { asked.add(name); }
+    }
+    private FileLoad fileLoad;
+    /** Section 7: register (or with null, remove) the file guard of the next load statement. */
+    public synchronized void setFileLoad(FileLoad f) { fileLoad = f; }
+    /** Tests: the file guard that is registered now, or null. */
+    public synchronized FileLoad fileLoad() { return fileLoad; }
+
+    /** Section 7: true when the server-named path p is the registered load file. */
+    /**
+     * WINDOWS CONTAINMENT: a path without its Windows verbatim prefix
+     * (\\?\C:\x gives C:\x, \\?\UNC\srv\s gives \\srv\s). In the
+     * verbatim form Windows does not normalise '..', so every containment
+     * check strips the prefix BEFORE it resolves a path and again after it,
+     * and compares only the normalised form. The load SQL uses the same text.
+     */
+    public static String stripVerbatim(String p) {
+        if (p == null) return null;
+        if (p.startsWith("\\\\?\\UNC\\")) return "\\\\" + p.substring(8);
+        if (p.startsWith("\\\\?\\")) return p.substring(4);
+        return p;
+    }
+
+    private static java.nio.file.Path realStripped(java.nio.file.Path p) throws IOException {
+        return java.nio.file.Paths.get(stripVerbatim(p.toRealPath().toString()));
+    }
+
+    private static boolean sameFile(FileLoad fl, String p) {
+        try {
+            return realStripped(java.nio.file.Paths.get(stripVerbatim(p))).equals(fl.file);
+        } catch (IOException | RuntimeException e) {
+            return false;   // a name that does not resolve (missing, NUL, bad characters) is not the file
+        }
+    }
+
+    /** Section 7: true when the log file dir/name lies directly in the work directory of fl. */
+    private static boolean inWorkDir(FileLoad fl, String dir, String name) {
+        try {
+            // The platform path join (Windows separators too), never a '/' join.
+            java.nio.file.Path full = java.nio.file.Paths.get(stripVerbatim(dir)).resolve(name);
+            java.nio.file.Path base = full.getFileName(), parent = full.getParent();
+            if (base == null || parent == null) return false;
+            String b = base.toString();
+            if (b.isEmpty() || b.equals(".") || b.equals("..")) return false;
+            return realStripped(parent).equals(fl.dir);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
+
     private java.io.File checkedExtTabFile(java.io.File candidate) throws IOException {
         if (localDataDir == null) {
             return candidate;
         }
-        java.io.File root = new java.io.File(localDataDir).getCanonicalFile();
+        java.io.File root = new java.io.File(stripVerbatim(new java.io.File(stripVerbatim(localDataDir)).getCanonicalPath()));
+        // WINDOWS CONTAINMENT: strip a \\?\ prefix before the resolve (a '..'
+        // in a verbatim path is not normalised) and again after it.
+        candidate = new java.io.File(stripVerbatim(candidate.getPath()));
         // #466: a relative name resolves against localDataDir, not the JVM
         // working directory (the same rule as the other drivers). Without
         // localDataDir it still resolves against the working directory.
@@ -2979,7 +3127,7 @@ public final class WireConnection {
             throw new IOException("external-table path refused: the server asked for '"
                 + candidate.getPath() + "', whose final component is not a file name");
         }
-        java.io.File resolved = new java.io.File(abs.getParentFile().getCanonicalFile(), base);
+        java.io.File resolved = new java.io.File(stripVerbatim(new java.io.File(abs.getParentFile().getCanonicalFile(), base).getPath()));
         // Compare against root + separator so /data-evil does not pass as a
         // child of /data.
         String rootPath = root.getPath();
@@ -3289,6 +3437,17 @@ public final class WireConnection {
         // used to raise NegativeArraySizeException, 0 an empty DONE load.
         if(blockSize<1 || blockSize>MAX_LOAD_BLOCK)
             { extLoadSend(fn.toString(), "server block size "+blockSize+" out of range 1.."+MAX_LOAD_BLOCK); return; }
+        FileLoad fl=fileLoad;
+        if(fl!=null){
+            fl.ask(fn.toString());   // the helper logs the name (a Windows path must have no \\?\ prefix)
+            // Section 7: the load helper wrote exactly one file for this
+            // statement. The server may read it once. Any other file is
+            // refused, also with localDataDir unset: the server must not read
+            // other client files through the helper's statement.
+            if(fl.served() || !sameFile(fl, fn.toString()))
+                { extLoadSend(fn.toString(), "the load helper sent the file '"+fl.file+"', and the server asked for '"+fn
+                    +"'"+(fl.served()?" a second time":"")); return; }
+        }
         MemLoad m=memLoad;
         if(m!=null){
             // #184: a fast-path load. Only its own token gets its rows, and
@@ -3342,6 +3501,7 @@ public final class WireConnection {
         }
         out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
         out.flush();
+        if(fl!=null) fl.markServed();   // section 7: the helper checks that the server read its file
     }
 
     /** (#29) The client file cannot be opened or read. See extLoadSend. */
@@ -3493,6 +3653,21 @@ public final class WireConnection {
             }
         }
         java.io.OutputStream sink=null;
+        FileLoad fl=fileLoad;
+        if(fl!=null && !inWorkDir(fl, logDir, fn.toString()+suffix)){
+            // Section 7: during a load of the helper's own file the server
+            // writes its log files only directly into the private work
+            // directory of the load (its LOGDIR). Another path is refused: the
+            // blocks are read to nowhere (no file, no OS null device) and the
+            // statement fails at 'Z', so the load rolls back.
+            if(extRefused==null) extRefused="external table: the server asked to write the log file '"+fn+suffix
+                +"' in '"+logDir+"', outside the work directory '"+fl.dir+"' of the load; the driver refuses it";
+            while(true){
+                int n=readLen(0, MAX_EXT_BLOCK, "log block length");
+                if(n==0) return;
+                readN(n);
+            }
+        }
         try {
             // #656 (owner decision): the server names the log and bad file. An
             // append wrote into an existing file or followed a link to any
@@ -3510,7 +3685,11 @@ public final class WireConnection {
                 if(extTestBeforeLogOpen!=null) extTestBeforeLogOpen.accept(f);
                 // A file or link that appears after the check makes CREATE_NEW
                 // fail with FileAlreadyExistsException: take the next name.
-                try { sink=openExtOut(f, OUT_CREATE_NEW); used=f; }
+                try {
+                    sink=openExtOut(f, OUT_CREATE_NEW); used=f;
+                    java.util.function.UnaryOperator<java.io.OutputStream> wrap=extTestLogStream;
+                    if(wrap!=null) sink=wrap.apply(sink);
+                }
                 catch(java.nio.file.FileAlreadyExistsException race){ /* taken meanwhile: next name */ }
             }
             if(sink==null)
@@ -3519,23 +3698,55 @@ public final class WireConnection {
             if(!used.getName().equals(base))
                 addNotice("WARNING: external table: the server log file '"+base+"' exists; the driver"
                     +" wrote the log to '"+used.getPath()+"' and did not change the existing file (GH #656).");
-        } catch (IOException refuse) {
+        } catch (IOException | RuntimeException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here
             // made a committed load throw, and a retry loaded the rows twice.
             // The log is diagnostics only: discard it and warn. The data file
             // checks in extLoadFile and extUnloadInit still refuse and fail.
-            addNotice("WARNING: external table: the driver discarded the server log file '"
-                +fn+suffix+"': "+refuse.getMessage()
-                +" Set LOGDIR inside localDataDir to keep the log.");
+            // A RuntimeException (a path that the OS refuses) is the same case:
+            // it must not stop the read before 'Z' (#513, cancel cleanup rule).
+            logDiscarded(fn+suffix, String.valueOf(refuse.getMessage()));
         }
-        try(java.io.OutputStream fo=sink){
+        // Cancel cleanup rule (#513): a log problem is never an error. After a
+        // cancel the server still sends its log, and the directory or the disk
+        // can fail. A failed write or close discards the rest of the log with a
+        // WARNING, and the loop reads every block to the end of the stream, so
+        // the connection stays in step and the statement reaches its 'Z'.
+        java.io.OutputStream fo=sink;
+        try {
             while(true){
                 int n=readLen(0, MAX_EXT_BLOCK, "log block length");
                 if(n==0) break;          // zero length = end of file stream
                 byte[] blk=readN(n);
-                if(fo!=null) fo.write(blk);
+                if(fo==null) continue;
+                try { fo.write(blk); }
+                catch(IOException | RuntimeException w){
+                    logDiscarded(fn+suffix, "the write failed: "+w.getMessage());
+                    closeQuietly(fo);
+                    fo=null;
+                }
+            }
+        } finally {
+            if(fo!=null){
+                try { fo.close(); }
+                catch(IOException | RuntimeException c){ logDiscarded(fn+suffix, "the close failed: "+c.getMessage()); }
             }
         }
     }
+
+    /** A server log that the driver could not keep: a WARNING, never an error. */
+    private void logDiscarded(String name, String why){
+        String m="external table: the driver discarded the server log file '"+name+"': "+why
+            +" Set LOGDIR inside localDataDir to keep the log.";
+        LOG.warning(m);
+        addNotice("WARNING: "+m);
+    }
+
+    private static void closeQuietly(java.io.OutputStream o){
+        try { o.close(); } catch(IOException | RuntimeException ignore){ /* the write failure is already reported */ }
+    }
+
+    /** Tests: wraps the stream of each server log file that the driver opens. */
+    public static volatile java.util.function.UnaryOperator<java.io.OutputStream> extTestLogStream;
 }

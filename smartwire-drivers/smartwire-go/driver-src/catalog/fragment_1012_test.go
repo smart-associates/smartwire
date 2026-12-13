@@ -16,6 +16,8 @@ func TestCheckFragment1012(t *testing.T) {
 	good := []string{
 		"", "0", "NOW()", `'x'::"NVARCHAR"`, `'it''s \ ; x'::"NVARCHAR"`, `"a;b" + 1`, "CHARACTER VARYING(20)",
 		"1 /* a ; b */ + 2", "1 -- c ; d\n + 2", "1 -- c\r + 2", `''`, `'--'`, `'/*'`,
+		// NPS block comments nest: the ';' and the quote are inside one comment.
+		"0 /* a /* b */ ; */ + 1", "0 /* a /* b */ ' */ + 1", "0 /* /* /* ; */ ; */ ; */",
 	}
 	for _, s := range good {
 		if err := CheckFragment(s, false); err != nil {
@@ -30,7 +32,10 @@ func TestCheckFragment1012(t *testing.T) {
 		"'it''s":                 "string literal with no end",
 		`"abc`:                   "quoted name with no end",
 		"0 /* x":                 "block comment with no end",
-		"0 /* a /* b */ */":      "nested block comment",
+		"0 /* a /* b */":         "block comment with no end", // opened twice, closed once
+		"0 /* /* /* x */ */":     "block comment with no end",
+		"0 /* a /* b */ */ ; 1":  "';'", // the ';' after the outer end is code
+		"0 /* a /* b */ */ 'x":   "string literal with no end",
 		"0 -- x":                 "-- comment that runs to the end",
 		"0 --":                   "-- comment that runs to the end",
 		"a\x00b":                 "NUL",

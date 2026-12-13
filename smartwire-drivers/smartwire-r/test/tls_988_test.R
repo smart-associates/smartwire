@@ -422,4 +422,231 @@ stopifnot(no_user(srv_anon) || identical(r, "connected"),
 srv_anon$stop()
 cat("ok anonymous_suites_refused_with_a_certificate_check\n")
 
+# 24. (PR #1105, R-1) A pause in the middle of a message is no close. NPS
+#     can stall for minutes in the middle of a row. The read limit
+#     (smartwire.io_seconds, 60 s) is 1 s here, and the server stops the row
+#     message for 4 s: more than the limit plus the 1 s of each compiled
+#     read. The driver must wait while the socket is alive, on the compiled
+#     transport (TLS) and on the base R socket (plain). A real end of file
+#     in the middle of a message says "closed"; a query_timeout there says
+#     "timeout", and the driver cancels before it closes.
+old_io <- options(smartwire.io_seconds = 1)
+# The client order of the cancel and the close, as in test 17.
+trace(".sw_sock_close", quote(if (isTRUE(con$order_probe))
+        close_order$acked <- c(close_order$acked, !is.null(con$cancel_acked_at))),
+      where = asNamespace("smartwire"), print = FALSE)
+# The server log of one session: the cancel came while the row message was
+# stopped (before the server sent the rest of it).
+cancel_in_pause <- function(l) {
+  c1 <- which(grepl("^cancel", l))[1]; e1 <- which(l == "mid-pause-end")[1]
+  !is.na(c1) && (is.na(e1) || c1 < e1)
+}
+both <- list(list(s = srv, level = 3, nio = TRUE), list(s = srv_refuse, level = 0, nio = FALSE))
+for (case in both) {
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  stopifnot(identical(!is.null(con$nio), case$nio))
+  t0 <- Sys.time()
+  r <- tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e)
+  took <- as.numeric(Sys.time() - t0, units = "secs")
+  if (inherits(r, "error")) stop("a pause in a message failed the statement: ", conditionMessage(r))
+  stopifnot(identical(r$A, "1"), took > 3.5, any(case$s$log() == "mid-pause-end"))
+  stopifnot(identical(sw_query(con, "select 2")$A, "1"))
+  # A real end of file in the middle of a message.
+  e <- tryCatch(sw_query(con, "select MIDCLOSE"), error = function(e) e)
+  stopifnot(inherits(e, "error"),
+            grepl("the server closed the connection", conditionMessage(e), fixed = TRUE),
+            !grepl("timeout", conditionMessage(e), fixed = TRUE),
+            !any(grepl("^cancel", case$s$log())))
+  sw_close(con)
+  # A query_timeout in the middle of a message: a timeout, never "closed".
+  # The stream position is lost, so the driver cancels, drains and closes.
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level, query_timeout = 1)
+  con$order_probe <- TRUE
+  e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e))
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            grepl("query_timeout", conditionMessage(e), fixed = TRUE),
+            !grepl("closed the connection", conditionMessage(e), fixed = TRUE),
+            cancel_then_close(), cancel_in_pause(case$s$log()))
+  sw_close(con)
+  # (review TESTS-7) A Ctrl-C during the pause, with no query_timeout: the
+  # same order, and the error says "interrupted".
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  con$order_probe <- TRUE
+  system(sprintf("(sleep 1.5; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+  e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e,
+                                 interrupt = function(i) "the interrupt escaped"))
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            grepl("interrupted", conditionMessage(e), fixed = TRUE),
+            cancel_then_close(), cancel_in_pause(case$s$log()))
+  sw_close(con)
+}
+cat("ok pause_in_a_message_is_no_close\n")
+
+# 24b. (PR #1105 review LOW-4) On TLS a socket can wake up readable and then
+#      give no byte: a TLS record that is not complete yet. Only the "eof"
+#      mark of the compiled read proves the end of file. The server stops a
+#      row; 3 s later it writes 3 bytes of a TLS record header. The driver
+#      must keep the wait (a pause), then the query_timeout of 5 s cancels
+#      before the close. A driver that reads "readable, no byte" as end of
+#      file closes at 3 s under a running statement, with no cancel (#188).
+srv$reset()
+con <- connect(srv, security_level = 3, query_timeout = 5)
+stopifnot(!is.null(con$nio))
+con$order_probe <- TRUE
+e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPARTIAL"), error = function(e) e))
+l <- srv$log()
+stopifnot(inherits(e, "error"), any(l == "mid-partial"),
+          identical(e$sqlstate, "57014"),
+          grepl("query_timeout", conditionMessage(e), fixed = TRUE),
+          !grepl("closed the connection", conditionMessage(e), fixed = TRUE),
+          cancel_then_close())
+sw_close(con)
+# The C wait peeks one TLS byte, so the case above ends as a pause in the
+# wait already. The rule of the read itself: .sw_sel() is forced TRUE for
+# 3 s while the row is stopped (a readable socket with no byte). The read
+# must go on waiting to the query_timeout of 2 s, never close.
+real_sel <- smartwire:::.sw_sel
+force_until <- NULL
+assignInNamespace(".sw_sel", function(con, timeout)
+  if (!is.null(force_until) && Sys.time() < force_until) TRUE else real_sel(con, timeout),
+  "smartwire")
+srv$reset()
+con <- connect(srv, security_level = 3, query_timeout = 2)
+con$order_probe <- TRUE
+force_until <- Sys.time() + 3
+e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e))
+force_until <- NULL
+assignInNamespace(".sw_sel", real_sel, "smartwire")
+stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+          grepl("query_timeout", conditionMessage(e), fixed = TRUE),
+          !grepl("closed the connection", conditionMessage(e), fixed = TRUE),
+          cancel_then_close())
+sw_close(con)
+cat("ok readable_with_no_tls_byte_is_a_pause\n")
+
+# 24c. (PR #1105 review MEDIUM-3) sw_query: the query_timeout comes between
+#      two messages (the second wait is held 1.2 s), then the cancel gate
+#      reads the next message, and that message stops in the middle. The
+#      gate ends at its own deadline with the position lost. The driver
+#      must never read the rest as messages: cancel, drain, close.
+probe <- new.env()
+invisible(trace(".sw_wait", quote(if (isTRUE(con$wait_probe)) {
+        probe$waits <- probe$waits + 1L
+        if (probe$waits == 2L) Sys.sleep(1.2) }),
+      where = asNamespace("smartwire"), print = FALSE))
+invisible(trace(".sw_answer_step", quote(if (isTRUE(con$wait_probe) && !isTRUE(con$framing_ok))
+        probe$lost_read <- TRUE),
+      where = asNamespace("smartwire"), print = FALSE))
+for (case in both) {
+  probe$waits <- 0L; probe$lost_read <- FALSE
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level, query_timeout = 1)
+  con$order_probe <- TRUE; con$wait_probe <- TRUE
+  e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e))
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            grepl("query_timeout", conditionMessage(e), fixed = TRUE),
+            probe$waits >= 2L, !probe$lost_read,
+            cancel_then_close(), cancel_in_pause(case$s$log()))
+  sw_close(con)
+}
+untrace(".sw_wait", where = asNamespace("smartwire"))
+untrace(".sw_answer_step", where = asNamespace("smartwire"))
+cat("ok gate_stop_in_a_message_is_a_lost_position\n")
+
+# 25. (PR #1105 review HIGH-1) A Ctrl-C during a pause inside a message of a
+#     STREAMED result. The position is lost: the driver must cancel, then
+#     close (#188), and then raise the interrupt.
+for (case in both) {
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  con$order_probe <- TRUE
+  res <- sw_send_query(con, "select MIDPAUSE")
+  system(sprintf("(sleep 1.5; kill -INT %d) >/dev/null 2>&1 &", Sys.getpid()))
+  got <- suppressWarnings(tryCatch({ sw_fetch(res, 100); "no interrupt" },
+                                   interrupt = function(i) "interrupt",
+                                   error = function(e) paste("error:", conditionMessage(e))))
+  stopifnot(identical(got, "interrupt"), isTRUE(con$sock_closed),
+            cancel_then_close(), cancel_in_pause(case$s$log()))
+  sw_close(con)
+}
+cat("ok interrupt_in_a_streamed_message_cancels_before_close\n")
+
+# 26. (PR #1105 review MEDIUM-2) The timeout of a streamed result reaches a
+#     pause inside a message: 57014 before the server resumes, and the
+#     cancel goes before the close.
+for (case in both) {
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  con$order_probe <- TRUE
+  res <- sw_send_query(con, "select MIDPAUSE", timeout = 1)
+  t0 <- Sys.time()
+  e <- suppressWarnings(tryCatch(sw_fetch(res), error = function(e) e))
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            cancel_then_close(), cancel_in_pause(case$s$log()))
+  sw_close(con)
+}
+cat("ok stream_timeout_reaches_a_pause_in_a_message\n")
+
+# 27. (PR #1105 review MEDIUM-3) The cancel gate holds its 1 s bound inside
+#     a message: sw_cancel() during the pause sends the cancel before the
+#     server resumes, then closes (the position is lost).
+for (case in both) {
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  con$order_probe <- TRUE
+  res <- sw_send_query(con, "select MIDPAUSE")
+  invisible(fake_tls_wait(case$s, "^mid-pause$")); Sys.sleep(0.3)
+  ok <- suppressWarnings(sw_cancel(res))
+  stopifnot(identical(ok, FALSE), cancel_then_close(), cancel_in_pause(case$s$log()))
+  sw_close(con)
+}
+cat("ok cancel_gate_bound_holds_inside_a_message\n")
+
+# 27b. (PR #1105 review LOW-5) The base R socket stops at the deadline inside
+#      a message too, not only after smartwire.io_seconds. With 30 s there,
+#      a blocking read would wait through the whole pause of 4 s: the
+#      query_timeout of 1 s and the gate would both come too late.
+local({
+  o <- options(smartwire.io_seconds = 30); on.exit(options(o))
+  srv_refuse$reset()
+  con <- connect(srv_refuse, security_level = 0, query_timeout = 1)
+  stopifnot(is.null(con$nio))
+  con$order_probe <- TRUE
+  # The cancel must reach the server while the row is still stopped. The
+  # drain after it runs to its own deadline, so the total time says nothing.
+  e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e))
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            cancel_then_close(), cancel_in_pause(srv_refuse$log()))
+  sw_close(con)
+  srv_refuse$reset()
+  con <- connect(srv_refuse, security_level = 0)
+  con$order_probe <- TRUE
+  res <- sw_send_query(con, "select MIDPAUSE")
+  invisible(fake_tls_wait(srv_refuse, "^mid-pause$")); Sys.sleep(0.3)
+  ok <- suppressWarnings(sw_cancel(res))
+  stopifnot(identical(ok, FALSE), cancel_then_close(), cancel_in_pause(srv_refuse$log()))
+  sw_close(con)
+})
+cat("ok base_socket_deadline_holds_inside_a_message\n")
+untrace(".sw_sock_close", where = asNamespace("smartwire"))
+
+# 28. (PR #1105 review TESTS-6) A pause inside a message of the LOGIN is an
+#     error that says "no answer", never "closed".
+for (a in list(list(args = "--login-stall 4", cert = good, level = 3),
+               list(args = "--mode refuse --login-stall 4", cert = NULL, level = 0))) {
+  st_srv <- fake_tls_start(a$args, cert = a$cert)
+  t0 <- Sys.time()
+  m <- tryCatch({ connect(st_srv, security_level = a$level); "connected" },
+                error = function(e) conditionMessage(e))
+  stopifnot(grepl("no answer from the server within 1 s", m, fixed = TRUE),
+            !grepl("closed", m, fixed = TRUE),
+            as.numeric(Sys.time() - t0, units = "secs") < 3.5)
+  st_srv$stop()
+}
+options(old_io)
+cat("ok pause_in_the_login_says_no_answer\n")
+
 cat("ALL TLS TESTS PASSED\n")

@@ -161,6 +161,43 @@ func firstKeyword(q string) string {
 	return w
 }
 
+// skipComment returns the index after the comment that starts at q[i]. An
+// unterminated comment runs to the end of q. q[i] must start a comment
+// ("--" or "/*"); for any other text it returns i.
+//
+// NPS ends a -- comment at '\r' too (see scanSQLOutside), and its block
+// comments nest: "/* a /* b */ c */" is one comment.
+func skipComment(q string, i int) int {
+	switch {
+	case strings.HasPrefix(q[i:], "--"):
+		j := strings.IndexAny(q[i:], "\r\n")
+		if j < 0 {
+			return len(q)
+		}
+		return i + j + 1
+	case strings.HasPrefix(q[i:], "/*"):
+		depth := 0
+		for {
+			if i >= len(q) {
+				return len(q)
+			}
+			if strings.HasPrefix(q[i:], "/*") {
+				depth++
+				i += 2
+			} else if strings.HasPrefix(q[i:], "*/") {
+				depth--
+				i += 2
+				if depth == 0 {
+					return i
+				}
+			} else {
+				i++
+			}
+		}
+	}
+	return i
+}
+
 // skipSpace returns the index of the first character at or after i that is
 // not white space, a semicolon or part of a comment. An unterminated
 // comment runs to the end of q.
@@ -169,18 +206,8 @@ func skipSpace(q string, i int) int {
 		switch c := q[i]; {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == ';':
 			i++
-		case strings.HasPrefix(q[i:], "--"):
-			j := strings.IndexByte(q[i:], '\n')
-			if j < 0 {
-				return len(q)
-			}
-			i += j + 1
-		case strings.HasPrefix(q[i:], "/*"):
-			j := strings.Index(q[i+2:], "*/")
-			if j < 0 {
-				return len(q)
-			}
-			i += j + 4
+		case strings.HasPrefix(q[i:], "--"), strings.HasPrefix(q[i:], "/*"):
+			i = skipComment(q, i)
 		default:
 			return i
 		}
@@ -228,6 +255,9 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	// before the send.
 	cn.notices = nil
 	cn.noticeBytes = 0
+	// The command tag belongs to this call too: a first statement that
+	// fails leaves no tag (CommandTagReader).
+	cn.lastTag = ""
 	if cn.respOpen {
 		// Only a response that no rows own can be open here (an internal
 		// statement that stopped early). Its error is lost to the caller,
@@ -464,6 +494,7 @@ func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 				}
 			}
 			cn.applyCommandTag(tag)
+			cn.lastTag = tag
 			return typ, nil, tag, nil
 		case 'Z':
 			cn.recvBody()
@@ -573,8 +604,14 @@ func (cn *conn) unloadInit() error {
 	// Refused: keep speaking the protocol -- ack and stream as usual -- but
 	// send the bytes to the null device so nothing lands outside the
 	// allowlist and no temp litter is left. The statement fails at 'Z'.
-	unloadTarget := cn.checkedExtTabPath(fname.string())
-	if unloadTarget == "" {
+	var unloadTarget string
+	if name := fname.string(); cn.loadFile != "" {
+		// A load from the helper's own file writes no client file. A
+		// server that asks for an unload in that statement gets nothing
+		// written, and the error at 'Z' fails the load.
+		cn.extRefuse(fmt.Sprintf("unload refused: the server asked to write %q during a load from the driver's own temporary file; that statement writes no client file", name))
+		unloadTarget = os.DevNull
+	} else if unloadTarget = cn.checkedExtTabPath(name); unloadTarget == "" {
 		unloadTarget = os.DevNull
 	}
 	// #51: no-follow, link count 1. #656: never replace an existing file

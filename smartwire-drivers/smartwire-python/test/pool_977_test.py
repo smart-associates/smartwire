@@ -212,10 +212,13 @@ def test_classifier():
              "create local temp table t (a int)", "select * into temp t "
              "from x", "with a as (select 1) select * into temp t from a",
              "SET/**/SCHEMA x", "select 1; set a = 1", "lock table t",
-             "select 1 /* /* */ */", "select 'x", b"SET x = 1", None,
+             # NPS nests block comments (PR #1110, N6): an unclosed
+             # nested comment cannot be split, so it counts as a change.
+             "select 1 /* /* */", "select 'x", b"SET x = 1", None,
              # Review N1: a bare CREATE or ALTER (as the .NET pool).
              "CREATE", "alter", "create;", "select 1; ALTER")
-    clean = ("select 1", "SELECT 'set x'", "create table t (a int)",
+    clean = ("select 1", "select 1 /* /* set */ */", "SELECT 'set x'",
+             "create table t (a int)",
              "alter table t add column b int", "insert into t values "
              "('a;set')", "-- set\nselect 1", "drop table t", "begin",
              "commit", "rollback", "select a into t2 from t",
