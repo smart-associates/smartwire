@@ -103,7 +103,10 @@ fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sw-b2-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    std::fs::canonicalize(&d).unwrap()
+    // The driver strips the \\?\ prefix of a Windows path (plain_path), so the
+    // path of the test must be plain too, or a comparison with the SQL text
+    // fails on Windows. On Unix this changes nothing.
+    crate::conn::load::plain_path(std::fs::canonicalize(&d).unwrap())
 }
 fn entries(d: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -1070,5 +1073,5 @@ fn windows_load_with_plain_paths() {
     n.st().log_dir_override = Some(std::env::temp_dir().to_string_lossy().into_owned());
     let e = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap_err();
     assert!(e.message().contains("work directory"), "{e}");
-    assert_eq!(c.query("SELECT 1").map(|_| ()).err().map(|e| e.to_string()), None, "the connection stays open");
+    assert_eq!(c.query("SELECT CURRENT_SCHEMA").map(|_| ()).err().map(|e| e.to_string()), None, "the connection stays open");
 }

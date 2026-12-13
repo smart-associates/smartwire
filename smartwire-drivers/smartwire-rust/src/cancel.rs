@@ -442,6 +442,42 @@ impl SockCtl for TcpStream {
         }
     }
 }
+/// Windows: the query socket and its timeout control are ONE handle.
+/// `TcpStream::try_clone` on Windows duplicates the socket handle
+/// (WSADuplicateSocket), and a receive timeout that is set on the duplicate
+/// does not reach reads on the original handle (measured on Windows 11: the
+/// read ran to the end of the server's silence). So a clone cannot enforce
+/// the query timeout, the cancel drain or the handshake error deadline there.
+/// Both the reader and the control hold the same `Arc<TcpStream>` instead.
+/// The reads and the timeout calls come from the one thread of the call.
+#[cfg(windows)]
+pub(crate) struct SharedTcp(Arc<TcpStream>);
+
+#[cfg(windows)]
+impl SharedTcp {
+    /// The reader and the control of one socket.
+    pub(crate) fn pair(tcp: TcpStream) -> (SharedTcp, SharedTcp) {
+        let a = Arc::new(tcp);
+        (SharedTcp(a.clone()), SharedTcp(a))
+    }
+    /// Another control of the same handle (not a duplicate handle).
+    pub(crate) fn try_clone(&self) -> std::io::Result<SharedTcp> { Ok(SharedTcp(self.0.clone())) }
+}
+#[cfg(windows)]
+impl Read for SharedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { (&*self.0).read(buf) }
+}
+#[cfg(windows)]
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { (&*self.0).write(buf) }
+    fn flush(&mut self) -> std::io::Result<()> { (&*self.0).flush() }
+}
+#[cfg(windows)]
+impl SockCtl for SharedTcp {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> { SockCtl::set_read_timeout(&*self.0, d) }
+    fn ready(&self, wait: Duration) -> std::io::Result<bool> { SockCtl::ready(&*self.0, wait) }
+}
+
 #[cfg(unix)]
 impl SockCtl for std::os::unix::net::UnixStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
@@ -823,6 +859,30 @@ impl Write for Timed {
 
 /// (#1014) A test runs code at the moment the driver read 'Z' and before
 /// the call ended: the window of a late cancel.
+/// Windows only: the read timeout of the control must reach the reads of the
+/// reader. With a `try_clone` control it does not (see [`SharedTcp`]).
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn control_timeout_reaches_the_reader_on_windows() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (_s, _) = l.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(3));    // silent: sends nothing
+        });
+        let (mut reader, ctl) = SharedTcp::pair(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        ctl.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let t = Instant::now();
+        let e = reader.read(&mut [0u8; 1]).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(2), "the timeout did not reach the read: {:?}", t.elapsed());
+        h.join().unwrap();
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_hook {
     use std::cell::RefCell;

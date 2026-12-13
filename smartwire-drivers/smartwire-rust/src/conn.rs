@@ -1779,6 +1779,7 @@ impl Connection {
         let peer = tcp.peer_addr().ok();
         // A connection without the clone could not enforce a query timeout,
         // so the failure is an error, not a silent loss of the timeout.
+        #[cfg(unix)]
         let ctl = tcp.try_clone()
             .map_err(|e| Error::new(format!("connect {}:{}: cannot clone the socket for the query timeout: {e}",
                                        opts.host, opts.port)))?;
@@ -1798,6 +1799,12 @@ impl Connection {
         let fd = { use std::os::fd::AsRawFd; tcp.as_raw_fd() };
         #[cfg(not(unix))]
         let fd = -1;
+        // Windows: a timeout set on a try_clone handle does not reach reads
+        // on the original handle, so the reader and the control share one
+        // handle (see cancel::SharedTcp). Without this the query timeout and
+        // the handshake error deadline never fire on Windows.
+        #[cfg(windows)]
+        let (tcp, ctl) = cancel::SharedTcp::pair(tcp);
         // (#273) A second clone sets the receive timeout of the handshake
         // error reader. Dropped when the login ends.
         let hs_ctl: Option<Box<dyn cancel::SockCtl>> = Some(Box::new(ctl.try_clone()
@@ -4200,6 +4207,10 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
 }
 
 #[cfg(test)]
+// The offline tests of the wire code use a UnixStream pair as the fake
+// server, so they are gated with cfg(unix). On Windows their helpers have no
+// caller; that is expected, not a defect, so the warning is allowed there.
+#[cfg_attr(not(unix), allow(dead_code))]
 mod tests {
     use super::*;
 
@@ -4425,6 +4436,7 @@ mod tests {
     }
 
     /// (#93) NaN and +/-inf are refused before anything goes on the wire.
+    #[cfg(unix)]
     #[test]
     fn non_finite_float_refused_and_no_query_sent() {
         for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
@@ -4442,6 +4454,7 @@ mod tests {
 
     /// (#95) A NUL-terminated load or log name over 64 KiB is a malformed
     /// message: the handler fails, and `query` closes the connection.
+    #[cfg(unix)]
     #[test]
     fn ext_name_over_cap_is_malformed() {
         for log in [false, true] {
@@ -4567,6 +4580,7 @@ mod tests {
     /// exactly why, and the driver discarded it, costing four rounds of
     /// guessing. Uses a UnixStream pair so the real byte-reading code
     /// (read_byte/read_i32/read_body) is exercised — no appliance needed.
+    #[cfg(unix)]
     fn fake_conn(sock: std::os::unix::net::UnixStream) -> Connection {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
@@ -4593,6 +4607,7 @@ mod tests {
             std::fs::write(base.join("outside_secret"), b"secret").unwrap();
             Tree { root: base.join("root"), outside: base.join("outside_secret") }
         }
+        #[cfg(unix)]
         fn conn(&self, sock: std::os::unix::net::UnixStream) -> Connection {
             let mut c = fake_conn(sock);
             c.local_data_dir = Some(self.root.to_string_lossy().into_owned());
@@ -4607,6 +4622,7 @@ mod tests {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(self.root.parent().unwrap()); }
     }
 
+    #[cfg(unix)]
     fn unload_input(server: &mut std::os::unix::net::UnixStream, path: &str) {
         server.write_all(&[0u8; 26]).unwrap();
         server.write_all(&(path.len() as i32).to_be_bytes()).unwrap();
@@ -4614,6 +4630,7 @@ mod tests {
     }
 
     /// Unload `path` through the real handler; returns the connection after the write.
+    #[cfg(unix)]
     fn unload_to(t: &Tree, path: &std::path::Path, data: &[u8]) -> Connection {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = t.conn(client);
@@ -4624,6 +4641,7 @@ mod tests {
     }
 
     /// Load `path`; returns (result, bytes the client wrote back, connection).
+    #[cfg(unix)]
     fn load_from(t: &Tree, path: &std::path::Path) -> (Result<()>, Vec<u8>, Connection) {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = t.conn(client);
@@ -4643,6 +4661,7 @@ mod tests {
     /// (#514) Feed one log-file frame ('e' body) to a connection under
     /// local_data_dir. Returns the connection and the rest of the stream, so a
     /// test can see that the stream was drained to the terminator.
+    #[cfg(unix)]
     fn log_frame(t: &Tree, server_dir: &str, name: &str, body: &[u8]) -> (Result<()>, Connection, usize) {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = t.conn(client);
@@ -4665,6 +4684,7 @@ mod tests {
 
     /// (#514) The server names /tmp for its log. The log lands inside
     /// local_data_dir and the load is not failed.
+    #[cfg(unix)]
     #[test]
     fn log_file_goes_inside_local_data_dir_514() {
         let t = Tree::new("log514");
@@ -4679,6 +4699,7 @@ mod tests {
     /// (#514) A log path that cannot be written (a final symlink to a file
     /// outside) is skipped with a WARNING notice. It is never a load failure,
     /// and the outside file stays unchanged.
+    #[cfg(unix)]
     #[test]
     fn refused_log_file_is_a_warning_not_a_failure_514() {
         let t = Tree::new("logref514");
@@ -4698,6 +4719,7 @@ mod tests {
         i32::from_be_bytes(got[4..8].try_into().unwrap())
     }
 
+    #[cfg(unix)]
     #[test]
     fn unload_refuses_final_component_symlink() {
         let t = Tree::new("us");
@@ -4709,6 +4731,7 @@ mod tests {
         assert_eq!(t.outside_text(), "secret", "the outside file must not be written");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unload_refuses_hard_link_to_outside_file() {
         let t = Tree::new("uh");
@@ -4720,6 +4743,7 @@ mod tests {
         assert_eq!(t.outside_text(), "secret");
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_refuses_final_component_symlink_with_error_frame() {
         let t = Tree::new("ls");
@@ -4737,6 +4761,7 @@ mod tests {
         vec![0, 0, 0, 2, 0, 2, 0x45, 0x52, 0, 2, 0x4f, 0x52]
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_refusal_frame_is_fixed_text_never_done() {
         // Covers the older containment refusal too: the path is outside the root.
@@ -4752,6 +4777,7 @@ mod tests {
                 "the detailed reason stays local: {:?}", c.ext_load_error);
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_refuses_hard_link_to_outside_file() {
         let t = Tree::new("lh");
@@ -4764,6 +4790,7 @@ mod tests {
         assert!(c.ext_load_error.as_deref().unwrap_or("").contains("hard links"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn plain_file_inside_root_still_works() {
         let t = Tree::new("ok");
@@ -4799,6 +4826,7 @@ mod tests {
         assert_eq!(&buf, b"via-fifo");
     }
 
+    #[cfg(unix)]
     #[test]
     fn overwrite_without_root_refuses_symlink_656() {
         let t = Tree::new("un");
@@ -4818,12 +4846,14 @@ mod tests {
     }
 
     // ---- (#466) an unload replaces the file; a relative name lands in the root
+    #[cfg(unix)]
     fn unload_once(c: &mut Connection, server: &mut std::os::unix::net::UnixStream, name: &str, data: &[u8]) {
         unload_input(server, name);
         let mut f = c.ext_unload_init().unwrap();
         f.write_all(data).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn unload_replaces_file_466() {
         let t = Tree::new("466");
@@ -4845,6 +4875,7 @@ mod tests {
 
     /// Frames of one unload statement: 'u' + path, 'U' + one data block and DONE,
     /// then an optional server error 'E', then 'Z'.
+    #[cfg(unix)]
     fn unload_statement(server: &mut std::os::unix::net::UnixStream, path: &str, fail: bool) {
         let m = [0u8; 4];
         server.write_all(b"u").unwrap(); server.write_all(&m).unwrap();
@@ -4863,6 +4894,7 @@ mod tests {
         server.write_all(&0i32.to_be_bytes()).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_unload_removes_its_file_862() {
         let t = Tree::new("862a");
@@ -4889,6 +4921,7 @@ mod tests {
 
     /// (#862) Two statements in one text: the first unloads fine (its tag
     /// arrives), the second fails. The file of the first must stay.
+    #[cfg(unix)]
     #[test]
     fn failed_later_statement_keeps_the_earlier_unload_862() {
         let t = Tree::new("862d");
@@ -4960,6 +4993,7 @@ mod tests {
         assert!(!target.exists(), "the recorded path removes the file");
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_unload_keeps_a_swapped_name_862() {
         let t = Tree::new("862b");
@@ -4979,6 +5013,7 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"someone else", "a swapped name stays");
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_unload_with_overwrite_keeps_the_file_862() {
         let t = Tree::new("862c");
@@ -4993,6 +5028,7 @@ mod tests {
     }
 
     // ---- (#656) an unload never replaces an existing file unless asked
+    #[cfg(unix)]
     #[test]
     fn unload_refuses_existing_file_656() {
         let t = Tree::new("656");
@@ -5010,6 +5046,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn unload_refuses_existing_symlink_656() {
         let t = Tree::new("656s");
@@ -5022,6 +5059,7 @@ mod tests {
         assert_eq!(t.outside_text(), "secret");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unload_new_file_and_overwrite_option_656() {
         let t = Tree::new("656n");
@@ -5042,6 +5080,7 @@ mod tests {
     /// (#656, owner decision) An existing log file is kept; the new log goes
     /// to job.nzlog.2, then job.nzlog.3, and the notice names it. Even with
     /// unload_overwrite set.
+    #[cfg(unix)]
     #[test]
     fn log_file_unique_name_656() {
         let t = Tree::new("656l");
@@ -5060,6 +5099,7 @@ mod tests {
 
     /// (#656 review) With unload_overwrite set, a device is refused: the
     /// opened handle must be a regular file or a FIFO.
+    #[cfg(unix)]
     #[test]
     fn unload_overwrite_refuses_device_656() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5071,6 +5111,7 @@ mod tests {
 
     /// (#656 review) An existing FIFO at a log name counts as taken: the log
     /// goes to name.2 and nothing is written into the FIFO.
+    #[cfg(unix)]
     #[test]
     fn log_file_fifo_is_taken_656() {
         let t = Tree::new("656lf");
@@ -5087,6 +5128,7 @@ mod tests {
     /// NAME.YYYYMMDD-HHMMSS, then .2; old files keep their content; the
     /// notice names the new file; a link at the stamped name is not
     /// followed; unload_overwrite wins when both are set.
+    #[cfg(unix)]
     #[test]
     fn unload_timestamp_656() {
         crate::extopen::STAMP.with(|s| *s.borrow_mut() = Some("20261210-090807".into()));
@@ -5128,6 +5170,7 @@ mod tests {
         assert_eq!(crate::extopen::local_stamp().len(), 15);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unload_existing_fifo_still_works_656() {
         let t = Tree::new("656f");
@@ -5150,6 +5193,7 @@ mod tests {
 
     /// (#656 review) A FIFO with no reader is refused at once, never a wait
     /// without end, for each mode: no root, root, and the overwrite option.
+    #[cfg(unix)]
     #[test]
     fn unload_fifo_no_reader_656() {
         let t = Tree::new("656nr");
@@ -5177,6 +5221,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn relative_unload_name_under_root_466() {
         let t = Tree::new("466r");
@@ -5189,6 +5234,7 @@ mod tests {
     }
 
     // ---- (#488) SET DATESTYLE is refused before the send
+    #[cfg(unix)]
     #[test]
     fn set_datestyle_refused_488() {
         for q in ["SET DATESTYLE TO 'GERMAN'", "set datestyle='SQL, DMY'",
@@ -5219,12 +5265,14 @@ mod tests {
         assert!(sent.is_empty(), "bytes sent: {sent:?}");
     }
 
+    #[cfg(unix)]
     fn write_error_body(sock: &mut std::os::unix::net::UnixStream, msg: &str) {
         let body = msg.as_bytes();
         sock.write_all(&(body.len() as i32).to_be_bytes()).unwrap();
         sock.write_all(body).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn expect_n_surfaces_server_message_on_error_frame() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5241,6 +5289,7 @@ mod tests {
         assert!(msg.contains("'E'"), "frame letter kept as secondary context: {msg}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn expect_n_non_error_frame_keeps_old_letter_report() {
         // Any OTHER unexpected byte has no message body — confirm the
@@ -5479,6 +5528,7 @@ mod tests {
 
     /// (#980, #488) A site catalog row that sets DateStyle is refused and
     /// not sent: the date decoding needs ISO.
+    #[cfg(unix)]
     #[test]
     fn session_setting_of_datestyle_is_refused_980() {
         let (server, mut c) = scripted(&[]);
@@ -5493,6 +5543,7 @@ mod tests {
     /// (#980) An interval read from a table has the server's text: "1 year
     /// 2 mons 2 days", "1 mon", "-1 day", "00:00:00" (measured on NPS 7.2
     /// and 11.2). The old text was "1 years 2 mons 2 days 00:00:00".
+    #[cfg(unix)]
     #[test]
     fn interval_from_a_table_has_the_server_text_980() {
         let day = 86_400_000_000i64;
@@ -5546,6 +5597,7 @@ mod tests {
 
     /// (#980) A DML batch of two or more sets runs in one transaction:
     /// BEGIN, each set, COMMIT; the counts are per set.
+    #[cfg(unix)]
     #[test]
     fn execute_batch_runs_in_one_transaction_980() {
         let mut input = answer(&["BEGIN"]);
@@ -5561,6 +5613,7 @@ mod tests {
 
     /// (#980) A failed set rolls the batch back; no later set and no COMMIT
     /// is sent, and the error names the set and the outcome.
+    #[cfg(unix)]
     #[test]
     fn execute_batch_failure_rolls_back_every_set_980() {
         let mut input = answer(&["BEGIN"]);
@@ -5580,6 +5633,7 @@ mod tests {
     /// (#1054) The link is lost in set 2: the driver closed the connection,
     /// and that cleared the batch transaction. The error says that no set
     /// is committed, and the driver sends no ROLLBACK on the dead link.
+    #[cfg(unix)]
     #[test]
     fn execute_batch_lost_link_sends_no_rollback_1054() {
         let mut input = answer(&["BEGIN"]);
@@ -5596,6 +5650,7 @@ mod tests {
     /// (#1054) Set 2 fails and the ROLLBACK after it fails too: the driver
     /// closes the connection, so the server rolls back, and no later
     /// statement can run in a transaction of unknown state.
+    #[cfg(unix)]
     #[test]
     fn execute_batch_failed_rollback_closes_the_connection_1054() {
         let mut input = answer(&["BEGIN"]);
@@ -5613,6 +5668,7 @@ mod tests {
     }
 
     /// (#980) A bad value in any set fails the call before anything is sent.
+    #[cfg(unix)]
     #[test]
     fn execute_batch_checks_every_set_first_980() {
         let (server, mut c) = scripted(&[]);
@@ -5626,6 +5682,7 @@ mod tests {
 
     /// (#980) No batch transaction: one set, a transaction of the caller,
     /// a statement that is not DML, or SQL with its own `;`.
+    #[cfg(unix)]
     #[test]
     fn execute_batch_without_its_own_transaction_980() {
         let mut input = answer(&["INSERT 0 1"]);                         // one set
@@ -5678,6 +5735,7 @@ mod tests {
 
     /// (#980, contract 9.6.1) A query timeout without a cancel key fails
     /// the statement before it is sent.
+    #[cfg(unix)]
     #[test]
     fn query_timeout_without_a_cancel_key_is_refused_980() {
         let (server, mut c) = scripted(&select_answer("1"));
@@ -5813,6 +5871,7 @@ mod tests {
 
     /// (#273) The reader stops at the end of a frame: the bytes after it
     /// (here a second text) are not part of the reason.
+    #[cfg(unix)]
     #[test]
     fn login_error_reader_stops_at_the_frame_end() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5828,6 +5887,7 @@ mod tests {
     }
 
     /// (#273) A length out of range is a protocol error, not an allocation.
+    #[cfg(unix)]
     #[test]
     fn login_error_length_out_of_range_is_refused() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5902,6 +5962,7 @@ mod tests {
     }
 
     /// Feed the sendauth server side: ack 0, status 0, AP-REP blob.
+    #[cfg(unix)]
     fn sendauth_server(sock: &mut std::os::unix::net::UnixStream) {
         sock.write_all(&[0]).unwrap();
         sock.write_all(&0i32.to_be_bytes()).unwrap();
@@ -5909,6 +5970,7 @@ mod tests {
     }
 
     /// (#42) A bad AP-REP is fatal, not a warning.
+    #[cfg(unix)]
     #[test]
     fn sendauth_bad_aprep_is_fatal() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5921,6 +5983,7 @@ mod tests {
     }
 
     /// (#42) A verified AP-REP without the mutual flag is fatal too.
+    #[cfg(unix)]
     #[test]
     fn sendauth_without_mutual_is_fatal() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5932,6 +5995,7 @@ mod tests {
     }
 
     /// Control: a complete, mutual context passes.
+    #[cfg(unix)]
     #[test]
     fn sendauth_mutual_ok() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5942,12 +6006,14 @@ mod tests {
         c.krb_auth_sendauth_with(&mut ctx).expect("mutual auth must pass");
     }
 
+    #[cfg(unix)]
     fn gss_ok_server(sock: &mut std::os::unix::net::UnixStream) {
         sock.write_all(b"R").unwrap();
         sock.write_all(&0i32.to_be_bytes()).unwrap();
     }
 
     /// (#42) GSS path: AUTH_OK before the context is complete is fatal.
+    #[cfg(unix)]
     #[test]
     fn gss_auth_ok_with_incomplete_context_is_fatal() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -5960,6 +6026,7 @@ mod tests {
     }
 
     /// (#42) GSS path: complete but not mutual is fatal; complete+mutual passes.
+    #[cfg(unix)]
     #[test]
     fn gss_auth_ok_requires_mutual() {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -6017,6 +6084,7 @@ mod tests {
     /// ("Socket command type g unknown": it ends the session). The old frame
     /// (message and file name) was longer, so this server closes on it; the
     /// fix sends the 12-byte frame and the session lives on.
+    #[cfg(unix)]
     #[test]
     fn load_missing_file_sends_12_byte_frame_and_keeps_the_connection() {
         use std::io::Read;
@@ -6059,6 +6127,7 @@ mod tests {
 
     /// (#292) A transaction: the failed load is a server error, so the
     /// transaction is marked failed, as for any failed statement.
+    #[cfg(unix)]
     #[test]
     fn failed_load_in_a_transaction_marks_it_failed() {
         let mut input = answer(&["BEGIN"]);
@@ -6075,6 +6144,7 @@ mod tests {
     /// (#292) The server never answers: the guard cancels at half of the
     /// deadline and at the full deadline, then the driver closes. The error
     /// keeps the local reason.
+    #[cfg(unix)]
     #[test]
     fn failed_load_guard_cancels_twice_then_closes() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -6310,6 +6380,7 @@ mod tests {
     /// Feed `input`, close the server side, run a query. The call must
     /// return a malformed-message Err (a panic fails the test) and close
     /// the connection.
+    #[cfg(unix)]
     fn assert_malformed(input: &[u8], want: &str) -> std::os::unix::net::UnixStream {
         let (mut server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut c = fake_conn(client);
@@ -6326,6 +6397,7 @@ mod tests {
     /// (#670) A text 'D' row (a query with no FROM) gives BOOLEAN as
     /// true/false, as the table path does. NPS sends t/f. A column of another
     /// type keeps the text 't'.
+    #[cfg(unix)]
     #[test]
     fn text_row_boolean_is_true_false() {
         let mut t = 3i16.to_be_bytes().to_vec();
@@ -6356,6 +6428,7 @@ mod tests {
         assert_eq!(rs.rows[0][2].as_deref(), Some("t"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn d_value_length_below_4_is_refused() {
         for incl in [0i32, 3, -1] {
@@ -6373,6 +6446,7 @@ mod tests {
         assert_malformed(&input, "exceed");
     }
 
+    #[cfg(unix)]
     #[test]
     fn dbos_offset_past_record_is_refused() {
         let mut input = one_int_column();
@@ -6381,6 +6455,7 @@ mod tests {
         assert_malformed(&input, "offset 1000");
     }
 
+    #[cfg(unix)]
     #[test]
     fn dbos_descriptor_counts_and_sizes_are_bounded() {
         let mut input = one_int_column();
@@ -6394,6 +6469,7 @@ mod tests {
         assert_malformed(&input, "dbos field");
     }
 
+    #[cfg(unix)]
     #[test]
     fn dbos_varying_zero_length_chain_is_refused() {
         // varying field index i32::MAX over zero-length prefixes: the walk
@@ -6406,6 +6482,7 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "walk took {:?}", t.elapsed());
     }
 
+    #[cfg(unix)]
     #[test]
     fn huge_message_length_is_refused_before_allocation() {
         let mut input = vec![b'N', 0, 0, 0, 0];
@@ -6413,6 +6490,7 @@ mod tests {
         assert_malformed(&input, "exceeds");
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_bad_block_size_sends_error_frame() {
         use std::io::Read;
@@ -6444,6 +6522,7 @@ mod tests {
     /// A connection whose server already wrote `input` (the answers to every
     /// query of the test, in order). The server side stays open, so the
     /// test can read what the client sent.
+    #[cfg(unix)]
     fn scripted(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         // A thread writes, so a script larger than the socket buffer cannot block.
@@ -6456,6 +6535,7 @@ mod tests {
         (server, fake_conn(client))
     }
     /// Every query the client sent, as text, after the connection is dropped.
+    #[cfg(unix)]
     fn sent_queries(mut server: std::os::unix::net::UnixStream, c: Connection) -> Vec<String> {
         use std::io::Read;
         drop(c);
@@ -6501,6 +6581,7 @@ mod tests {
     /// Returning at 'I' left the 'Z' in the stream: the next query read it
     /// as its answer, and every later query read the answer of the one
     /// before.
+    #[cfg(unix)]
     #[test]
     fn comment_only_sql_keeps_the_connection_in_step() {
         let mut input = empty_query();
@@ -6517,6 +6598,7 @@ mod tests {
 
     /// EXPLAIN and SHOW answer only with NoticeResponse 'N'. The driver
     /// skipped every 'N', so both returned Ok(None) with no text.
+    #[cfg(unix)]
     #[test]
     fn notices_are_kept_per_statement() {
         let mut input = notice("NOTICE:  QUERY PLAN:");
@@ -6542,6 +6624,7 @@ mod tests {
     }
 
     /// At most MAX_NOTICES notices per statement; the oldest ones drop.
+    #[cfg(unix)]
     #[test]
     fn notices_are_capped_and_keep_the_newest() {
         let mut input = Vec::new();
@@ -6571,6 +6654,7 @@ mod tests {
     /// `query` returns ONE result set. For SQL that gives two or more, it
     /// returned the last one only and dropped the others in silence. It
     /// must refuse, name query_all, and keep the connection in step.
+    #[cfg(unix)]
     #[test]
     fn query_refuses_more_than_one_result_set() {
         let mut input = two_selects();
@@ -6582,6 +6666,7 @@ mod tests {
     }
 
     /// query_all returns every result set and every update count, in order.
+    #[cfg(unix)]
     #[test]
     fn query_all_returns_every_result_in_order() {
         let mut input = two_selects();
@@ -6614,6 +6699,7 @@ mod tests {
     /// (#635) execute() of a text with several statements gives the total
     /// of its INSERT, UPDATE and DELETE counts; with none of them, the
     /// count of the last statement.
+    #[cfg(unix)]
     #[test]
     fn execute_total_of_the_dml_statements() {
         let mut input = tag("INSERT 0 3");
@@ -6635,6 +6721,7 @@ mod tests {
 
     /// An error in statement k: the error is returned, the results of the
     /// statements before it stay readable, and the connection stays in step.
+    #[cfg(unix)]
     #[test]
     fn query_all_error_keeps_earlier_results() {
         let mut input = one_int_column();
@@ -6664,6 +6751,7 @@ mod tests {
 
     /// The iterator gives the rows in order and the column list before the
     /// first row. After the end, the connection answers the next query.
+    #[cfg(unix)]
     #[test]
     fn query_iter_yields_rows_816() {
         let mut input = one_int_column();
@@ -6685,6 +6773,7 @@ mod tests {
     /// server here holds the rest of the answer back until the caller got
     /// row 1. A driver that read the whole answer first would wait for the
     /// rest, hit the read timeout, and fail.
+    #[cfg(unix)]
     #[test]
     fn query_iter_reads_lazily_816() {
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -6713,6 +6802,7 @@ mod tests {
     /// A drop before the end reads the rest of the answer to 'Z' (#188:
     /// never close the socket in the middle of an answer). The connection
     /// stays open and in step.
+    #[cfg(unix)]
     #[test]
     fn query_iter_early_drop_drains_816() {
         let mut input = one_int_column();
@@ -6732,6 +6822,7 @@ mod tests {
     /// (#816) A slow server after an early end: each gap is below the
     /// drain_timeout, the whole rest takes longer. The limit starts again
     /// at each message, so the drain ends normally and the connection stays.
+    #[cfg(unix)]
     #[test]
     fn query_iter_drain_slow_server_no_error_816() {
         use std::io::Write;
@@ -6766,6 +6857,7 @@ mod tests {
     /// (#816) A silent server after an early end: the drain fails after the
     /// drain_timeout, the connection closes, the error says what the server
     /// may still do, and NO cancel request goes out.
+    #[cfg(unix)]
     #[test]
     fn query_iter_drain_silent_server_closes_no_cancel_816() {
         use std::io::Write;
@@ -6792,6 +6884,7 @@ mod tests {
     }
 
     /// (#816) The option: default 60 s, a set value, and zero refused.
+    #[cfg(unix)]
     #[test]
     fn drain_timeout_option_816() {
         assert_eq!(ConnectOpts::default().drain_timeout, std::time::Duration::from_secs(60));
@@ -6809,6 +6902,7 @@ mod tests {
 
     /// A server error in the middle of the rows ends the iterator with the
     /// error (with its SQLSTATE), and the connection stays in step.
+    #[cfg(unix)]
     #[test]
     fn query_iter_error_mid_stream_816() {
         let mut input = one_int_column();
@@ -6829,6 +6923,7 @@ mod tests {
 
     /// The iterator streams ONE result set. SQL with two gives an error
     /// after the rows of the first, as query() does, and stays in step.
+    #[cfg(unix)]
     #[test]
     fn query_iter_refuses_second_result_set_816() {
         let mut input = select_answer("1");
@@ -6848,6 +6943,7 @@ mod tests {
 
     /// A statement with no rows gives an empty iterator and its tag; the
     /// client-side refusals send nothing.
+    #[cfg(unix)]
     #[test]
     fn query_iter_no_rows_and_refusals_816() {
         let mut input = answer(&["INSERT 0 3"]);
@@ -6866,6 +6962,7 @@ mod tests {
     /// (#816 review) The link is lost after the COMMIT tag of a single
     /// COMMIT. The server committed (#247), so query() gives Ok. query_iter
     /// must give the same outcome and never panic.
+    #[cfg(unix)]
     #[test]
     fn query_iter_commit_tag_then_lost_link_816() {
         let (_s1, mut a) = scripted(&tag("COMMIT"));
@@ -6882,6 +6979,7 @@ mod tests {
     }
 
     /// finish() drains the rest and gives the outcome of the statement.
+    #[cfg(unix)]
     #[test]
     fn query_iter_finish_reports_816() {
         let mut input = one_int_column();
@@ -6901,6 +6999,7 @@ mod tests {
     /// NPS sends no SQLSTATE in its error frame. The driver maps the text
     /// with the rows of error-rules.json, so a caller can tell a missing
     /// table from a value that is too long without a parse of English text.
+    #[cfg(unix)]
     #[test]
     fn server_error_carries_sqlstate_817() {
         let mut input = failed_answer("ERROR:  relation does not exist SWTEST.ADMIN.NO_SUCH_TAB_XYZ");
@@ -6939,6 +7038,7 @@ mod tests {
     /// *ABORT STATE*, no error) and answers COMMIT with "COMMIT" but rolls
     /// back. The driver must refuse the statements (25P02, not sent) and
     /// turn COMMIT into ROLLBACK plus an error (40000).
+    #[cfg(unix)]
     #[test]
     fn statements_after_a_transaction_error_are_refused() {
         let mut input = answer(&["BEGIN"]);
@@ -6963,6 +7063,7 @@ mod tests {
 
     /// A statement that comes back with the *ABORT STATE* tag was ignored
     /// by the server: it must be an error, never Ok.
+    #[cfg(unix)]
     #[test]
     fn abort_state_tag_is_an_error() {
         let mut input = answer(&["BEGIN"]);
@@ -6979,6 +7080,7 @@ mod tests {
 
     /// "BEGIN; <bad>" in one call: BEGIN applied, then the error. The
     /// transaction is open AND failed.
+    #[cfg(unix)]
     #[test]
     fn begin_then_error_in_one_call_leaves_a_failed_transaction() {
         let mut input = tag("BEGIN");
@@ -6991,6 +7093,7 @@ mod tests {
 
     /// begin/commit/rollback are real and repeatable on one connection: the
     /// second and third transaction after a commit are real too (#146).
+    #[cfg(unix)]
     #[test]
     fn transaction_api_is_repeatable() {
         let mut input = Vec::new();
@@ -7017,6 +7120,7 @@ mod tests {
     }
 
     /// commit() of a failed transaction sends ROLLBACK and returns 40000.
+    #[cfg(unix)]
     #[test]
     fn commit_of_a_failed_transaction_rolls_back() {
         let mut input = answer(&["BEGIN"]);
@@ -7034,6 +7138,7 @@ mod tests {
     }
 
     /// A nested begin() is refused and sends nothing.
+    #[cfg(unix)]
     #[test]
     fn nested_begin_is_refused() {
         let (server, mut c) = scripted(&answer(&["BEGIN"]));
@@ -7045,6 +7150,7 @@ mod tests {
 
     /// The Transaction guard rolls back when it is dropped without commit,
     /// and commit() through the guard commits.
+    #[cfg(unix)]
     #[test]
     fn transaction_guard_rolls_back_on_drop() {
         let mut input = answer(&["BEGIN"]);
@@ -7082,6 +7188,7 @@ mod tests {
 
     /// A client-side refusal sends nothing, so it must not fail the
     /// server transaction (review item 1).
+    #[cfg(unix)]
     #[test]
     fn client_refusal_does_not_fail_the_transaction() {
         let mut input = answer(&["BEGIN"]);
@@ -7111,6 +7218,7 @@ mod tests {
 
     /// A refused unload: the server statement succeeded, so the transaction
     /// stays healthy and commits.
+    #[cfg(unix)]
     #[test]
     fn ext_refusal_in_a_transaction_keeps_it_healthy() {
         let mut input = answer(&["BEGIN"]);
@@ -7131,6 +7239,7 @@ mod tests {
     /// A refused unload whose server statement then fails: the server error
     /// is returned, the transaction fails, and the refusal does not leak
     /// into the next query.
+    #[cfg(unix)]
     #[test]
     fn ext_refusal_then_server_error_does_not_leak() {
         let mut input = answer(&["BEGIN"]);
@@ -7151,6 +7260,7 @@ mod tests {
 
     /// query() refusing multi-set SQL: the statements ran, so the error
     /// says so and the results stay readable (review item 2).
+    #[cfg(unix)]
     #[test]
     fn query_refusal_of_many_sets_keeps_the_results() {
         let mut input = tag("INSERT 0 1");
@@ -7165,6 +7275,7 @@ mod tests {
 
     /// Every error that leaves the stream before 'Z' closes the connection
     /// and clears the transaction state (review items 3 and 7).
+    #[cfg(unix)]
     #[test]
     fn error_before_ready_closes_and_clears_the_transaction() {
         let cases: Vec<(&str, Vec<u8>)> = vec![
@@ -7192,6 +7303,7 @@ mod tests {
     /// 'e', 'E' and 'Z' (measured on NPS 11.2 when the bad rows of a load
     /// reach MAXERRORS). The call fails, and the connection stays in step.
     /// A return at 'x' closed the socket mid-answer, which restarts NPS 7.2.
+    #[cfg(unix)]
     #[test]
     fn parser_abort_reads_on_to_ready_and_keeps_the_connection() {
         let x = || vec![b'x', 0, 0, 0, 0, 0, 0, 0, 0];
@@ -7223,6 +7335,7 @@ mod tests {
     }
 
     /// Guard drop when the ROLLBACK fails: the connection closes.
+    #[cfg(unix)]
     #[test]
     fn guard_drop_with_failed_rollback_closes_the_connection() {
         let (_server, mut c) = scripted(&answer(&["BEGIN"]));   // then EOF
@@ -7235,6 +7348,7 @@ mod tests {
     }
 
     /// Guard drop in a failed transaction sends ROLLBACK.
+    #[cfg(unix)]
     #[test]
     fn guard_drop_in_a_failed_transaction_rolls_back() {
         let mut input = answer(&["BEGIN"]);
@@ -7251,6 +7365,7 @@ mod tests {
     }
 
     /// commit() when the server answers COMMIT with 'E': ROLLBACK, 40000.
+    #[cfg(unix)]
     #[test]
     fn commit_with_server_error_rolls_back() {
         let mut input = answer(&["BEGIN"]);
@@ -7270,6 +7385,7 @@ mod tests {
     /// (#247) The server closes the socket after it reads COMMIT. Nobody
     /// knows whether the COMMIT landed: the error is 08007 "commit outcome
     /// unknown", never 40000 "rolled back", and no ROLLBACK is sent.
+    #[cfg(unix)]
     #[test]
     fn commit_with_lost_connection_is_outcome_unknown() {
         for api in [true, false] {
@@ -7287,6 +7403,7 @@ mod tests {
 
     /// (#247) The COMMIT tag arrived and THEN the link was lost (before
     /// 'Z'): the server committed, so commit() and a text COMMIT succeed.
+    #[cfg(unix)]
     #[test]
     fn commit_tag_before_lost_connection_is_success() {
         for api in [true, false] {
@@ -7310,6 +7427,7 @@ mod tests {
     /// (#247) The server answers COMMIT with the tag ROLLBACK: 40000
     /// "rolled back, not committed", for commit() and for SQL text. The
     /// connection stays usable and no extra ROLLBACK is sent.
+    #[cfg(unix)]
     #[test]
     fn commit_answered_with_rollback_is_an_error() {
         for sql in [None, Some("COMMIT"), Some("Commit Work"), Some("/* c */ commit")] {
@@ -7348,6 +7466,7 @@ mod tests {
     /// (#282) The tag COMMIT with the notice "COMMIT ignored": the server
     /// rolled back. commit() and a text COMMIT give 40000 with the notice
     /// text; the match ignores case; the connection stays usable.
+    #[cfg(unix)]
     #[test]
     fn commit_with_commit_ignored_notice_is_rolled_back() {
         for n in [COMMIT_IGNORED_282, "notice: transaction is aborted, commit IGNORED"] {
@@ -7373,6 +7492,7 @@ mod tests {
     /// statement it belongs to: a notice of a statement before a COMMIT
     /// does not fail the COMMIT; the notice of the second COMMIT fails the
     /// text.
+    #[cfg(unix)]
     #[test]
     fn commit_ignored_notice_is_scoped_to_its_statement() {
         let mut input = answer(&["BEGIN"]);
@@ -7400,6 +7520,7 @@ mod tests {
 
     /// (#282) The notice arrived and then the link was lost: the server
     /// told the driver that it rolled back, so 40000, not 08007.
+    #[cfg(unix)]
     #[test]
     fn commit_ignored_notice_then_lost_link_is_rolled_back() {
         let mut input = answer(&["BEGIN"]);
@@ -7416,6 +7537,7 @@ mod tests {
     /// The COMMIT answer said "rolled back", a later statement failed, and
     /// the link was lost during the drain of that error. The known rollback
     /// must survive: 40000, never 08006 "committed" or 08007 "unknown".
+    #[cfg(unix)]
     #[test]
     fn rolled_back_commit_survives_a_lost_link_after_a_later_error() {
         for (what, commit_answer) in [("notice", { let mut f = notice(COMMIT_IGNORED_282); f.extend(tag("COMMIT")); f }),
@@ -7434,6 +7556,7 @@ mod tests {
 
     /// A known rollback of a COMMIT that is not the first statement is
     /// reported when the link is lost later in the same call.
+    #[cfg(unix)]
     #[test]
     fn rolled_back_commit_later_in_the_text_survives_a_lost_link() {
         let mut input = answer(&["BEGIN"]);
@@ -7450,6 +7573,7 @@ mod tests {
     /// A connection that closed BEFORE the call sends nothing: a text COMMIT
     /// then gives "connection closed", never 08007; commit() says so too
     /// instead of 25000.
+    #[cfg(unix)]
     #[test]
     fn commit_on_a_connection_closed_before_sends_nothing() {
         let (_server, mut c) = scripted(&answer(&["BEGIN"]));      // then EOF
@@ -7465,6 +7589,7 @@ mod tests {
     /// A "COMMIT ignored" notice of the SECOND statement before a lost link
     /// does not belong to the first COMMIT, which got its own COMMIT tag:
     /// the first COMMIT landed (08006), it was not rolled back.
+    #[cfg(unix)]
     #[test]
     fn notice_of_a_later_statement_before_a_lost_link_is_not_the_first_commits() {
         let mut input = answer(&["BEGIN"]);
@@ -7478,6 +7603,7 @@ mod tests {
 
     /// A notice counts only when the tag of ITS statement is COMMIT: an
     /// earlier COMMIT tag in the same text does not make it count.
+    #[cfg(unix)]
     #[test]
     fn notice_after_an_earlier_commit_tag_belongs_to_its_own_statement() {
         let mut input = tag("BEGIN");
@@ -7492,6 +7618,7 @@ mod tests {
     /// (#293) A statement after COMMIT that sends rows ('T') or an empty
     /// answer ('I') and no 'C' tag must end the scope of the COMMIT tag. Its
     /// own "commit ignored" text is a user notice, not the COMMIT's answer.
+    #[cfg(unix)]
     #[test]
     fn notice_after_a_statement_without_a_tag_is_not_the_commits() {
         let mut rows_frames = one_int_column();
@@ -7509,6 +7636,7 @@ mod tests {
     }
 
     /// The notice after the COMMIT tag (the other order) is checked at 'Z'.
+    #[cfg(unix)]
     #[test]
     fn commit_ignored_notice_after_the_tag_is_checked_at_ready() {
         let mut input = answer(&["BEGIN"]);
@@ -7523,6 +7651,7 @@ mod tests {
 
     /// A rolled-back COMMIT and an external-table refusal in the same call:
     /// the error reports both, the COMMIT failure first.
+    #[cfg(unix)]
     #[test]
     fn rolled_back_commit_is_reported_with_an_ext_refusal() {
         let mut input = answer(&["BEGIN"]);
@@ -7592,6 +7721,7 @@ mod tests {
     }
 
     /// Notices also have a byte cap per call (review item 6).
+    #[cfg(unix)]
     #[test]
     fn notices_have_a_byte_cap() {
         let big = "a".repeat(600 << 10);
@@ -7617,6 +7747,7 @@ mod tests {
 
     /// The measured 'I' frame has a length and a body. Reading no length
     /// left "00 00 00 01 00" in the stream: "unexpected message type 0x00".
+    #[cfg(unix)]
     #[test]
     fn empty_query_response_with_measured_bytes() {
         let mut input = empty_query();
@@ -7636,6 +7767,7 @@ mod tests {
 
     /// The server ends the SQL text at a NUL byte, so "SELECT 1\0; DROP .."
     /// would run only a part of what the caller wrote. Refuse, send nothing.
+    #[cfg(unix)]
     #[test]
     fn sql_with_a_nul_byte_is_refused_and_not_sent() {
         let (server, mut c) = scripted(&select_answer("1"));
@@ -7649,6 +7781,7 @@ mod tests {
 
     /// Every public call starts with no notices, also when it is refused
     /// before anything is sent.
+    #[cfg(unix)]
     #[test]
     fn refused_calls_do_not_keep_old_notices() {
         let mut input = Vec::new();
@@ -7684,6 +7817,7 @@ mod tests {
 
     /// Guard drop: the ROLLBACK fails with a server error while the
     /// connection is still open. The drop must close the connection.
+    #[cfg(unix)]
     #[test]
     fn guard_drop_closes_when_rollback_gets_a_server_error() {
         let mut input = answer(&["BEGIN"]);
@@ -7705,6 +7839,7 @@ mod tests {
     /// records the client sends. Returns the number of application-data
     /// records (type 23) the client sent after the handshake: the USER
     /// message and every later message travel in them.
+    #[cfg(unix)]
     #[cfg(feature = "tls")]
     fn app_records_after_tls(server_args: &[&str], require_fs: bool) -> (Result<Connection>, usize) {
         let (r, app, _, _) = app_records_after_tls_at(server_args, require_fs, 3);
@@ -7714,6 +7849,7 @@ mod tests {
     /// As `app_records_after_tls`, at a given security level. Also returns
     /// the level the client asked for and whether the client closed the
     /// socket (EOF at the relay within 5 s).
+    #[cfg(unix)]
     #[cfg(feature = "tls")]
     fn app_records_after_tls_at(server_args: &[&str], require_fs: bool, level: i32)
                                 -> (Result<Connection>, usize, i32, bool) {
@@ -7774,6 +7910,7 @@ mod tests {
         (r, app, asked, eof)
     }
 
+    #[cfg(unix)]
     #[cfg(feature = "tls")]
     #[test]
     fn require_forward_secrecy_refuses_before_any_auth_bytes() {
@@ -7813,6 +7950,7 @@ mod tests {
     /// The connection of a cancel test: `cli` is the query channel, and
     /// cancel requests go to `cancel_addr` with pid 77 and key 4242. The
     /// drain deadline is 1 s, so the trickle test is short.
+    #[cfg(unix)]
     fn fake_timed(cli: std::os::unix::net::UnixStream, cancel_addr: std::net::SocketAddr) -> Connection {
         let ctl = cli.try_clone().unwrap();
         let mut c = fake_conn(cli);
@@ -7822,6 +7960,7 @@ mod tests {
         c
     }
     /// Read one simple-query message from the client: 'P', marker, SQL, NUL.
+    #[cfg(unix)]
     fn read_p(srv: &mut std::os::unix::net::UnixStream) -> String {
         use std::io::Read;
         let mut head = [0u8; 5];
@@ -7851,6 +7990,7 @@ mod tests {
     /// server sends the whole answer at once; the caller takes 50 ms per
     /// row for 20 rows (1 s) under a 200 ms timeout. Every row arrives, and
     /// the driver sends no cancel request.
+    #[cfg(unix)]
     #[test]
     fn query_iter_slow_consumer_keeps_rows_822() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -7880,6 +8020,7 @@ mod tests {
 
     /// (#822) A real server stall in the middle of the rows still times
     /// out: the driver cancels, drains, and the iterator ends with 57014.
+    #[cfg(unix)]
     #[test]
     fn query_iter_server_stall_times_out_822() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -7910,6 +8051,7 @@ mod tests {
 
     /// A query timeout sends the CancelRequest on a new socket, then drains
     /// the cancelled query to 'Z'. The connection stays open and in step.
+    #[cfg(unix)]
     #[test]
     fn timeout_cancels_and_drains_mid_query() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -7936,6 +8078,7 @@ mod tests {
     }
 
     /// The second server answer is accepted too.
+    #[cfg(unix)]
     #[test]
     fn timeout_accepts_the_aborted_block_answer() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -7963,6 +8106,7 @@ mod tests {
     /// and the server applies the cancel late. The driver waits for the
     /// server to close the cancel socket, so the cancel cannot hit the next
     /// statement: the next statement gets its own answer.
+    #[cfg(unix)]
     #[test]
     fn late_cancel_does_not_hit_the_next_statement() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8000,6 +8144,7 @@ mod tests {
     /// A trickling server: the drain has ONE absolute deadline. It ends at
     /// the deadline although bytes keep arriving, and only then the driver
     /// closes the connection.
+    #[cfg(unix)]
     #[test]
     fn trickling_drain_ends_at_the_deadline_and_closes() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8029,6 +8174,7 @@ mod tests {
 
     /// A cancel that lands after BEGIN of the same call: after the drain a
     /// transaction is open, so the driver rolls it back.
+    #[cfg(unix)]
     #[test]
     fn cancel_after_begin_rolls_the_transaction_back() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8057,6 +8203,7 @@ mod tests {
 
     /// CancelHandle cancels from another thread; the query gets the server
     /// error, and the connection stays open.
+    #[cfg(unix)]
     #[test]
     fn cancel_handle_from_another_thread() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8086,6 +8233,7 @@ mod tests {
 
     /// (#199 review) A CancelHandle that fires when no statement runs sends
     /// nothing, so it cannot stop the next statement.
+    #[cfg(unix)]
     #[test]
     fn idle_cancel_sends_nothing() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8108,6 +8256,7 @@ mod tests {
     /// the query ends on its own, and the server applies it late. The end of
     /// the call waits for the server to close the cancel socket, so the
     /// cancel cannot hit the next statement.
+    #[cfg(unix)]
     #[test]
     fn handle_cancel_in_flight_does_not_hit_the_next_statement() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8149,6 +8298,7 @@ mod tests {
 
     /// (#199 review) A CancelHandle cancel after BEGIN of the same call also
     /// rolls the open transaction back.
+    #[cfg(unix)]
     #[test]
     fn handle_cancel_after_begin_rolls_back() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8179,6 +8329,7 @@ mod tests {
     /// (#199 review) The ROLLBACK after a cancel fits the one drain deadline
     /// of the cancelled call: a ROLLBACK that never answers does not get a
     /// new query timeout plus a new drain.
+    #[cfg(unix)]
     #[test]
     fn rollback_after_cancel_fits_the_drain_deadline() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8249,6 +8400,7 @@ mod tests {
     /// driver sends the cancel once more; the server obeys it. The call ends
     /// with the cancel error, and the connection stays open: no close under
     /// a running query.
+    #[cfg(unix)]
     #[test]
     fn lost_cancel_is_sent_again_before_the_drain_deadline() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8285,6 +8437,7 @@ mod tests {
     /// (F2 addendum 4) Only a cancel that was really sent counts: a
     /// CancelHandle whose request fails does not mark the call cancelled,
     /// so the driver does not roll back a transaction on its own.
+    #[cfg(unix)]
     #[test]
     fn failed_handle_cancel_does_not_count() {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8335,6 +8488,7 @@ mod tests {
     /// (#1014, #1025 class) A CancelHandle request that starts after the
     /// driver read 'Z' sends nothing: the session is idle (here in an open
     /// transaction), and a cancel would abort that transaction.
+    #[cfg(unix)]
     #[test]
     fn no_cancel_after_ready_for_query_1014() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8374,6 +8528,7 @@ mod tests {
     /// A server that answers each query with the next answer, only after
     /// the query came, so the socket is quiet between two calls. It then
     /// keeps the socket open until the test ends. Gives the queries.
+    #[cfg(unix)]
     fn respond(mut server: std::os::unix::net::UnixStream, answers: Vec<Vec<u8>>)
         -> std::thread::JoinHandle<Vec<String>> {
         std::thread::spawn(move || {
@@ -8387,6 +8542,7 @@ mod tests {
             got
         })
     }
+    #[cfg(unix)]
     fn pooled_pair() -> (std::os::unix::net::UnixStream, Connection) {
         let (server, client) = std::os::unix::net::UnixStream::pair().unwrap();
         let ctl = client.try_clone().unwrap();
@@ -8398,6 +8554,7 @@ mod tests {
     /// (#1014) A statement that can change the session marks the
     /// connection, and recycle() then refuses the reuse. A clean statement
     /// leaves it reusable. mark_session_dirty() marks it too.
+    #[cfg(unix)]
     #[test]
     fn session_change_blocks_the_reuse_1014() {
         let (server, mut c) = pooled_pair();
@@ -8416,6 +8573,7 @@ mod tests {
 
     /// (#1014) recycle() rolls back an open transaction and restores the
     /// query timeout of the connect for the next borrower.
+    #[cfg(unix)]
     #[test]
     fn recycle_rolls_back_and_restores_the_settings_1014() {
         let (server, mut c) = pooled_pair();
@@ -8434,6 +8592,7 @@ mod tests {
     /// (#1014) A ROLLBACK that fails at checkin closes the connection, so
     /// the server rolls back and no borrower gets a transaction of unknown
     /// state.
+    #[cfg(unix)]
     #[test]
     fn failed_rollback_at_checkin_closes_1014() {
         let (server, mut c) = pooled_pair();
@@ -8446,6 +8605,7 @@ mod tests {
 
     /// (#1014) The idle check: a session with a byte to read, or at EOF, is
     /// not reused, and the driver closes it. A quiet socket passes.
+    #[cfg(unix)]
     #[test]
     fn idle_check_finds_a_dead_session_1014() {
         let (server, mut c) = pooled_pair();
@@ -8611,6 +8771,7 @@ mod tests {
 
     /// A cancel test server: it reads the query, accepts the cancel, then
     /// writes `answer`, then answers `SELECT 42`.
+    #[cfg(unix)]
     fn cancelled_with(answer_after_cancel: Vec<u8>, timeout: bool, in_tx: bool, sql: &str) -> (Error, Connection) {
         let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -8641,6 +8802,7 @@ mod tests {
     /// "Current transaction block is aborted. Must issue ROLLBACK". The
     /// error must say that the query was cancelled (57014) and that no
     /// transaction is open; the server text is only a detail.
+    #[cfg(unix)]
     #[test]
     fn cancel_error_says_cancelled_and_the_transaction_state() {
         const HINT: &str = "ERROR:  Current transaction block is aborted.  Must issue ROLLBACK to continue.";
@@ -8734,6 +8896,7 @@ END_PROC;";
     }
 
     /// Empty or blank SQL is refused on the client and nothing is sent.
+    #[cfg(unix)]
     #[test]
     fn empty_and_blank_sql_are_refused_and_not_sent() {
         let mut input = select_answer("42");
@@ -8782,6 +8945,7 @@ END_PROC;";
         f.extend(ready());
         f
     }
+    #[cfg(unix)]
     fn conn_with(enc: &str, input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
         let (server, mut c) = scripted(input);
         c.char_enc = latin9::CharEncoding::parse(enc).unwrap();
@@ -8791,6 +8955,7 @@ END_PROC;";
     /// (#947) Each value decodes CHAR and VARCHAR with its own table. The
     /// issue's live values: LATIN9 gives the text unchanged, LATIN1 gives
     /// the LATIN1 characters of the same bytes.
+    #[cfg(unix)]
     #[test]
     fn char_varchar_encoding_each_value_947() {
         let utf8 = "€uro Š ž œ Ÿ".as_bytes();
@@ -8816,6 +8981,7 @@ END_PROC;";
     /// the "utf8" option refuses bytes that are not UTF-8, with the
     /// option named in the error. A type the decoder does not know (99)
     /// keeps strict UTF-8.
+    #[cfg(unix)]
     #[test]
     fn unknown_type_18_decodes_like_varchar_980() {
         for (enc, want) in [("latin9", "€uro Š ž œ Ÿ"), ("latin1", "¤uro ¦ ¸ ½ ¾")] {
@@ -8869,6 +9035,7 @@ END_PROC;";
     /// 22021 and the column. No row, NULL or replacement character comes
     /// back. The driver reads the answer to 'Z', so the connection stays
     /// open and in step.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_fails_the_query_and_keeps_the_connection_947() {
         for ftype in [NZ_VARCHAR, NZ_CHAR] {
@@ -8888,6 +9055,7 @@ END_PROC;";
 
     /// (#947) The same in stream mode: the good row before the bad one
     /// comes back, then the error, then the end. No later row comes back.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_fails_the_stream_947() {
         let mut input = dbos_text_answer(NZ_VARCHAR, 3, &[b"one", b"\xff\xfe", b"two"]);
@@ -8906,6 +9074,7 @@ END_PROC;";
 
     /// (#947) Two statements: the result of the first stays a partial
     /// result, the incomplete set of the second does not.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_keeps_earlier_results_only_947() {
         let mut input = one_int_column();
@@ -8923,6 +9092,7 @@ END_PROC;";
 
     /// (#947) A server error after the bad value: one error that carries
     /// both, and the record does not fail the NEXT query.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_then_server_error_947() {
         let mut input = dbos_text_rows(NZ_VARCHAR, 3, &[b"\xa4"]);
@@ -8950,6 +9120,7 @@ END_PROC;";
     }
 
     /// (#964) Valid UTF-8 in NCHAR, NVARCHAR and JSON reads unchanged.
+    #[cfg(unix)]
     #[test]
     fn valid_utf8_national_values_read_unchanged_964() {
         for text in ["€uro Š ž œ Ÿ", "café ż €"] {
@@ -8966,6 +9137,7 @@ END_PROC;";
     /// every char_varchar_encoding: the server sends these types as UTF-8.
     /// No replacement character comes back. The driver reads the answer to
     /// 'Z', so the connection stays open and in step.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_in_nvarchar_json_fails_the_query_964() {
         for enc in ["latin9", "latin1", "utf8"] {
@@ -8987,6 +9159,7 @@ END_PROC;";
     }
 
     /// (#964) The same for a text-format row (a query with no FROM).
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_in_text_row_fails_the_query_964() {
         let mut input = text_rows_raw(&[b"ok", b"\xffbad", b"ok"]);
@@ -9004,6 +9177,7 @@ END_PROC;";
 
     /// (#964) Stream mode, text rows: the good row before the bad one
     /// comes back, then the error, then the end.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_in_text_row_fails_the_stream_964() {
         let mut input = text_rows_raw(&[b"one", b"\xed\xa0\x80", b"two"]);
@@ -9023,6 +9197,7 @@ END_PROC;";
     }
 
     /// (#964) Stream mode, NVARCHAR: the same.
+    #[cfg(unix)]
     #[test]
     fn invalid_utf8_in_nvarchar_fails_the_stream_964() {
         let mut input = dbos_text_answer(NZ_NVARCHAR, 3, &[b"one", b"\xa4ur", b"two"]);
@@ -9040,6 +9215,7 @@ END_PROC;";
     }
 
     /// (#1070) The late-cancel rules of contract 9.10.1.
+    #[cfg(unix)]
     mod late_cancel_1070;
     /// (#1063) The decode of JSON, JSONB and JSONPATH, contract 9.11.
     mod json_1063;
