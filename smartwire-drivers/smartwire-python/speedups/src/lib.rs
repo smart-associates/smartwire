@@ -64,10 +64,10 @@ struct Plan {
     client_mode: u8,
     json_mode: u8,
     latin9: Vec<char>,
-    decimal: PyObject,
-    date: PyObject,
-    datetime: PyObject,
-    time: PyObject,
+    decimal: Py<PyAny>,
+    date: Py<PyAny>,
+    datetime: Py<PyAny>,
+    time: Py<PyAny>,
 }
 
 /// Where a field starts, or None when the Python code must decide.
@@ -210,7 +210,7 @@ impl Plan {
             let _ = ci;
             let f: &[u8] = if start <= data.len() { &data[start..] } else { &[] };
             let fl = col.fldlen;
-            let v: Option<PyObject> = match col.kind {
+            let v: Option<Py<PyAny>> = match col.kind {
                 K_INT8 | K_INT4 | K_INT2 | K_INT1 => {
                     if !(1..=8).contains(&fl) || f.len() < fl as usize {
                         None
@@ -398,10 +398,10 @@ impl Plan {
         client_mode: u8,
         json_mode: u8,
         latin9: &str,
-        decimal: PyObject,
-        date: PyObject,
-        datetime: PyObject,
-        time: PyObject,
+        decimal: Py<PyAny>,
+        date: Py<PyAny>,
+        datetime: Py<PyAny>,
+        time: Py<PyAny>,
     ) -> PyResult<Self> {
         let table: Vec<char> = latin9.chars().collect();
         if table.len() != 256 {
