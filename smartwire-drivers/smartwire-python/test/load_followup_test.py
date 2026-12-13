@@ -97,7 +97,61 @@ def test_plain_dotted_name_is_refused_before_any_file_or_statement():
           "a quoted one loads")
 
 
+# ------------------------------------------------------- 3. error code
+
+class _FailNps(bl.LoadNps):
+    """Logs the bad rows of the file as NPS does ('e' frame), then fails
+    the INSERT with fail_text instead of the command tag."""
+    fail_text = None
+
+    def _ext_done(self, data):
+        if self.fail_text is None:
+            return bl.LoadNps._ext_done(self, data)
+        self._tag = lambda _t: self._fail(self.fail_text)
+        try:
+            return bl.LoadNps._ext_done(self, data)
+        finally:
+            del self._tag
+
+
+def test_server_error_keeps_its_sqlstate_below_max_errors():
+    srv = _FailNps()
+    srv, c = _conn(server=srv)
+    srv.add_table("ADMIN", "ICX_E", [("ID", "INTEGER")])
+    rows = [(1,), ("x",), (3,)]      # row 2 is bad: one logged bad row
+    # One bad row, max_errors 5, and the statement fails for another
+    # reason (a cancel): the caller sees the server's own error, 57014.
+    srv.fail_text = "Query was cancelled"
+    exc = _raises(core.DatabaseError, load.load_rows, c, "ICX_E", rows,
+                  max_errors=5)
+    assert not isinstance(exc, load.BadRowsError), exc
+    assert exc.sqlstate == "57014", (exc.sqlstate, exc)
+    assert "Query was cancelled" in str(exc), exc
+    assert [b["row"] for b in exc.bad_rows] == [2], exc.bad_rows
+    assert srv.data[("ADMIN", "ICX_E")] == [], srv.data
+    # A statement error with no logged bad row stays as it is too.
+    exc = _raises(core.DatabaseError, load.load_rows, c, "ICX_E", [(1,)],
+                  max_errors=5)
+    assert not isinstance(exc, load.BadRowsError), exc
+    assert exc.sqlstate == "57014" and exc.bad_rows == [], exc
+    # The logged bad rows are more than max_errors: the bad-rows error.
+    srv.fail_text = None
+    exc = _raises(load.BadRowsError, load.load_rows, c, "ICX_E", rows,
+                  max_errors=0)
+    assert [b["row"] for b in exc.bad_rows] == [2], exc.bad_rows
+    exc = _raises(load.BadRowsError, load.load_rows, c, "ICX_E",
+                  [("x",), ("y",), (1,)], max_errors=1)
+    assert [b["row"] for b in exc.bad_rows] == [1, 2], exc.bad_rows
+    assert srv.data[("ADMIN", "ICX_E")] == [], srv.data
+    # Below the limit the load counts the bad row and succeeds.
+    res = load.load_rows(c, "ICX_E", rows, max_errors=1)
+    assert res.inserted == 2 and res.rejected == 1, res
+    print("ok   bad-rows error only above max_errors; else the server "
+          "SQLSTATE stays (57014)")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
     test_plain_dotted_name_is_refused_before_any_file_or_statement()
+    test_server_error_keeps_its_sqlstate_below_max_errors()

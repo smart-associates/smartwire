@@ -35,6 +35,9 @@ Rules:
 * ``max_errors=0`` (the default): one bad row fails the whole load and
   nothing is inserted. ``max_errors=n``: up to n bad rows are left out, and
   the result counts and names them. A row is never dropped in silence.
+  BadRowsError comes only when the logged bad rows are more than
+  max_errors. Any other server error of the INSERT keeps its own class and
+  SQLSTATE, with the logged bad rows in its ``bad_rows`` attribute.
 * The load runs in the caller's transaction. With autocommit off the helper
   never commits. Under autocommit the helper runs CREATE TABLE and the
   INSERT in one transaction of its own. A table that the helper created
@@ -963,7 +966,15 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
                         cur.execute(insert_sql)
                     except core.DatabaseError as exc:
                         bad = _bad_rows(work, cols, line_of)
-                        if bad:
+                        # Review of the Rust port #1118: the server fails
+                        # the INSERT for the bad rows only when they reach
+                        # MAXERRORS (max_errors + 1). With fewer logged bad
+                        # rows the statement failed for another reason (a
+                        # cancel, a full disk, ...): the caller must see
+                        # that error with its own SQLSTATE, not "max_errors
+                        # reached". The bad rows go with it.
+                        exc.bad_rows = bad
+                        if len(bad) > max_errors:
                             raise BadRowsError(
                                 "%s: the server refused %d of %d rows, and "
                                 "max_errors is %d, so nothing is loaded: %s"
