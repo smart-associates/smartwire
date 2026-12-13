@@ -653,9 +653,11 @@ check(no_new_dirs() && "ROLLBACK" in fd.seen, "10: the work directory is removed
 # ---- 11. TRANSACTION GUARD: the driver's own ROLLBACK passes the guard -----------------------------
 fg = fake(); cg = conn(fg)
 SW.set_query_timeout!(cg, 0.3)
-e = threw(() -> SW.transaction(cg) do
-    SW.query(cg, "SLOW")
-end)
+e = within(30, "11: the timeout in the block") do
+    threw(() -> SW.transaction(cg) do
+        SW.query(cg, "SLOW")
+    end)
+end
 SW.set_query_timeout!(cg, 0)
 check(e isa SW.SmartWireError && e.sqlstate == "57014" && fg.seen[end] == "ROLLBACK" && !cg.in_tx && !cg.tx_block,
       "11: a timeout inside transaction(): the driver's ROLLBACK is sent: $(emsg(e)) $(fg.seen[end-2:end])")
