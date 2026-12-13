@@ -526,7 +526,7 @@ def test_the_npm_manifest_obeys_the_npm_rules():
     assert {"netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
             "puredata-system-for-analytics"} <= set(pkg["keywords"])
     assert "Tested on NPS 7.2 and NPS 11.2" in pkg["description"]
-    assert pkg["files"] == ["dist/", "session-settings.json", "catalog-queries.json", "README.md", "LICENSE"]
+    assert pkg["files"] == ["dist/", "session-settings.json", "catalog-queries.json", "bulk-load.json", "README.md", "LICENSE"]
     assert "dependencies" not in pkg, "the driver has no runtime dependency"
     # npm runs these scripts at "npm publish" and at "npm pack". None may exist:
     # the publish job must run no code of the repository.
