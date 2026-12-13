@@ -59,7 +59,7 @@ SW.transaction(c) do
     inner[] = threw(() -> SW.transaction(() -> 1, c))
     SW.query(c, "SELECT 1")
 end
-check(inner[] isa SW.SmartWireError && occursin("nested", inner[].msg) && f.seen[n0+1:end] == ["BEGIN", "SELECT 1", "COMMIT"],
+check(inner[] isa SW.SmartWireError && startswith(inner[].msg, "nested SmartWire.transaction") && f.seen[n0+1:end] == ["BEGIN", "SELECT 1", "COMMIT"],
       "a nested transaction is refused, nothing is sent for it")
 # A transaction that is open or failed before the block.
 SW.query(c, "BEGIN")

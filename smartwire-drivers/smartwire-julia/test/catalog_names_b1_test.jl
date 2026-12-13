@@ -86,7 +86,7 @@ check(occursin("objtype LIKE 'external table'", last_sql(f)), "an object type is
 threw(() -> Cat.columns(c, "admin", "icx_straße"))  # no row: the SQL is the proof
 check(occursin("schema = 'ADMIN'", last_sql(f)) && occursin("'ICX_STRAßE'", last_sql(f)), "columns: a plain relation with ß finds ICX_STRAßE ($(last_sql(f)))")
 check(cases_asked(f) == 1, "identifier_case is read once for the connection ($(cases_asked(f)) reads)")
-Cat.databases(c; pattern="sw%"); Cat.schemas(c; database="swtest"); Cat.views(c; pattern="v%"); Cat.procedures(c; pattern="p%")
+Cat.databases(c; pattern="sw%"); Cat.schemas(c; database="mydb"); Cat.views(c; pattern="v%"); Cat.procedures(c; pattern="p%")
 Cat.synonyms(c; pattern="s%"); Cat.sequences(c; pattern="q%"); Cat.plain_views(c; pattern="v%"); Cat.objects(c; pattern="o%")
 Cat.users(c; pattern="adm%"); Cat.groups(c; pattern="g%"); Cat.group_members(c; group="g%", user="u%")
 Cat.functions(c; pattern="f%"); Cat.aggregates(c; pattern="a%"); Cat.table_sizes(c; pattern="t%"); Cat.sessions(c; user="adm%", database="sw%")
@@ -118,7 +118,7 @@ threw(() -> Cat.fetch(c, "columns"; schema="admin", relation="lower_t"))
 check(occursin("schema = 'admin'", last_sql(f)) && occursin("'lower_t'", last_sql(f)), "the generic fetch does not fold ($(last_sql(f)))")
 
 # export_ddl
-ROWS["_v_schema"] = Vector{Any}[Any["SWDB", "ADMIN", "ADMIN", 3]]
+ROWS["_v_schema"] = Vector{Any}[Any["DB1", "ADMIN", "ADMIN", 3]]
 n0 = length(f.seen)
 check(Cat.export_ddl(c, "admin") == String[], "export_ddl(conn, \"admin\") exports ADMIN")
 check(any(q -> occursin("_v_schema", q) && occursin("schema LIKE 'ADMIN'", q), f.seen[n0+1:end]), "export_ddl: the schema check asks for ADMIN")
