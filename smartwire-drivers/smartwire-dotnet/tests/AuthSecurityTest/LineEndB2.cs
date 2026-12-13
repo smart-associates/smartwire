@@ -28,6 +28,7 @@ internal static class LineEndB2
 
     public static void Run()
     {
+        QuotedSetName();
         // (a) The DDL fragment check: a ';' after a bare CR is code.
         // The refusal must name the ';': a check that waits for LF reads the
         // whole rest as comment and refuses for the wrong reason (a comment
@@ -92,5 +93,30 @@ internal static class LineEndB2
         // The REMOTESOURCE rewrite: the option after a bare CR is code.
         string rs = RemoteSource.Rewrite("INSERT INTO t SELECT * FROM EXTERNAL 'f' --c\rUSING (REMOTESOURCE 'dotnet')")!;
         T.Check(rs.EndsWith("REMOTESOURCE 'odbc')"), $"REMOTESOURCE after '--c' CR must be rewritten: {rs}");
+    }
+
+    // QUOTED SET NAME (review of #1126): SET "DATESTYLE" and SET "datestyle"
+    // change the DateStyle on NPS too, so the guard must refuse them.
+    static void QuotedSetName()
+    {
+        foreach (var q in new[] { "SET \"DATESTYLE\" TO 'SQL'", "SET \"datestyle\" TO 'SQL'", "SET SESSION \"DateStyle\" TO 'SQL'",
+                                  "SET /*c*/ \"datestyle\" = 'SQL'", "SELECT 1; SET \"datestyle\" TO 'SQL'" })
+            T.Check(SmartWireConnection.SetsDatestyle(q), $"B2 quoted SET name: refused: {q}");
+        foreach (var q in new[] { "SET \"datestyle2\" TO 'x'", "SET \"date\"\"style\" TO 'x'", "SELECT '\"datestyle\"'",
+                                  "SET \"session\" TO 1", "SET \"datestyle" })
+            T.Check(!SmartWireConnection.SetsDatestyle(q), $"B2 quoted SET name: not refused: {q}");
+        // Through the command: refused before any byte is sent.
+        using var f = new LoadNps();
+        using var c = f.Open();
+        int before;
+        lock (f.Sql) before = f.Sql.Count;
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = "SET \"datestyle\" TO 'SQL'";
+        Exception? e = null;
+        try { cmd.ExecuteNonQuery(); } catch (Exception x) { e = x; }
+        int after;
+        lock (f.Sql) after = f.Sql.Count;
+        T.Check(e is SmartWireException && e.Message.StartsWith("SET DATESTYLE is refused", StringComparison.Ordinal) && after == before,
+            $"B2 quoted SET name: the command refuses it before the send: {e?.Message}");
     }
 }

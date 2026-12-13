@@ -43,7 +43,7 @@ static List<object?[]> Read(SmartWireConnection c, string sql)
 }
 static string V(object? v) => v switch { null => "<null>", byte[] b => "0x" + Convert.ToHexString(b), _ => Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture)! };
 
-string[] tables = { "ICX_DOTNET_B2_LDD", "ICX_DOTNET_B2_NEW", "ICX_DOTNET_B2_EX", "ICX_DOTNET_B2_CSV", "ICX_DOTNET_B2_BAD", "ICX_DOTNET_B2_TX", "ICX_DOTNET_B2_ESC", "ICX_DOTNET_B2_STRAßE", "ICX_DOTNET_B2_OWN" };
+string[] tables = { "ICX_DOTNET_B2_LDD", "ICX_DOTNET_B2_NEW", "ICX_DOTNET_B2_EX", "ICX_DOTNET_B2_CSV", "ICX_DOTNET_B2_BAD", "ICX_DOTNET_B2_TX", "ICX_DOTNET_B2_ESC", "ICX_DOTNET_B2_STRAßE", "ICX_DOTNET_B2_OWN", "ICX_DOTNET_B2_TRIM" };
 // A private temporary root: the load work directories go here, not into the
 // shared temporary directory that the tests of other drivers check.
 string tmp = Path.GetFullPath(Directory.CreateTempSubdirectory("dnb2-live-").FullName);
@@ -134,6 +134,8 @@ try
             var badRows = new List<object?[]> { new object?[] { 1, "2024-01-01" }, new object?[] { 2, "2024-13-45" }, new object?[] { 3, "2024-03-03" } };
             var e0 = Catch(() => c.LoadRows("icx_dotnet_b2_bad", badRows)) as SmartWireException;
             Check(e0 is { SqlState: "22000" } && e0.BadRows.Count == 1 && e0.BadRows[0].Row == 2 && e0.BadRows[0].Column == "D", $"one bad row fails the load with max_errors 0: {Show(e0)}");
+            Check(e0 is not null && !e0.Message.Contains("2024-13-45") && e0.BadRows[0].Reason.Contains("2024-13-45"),
+                "exception privacy: the message has no field value; BadRows keeps the server reason");
             Check(c.State == ConnectionState.Open && Convert.ToInt32(One(c, "SELECT 1")) == 1, "the connection works after the failed load (parser abort read to 'Z')");
             Check(Convert.ToInt32(One(c, "SELECT COUNT(*) FROM ICX_DOTNET_B2_BAD")) == 0, "nothing is loaded after the failed load");
             r = c.LoadRows("icx_dotnet_b2_bad", badRows, maxErrors: 1);
@@ -165,6 +167,16 @@ try
             Check(r.Table.EndsWith(".\"ICX_DOTNET_B2_STRAßE\"") && Convert.ToInt32(One(c, "SELECT COUNT(*) FROM ICX_DOTNET_B2_STRAßE")) == 1, $"ß: {r.Table}");
 
             // 8. A plain dotted name is refused before any statement.
+            // NAME TRIM: blanks around a plain name are not part of it.
+            var rt = c.LoadRows(" icx_dotnet_b2_trim ", new List<object?[]> { new object?[] { 1 } }, new SmartWireLoadColumn[] { (" a ", "INTEGER") });
+            Check(rt.Table == "\"ADMIN\".\"ICX_DOTNET_B2_TRIM\"" || rt.Table.EndsWith(".\"ICX_DOTNET_B2_TRIM\"", StringComparison.Ordinal),
+                $"name trim: \" icx_dotnet_b2_trim \" loads ICX_DOTNET_B2_TRIM: {rt}");
+            Check(Convert.ToInt32(One(c, "SELECT A FROM ICX_DOTNET_B2_TRIM")) == 1, "name trim: the column \" a \" is A");
+            // QUOTED SET NAME: SET "datestyle" is refused before the send, and dates stay ISO.
+            var ds = Catch(() => Run(c, "SET \"datestyle\" TO 'SQL'"));
+            Check(ds is SmartWireException && ds.Message.StartsWith("SET DATESTYLE is refused", StringComparison.Ordinal)
+                  && Convert.ToDateTime(One(c, "SELECT DATE '2024-01-02'")) == new DateTime(2024, 1, 2),
+                $"SET \"datestyle\" is refused and dates still read: {Show(ds)}");
             var dot = Catch(() => c.LoadRows("icx.dotnet_b2", new List<object?[]> { new object?[] { 1 } }, new SmartWireLoadColumn[] { ("a", "INTEGER") }));
             Check(dot is ArgumentException, $"a plain dotted name is refused: {Show(dot)}");
             Check(Convert.ToInt32(One(c, "SELECT 1")) == 1, "the connection works at the end");

@@ -779,7 +779,10 @@ foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}
 ```
 
 - **Names.** A plain name folds to the case of the server (`orders` loads
-  ORDERS, `straße` loads STRAßE); a name in double quotes keeps its case. The
+  ORDERS, `straße` loads STRAßE); a name in double quotes keeps its case.
+  Blanks around a name are not part of it, as in SQL (the CSV header
+  `id, name` gives ID and NAME); a quoted name keeps the blanks inside its
+  quotes. The
   load uses `Catalog.FoldName`, the one fold of the driver. The load refuses
   these names before any statement, with `ArgumentException`: an empty quoted
   name, a plain name with a double quote, a quoted name that is not complete,
@@ -817,12 +820,17 @@ foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}
   `OperationCanceledException`); it carries `BadRows` and `RowsSent` too.
   A log file that the driver cannot read is a WARNING and never replaces
   the error or the result. The WARNING about rejected rows names the row,
-  the column and the type only; the server reason, which can quote the
-  value, is in `BadRows` and in `DebugLog`.
+  the column, the type and the error class only, and so does the message
+  of every load exception (a character that cannot load is named by its
+  code point); the server reason, which can quote the value, is in
+  `BadRows` and in `DebugLog`.
 - **Transactions.** With no open transaction the load runs CREATE TABLE and
   the INSERT in one transaction of its own: a failure leaves neither the
   table nor rows. In your transaction (`BeginTransaction()`) the load never
   commits; after a failed load call `Rollback()`.
+- **Rules file.** A key or a value of `bulk-load.json` that the driver does
+  not implement (a new `csv_rules` key, an unknown encoding or float form)
+  is an error at load time, never a silent default.
 - **Files.** The temporary directory (mode 0700 on Unix; the user's
   temporary directory on Windows) and the file (mode 0600) are inside
   `LocalDataDir` when it is set. During the load the driver sends only that
@@ -860,6 +868,15 @@ foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}
   and the rollback of a load) are never refused after a cancel or a
   timeout. A `Commit()` of a transaction that a cancel aborted sends
   ROLLBACK and throws SQLSTATE 40000.
+- `SET "DATESTYLE"` and `SET "datestyle"` are now refused like
+  `SET DATESTYLE`: NPS accepts the quoted name, and the driver then reads
+  dates wrongly.
+- `FoldName` (and so every catalog function) drops the blanks around a
+  name: `" id "` finds ID.
+- With `LocalDataDir` set, a server path with the Windows `\\?\` prefix is
+  checked only in its normal form (prefix removed, `..` resolved). Before,
+  a `..` in such a path could pass the check when `LocalDataDir` had the
+  prefix too.
 
 ## Client type and REMOTESOURCE (#107)
 

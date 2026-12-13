@@ -2956,11 +2956,22 @@ public sealed class WireProtocol : IDisposable
         return served;
     }
 
+    /// <summary>Windows: the path without a \\?\ or \\?\UNC\ prefix. A
+    /// prefixed path skips the normalisation of GetFullPath ('..' stays), and
+    /// the server cannot read such a path in SQL text.</summary>
+    internal static string NoVerbatim(string path) =>
+        path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + path[8..]
+        : path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..]
+        : path;
+
+    /// <summary>WINDOWS CONTAINMENT: strip the prefix, resolve, strip again.</summary>
+    internal static string NormalFullPath(string path) => NoVerbatim(Path.GetFullPath(NoVerbatim(path)));
+
     /// <summary>The full form of a path that the server names, for the
     /// guard's comparison; null when the path cannot be resolved.</summary>
     private static string? FullOrNull(string path)
     {
-        try { return Path.GetFullPath(path); }
+        try { return NormalFullPath(path); }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException) { return null; }
     }
 
@@ -2975,12 +2986,28 @@ public sealed class WireProtocol : IDisposable
     /// often does not exist yet (an unload creates it), so the DIRECTORY is
     /// canonicalised and the file name re-attached.
     /// </remarks>
+    /// <summary>Test seam: the containment check of a server path; the
+    /// resolved path, or null with the refusal in <paramref name="refused"/>.</summary>
+    internal string? CheckExtPathForTest(string candidate, out string? refused)
+    {
+        _extRefused = null;
+        string? r = CheckedExtTabPath(candidate);
+        refused = _extRefused;
+        _extRefused = null;
+        return refused is null ? r : null;
+    }
+
     private string? CheckedExtTabPath(string candidate)
     {
         if (LocalDataDir is null) return candidate;   // unset: unchanged
 
+        // WINDOWS CONTAINMENT (review of #1126): GetFullPath does not remove
+        // '..' from a \\?\ path, so "\\?\C:\root\..\x" stayed "inside" a root
+        // given as "\\?\C:\root". Every path is checked in its normalised
+        // form only: the prefix goes before the resolve and again after it.
+        candidate = NoVerbatim(candidate);
         string root;
-        try { root = Path.GetFullPath(LocalDataDir); }
+        try { root = NormalFullPath(LocalDataDir); }
         catch (Exception e)
         {
             ExtRefuse($"external-table containment: LocalDataDir \"{LocalDataDir}\" cannot be resolved: {e.Message}");
@@ -2988,7 +3015,7 @@ public sealed class WireProtocol : IDisposable
         }
         // Resolve symlinks where the framework can, so a link out of the
         // allowlist cannot smuggle a path past a purely lexical comparison.
-        try { root = Path.TrimEndingDirectorySeparator(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root); }
+        try { root = Path.TrimEndingDirectorySeparator(NoVerbatim(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root)); }
         catch { /* not a link, or unresolvable: use the lexical form */ }
 
         // #466: a relative name resolves against LocalDataDir, not the process
@@ -3005,8 +3032,8 @@ public sealed class WireProtocol : IDisposable
                         + "whose final component is not a file name");
                 return null;
             }
-            string dirFull = Path.GetFullPath(string.IsNullOrEmpty(dir) ? "." : dir);
-            try { dirFull = new DirectoryInfo(dirFull).ResolveLinkTarget(true)?.FullName ?? dirFull; }
+            string dirFull = NormalFullPath(string.IsNullOrEmpty(dir) ? "." : dir);
+            try { dirFull = NoVerbatim(new DirectoryInfo(dirFull).ResolveLinkTarget(true)?.FullName ?? dirFull); }
             catch { /* not a link */ }
             resolved = Path.Combine(dirFull, name);
         }

@@ -214,6 +214,10 @@ internal sealed class CatalogQueries
         return sb.ToString();
     }
 
+    /// <summary>The name without the SQL blanks (space, tab, CR, LF, FF, VT)
+    /// around it.</summary>
+    internal static string TrimName(string text) => text.Trim(' ', '\t', '\r', '\n', '\f', '\v');
+
     /// <summary>A name as an SQL statement reads it. A plain name folds the
     /// way the server folds an unquoted name (the fold row of
     /// <paramref name="identifierCase"/>). A name in double quotes keeps its
@@ -224,6 +228,10 @@ internal sealed class CatalogQueries
     internal string FoldName(string? identifierCase, string text)
     {
         ArgumentNullException.ThrowIfNull(text);
+        // NAME TRIM (review of jdbc #1117): blanks around a name are not part
+        // of it, as in SQL ("id, name" gives NAME). A quoted name keeps the
+        // blanks inside its quotes.
+        text = TrimName(text);
         if (text.StartsWith('"'))
         {
             string? body = text.Length >= 2 && text.EndsWith('"') ? text[1..^1] : null;

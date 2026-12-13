@@ -120,7 +120,60 @@ internal sealed class LoadRules
         foreach (var name in new[] { "escape_rules", "csv_rules" })
             if (!root.TryGetProperty(name, out var e) || e.ValueKind != JsonValueKind.Object)
                 throw new SmartWireException($"bulk-load.json: '{name}' must be an object");
+        CheckRuleKeys(root);
         return new LoadRules(root);
+    }
+
+    /// <summary>RULE KEYS (review of jdbc #1117): every key of csv_rules and
+    /// escape_rules, and every encoding, form and kind value, is one that
+    /// this reader implements. Another key or value is an error at load
+    /// time, never a silent hard-coded behaviour.</summary>
+    private static void CheckRuleKeys(JsonElement root)
+    {
+        static SmartWireException Bad(string what) => new($"bulk-load.json: {what}; this driver does not implement it");
+        static string? S(JsonElement o, string k) => o.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        static bool IsBool(JsonElement o, string k) => o.TryGetProperty(k, out var v) && v.ValueKind is JsonValueKind.True or JsonValueKind.False;
+        static bool OneChar(JsonElement e) => e.ValueKind == JsonValueKind.String && e.GetString()!.Length == 1;
+
+        var csv = root.GetProperty("csv_rules");
+        var csvKeys = new HashSet<string> { "encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends", "skip_empty_lines", "conflict_kind", "about" };
+        foreach (var p in csv.EnumerateObject())
+            if (!csvKeys.Contains(p.Name)) throw Bad($"csv_rules has the key '{p.Name}'");
+        if (S(csv, "encoding") != "utf-8") throw Bad($"csv_rules.encoding is '{S(csv, "encoding")}' (only utf-8 is known)");
+        if (S(csv, "unquoted_empty") != "null") throw Bad($"csv_rules.unquoted_empty is '{S(csv, "unquoted_empty")}' (only null is known)");
+        if (S(csv, "quoted_empty") != "empty_string") throw Bad($"csv_rules.quoted_empty is '{S(csv, "quoted_empty")}' (only empty_string is known)");
+        if (!IsBool(csv, "strip_bom")) throw Bad("csv_rules.strip_bom is not true or false");
+        if (!IsBool(csv, "skip_empty_lines")) throw Bad("csv_rules.skip_empty_lines is not true or false");
+        var ends = csv.TryGetProperty("record_ends", out var re) && re.ValueKind == JsonValueKind.Array
+            ? re.EnumerateArray().Select(x => x.ValueKind == JsonValueKind.String ? x.GetString() : null).ToHashSet() : null;
+        if (ends is null || !ends.SetEquals(new[] { "\r\n", "\n", "\r" }))
+            throw Bad("csv_rules.record_ends is not [CR LF, LF, CR] (the only record ends that the reader knows)");
+        var kinds = root.TryGetProperty("value_kinds", out var vk) && vk.ValueKind == JsonValueKind.Array
+            ? vk.EnumerateArray().Select(r => S(r, "kind")).ToHashSet() : new HashSet<string?>();
+        if (!kinds.Contains(S(csv, "conflict_kind"))) throw Bad($"csv_rules.conflict_kind is '{S(csv, "conflict_kind")}', not a value kind");
+
+        var esc = root.GetProperty("escape_rules");
+        var escKeys = new HashSet<string> { "delimiter", "escape", "null_marker", "record_end", "escaped_characters", "refused_characters", "about", "proof" };
+        foreach (var p in esc.EnumerateObject())
+            if (!escKeys.Contains(p.Name)) throw Bad($"escape_rules has the key '{p.Name}'");
+        foreach (var k in new[] { "delimiter", "escape", "null_marker", "record_end" })
+            if (S(esc, k) is not { Length: > 0 } t || t.Any(ch => ch > 0x7F)) throw Bad($"escape_rules.{k} is not an ASCII text");
+        if (S(esc, "escape")!.Length != 1) throw Bad("escape_rules.escape is not one character");
+        foreach (var k in new[] { "escaped_characters", "refused_characters" })
+            if (!esc.TryGetProperty(k, out var a) || a.ValueKind != JsonValueKind.Array || !a.EnumerateArray().All(OneChar))
+                throw Bad($"escape_rules.{k} is not a list of single characters");
+
+        foreach (var r in root.GetProperty("column_encodings").EnumerateArray())
+            if (S(r, "encoding") is not ("latin9" or "utf-8" or "ascii" or "binary"))
+                throw Bad($"column_encodings has the encoding '{S(r, "encoding")}' (known: latin9, utf-8, ascii, binary)");
+        foreach (var r in root.GetProperty("float_text_rules").EnumerateArray())
+            if (S(r, "form") is not ("positional" or "shortest"))
+                throw Bad($"float_text_rules has the form '{S(r, "form")}' (known: positional, shortest)");
+        foreach (var r in root.GetProperty("text_rules").EnumerateArray())
+            if (S(r, "kind") is not ("integer" or "decimal" or "float" or "boolean" or "date" or "timestamp" or "time" or "text"))
+                throw Bad($"text_rules has the kind '{S(r, "kind")}', which cannot come from CSV text");
+        foreach (var r in root.GetProperty("value_refusals").EnumerateArray())
+            if (!IsBool(r, "ignore_case")) throw Bad("value_refusals.ignore_case is not true or false");
     }
 
     internal JsonElement Section(string name) => Doc.GetProperty(name);
@@ -288,7 +341,7 @@ internal sealed class LoadWriter
         foreach (char c in _refused)
             if (s.Contains(c)) throw new LoadValueException($"the character U+{(int)c:X4} cannot load (the server refuses it)");
         foreach (var (pattern, reason) in col.Refusals)
-            if (pattern.IsMatch(s)) throw new LoadValueException($"'{s}' cannot load into {col.SqlType}: {reason}");
+            if (pattern.IsMatch(s)) throw new LoadValueException($"the value cannot load into {col.SqlType}: {reason}");
         var sb = new StringBuilder(s.Length + 8);
         foreach (char c in s)
         {
@@ -318,8 +371,9 @@ internal sealed class LoadWriter
     private static string Describe(string text, int i)
     {
         int cp = char.IsSurrogatePair(text, i) ? char.ConvertToUtf32(text, i) : text[i];
-        string ch = char.IsSurrogatePair(text, i) ? text.Substring(i, 2) : text[i].ToString();
-        return $"{ch} (U+{cp:X4})";
+        // EXCEPTION PRIVACY (review of jdbc #1117): the code point and the
+        // position name the problem; the text of the value stays out.
+        return $"U+{cp:X4} at character {i + 1} of the value";
     }
 }
 
@@ -360,7 +414,7 @@ internal sealed class LoadTextRules
     {
         foreach (var (pattern, kind) in _rules)
             if (pattern.IsMatch(text) && Converts(kind, text)) return kind;
-        throw new SmartWireException($"bulk-load.json text_rules: no rule reads the value '{text}'");
+        throw new SmartWireException($"bulk-load.json text_rules: no rule reads a value of {text.Length} characters");
     }
 }
 
@@ -371,7 +425,7 @@ internal abstract class LoadSource
     /// <summary>The kind of a column whose values conflict (LoadCsv: text), or null (LoadRows: an error).</summary>
     internal abstract string? ConflictKind { get; }
     /// <summary>The CSV line of each record (LoadCsv), else null.</summary>
-    internal virtual List<long>? LineOf => null;
+    internal virtual CsvLineMap? LineOf => null;
     /// <summary>Pass 1: the statistics of every value. Returns the row count.</summary>
     internal abstract long Pass1(List<LoadCol> cols, LoadRules doc, int[] version);
     /// <summary>Pass 2: write the records. Returns the row count.</summary>
@@ -432,6 +486,11 @@ internal static class BulkLoad
     internal static void CheckLoadName(string what, string name)
     {
         CheckName(what, name);
+        // NAME TRIM: the same trim as FoldName, so " a.b " is refused as a
+        // plain dotted name and ' "x" ' is a quoted name.
+        name = CatalogQueries.TrimName(name);
+        if (name.Length == 0)
+            throw new ArgumentException($"{what} must be a non-empty name, not only blanks", what);
         if (name.StartsWith('"'))
         {
             string? inner = name.Length >= 2 && name.EndsWith('"') ? name[1..^1] : null;
@@ -815,10 +874,7 @@ internal static class BulkLoad
     /// <summary>Windows: a path with the \\?\ prefix (from a link target or
     /// a long-path API) is not a path that the server can read in SQL text.
     /// The work directory that goes into SQL never has it.</summary>
-    internal static string NoVerbatimPrefix(string path) =>
-        path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + path[8..]
-        : path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..]
-        : path;
+    internal static string NoVerbatimPrefix(string path) => Protocol.WireProtocol.NoVerbatim(path);
 
     /// <summary>A new private directory: mode 0700 on Unix (the ACL of the
     /// user's temporary directory on Windows), inside LocalDataDir when it is
@@ -829,7 +885,7 @@ internal static class BulkLoad
         {
             if (localDataDir is null)
                 return NoVerbatimPrefix(Path.GetFullPath(Directory.CreateTempSubdirectory("smartwire-load-").FullName));
-            string root = Path.GetFullPath(localDataDir);
+            string root = Protocol.WireProtocol.NormalFullPath(localDataDir);
             try { root = new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root; }
             catch (IOException) { /* not a link */ }
             root = NoVerbatimPrefix(Path.TrimEndingDirectorySeparator(root));
@@ -871,7 +927,7 @@ internal static class BulkLoad
     /// <summary>Test seam: runs before the read of each server log file.</summary>
     internal static Action<string>? BeforeReadLogHook;
 
-    private static List<SmartWireBadRow> ReadBadRows(string work, List<LoadCol> cols, List<long>? lineOf)
+    private static List<SmartWireBadRow> ReadBadRows(string work, List<LoadCol> cols, CsvLineMap? lineOf)
     {
         var bad = new List<SmartWireBadRow>();
         string[] files;
@@ -899,7 +955,7 @@ internal static class BulkLoad
                     long row = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
                     int colNo = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
                     string column = colNo > 0 && colNo <= cols.Count ? cols[colNo - 1].Name : colNo.ToString(CultureInfo.InvariantCulture);
-                    long? at = lineOf is not null && row > 0 && row <= lineOf.Count ? lineOf[(int)(row - 1)] : null;
+                    long? at = lineOf?.LineOf(row);
                     found.Add(new SmartWireBadRow(row, at, column, m.Groups[3].Value.Trim(), m.Groups[4].Value.Trim()));
                 }
             }
@@ -913,13 +969,24 @@ internal static class BulkLoad
         return bad;
     }
 
-    /// <summary>The bad rows for a WARNING: row, line, column and type,
-    /// never the server reason (it can quote the field).</summary>
+    /// <summary>The bad rows for a WARNING or an exception message: row,
+    /// line, column, type and the error class, never the field content
+    /// (LOG and EXCEPTION PRIVACY, review of jdbc #1117). The full server
+    /// reason stays in BadRows.</summary>
     private static string DescribeBadPrivate(IReadOnlyList<SmartWireBadRow> bad)
     {
         string shown = string.Join("; ", bad.Take(10).Select(b =>
-            $"row {b.Row}{(b.Line is { } l ? $" line {l}" : "")} (column {b.Column}, {b.Type})"));
+            $"row {b.Row}{(b.Line is { } l ? $" line {l}" : "")} (column {b.Column}, {b.Type}){(ErrorClass(b.Reason) is { Length: > 0 } k ? ": " + k : "")}"));
         return bad.Count > 10 ? $"{shown}; and {bad.Count - 10} more" : shown;
+    }
+
+    /// <summary>The error class of an NPS bad-row reason: the text before the
+    /// quoted field content ('month greater than 12, "2024-13-45"' gives
+    /// 'month greater than 12').</summary>
+    internal static string ErrorClass(string reason)
+    {
+        int q = reason.IndexOfAny(new[] { '"', '\'', '[' });
+        return (q < 0 ? reason : reason[..q]).TrimEnd(' ', ',', ':');
     }
 
     private static string DescribeBad(IReadOnlyList<SmartWireBadRow> bad)
@@ -947,7 +1014,7 @@ internal static class BulkLoad
 
     private static async ValueTask<SmartWireLoadResult> ExecuteA(SmartWireConnection conn, LoadRules doc, int[] version, string label,
         string qualified, List<LoadCol> cols, string? createSql, string data, string work, long sent, int maxErrors,
-        List<long>? lineOf, bool async, CancellationToken ct)
+        CsvLineMap? lineOf, bool async, CancellationToken ct)
     {
         var options = new List<string>();
         var seenOptions = new HashSet<string>(StringComparer.Ordinal);
@@ -1013,13 +1080,13 @@ internal static class BulkLoad
                     // own SQLSTATE, with the bad rows attached.
                     if (logged.Count > maxErrors)
                         throw new SmartWireException(
-                            $"{label}: the server refused {logged.Count} of {sent} rows, and max_errors is {maxErrors}, so nothing is loaded: {DescribeBad(logged)}{Kept(ownTx)}",
+                            $"{label}: the server refused {logged.Count} of {sent} rows, and max_errors is {maxErrors}, so nothing is loaded: {DescribeBadPrivate(logged)}{Kept(ownTx)}",
                             BadRowsState, e) { BadRows = logged, RowsSent = sent };
                     // README: every load error carries RowsSent and the logged
                     // bad rows (none here is an empty list), with the SQLSTATE
                     // and the message of the server error.
                     throw new SmartWireException(
-                        logged.Count > 0 ? $"{e.Message} (the server also logged bad rows: {DescribeBad(logged)})" : e.Message,
+                        logged.Count > 0 ? $"{e.Message} (the server also logged bad rows: {DescribeBadPrivate(logged)})" : e.Message,
                         e.SqlState, e) { BadRows = logged, RowsSent = sent, DecodeOnly = e.DecodeOnly };
                 }
                 catch (OperationCanceledException e) when (e is not SmartWireLoadCanceledException)
@@ -1031,7 +1098,7 @@ internal static class BulkLoad
                     // and RowsSent, as the SmartWireException path does.
                     var logged = ReadBadRows(work, cols, lineOf);
                     throw new SmartWireLoadCanceledException(
-                        logged.Count > 0 ? $"{e.Message} (the server also logged bad rows: {DescribeBad(logged)})" : e.Message,
+                        logged.Count > 0 ? $"{e.Message} (the server also logged bad rows: {DescribeBadPrivate(logged)})" : e.Message,
                         e, e.CancellationToken) { BadRows = logged, RowsSent = sent };
                 }
                 finally { served = wire.LoadExpectEnd(); }
@@ -1048,7 +1115,7 @@ internal static class BulkLoad
                     // MAXERRORS should have failed the statement; a load never
                     // drops a row in silence.
                     throw new SmartWireException(
-                        $"{label}: the server inserted {inserted} of {sent} rows, and max_errors is {maxErrors}: {(bad.Count > 0 ? DescribeBad(bad) : "no bad row is logged")}{Kept(ownTx)}",
+                        $"{label}: the server inserted {inserted} of {sent} rows, and max_errors is {maxErrors}: {(bad.Count > 0 ? DescribeBadPrivate(bad) : "no bad row is logged")}{Kept(ownTx)}",
                         BadRowsState) { BadRows = bad, RowsSent = sent };
             }
             if (tx is not null)
@@ -1166,6 +1233,43 @@ internal sealed class RowsSource : LoadSource
     }
 }
 
+/// <summary>SPARSE CSV LINE MAP (review of jdbc #1117): the file line of
+/// each sent record, for the bad rows. One entry per record would cost 8
+/// bytes a row (1.6 GB for 200 million rows). The map keeps only the
+/// records where the step from record to line changes (after a skipped
+/// empty line or a quoted line break); every other record is its last
+/// entry plus the record distance.</summary>
+internal sealed class CsvLineMap
+{
+    private readonly List<(long Record, long Line)> _breaks = new();
+    internal long Count { get; private set; }
+    /// <summary>The number of kept entries (for the tests).</summary>
+    internal int Entries => _breaks.Count;
+
+    internal void Clear() { _breaks.Clear(); Count = 0; }
+
+    /// <summary>Record Count + 1 starts on <paramref name="line"/>.</summary>
+    internal void Add(long line)
+    {
+        Count++;
+        if (_breaks.Count > 0 && _breaks[^1].Line + (Count - _breaks[^1].Record) == line) return;
+        _breaks.Add((Count, line));
+    }
+
+    /// <summary>The line of the 1-based record, or null when it is unknown.</summary>
+    internal long? LineOf(long record)
+    {
+        if (record < 1 || record > Count || _breaks.Count == 0) return null;
+        int lo = 0, hi = _breaks.Count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) / 2;
+            if (_breaks[mid].Record <= record) lo = mid; else hi = mid - 1;
+        }
+        return _breaks[lo].Line + (record - _breaks[lo].Record);
+    }
+}
+
 /// <summary>LoadCsv: the records of a CSV file (csv_rules of bulk-load.json).</summary>
 internal sealed class CsvSource : LoadSource
 {
@@ -1174,12 +1278,12 @@ internal sealed class CsvSource : LoadSource
     private readonly char? _quote;
     private readonly bool _header;
     private readonly JsonElement _rules;
-    private readonly List<long> _lineOf = new();
+    private readonly CsvLineMap _lineOf = new();
     internal CsvSource(string path, bool header, char delimiter, char? quote, JsonElement rules)
     { _path = path; _header = header; _delim = delimiter; _quote = quote; _rules = rules; }
     internal override string Label => "LoadCsv";
     internal override string? ConflictKind => CatalogQueries.Str(_rules, "conflict_kind");
-    internal override List<long>? LineOf => _lineOf;
+    internal override CsvLineMap? LineOf => _lineOf;
 
     /// <summary>(line, fields) of each record. A field is null for an
     /// unquoted empty field and "" for a quoted empty field.</summary>
@@ -1253,7 +1357,7 @@ internal sealed class CsvSource : LoadSource
                     continue;
                 }
                 if (state == AfterQuote)
-                    throw new ArgumentException($"LoadCsv: line {line}: the character '{c}' follows a closing quote");
+                    throw new ArgumentException($"LoadCsv: line {line}: the character U+{(int)c:X4} follows a closing quote");
                 if (state == Start && c == _quote) { state = Quoted; wasQuoted = true; continue; }
                 state = Unquoted;
                 buf.Append(c);

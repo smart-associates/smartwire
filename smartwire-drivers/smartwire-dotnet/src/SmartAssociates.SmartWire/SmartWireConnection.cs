@@ -1313,11 +1313,38 @@ public sealed class SmartWireConnection : DbConnection
         foreach (var p in StatementParts(sql))
         {
             if (KeywordFrom(p, 0, out int e) != "SET") continue;
-            string w = KeywordFrom(p, e, out int e2);
-            if (w is "SESSION" or "LOCAL") w = KeywordFrom(p, e2, out _);
+            string w = SetNameFrom(p, e, out int e2);
+            if (w is "SESSION" or "LOCAL") w = SetNameFrom(p, e2, out _);
             if (w == "DATESTYLE") return true;
         }
         return false;
+    }
+
+    /// <summary>QUOTED SET NAME (review of #1126): NPS accepts SET
+    /// "DATESTYLE" and SET "datestyle" (proven live on 7.2 and 11.2), so the
+    /// name after SET is a plain word or a double-quoted name, read by its
+    /// content ("" is one quote) and compared without case. A quoted
+    /// SESSION or LOCAL is returned with a mark, so it is never taken as
+    /// the keyword.</summary>
+    private static string SetNameFrom(string sql, int i, out int end)
+    {
+        string w = KeywordFrom(sql, i, out end);
+        if (w.Length > 0 || end >= sql.Length || sql[end] != '"') return w;
+        var sb = new System.Text.StringBuilder();
+        int j = end + 1;
+        while (j < sql.Length)
+        {
+            if (sql[j] == '"')
+            {
+                if (j + 1 < sql.Length && sql[j + 1] == '"') { sb.Append('"'); j += 2; continue; }
+                end = j + 1;
+                string name = sb.ToString().ToUpperInvariant();
+                return name is "SESSION" or "LOCAL" ? "\"" + name : name;
+            }
+            sb.Append(sql[j++]);
+        }
+        end = sql.Length;
+        return "";   // an unterminated quote: the server refuses the text
     }
 
     /// <summary>The statements of a SQL text, split at ';' outside quotes,

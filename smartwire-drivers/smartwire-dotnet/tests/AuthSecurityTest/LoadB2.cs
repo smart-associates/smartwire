@@ -125,6 +125,7 @@ internal static class LoadB2
         var e = Catch(() => c.LoadRows("ICX_B2_EX", Rows(new object?[] { 1, "ok" }, new object?[] { 2, "\u4e2d" })));
         T.Check(e is SmartWireException && e.Message.Contains("row 2") && e.Message.Contains("column V") && e.Message.Contains("LATIN9"),
             $"B2 latin9: the error names the row and the column: {Show(e)}");
+        T.Check(e is not null && e.Message.Contains("U+4E2D") && !e.Message.Contains("\u4e2d"), $"B2 exception privacy: the LATIN9 error gives the code point, not the text: {Show(e)}");
         T.Check(!f.SeenAfter(n).Any(s => s.StartsWith("INSERT") || s == "BEGIN"), "B2 latin9: no INSERT and no BEGIN was sent");
     }
 
@@ -425,6 +426,7 @@ internal static class LoadB2
         {
             var e = Catch(() => c.LoadRows("ICX_VAL", Rows(row)));
             T.Check(e is SmartWireException && e.Message.Contains("row 1") && e.Message.Contains(why), $"B2 values: {why}: {Show(e)}");
+            T.Check(e is not null && !e.Message.Contains("Infinity") && !e.Message.Contains("a\0b"), $"B2 exception privacy: the value is not in the message: {Show(e)}");
         }
         T.Check(!f.SeenAfter(n).Any(s => s.StartsWith("INSERT")), "B2 values: a refused value sends no INSERT");
         c.LoadRows("ICX_VAL", Rows(new object?[] { 1e-7, 1e-7, "x" }));
@@ -504,6 +506,25 @@ internal static class LoadB2
             "B2 windows: the \\\\?\\ prefix is removed");
         T.Check(BulkLoad.NoVerbatimPrefix(@"\\?\UNC\srv\share\d") == @"\\srv\share\d", "B2 windows: the \\\\?\\UNC\\ prefix gives \\\\server");
         T.Check(BulkLoad.NoVerbatimPrefix("/tmp/x") == "/tmp/x", "B2 windows: a Unix path is unchanged");
+        // WINDOWS CONTAINMENT (review of #1126): a \\?\ prefix goes before the
+        // resolve and again after it, so a '..' in a prefixed path cannot
+        // pass the inside-root check. Also a root given with the prefix.
+        {
+            string croot = Path.GetFullPath(Directory.CreateTempSubdirectory("dnb2w-").FullName);
+            try
+            {
+                char sep = Path.DirectorySeparatorChar;
+                var w = new WireProtocol { LocalDataDir = @"\\?\" + croot };
+                var esc = w.CheckExtPathForTest(@"\\?\" + croot + sep + ".." + sep + "outside" + sep + "x.nzlog", out var why);
+                T.Check(esc is null && why is not null && why.Contains("outside the configured LocalDataDir"),
+                    $"B2 windows containment: a '..' in a \\\\?\\ path is refused: {esc} / {why}");
+                var okp = w.CheckExtPathForTest(@"\\?\" + croot + sep + "sub" + sep + ".." + sep + "a.nzlog", out var why2);
+                T.Check(okp == Path.Combine(croot, "a.nzlog"), $"B2 windows containment: a prefixed path inside the root is checked in its normal form: {okp} / {why2}");
+                T.Check(WireProtocol.NormalFullPath(@"\\?\" + croot + sep + "a" + sep + ".." + sep + "b") == Path.Combine(croot, "b"),
+                    "B2 windows containment: the normal form has no prefix and no '..'");
+            }
+            finally { Directory.Delete(croot, true); }
+        }
         // The work directory inside LocalDataDir, joined with the platform separator.
         string root = Directory.CreateTempSubdirectory("dnb2r-").FullName;
         try
@@ -617,6 +638,11 @@ internal static class LoadB2
                     T.Check(e is null && r is { Inserted: 1, Rejected: 1 } && r.BadRows.Count == 1 && r.BadRows[0].Row == 2,
                         $"B2 portable open: the log in the work directory names the bad row: {Show(e)} {r}");
                     T.Check(!err.ToString().Contains("skipped the server load log"), $"B2 portable open: the log is not skipped: {err}");
+                    // LOCAL_DATA_DIR LOGS OFF LINUX (review of jdbc #1117): with
+                    // max_errors 0 the bad-rows error names the row.
+                    var z = Catch(() => c.LoadRows("ICX_PLOG", Rows(new object?[] { 3 }, new object?[] { "y" })));
+                    T.Check(z is SmartWireException { SqlState: "22000" } zs && zs.BadRows.Count == 1 && zs.BadRows[0].Row == 2 && zs.Message.Contains("row 2 (column A"),
+                        $"B2 portable open: max_errors 0 gives the bad-rows error naming row 2: {Show(z)}");
                 }
                 else if (swap == 2)
                 {
@@ -707,6 +733,78 @@ internal static class LoadB2
             }
         }
         finally { BulkLoad.BeforeReadLogHook = null; }
+        // SPARSE CSV LINE MAP: one entry per change of the record-to-line
+        // step, not one per record.
+        var map = new CsvLineMap();
+        for (long l = 2; l <= 100001; l++) map.Add(l);
+        T.Check(map.Entries == 1 && map.LineOf(1) == 2 && map.LineOf(50000) == 50001 && map.LineOf(100000) == 100001 && map.LineOf(100001) is null && map.LineOf(0) is null,
+            $"B2 line map: 100000 plain records keep 1 entry ({map.Entries})");
+        var sparse = new CsvLineMap();
+        long[] lines = { 2, 3, 5, 6, 9, 10, 11 };
+        foreach (var l in lines) sparse.Add(l);
+        T.Check(sparse.Entries == 3 && lines.Select((l, i) => sparse.LineOf(i + 1) == l).All(x => x),
+            $"B2 line map: a skipped line and a line break each add one entry ({sparse.Entries})");
+        // RULE KEYS: a key or a value of bulk-load.json that the reader does
+        // not implement is an error, never a silent hard-coded behaviour.
+        foreach (var (edit, word) in new (Action<JsonNode>, string)[]
+        {
+            (n => n["csv_rules"]!["trim_fields"] = true, "trim_fields"),
+            (n => n["csv_rules"]!["unquoted_empty"] = "empty_string", "unquoted_empty"),
+            (n => n["csv_rules"]!["quoted_empty"] = "null", "quoted_empty"),
+            (n => n["csv_rules"]!["record_ends"] = new JsonArray("\n"), "record_ends"),
+            (n => n["csv_rules"]!["encoding"] = "latin1", "csv_rules.encoding"),
+            (n => n["csv_rules"]!["conflict_kind"] = "blob", "conflict_kind"),
+            (n => n["escape_rules"]!["quote"] = "\"", "quote"),
+            (n => n["column_encodings"]![0]!["encoding"] = "ebcdic", "ebcdic"),
+            (n => n["float_text_rules"]![0]!["form"] = "scientific", "scientific"),
+            (n => n["text_rules"]![0]!["kind"] = "bytes", "bytes"),
+        })
+        {
+            var node = JsonNode.Parse(Encoding.UTF8.GetString(LoadRules.ShippedBytes()))!;
+            edit(node);
+            var e = Catch(() => LoadRules.Parse(node.ToJsonString()));
+            T.Check(e is SmartWireException && e.Message.Contains(word) && e.Message.Contains("does not implement"), $"B2 rule keys: {word} is refused: {Show(e)}");
+        }
+        T.Check(Catch(() => LoadRules.Parse(Encoding.UTF8.GetString(LoadRules.ShippedBytes()))) is null, "B2 rule keys: the shipped file passes");
+        // NAME TRIM: blanks around a plain name are not part of it, in the
+        // one fold function, so the catalog and the load agree; a quoted
+        // name keeps the blanks inside its quotes.
+        var doc = CatalogQueries.Shipped;
+        T.Check(doc.FoldName("UPPERCASE", " id\t") == "ID" && doc.FoldName("UPPERCASE", "  \" a b \"  ") == " a b ",
+            "B2 name trim: the fold drops blanks around a name, a quoted name keeps its inner blanks");
+        using (var f = new LoadNps())
+        {
+            using var c = f.Open();
+            string dir = Directory.CreateTempSubdirectory("dnb2t-").FullName;
+            try
+            {
+                string p = Path.Combine(dir, "t.csv");
+                // A CSV quote is not an SQL quote: the field """ Q """ holds the SQL name " Q ".
+                File.WriteAllText(p, "id, name ,\"\"\" Q \"\"\"\n1,a,b\n");
+                var r = c.LoadCsv(" icx_trim ", p);
+                T.Check(r.Inserted == 1 && f.LastCreate == "CREATE TABLE \"ADMIN\".\"ICX_TRIM\" (\"ID\" BIGINT, \"NAME\" NVARCHAR(1), \" Q \" NVARCHAR(1)) DISTRIBUTE ON RANDOM",
+                    $"B2 name trim: the CSV header gives ID, NAME and \" Q \": {f.LastCreate}");
+                var e = Catch(() => c.LoadRows(" sales.orders ", Rows(new object?[] { 1 }), new SmartWireLoadColumn[] { ("a", "INTEGER") }));
+                T.Check(e is ArgumentException && e.Message.Contains("a plain name must not hold a '.'"), $"B2 name trim: a dotted name with blanks is still refused: {Show(e)}");
+                var b = Catch(() => c.LoadRows("   ", Rows(new object?[] { 1 }), new SmartWireLoadColumn[] { ("a", "INTEGER") }));
+                T.Check(b is ArgumentException && b.Message.Contains("only blanks"), $"B2 name trim: a name of blanks is refused: {Show(b)}");
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+        // EXCEPTION PRIVACY: the bad-rows error names row, column, type and
+        // the error class; the field value is only in BadRows.
+        using (var f = new LoadNps())
+        {
+            f.Tables[("ADMIN", "ICX_B2_PRIV")] = T2(("A", "INTEGER"));
+            using var c = f.Open();
+            var e = Catch(() => c.LoadRows("ICX_B2_PRIV", Rows(new object?[] { 1 }, new object?[] { "secret4711" })));
+            T.Check(e is SmartWireException { SqlState: "22000" } se && se.Message.Contains("row 2 (column A, INTEGER): bad integer")
+                    && !se.Message.Contains("secret4711") && se.BadRows[0].Reason.Contains("secret4711"),
+                $"B2 exception privacy: the 22000 message has no field value: {Show(e)}");
+        }
+        T.Check(BulkLoad.ErrorClass("month greater than 12, \"2024-13-45\"[0x0a<LF>]") == "month greater than 12"
+                && BulkLoad.ErrorClass("contents of field, \"\"[x]") == "contents of field" && BulkLoad.ErrorClass("value too long") == "value too long",
+            "B2 exception privacy: the error class stops before the quoted field");
         // LOG PRIVACY: the WARNING names row, column and type, never the
         // value; DebugLog and BadRows keep the full server reason.
         using (var f = new LoadNps())
