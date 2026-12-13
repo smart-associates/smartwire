@@ -23,7 +23,7 @@ internal static class Api6B1
         using var f = new Nps();
         int calls = 0;
         string seen = "";
-        using var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p")
+        using var c = new SmartWireConnection($"Host=127.0.0.1;Port={f.Port};Database=TESTDB;Username=u;Password=p")
         {
             OnConnect = conn =>
             {
@@ -39,7 +39,7 @@ internal static class Api6B1
         // A hook that throws: the connection is closed and the exception reaches the caller unchanged.
         using var g = new Nps();
         var boom = new ApplicationException("setup failed");
-        var c2 = new SmartWireConnection($"Host=127.0.0.1;Port={g.Port};Database=SWTEST;Username=u;Password=p") { OnConnect = _ => throw boom };
+        var c2 = new SmartWireConnection($"Host=127.0.0.1;Port={g.Port};Database=TESTDB;Username=u;Password=p") { OnConnect = _ => throw boom };
         string err = Err(() => c2.Open());
         T.Check(err.Contains("BAD ApplicationException: setup failed"), $"#6 a failing OnConnect reaches the caller as it is: {err}");
         T.Check(c2.State == ConnectionState.Closed, "#6 a failing OnConnect closes the connection");
@@ -48,13 +48,13 @@ internal static class Api6B1
 
         // A hook that leaves a transaction open: the connection closes, Open throws.
         using var h = new Nps();
-        var c3 = new SmartWireConnection($"Host=127.0.0.1;Port={h.Port};Database=SWTEST;Username=u;Password=p") { OnConnect = conn => conn.BeginTransaction() };
+        var c3 = new SmartWireConnection($"Host=127.0.0.1;Port={h.Port};Database=TESTDB;Username=u;Password=p") { OnConnect = conn => conn.BeginTransaction() };
         string open = Err(() => c3.Open());
         T.Check(open.StartsWith("IOE OnConnect left a transaction open"), $"#6 an OnConnect that leaves a transaction open is refused: {open}");
         T.Check(c3.State == ConnectionState.Closed, "#6 the connection of a refused OnConnect is closed");
         // The hook may commit its own transaction.
         using var k = new Nps();
-        using var c4 = new SmartWireConnection($"Host=127.0.0.1;Port={k.Port};Database=SWTEST;Username=u;Password=p") { OnConnect = conn => { using var tx = conn.BeginTransaction(); tx.Commit(); } };
+        using var c4 = new SmartWireConnection($"Host=127.0.0.1;Port={k.Port};Database=TESTDB;Username=u;Password=p") { OnConnect = conn => { using var tx = conn.BeginTransaction(); tx.Commit(); } };
         c4.Open();
         T.Check(c4.State == ConnectionState.Open && !c4.InTransaction, "#6 an OnConnect that commits its transaction is fine");
 
@@ -62,7 +62,7 @@ internal static class Api6B1
         // the pool lends again does not run the hook again.
         using var p = new Nps();
         int poolCalls = 0;
-        string cs = $"Host=127.0.0.1;Port={p.Port};Database=SWTEST;Username=u;Password=p;Pooling=true;MaxPoolSize=2";
+        string cs = $"Host=127.0.0.1;Port={p.Port};Database=TESTDB;Username=u;Password=p;Pooling=true;MaxPoolSize=2";
         var failing = new SmartWireConnection(cs) { OnConnect = _ => throw new ApplicationException("pool setup failed") };
         Err(() => failing.Open());
         Thread.Sleep(300);
@@ -75,7 +75,7 @@ internal static class Api6B1
     private static void PoolStats()
     {
         using var f = new Nps();
-        string cs = $"Host=127.0.0.1;Port={f.Port};Database=SWTEST;Username=u;Password=p;Pooling=true;MaxPoolSize=1;PoolTimeout=0";
+        string cs = $"Host=127.0.0.1;Port={f.Port};Database=TESTDB;Username=u;Password=p;Pooling=true;MaxPoolSize=1;PoolTimeout=0";
         int hook = 0;
         var a = new SmartWireConnection(cs) { OnConnect = _ => hook++ };
         T.Check(SmartWireConnection.GetPoolStats(a) == new SmartWirePoolStats(0, 0, 0, 0, 0, 0), "#6 the pool of a string with no Open yet gives all zero");
@@ -99,7 +99,7 @@ internal static class Api6B1
 
         // A real wait: the second Open waits PoolTimeout seconds and gets the slot when the first closes.
         using var g = new Nps();
-        string cs2 = $"Host=127.0.0.1;Port={g.Port};Database=SWTEST;Username=u;Password=p;Pooling=true;MaxPoolSize=1;PoolTimeout=5";
+        string cs2 = $"Host=127.0.0.1;Port={g.Port};Database=TESTDB;Username=u;Password=p;Pooling=true;MaxPoolSize=1;PoolTimeout=5";
         var first = new SmartWireConnection(cs2);
         first.Open();
         var second = new SmartWireConnection(cs2);
