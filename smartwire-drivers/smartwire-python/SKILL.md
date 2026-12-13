@@ -36,6 +36,10 @@ wrong order pip removes the module and reports success; repair it with
   bump it to the current wheel in a separate pg_smf-side change when SMF
   needs Kerberos-authenticated Netezza connections; this repo's
   current wheel is the source of truth.
+- Optional speed-up: `pip install smartwire-speedups` (native row decoder,
+  abi3 wheels, tag `py-vspeedups-X.Y.Z`). Pure Python is the default and the
+  fallback: no extension means the Python decoder; `SMARTWIRE_NO_NATIVE=1`
+  forces it. Check with `smartwire.core.native_decoder_active()`.
 - Install: `pip install <wheel>` (add `--no-deps` on air-gapped hosts that
   already have scramp + looseversion). Note: the fork relaxes upstream's
   `scramp==1.4.12` pin (requires Python ≥3.10, uninstallable on 3.9) to

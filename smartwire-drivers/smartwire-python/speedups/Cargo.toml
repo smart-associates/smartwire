@@ -1,6 +1,6 @@
 [package]
 name = "smartwire-speedups"
-version = "0.1.0"
+version = "0.2.15"
 edition = "2021"
 license = "Apache-2.0"
 description = "Optional native row decoder for the smartwire Python driver"

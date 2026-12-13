@@ -98,13 +98,13 @@ def _write_wheel(dist, pkg, version=V, body=DESCRIPTION, code=b"x = 1\n", **chan
 
 
 def _good_set(dist, skip=None, **change_for):
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         if pkg["name"] != skip:
             _write_wheel(dist, pkg, **change_for.get(pkg["name"], {}))
 
 
 def _pkg(name):
-    return next(p for p in pp.PACKAGES if p["name"] == name)
+    return next(p for p in pp.PURE if p["name"] == name)
 
 
 def test_the_good_set_passes(tmp_path):
@@ -180,7 +180,7 @@ def test_every_group_tag_starts_with_py_v():
 def _two_groups(tmp_path, core, other, **change_for):
     """A good set with the version core for the group core and the version
     other for the group async."""
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         change = {"Version": core if pkg["group"] == "core" else other}
         change.update(change_for.get(pkg["name"], {}))
         _write_wheel(tmp_path, pkg, version=change["Version"], **change)
@@ -217,15 +217,15 @@ def test_the_group_async_needs_no_upgrade_commands(tmp_path):
     """The upgrade steps from a repository wheel concern the group core
     only: the group async never had a repository wheel."""
     plain = DESCRIPTION.split("## Upgrade")[0] + "## Links\n\n" + pp.NOTICE + "\n"
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         _write_wheel(tmp_path, pkg, body=plain if pkg["group"] == "async" else DESCRIPTION)
     assert pp.check(str(tmp_path))[0] == []
     for f in tmp_path.iterdir():
         f.unlink()
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         _write_wheel(tmp_path, pkg, body=plain)
     bad, _ = pp.check(str(tmp_path))
-    core = {p["name"] for p in pp.PACKAGES if p["group"] == "core"}
+    core = {p["name"] for p in pp.PURE if p["group"] == "core"}
     assert {b.split(":")[0] for b in bad if "lacks the upgrade command" in b} == core, bad
 
 
@@ -269,7 +269,7 @@ def test_a_missing_package_is_refused(tmp_path):
     (DESCRIPTION.replace(pp.NOTICE, "IBM is a trademark. " + pp.DISCLAIMER), "the trademark notice"),
 ])
 def test_a_broken_long_description_is_refused(tmp_path, body, expect):
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         _write_wheel(tmp_path, pkg, body=body if pkg["name"] == "smartwire" else DESCRIPTION)
     bad, _ = pp.check(str(tmp_path))
     assert any(expect in b for b in bad), bad
@@ -278,13 +278,13 @@ def test_a_broken_long_description_is_refused(tmp_path, body, expect):
 def test_sdist_is_required_with_the_flag(tmp_path):
     _good_set(tmp_path)
     bad, _ = pp.check(str(tmp_path), sdist=True)
-    assert sum("0 sdists" in b for b in bad) == len(pp.PACKAGES), bad
+    assert sum("0 sdists" in b for b in bad) == len(pp.PURE), bad
 
 
 def _repo(tmp_path):
     """A fake repository with the committed wheels of the real layout."""
     root = tmp_path / "repo"
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         if pkg["committed"]:
             (root / pkg["src"]).parent.joinpath("wheels").mkdir(parents=True, exist_ok=True)
     return root
@@ -299,7 +299,7 @@ def _commit(root, folder, pkg, **kw):
 def _built(tmp_path, **kw):
     dist = tmp_path / "dist"
     dist.mkdir()
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         _write_wheel(dist, pkg, **kw.get(pkg["name"], {}))
     return dist
 
@@ -361,7 +361,7 @@ def test_the_workflow_file_name_is_the_registered_one():
 
 def test_the_workflow_runs_on_py_tags_and_dispatch_only():
     _, on = _wf()
-    assert on["push"] == {"tags": ["py-v*"]}
+    assert on["push"] == {"tags": ["py-v*", "!py-vspeedups-*"]}
     assert set(on) == {"push", "workflow_dispatch"}
     assert on["workflow_dispatch"]["inputs"]["index"]["options"] == ["testpypi"]
 
@@ -369,6 +369,9 @@ def test_the_workflow_runs_on_py_tags_and_dispatch_only():
 # The publish jobs of each release group: (first job, its package, the job
 # of the other packages). The first package is the one that the others need
 # at install time.
+# pypi-publish.yml publishes the pure-Python groups. The group speedups has
+# its own workflow (test_speedups_publish.py).
+PURE_GROUPS = [g for g in pp.GROUPS if g in {p["group"] for p in pp.PURE}]
 GROUP_JOBS = {"core": ("publish-smartwire", "smartwire", "publish-others"),
               "async": ("publish-async", "smartwire-async", "publish-async-others")}
 
@@ -376,19 +379,19 @@ GROUP_JOBS = {"core": ("publish-smartwire", "smartwire", "publish-others"),
 def test_each_package_publishes_from_its_own_environment():
     doc, _ = _wf()
     jobs = doc["jobs"]
-    assert set(GROUP_JOBS) == set(pp.GROUPS)
+    assert set(GROUP_JOBS) == set(PURE_GROUPS)
     assert {n for n in jobs if n.startswith("publish-")} == {
         n for first, _, others in GROUP_JOBS.values() for n in (first, others)}
     published = {}
     for group, (first_name, package, others_name) in GROUP_JOBS.items():
         first, others = jobs[first_name], jobs[others_name]
-        env = next(p["environment"] for p in pp.PACKAGES if p["name"] == package)
+        env = next(p["environment"] for p in pp.PURE if p["name"] == package)
         assert "'%s'" % env in first["environment"]["name"]
         assert "'test%s'" % env in first["environment"]["name"]
         assert first["needs"] == "build"
         assert others["needs"] == first_name, "%s must be on the index first" % package
         table = {m["package"]: m["environment"] for m in others["strategy"]["matrix"]["include"]}
-        want = {p["name"]: p["environment"] for p in pp.PACKAGES
+        want = {p["name"]: p["environment"] for p in pp.PURE
                 if p["group"] == group and p["name"] != package}
         assert table == want
         published[package] = group
@@ -398,15 +401,15 @@ def test_each_package_publishes_from_its_own_environment():
             dl = [s for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
             assert [s["with"]["name"] for s in dl] == [name]
     # Every package publishes from exactly one job of its own group.
-    assert published == {p["name"]: p["group"] for p in pp.PACKAGES}
-    assert {p["environment"] for p in pp.PACKAGES if p["name"] == "smartwire"} == {"pypi"}
-    assert len({p["environment"] for p in pp.PACKAGES}) == len(pp.PACKAGES)
+    assert published == {p["name"]: p["group"] for p in pp.PURE}
+    assert {p["environment"] for p in pp.PURE if p["name"] == "smartwire"} == {"pypi"}
+    assert len({p["environment"] for p in pp.PURE}) == len(pp.PURE)
 
 
 def test_the_owner_registered_environments():
     """PyPI refuses an upload whose environment differs from the pending
     publisher that the owner registered (2026-12-12)."""
-    env = {p["name"]: p["environment"] for p in pp.PACKAGES}
+    env = {p["name"]: p["environment"] for p in pp.PURE}
     assert env["smartwire-async"] == "pypi-async"
     assert env["smartwire-arrow"] == "pypi-arrow"
     assert env["smartwire-singer"] == "pypi-singer"
@@ -447,7 +450,7 @@ def test_a_manual_run_picks_one_group():
     _, on = _wf()
     group = on["workflow_dispatch"]["inputs"]["group"]
     assert group["type"] == "choice"
-    assert group["options"] == list(pp.GROUPS)
+    assert group["options"] == PURE_GROUPS
 
 
 def test_the_split_step_names_every_package():
@@ -455,7 +458,7 @@ def test_the_split_step_names_every_package():
     split = [st for st in doc["jobs"]["build"]["steps"] if st.get("name") == "Split the files by package"]
     assert len(split) == 1
     words = split[0]["run"].replace(";", " ").split()
-    for pkg in pp.PACKAGES:
+    for pkg in pp.PURE:
         assert pp.wheel_prefix(pkg["name"]).rstrip("-") in words, pkg["name"]
 
 
@@ -472,7 +475,7 @@ def test_only_the_publish_jobs_get_the_oidc_token():
 def test_a_manual_run_never_publishes_to_pypi():
     doc, _ = _wf()
     names = [n for n in doc["jobs"] if n.startswith("publish-")]
-    assert len(names) == 2 * len(pp.GROUPS)
+    assert len(names) == 2 * len(PURE_GROUPS)
     for name in names:
         job = doc["jobs"][name]
         pub = [s for s in job["steps"] if s.get("uses", "").startswith("pypa/gh-action-pypi-publish@")]
@@ -500,7 +503,7 @@ def test_the_build_job_runs_every_check():
         assert needed in text, needed
     uploads = [s["with"]["name"] for s in doc["jobs"]["build"]["steps"]
                if s.get("uses", "").startswith("actions/upload-artifact@")]
-    assert uploads == ["dist-" + p["name"] for p in pp.PACKAGES]
+    assert uploads == ["dist-" + p["name"] for p in pp.PURE]
 
 
 # --- the review of PR #1048 ----------------------------------------------
@@ -614,7 +617,7 @@ def test_the_source_of_the_group_async_declares_what_it_imports():
     the MIT licence text of the registry packages."""
     import re
     import tomllib
-    group = [p for p in pp.PACKAGES if p["group"] == "async"]
+    group = [p for p in pp.PURE if p["group"] == "async"]
     assert [p["name"] for p in group] == ["smartwire-async", "smartwire-arrow", "smartwire-singer"]
     mit = (ROOT / "smartwire-drivers/smartwire-node/LICENSE").read_text()
     for pkg in group:
