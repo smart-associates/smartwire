@@ -408,7 +408,10 @@ async def test_new_table_every_kind(env):
     # One transaction of its own when none is open: CREATE and INSERT.
     assert _words(nps)[-4:] == ["begin", "create", "insert", "commit"], nps.sent
     assert "MAXERRORS 1 " in nps.inserts[0], nps.inserts[0]
-    assert nps.modes == [(0o700, 0o600)], ["%o %o" % m for m in nps.modes]
+    if os.name == "posix":
+        # Windows has no POSIX mode bits (os.stat gives 777 and 666); there
+        # tempfile.mkdtemp restricts the directory to the user with an ACL.
+        assert nps.modes == [(0o700, 0o600)], ["%o %o" % m for m in nps.modes]
     assert not c.in_transaction
     assert _leftovers() == before, "the temporary directory is left"
     print("ok   load_rows: a new table from every kind, one transaction")
