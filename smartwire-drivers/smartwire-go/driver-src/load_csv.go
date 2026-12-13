@@ -11,6 +11,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -120,7 +121,7 @@ func (c *csvReader) next() (line int64, fields []csvField, ok bool, err error) {
 			continue
 		}
 		if state == csvAfterQuote {
-			return 0, nil, false, loadErr(ErrLoadArgument, "LoadCSV: line %d: the character %q follows a closing quote", c.line, ch)
+			return 0, nil, false, loadErr(ErrLoadArgument, "LoadCSV: line %d: the character U+%04X follows a closing quote", c.line, ch)
 		}
 		if state == csvStart && c.hasQuote && ch == c.quote {
 			state, wasQuoted = csvQuoted, true
@@ -137,6 +138,36 @@ func (c *csvReader) next() (line int64, fields []csvField, ok bool, err error) {
 		return recLine, fields, true, nil
 	}
 	return 0, nil, false, nil
+}
+
+// csvLineMap maps the records of a load (1-based) to their CSV lines.
+// SPARSE CSV LINE MAP (review of jdbc #1117): one entry per record (8
+// bytes a row) breaks a load of 200 million rows. Record r is on line
+// r + d, and d changes only after a skipped empty line or a quoted line
+// break. So the map keeps one entry for each change of d: from[i] is the
+// first record of a run and delta[i] its d.
+type csvLineMap struct {
+	from, delta []int64
+	n           int64 // the number of records
+}
+
+// add records the line of the next record.
+func (m *csvLineMap) add(line int64) {
+	m.n++
+	d := line - m.n
+	if k := len(m.delta); k == 0 || m.delta[k-1] != d {
+		m.from = append(m.from, m.n)
+		m.delta = append(m.delta, d)
+	}
+}
+
+// lineOf returns the CSV line of record r, or 0 when r is not a record.
+func (m *csvLineMap) lineOf(r int64) int64 {
+	if m == nil || r < 1 || r > m.n {
+		return 0
+	}
+	i := sort.Search(len(m.from), func(i int) bool { return m.from[i] > r }) - 1
+	return r + m.delta[i]
 }
 
 // LoadCSV loads a CSV file into a table (CATALOG-AND-LOAD.md 7.1) through
@@ -291,7 +322,7 @@ func LoadCSV(ctx context.Context, c *sql.Conn, table, path string, opts *CSVOpti
 	job.pass2 = func(cols []*loadCol, w *loadWriter, out *bufio.Writer) (int64, error) {
 		var n int64
 		var rec []byte
-		job.lineOf = job.lineOf[:0]
+		job.lineOf = &csvLineMap{}
 		err := records(func(line int64, fields []csvField) error {
 			if line < 0 {
 				return nil
@@ -320,7 +351,7 @@ func LoadCSV(ctx context.Context, c *sql.Conn, table, path string, opts *CSVOpti
 			if _, err := out.Write(rec); err != nil {
 				return err
 			}
-			job.lineOf = append(job.lineOf, line)
+			job.lineOf.add(line)
 			n++
 			return nil
 		})
