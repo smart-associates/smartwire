@@ -425,7 +425,7 @@ REC <- list(
   list(key = "foreign_keys", rows = list()),
   list(key = "distribution_columns", rows = list()),
   list(key = "organize_columns", rows = list()),
-  list(key = "view", rows = list(c("TESTDB", "ADMIN", "I1018_V", "OWNER", "issue 1018 view", "SELECT I1018_T.\"ID\", I1018_T.CUST FROM ADMIN.I1018_T WHERE (I1018_T.AMT > '0'::NUMERIC);"))),
+  list(key = "view", rows = list(c("TESTDB", "ADMIN", "I1018_V", "OWNER", "issue 1018 view", "SELECT I1018_T.\"ID\", I1018_T.CUST FROM ADMIN.I1018_T WHERE (I1018_T.AMT > '0'::NUMERIC);", "VIEW"))),
   list(key = "procedure_definition", rows = list(c("TESTDB", "ADMIN", "I1018_P", "I1018_P(INTEGER, CHARACTER VARYING(20))", "(INTEGER, CHARACTER VARYING(20))", "INTEGER", "false", "false", "OWNER", NA, "\nBEGIN\n  RETURN $1 + 1;\nEND;\n"))),
   list(key = "sequence_attributes", rows = list(c("I1018_SEQ", "BIGINT", "20", "5", "3", "1", "1000", "true", "false", "1", "5"))),
   list(key = "synonym", rows = list(c("TESTDB", "ADMIN", "I1018_S", "TESTDB", "ADMIN", "I1018_T", "OWNER", NA)))
