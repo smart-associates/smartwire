@@ -229,6 +229,11 @@ a synonym, a sequence and a database, for the `schema` and `database` of
    name as NPS stores it. A tool that lists objects and then asks for the
    DDL of each one passes a name as NPS stores it, so it must put the name
    in double quotes.
+9. Every SQL scanner of a driver (the `;` check of a DDL fragment, the
+   placeholder scanner, the first-keyword scan) ends a `--` comment at the
+   first CR or LF; proven live on NPS 7.2 and NPS 11.2 (`SELECT 1 AS a --x`
+   CR `, 2 AS b` gives two columns). A scanner that waits for LF alone reads
+   code as comment.
 
 The reference is `fold_name`, `fold_params` and the `identifier_case`
 argument of `export_ddl` in `packaging/catalog_queries.py`. The Python driver
@@ -292,6 +297,14 @@ Owner name rule for the load helper (the table, the schema and each column):
 3. The SQL quotes the resolved name.
 4. Two names that resolve to the same name are an error. The helper never
    drops one of them and never picks one of them.
+5. The load uses the catalog fold (`fold_name`) as its ONLY parser of a
+   name, and refuses three inputs that the catalog accepts, BEFORE it calls
+   the fold, as a programming error (`ProgrammingError` in Python) and
+   before any statement: an empty quoted name (`""`), a plain name with a
+   double quote inside (`a"b`, `abc"`), and a quoted name that is not
+   complete (a lone quote). A port copies this one rule and has no quote
+   parser of its own. An `identifier_case` that no row knows is the error
+   of the catalog (`CatalogError`), before any CREATE, INSERT or BEGIN.
 
 NPS block comments nest. This is proven live. Every statement scanner (the
 `;` check of a DDL fragment, the check of a view definition and the check of a
