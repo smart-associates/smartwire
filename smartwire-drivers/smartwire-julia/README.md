@@ -571,6 +571,7 @@ Cat.tables(conn; schema="ADMIN", pattern="SALES%")
 Cat.views(conn); Cat.procedures(conn); Cat.synonyms(conn); Cat.sequences(conn)
 Cat.columns(conn, "ADMIN", "ORDERS")
 Cat.keys(conn, "ADMIN", "ORDERS")              # primary_key, unique_keys, foreign_keys, referencing_keys
+Cat.ddl(conn, "external_table", "ADMIN", "EXT")  # CREATE EXTERNAL TABLE and its options
 for stmt in Cat.ddl(conn, "table", "ADMIN", "ORDERS")
     println(stmt)
 end
@@ -593,3 +594,40 @@ Cat.ddl(conn, "procedure", "ADMIN", "P"; arguments="(INTEGER, CHARACTER VARYING(
   never an empty list for an error.
 - Values go through the literal API of the driver. A name that becomes an
   identifier is quoted. A NUL byte is refused.
+
+### More catalog lists and the schema export (CATALOG-AND-LOAD.md)
+
+```julia
+Cat.table_sizes(conn; schema="ADMIN")          # allocated_bytes, used_bytes, skew (missing: no storage)
+Cat.sessions(conn); Cat.running_queries(conn); Cat.query_history(conn; user="ADMIN")
+Cat.users(conn); Cat.groups(conn); Cat.group_members(conn; group="ANALYSTS")
+Cat.functions(conn; schema="ADMIN"); Cat.aggregates(conn; schema="ADMIN")
+Cat.objects(conn; pattern="SALES%", objtype="VIEW")   # a search across all object types
+Cat.plain_views(conn; schema="ADMIN")          # OBJTYPE VIEW only
+Cat.external_table(conn, "ADMIN", "EXT")       # one row: dataobject and each USING option
+stmts = Cat.export_ddl(conn, "ADMIN")          # every object of the schema, in run order
+stmts = Cat.export_ddl(conn, "ADMIN"; objects=["table", "view"])
+```
+
+- `table_sizes`, `functions`, `aggregates` and `objects` hide the system
+  objects. `system=true` lists them too.
+- A user without the ADMIN privilege sees only some rows of `sessions`,
+  `users` and `query_history`. A short list is a valid answer, not an error.
+  `query_history` lists the newest query first.
+- `external_table` throws when the external table does not exist.
+  `Cat.ddl(conn, "external_table", schema, name)` renders its CREATE text.
+  A fixed-length or compressed external table, a table with an option that
+  the rule cannot render, and a DATAOBJECT path with a single quote throw
+  with the reason. The DDL never loses an option in silence.
+- `export_ddl` gives the statements of one schema as a `Vector{String}`. The
+  order comes from the `ddl.export` rows of the catalog file: sequence, table,
+  external_table, view, procedure and synonym. It does not export functions,
+  aggregates, libraries or materialized views. A schema that holds only those
+  gives an empty list.
+- `export_ddl` throws when the schema does not exist. NPS keeps a name in
+  upper case unless it was quoted, so `"admin"` does not find `ADMIN`.
+- `objects` limits the kinds. A kind is case-insensitive. A plain string, an
+  empty list and an unknown kind throw.
+- A rule that refuses a listed object, or an object that is gone, throws an
+  error that names the object. The export never skips an object and never
+  returns a partial list.

@@ -38,6 +38,19 @@ type matrix), error-drain on 'E', injection-safe params (hostile input
 inert), real update counts, external tables both directions + log files,
 TLS security_level 2/3 both gens both levels.
 
+## Catalog and DDL export
+`SmartWire.Catalog` (see README, "Catalog and DDL"). Each query and DDL rule is
+data in `src/catalog-queries.json`.
+```julia
+Cat = SmartWire.Catalog
+Cat.table_sizes(conn; schema="ADMIN")       # also: sessions, running_queries, query_history,
+Cat.users(conn)                             # users, groups, group_members, functions, aggregates,
+Cat.objects(conn; objtype="VIEW")           # objects, plain_views, external_table(conn, schema, name)
+Cat.ddl(conn, "external_table", "ADMIN", "EXT")
+Cat.export_ddl(conn, "ADMIN"; objects=["table", "view"])   # DDL of a schema, in run order
+```
+A missing schema or object throws. A refused object throws and is named.
+
 ## Test
 ```bash
 julia test/unit_tests.jl   # offline: MD5 vectors, dates, decimals

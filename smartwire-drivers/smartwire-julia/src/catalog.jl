@@ -21,6 +21,11 @@ Catalog.views(conn); Catalog.procedures(conn); Catalog.synonyms(conn); Catalog.s
 Catalog.columns(conn, "ADMIN", "ORDERS")
 Catalog.keys(conn, "ADMIN", "ORDERS")       # primary, unique, foreign, referencing
 Catalog.ddl(conn, "table", "ADMIN", "ORDERS")   # Vector{String}: the statements
+Catalog.table_sizes(conn); Catalog.sessions(conn); Catalog.running_queries(conn); Catalog.query_history(conn)
+Catalog.users(conn); Catalog.groups(conn); Catalog.group_members(conn)
+Catalog.functions(conn); Catalog.aggregates(conn); Catalog.objects(conn); Catalog.plain_views(conn)
+Catalog.external_table(conn, "ADMIN", "EXT")    # the options of one external table
+Catalog.export_ddl(conn, "ADMIN")               # the DDL of a whole schema, in run order
 ```
 
 - Each list is a `Vector` of `NamedTuple` rows (a Tables.jl table); the
@@ -320,6 +325,65 @@ sequences(c::Connection; database=nothing, schema=nothing, pattern=nothing, syst
     fetch(c, "sequences"; database=database, schema_pattern=schema, sequence_pattern=pattern,
           min_objid=_min(system))
 
+"The plain views only (OBJTYPE VIEW): never a materialized, system or management view. The DDL export lists views with it."
+plain_views(c::Connection; database=nothing, schema=nothing, pattern=nothing) =
+    fetch(c, "plain_views"; database=database, schema_pattern=schema, view_pattern=pattern)
+
+"""
+The storage of each table and external table: `allocated_bytes`, `used_bytes` and `skew`.
+They are `missing` for a table with no data on disk: `missing` means "no storage", never 0.
+"""
+table_sizes(c::Connection; database=nothing, schema=nothing, pattern=nothing, system::Bool=false) =
+    fetch(c, "table_sizes"; database=database, schema_pattern=schema, table_pattern=pattern,
+          min_objid=_min(system))
+
+"The sessions. A user without the ADMIN privilege sees only its own sessions: a short list is a valid answer, not an error."
+sessions(c::Connection; user=nothing, database=nothing) =
+    fetch(c, "sessions"; user_pattern=user, database_pattern=database)
+
+"The queries that run now. An empty list is a valid answer."
+running_queries(c::Connection) = fetch(c, "running_queries")
+
+"""
+The recent queries, newest first. NPS keeps only the recent ones. For a user without the ADMIN
+privilege, NPS gives the rows of other users with `qh_user`, `qh_database` and `qh_sql` missing;
+a pattern skips them.
+"""
+query_history(c::Connection; user=nothing, database=nothing) =
+    fetch(c, "query_history"; user_pattern=user, database_pattern=database)
+
+"The users. Without the ADMIN privilege: only the own user."
+users(c::Connection; pattern=nothing) = fetch(c, "users"; user_pattern=pattern)
+
+"The groups that the user may see."
+groups(c::Connection; pattern=nothing) = fetch(c, "groups"; group_pattern=pattern)
+
+"The (`groupname`, `username`) pairs of the groups."
+group_members(c::Connection; group=nothing, user=nothing) =
+    fetch(c, "group_members"; group_pattern=group, user_pattern=user)
+
+"The user-defined functions, one row for each signature. `system=true` also lists the built-in functions."
+functions(c::Connection; database=nothing, schema=nothing, pattern=nothing, system::Bool=false) =
+    fetch(c, "functions"; database=database, schema_pattern=schema, function_pattern=pattern,
+          min_objid=_min(system))
+
+"The user-defined aggregates, one row for each signature. `system=true` also lists the built-in aggregates."
+aggregates(c::Connection; database=nothing, schema=nothing, pattern=nothing, system::Bool=false) =
+    fetch(c, "aggregates"; database=database, schema_pattern=schema, aggregate_pattern=pattern,
+          min_objid=_min(system))
+
+"A search across the object types of a database: tables, views, sequences, synonyms, procedures and more (`objtype`)."
+objects(c::Connection; database=nothing, schema=nothing, pattern=nothing, objtype=nothing, system::Bool=false) =
+    fetch(c, "objects"; database=database, schema_pattern=schema, object_pattern=pattern,
+          objtype_pattern=objtype, min_objid=_min(system))
+
+"""
+The options of one external table: a list with one row (`dataobject` and each option of the
+USING clause). No such external table throws.
+"""
+external_table(c::Connection, schema::AbstractString, relation::AbstractString; database=nothing) =
+    fetch(c, "external_table"; database=database, schema=schema, relation=relation)
+
 """
     Catalog.keys(c, schema, relation; database=nothing) -> NamedTuple
 
@@ -545,6 +609,114 @@ function ddl_kinds(c::Connection)
     version = server_version(c)
     sort(unique(String[o["object"] for o in DOC["ddl"]["objects"]
                        if o["is_active"] === true && in_range(o, version)]))
+end
+
+# ---- DDL export (ddl.export of the catalog file) ------------------------------------------
+
+# The value of a column of a listed row. The rows are NamedTuples from `fetch`;
+# a dictionary works too (the tests replay recorded rows).
+function row_value(r, name::AbstractString)
+    v = _field(r, name)
+    v === nothing && throw(catalog_error("a listed row has no column '$name'"))
+    something(v)
+end
+
+# The rows of ddl.export.order for the server version, in rule_order. A kind
+# in `kinds` with no row is an error: the export must not leave a kind out.
+function export_rows(version::Vector{Int}, kinds; doc=DOC)
+    export_ = get(doc["ddl"], "export", nothing)
+    (export_ isa AbstractDict && get(export_, "order", nothing) isa Vector) ||
+        throw(catalog_error("the catalog file has no ddl.export order"))
+    rows = [r for r in sort(collect(export_["order"]); by=r -> r["rule_order"])
+            if r["is_active"] === true && in_range(r, version)]
+    kinds === nothing && return rows
+    # A String is iterable in Julia too: "view" must not mean v, i, e, w.
+    (kinds isa Union{AbstractVector,Tuple} && all(k -> k isa AbstractString, kinds)) ||
+        throw(catalog_error("objects must be a list of DDL kinds, for example [\"table\", \"view\"]"))
+    wanted = [lowercase(String(k)) for k in kinds]
+    # An empty filter exports nothing: a caller error, not an empty schema.
+    isempty(wanted) &&
+        throw(catalog_error("objects is empty: give at least one DDL kind, or nothing for every kind"))
+    missing_ = sort(collect(setdiff(Set(wanted), Set(r["object"] for r in rows))))
+    isempty(missing_) ||
+        throw(catalog_error("the DDL export has no active row for $(join(missing_, ", ")) on NPS $(join(version, '.'))"))
+    [r for r in rows if r["object"] in wanted]
+end
+
+# The parameters of the list query of an export row or of the schema_check.
+function export_list_params(version::Vector{Int}, row, args; doc=DOC)
+    kinds = Dict(p["name"] => p["kind"] for p in query_row(row["list_query"], version; doc=doc)["params"])
+    params = Dict{String,Any}(String(k) => v for (k, v) in something(get(row, "list_values", nothing), Dict{String,Any}()))
+    for (pname, arg) in something(get(row, "list_args", nothing), Dict{String,Any}())
+        v = args[arg]
+        v === nothing && continue
+        # The schema goes to a LIKE parameter: escape it, so that the schema
+        # MY_S does not also list the objects of MYXS.
+        params[pname] = kinds[pname] == "like" ? like_escape(v) : v
+    end
+    params
+end
+
+"""
+The export algorithm of ddl.export on the rows that `fetch_rows(key, params)` gives. The same
+algorithm as packaging/catalog_queries.py. Tests call it with recorded rows.
+"""
+function export_statements(version::Vector{Int}, schema, database, kinds, fetch_rows; doc=DOC)
+    (schema isa AbstractString && !isempty(schema)) ||
+        throw(catalog_error("the DDL export needs a schema name"))
+    args = Dict{String,Any}("schema" => String(schema), "database" => database)
+    rows = export_rows(version, kinds; doc=doc)
+    check = get(doc["ddl"]["export"], "schema_check", nothing)
+    check isa AbstractDict || throw(catalog_error("the catalog file has no ddl.export schema_check"))
+    found = fetch_rows(check["list_query"], export_list_params(version, check, args; doc=doc))
+    # The list query matches with LIKE; the check needs the exact name, so an
+    # empty export never stands for a schema that is not there.
+    any(r -> isequal(row_value(r, check["match_field"]), schema), found) ||
+        throw(catalog_error("the DDL export found no schema $(repr(schema))" *
+            (database === nothing ? "" : " in database $(repr(database))") *
+            ": no such schema (NPS keeps names in upper case unless they were quoted)"))
+    statements = String[]
+    for row in rows
+        listed = fetch_rows(row["list_query"], export_list_params(version, row, args; doc=doc))
+        sf = get(row, "sort_field", nothing)
+        # MergeSort is stable: equal values keep the order of the list.
+        sf isa String && !isempty(sf) && (listed = sort(listed; by=r -> row_value(r, sf), alg=MergeSort))
+        for item in listed
+            ddl_params = Dict{String,Any}(p => row_value(item, f) for (p, f) in row["ddl_params"])
+            try
+                append!(statements, render_ddl(row["object"], version, ddl_params, fetch_rows; doc=doc))
+            catch e
+                # A refused or vanished object stops the export and names the
+                # object: a skip would give a schema with a hole.
+                e isa SmartWireError && startswith(e.msg, "catalog: ") && e.sqlstate === nothing || rethrow()
+                shown = join(("$k=$(repr(v))" for (k, v) in sort(collect(ddl_params); by=first)), ", ")
+                throw(catalog_error("DDL export of $(row["object"]) $shown: $(e.msg[10:end])"))
+            end
+        end
+    end
+    statements
+end
+
+"""
+    Catalog.export_ddl(c, schema; database=nothing, objects=nothing) -> Vector{String}
+
+The DDL of the objects of one schema, as statements in the order in which
+they must run (the `ddl.export` order of the catalog file). The export holds
+six kinds: sequence, table, external_table, view, procedure and synonym, in
+that order. It does not export functions, aggregates, libraries or
+materialized views, and a schema that holds them is not an error.
+
+`schema` is the name as NPS stores it (upper case unless it was quoted). A
+schema that does not exist, or a name in the wrong case, throws. `objects`
+limits the kinds, for example `["table", "view"]` (case does not matter); a
+plain string, an empty list or an unknown kind throws. A rule that refuses a
+listed object, or a listed object that is gone, throws an error that names
+the object: the call never returns a partial export. An existing schema with
+no object of the six kinds gives an empty list.
+"""
+function export_ddl(c::Connection, schema::AbstractString; database=nothing, objects=nothing)
+    version = server_version(c)
+    export_statements(version, schema, database, objects, (key, ps) -> fetch(c, key, ps))
 end
 
 end # module Catalog
