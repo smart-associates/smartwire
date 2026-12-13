@@ -46,6 +46,7 @@ public class Batch184Test {
     static SmartWireConnection conn(FakeWire f, boolean on) throws Exception {
         SmartWireConnection c = new SmartWireConnection(SmartWireConnection.wireSender(f.wire()), f.wire);
         c.batchExternalTable = on;
+        c.batchLoadThreshold = 1;   // these checks use 1 and 2 row batches
         return c;
     }
 
@@ -271,7 +272,8 @@ public class Batch184Test {
 
     /** The connection property: true/false, anything else is an error; default off. */
     static void property() throws Exception {
-        expect("property: default off", !SmartWireDriver.parse("jdbc:smartwire://h/db", null).batchExternalTable, "");
+        expect("property: default on (batchLoad), threshold 1000", SmartWireDriver.parse("jdbc:smartwire://h/db", null).batchExternalTable
+            && SmartWireDriver.parse("jdbc:smartwire://h/db", null).batchLoadThreshold == 1000, "");
         expect("property: URL true", SmartWireDriver.parse("jdbc:smartwire://h/db?batchExternalTable=true", null).batchExternalTable, "");
         java.util.Properties p = new java.util.Properties();
         p.setProperty("batchExternalTable", "FALSE");
