@@ -101,7 +101,11 @@ module SmartWire
         text = text.to_s if text.is_a?(Symbol)
         raise CatalogError, "a name must be text, not #{text.class}" unless text.is_a?(String)
 
-        text = utf8(text)
+        # (B2, NAME TRIM) Blanks around a name are not part of it, as in
+        # SQL: "id, name" split at the comma gives NAME. The trim is here,
+        # in the one fold function, so the catalog and the load agree. A
+        # name in double quotes keeps the blanks inside the quotes.
+        text = trim_name(utf8(text))
         if text.start_with?('"')
           body = text.length >= 2 && text.end_with?('"') ? text[1...-1] : nil
           if body.nil? || body.gsub('""', '').include?('"')
@@ -114,9 +118,13 @@ module SmartWire
         text.each_char.map { |c| (f = c.public_send(FOLD_OPS.fetch(op))).length == 1 ? f : c }.join
       end
 
+      # The blanks (space, tab, CR, LF, FF, VT) around a name go away.
+      NAME_BLANKS = /\A[ \t\r\n\f\v]+|[ \t\r\n\f\v]+\z/.freeze
+      def trim_name(text) = text.gsub(NAME_BLANKS, '')
+
       # True when the text is a name in double quotes: it needs no
       # identifier_case.
-      def quoted_name?(text) = text.is_a?(String) && text.start_with?('"')
+      def quoted_name?(text) = text.is_a?(String) && trim_name(text).start_with?('"')
 
       # The first active row of identifier_folds.rows in rule_order for the
       # identifier_case of the server.
@@ -229,8 +237,15 @@ module SmartWire
     # appliances), read once for each connection with the row of the file
     # that identifier_folds names, and kept on the connection. An answer
     # that no identifier_folds row holds raises CatalogError: never a guess.
+    #
+    # (B2) The value is kept on the SmartWire::Client, the owner of the
+    # session: each lease of a SmartWire::Pool reads it through to its
+    # Client (after the checkin a lease refuses). So a second lease of the
+    # same connection sends no second query, and a lease never gets the value
+    # of another session: a new connection is a new Client with no value.
+    # Before, each lease kept its own copy and read it again.
     def identifier_case
-      cached = @conn.instance_variable_get(:@smartwire_identifier_case)
+      cached = cached_identifier_case
       return cached if cached
 
       rows = run_key(self.class.folds(@doc)['query'], {})
@@ -238,7 +253,7 @@ module SmartWire
 
       value = rows.first[:identifier_case]
       self.class.fold_row(@doc, value) # an unknown case is an error now
-      @conn.instance_variable_set(:@smartwire_identifier_case, value)
+      self.cached_identifier_case = value
       value
     end
 
@@ -448,6 +463,21 @@ module SmartWire
     end
 
     private
+
+    # The identifier_case that the session keeps (see #identifier_case).
+    # A connection object with no such method (a test double) keeps it in
+    # an instance variable.
+    def cached_identifier_case
+      return @conn.smartwire_identifier_case if @conn.respond_to?(:smartwire_identifier_case)
+
+      @conn.instance_variable_get(:@smartwire_identifier_case)
+    end
+
+    def cached_identifier_case=(value)
+      return @conn.smartwire_identifier_case = value if @conn.respond_to?(:smartwire_identifier_case=)
+
+      @conn.instance_variable_set(:@smartwire_identifier_case, value)
+    end
 
     # The parameters of a named reader with each name and each LIKE pattern
     # read by fold_name (the lists name_params and pattern_params of the

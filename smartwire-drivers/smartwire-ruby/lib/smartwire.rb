@@ -920,6 +920,11 @@ module SmartWire
     attr_reader :last_commit_outcome
     attr_reader :host, :database, :user
 
+    # (B2) The identifier_case of the server for the session of this
+    # connection, or nil before the first read. Catalog#identifier_case
+    # reads and sets it; the leases of a pool share it through the Client.
+    attr_accessor :smartwire_identifier_case
+
     # (#656) false (default): an unload refuses a file that exists already.
     # true: an unload replaces it. A log file is never replaced.
     attr_accessor :unload_overwrite
