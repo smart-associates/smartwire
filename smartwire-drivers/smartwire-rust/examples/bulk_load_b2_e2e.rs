@@ -145,6 +145,14 @@ fn main() {
         check("icx_rust_b2_straße loads ICX_RUST_B2_STRAßE",
               r.as_ref().is_ok_and(|r| !r.created && r.inserted == 1 && r.table.ends_with(".\"ICX_RUST_B2_STRAßE\"")), format!("{r:?}"));
 
+        // 7b. A plain name with a '.' is refused before any statement; the
+        // schema goes into LoadOptions::schema.
+        let r = c.load_rows("icx_rust_b2.dot", &[vec![Value::Int(1)]], &lo().columns(["ID"]));
+        let exists = texts(&mut c, "SELECT COUNT(*) FROM _V_TABLE WHERE TABLENAME LIKE 'ICX\\_RUST\\_B2.DOT%' ESCAPE '\\'");
+        check("a plain name with a '.' is refused, no table",
+              r.as_ref().is_err_and(|e| e.sqlstate() == Some("42602")) && exists == Ok(vec![vec![Some("0".into())]]),
+              format!("{:?} {exists:?}", r.map_err(|e| e.to_string())));
+
         // 8. JSON as UTF-8 (NPS 11.2 only: NPS 7.2 has no JSON type).
         if version.first().is_some_and(|v| *v >= 11) {
             let _ = c.execute("CREATE TABLE ICX_RUST_B2_JSON (ID INTEGER, J JSON) DISTRIBUTE ON RANDOM");

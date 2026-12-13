@@ -47,6 +47,10 @@ struct St {
     /// Write the .nzlog into this directory instead of LOGDIR.
     log_dir_override: Option<String>,
     log_name: String,
+    /// After the log, answer with this server error (no 'x', no rows).
+    error_after_log: Option<String>,
+    /// Put an unreadable entry `zz.nzlog` (a directory) into LOGDIR.
+    unreadable_log: bool,
     /// Ask for an unload to this file before the load file.
     unload_target: Option<String>,
     created: Vec<String>,
@@ -63,7 +67,7 @@ impl Nps {
         let st = Arc::new(Mutex::new(St {
             db: Db::default(), snap: None, in_tx: false, aborted: false, case: "UPPERCASE".into(), ask_path: None,
             honour_maxerrors: true, read_file: true, extra_count: 0, tag_override: None, log_dir_override: None,
-            log_name: "T.ADMIN.DB1".into(), unload_target: None, created: Vec::new(), inserts: Vec::new(),
+            error_after_log: None, unreadable_log: false, log_name: "T.ADMIN.DB1".into(), unload_target: None, created: Vec::new(), inserts: Vec::new(),
             files: Vec::new(), modes: Vec::new(),
         }));
         let s2 = st.clone();
@@ -303,7 +307,9 @@ fn exchange(st: &Arc<Mutex<St>>, sock: &mut TcpStream, key: Key, ext_defs: Vec<(
     let mut out = Vec::new();
     // The real server answers a load whose bad rows reach MAXERRORS with
     // 'x' (parser abort), the log exchange 'e', then 'E' and 'Z'.
-    let abort = !bad.is_empty() && s.honour_maxerrors && maxerr > 0 && bad.len() >= maxerr;
+    let abort = !bad.is_empty() && s.honour_maxerrors && maxerr > 0 && bad.len() >= maxerr
+        && s.error_after_log.is_none();
+    if s.unreadable_log { let _ = std::fs::create_dir(Path::new(&logdir).join("zz.nzlog")); }
     if abort { out.extend([b'x', 0, 0, 0, 0, 0, 0, 0, 0]); }
     if !bad.is_empty() {
         let mut log = String::from("Found bad records\n\nbad #: input row #(byte offset)\n----\n");
@@ -322,7 +328,10 @@ fn exchange(st: &Arc<Mutex<St>>, sock: &mut TcpStream, key: Key, ext_defs: Vec<(
         out.extend(log.as_bytes());
         out.extend(i32b(0));
     }
-    if abort {
+    if let Some(text) = s.error_after_log.clone() {
+        if s.in_tx { s.aborted = true; }
+        out.extend(failed(&text));
+    } else if abort {
         if s.in_tx { s.aborted = true; }
         out.extend(failed("ERROR:  External Table : count of bad input rows reached maxerrors limit"));
     } else {
@@ -784,7 +793,7 @@ fn names_follow_identifier_rules() {
     assert_eq!(res.table, "\"ADMIN\".\"we\"\"ird\"");
     assert!(n.has("we\"ird") && n.st().created.last().unwrap().contains("\"ADMIN\".\"we\"\"ird\""));
     let before = n.srv.sent().len();
-    for bad in ["a\"b", "\"abc", "\"\"", "\"a\"b\"", "abc\""] {
+    for bad in ["a\"b", "\"abc", "\"\"", "\"a\"b\"", "abc\"", "sales.orders", "a.b", ".x"] {
         for (tbl, schema, col) in [(bad, None, "A"), ("ICX_T", Some(bad), "A"), ("ICX_T", None, bad)] {
             let mut o = opts().columns([col]);
             o.schema = schema.map(str::to_string);
@@ -796,6 +805,9 @@ fn names_follow_identifier_rules() {
     let e = c.load_rows("ICX_T", &[vec![Value::Int(1), Value::Int(2)]], &opts().columns(["id", "ID"])).unwrap_err();
     assert!(e.message().contains("are the same name"), "{e}");
     assert_eq!(n.srv.sent().len(), before, "a refused name sent a statement: {:?}", &n.srv.sent()[before..]);
+    // A quoted name with a '.' is one name and stays allowed.
+    let res = c.load_rows("\"a.b\"", &[vec![Value::Int(1)]], &opts().columns(["\"x.y\""])).unwrap();
+    assert!(res.created && res.table == "\"ADMIN\".\"a.b\"" && n.has("a.b"), "{res:?}");
 
     let n2 = Nps::new();
     n2.st().case = "LOWERCASE".into();
@@ -972,4 +984,91 @@ fn async_client_loads() {
         c.close().await;
     });
     assert_eq!(n.data("ICX_A").len(), 4);
+}
+
+
+/// A server error after logged bad rows that MAXERRORS did not cause
+/// (fewer bad rows than max_errors + 1) keeps its own text and SQLSTATE.
+/// The logged rows go with it.
+#[test]
+fn other_server_error_keeps_its_sqlstate() {
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    n.st().error_after_log = Some("ERROR:  Query was cancelled.".into());
+    let mut c = n.conn();
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    let e = c.load_rows("ICX_E", &rows, &opts().max_errors(5)).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("57014"), "{e}");
+    assert!(e.message().contains("Query was cancelled") && !e.message().contains("max_errors"), "{e}");
+    assert_eq!(e.bad_rows().iter().map(|b| b.row).collect::<Vec<_>>(), [2]);
+    assert!(n.data("ICX_E").is_empty());
+    // More bad rows than max_errors: that is the MAXERRORS failure (22000).
+    let e = c.load_rows("ICX_E", &rows, &opts()).unwrap_err();
+    assert_eq!(e.sqlstate(), Some("22000"), "{e}");
+}
+
+/// A server log that cannot be read is a WARNING with the I/O error, never
+/// a silent "no bad row".
+#[test]
+fn unreadable_log_writes_a_warning() {
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    n.st().unreadable_log = true;
+    let mut c = n.conn();
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+    assert_eq!((res.inserted, res.rejected, res.bad_rows.len()), (1, 1, 1), "{res:?}");
+    assert!(c.notices().iter().any(|x| x.contains("cannot read the server log") && x.contains("zz.nzlog")),
+            "{:?}", c.notices());
+}
+
+/// The path that goes into the SQL text has no Windows verbatim prefix,
+/// and the log file of the load is built with the platform join. The cases
+/// are strings, so the test runs on every platform.
+#[test]
+fn work_paths_are_plain() {
+    use crate::conn::load::plain_path;
+    use std::path::PathBuf;
+    for (given, want) in [
+        (r"\\?\C:\Users\a\AppData\Local\Temp\smartwire-load-1", r"C:\Users\a\AppData\Local\Temp\smartwire-load-1"),
+        (r"\\?\d:\x", r"d:\x"),
+        (r"\\?\UNC\srv\share\smartwire-load-1", r"\\srv\share\smartwire-load-1"),
+        (r"\\?\Volume{0a}\x", r"\\?\Volume{0a}\x"),   // no drive letter: no plain form
+        ("/tmp/smartwire-load-1", "/tmp/smartwire-load-1"),
+        (r"C:\x", r"C:\x"),
+    ] {
+        assert_eq!(plain_path(PathBuf::from(given)), PathBuf::from(want), "{given}");
+    }
+    let dir = plain_path(PathBuf::from(r"\\?\C:\Users\a\smartwire-load-1"));
+    let log = crate::conn::load_log_path(dir.to_str().unwrap(), "T.ADMIN.DB1", ".nzlog");
+    assert_eq!(log.file_name().unwrap(), "T.ADMIN.DB1.nzlog");
+    assert_eq!(log.parent().unwrap(), dir.as_path());
+    // The SQL text of a real load names the plain work directory.
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn();
+    c.load_rows("ICX_E", &[vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]], &opts().max_errors(1)).unwrap();
+    let sql = n.st().inserts[0].clone();
+    assert!(!sql.contains(r"\\?\"), "{sql}");
+}
+
+/// Windows: the load works end to end with the real paths. The work
+/// directory is plain (C:\...), the server log arrives through the
+/// platform join and is read back, and a refused log does not close the
+/// connection.
+#[cfg(windows)]
+#[test]
+fn windows_load_with_plain_paths() {
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn();
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+    assert_eq!((res.inserted, res.rejected, res.bad_rows.len()), (1, 1, 1), "{res:?}");
+    let sql = n.st().inserts[0].clone();
+    assert!(!sql.contains(r"\\?\") && sql.contains(r":\"), "{sql}");
+    n.st().log_dir_override = Some(std::env::temp_dir().to_string_lossy().into_owned());
+    let e = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap_err();
+    assert!(e.message().contains("work directory"), "{e}");
+    assert_eq!(c.query("SELECT 1").map(|_| ()).err().map(|e| e.to_string()), None, "the connection stays open");
 }

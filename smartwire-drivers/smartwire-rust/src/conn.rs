@@ -2986,7 +2986,8 @@ impl Connection {
                     // An 'x' with no 'E' after it: the load did not finish,
                     // and no tag may read as its success.
                     let refused = self.ext_refused.take().or_else(|| std::mem::take(&mut self.ext_parser_abort)
-                        .then(|| "external table: the server aborted the load (parser abort)".to_string()));
+                        .then(|| "external table: the server aborted the load (parser abort) and sent no error; the outcome of \
+                                  the statement is unknown".to_string()));
                     let other = match (self.commit_answer.take(), refused) {
                         (Some(c), Some(r)) => Some(format!(
                             "{c}; the client also refused an external-table path: {r}")),
@@ -3464,8 +3465,10 @@ impl Connection {
 
     /// The null device, where refused output goes so the protocol continues.
     fn open_null_device(what: &str) -> Result<std::fs::File> {
-        std::fs::OpenOptions::new().create(true).append(true).open("/dev/null")
-            .map_err(|e| Error::new(format!("{what}: cannot open /dev/null: {e}")))
+        // Windows has no /dev/null; its null device is NUL.
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        std::fs::OpenOptions::new().create(true).append(true).open(null)
+            .map_err(|e| Error::new(format!("{what}: cannot open {null}: {e}")))
     }
 
     /// 'U' — unload data blocks: int32 status; DATA carries int32 len + bytes,
@@ -3628,31 +3631,44 @@ impl Connection {
         // written there, not moved by the #514 rule below: the helper reads
         // the bad rows from it.
         if let Some(exp) = &self.load_expect {
-            let p = std::path::Path::new(&path);
-            let named = p.file_name().is_some_and(|b| b != "." && b != "..");
-            let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-            let inside = named && std::fs::canonicalize(parent).ok().as_deref() == Some(exp.dir.as_path());
-            let mut f = if inside {
+            // Path::join, not a '/' join: on Windows the directory is
+            // C:\... and only the platform join gives the real file.
+            let joined = load_log_path(&dir, &String::from_utf8_lossy(&name), suffix);
+            let path = joined.to_string_lossy().into_owned();
+            let named = joined.file_name().is_some_and(|b| b != "." && b != "..");
+            let parent = joined.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            // Both sides canonical: exp.dir is the plain form that went
+            // into the SQL; canonicalize() of it is the form of the parent.
+            let inside = named && std::fs::canonicalize(parent).ok().is_some_and(|d|
+                std::fs::canonicalize(&exp.dir).ok().as_deref() == Some(d.as_path()));
+            // A refused or failed write goes to a sink that cannot fail:
+            // a return before 'Z' closes the connection mid-answer, and a
+            // close mid-query restarts NPS 7.2 (#188).
+            let mut f: Box<dyn Write> = if inside {
                 match self.open_log_unique(&path) {
-                    Ok((f, _)) => f,
+                    Ok((f, _)) => Box::new(f),
                     Err(e) => {
                         let why = match e { OpenFail::Violation(w) => w, OpenFail::Io(e) => e.to_string() };
                         self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} \
                                                  of the load: {why}"));
-                        Self::open_null_device("log file")?
+                        Box::new(std::io::sink())
                     }
                 }
             } else {
                 self.ext_refuse(format!(
                     "external table: the server asked to write the log file {path:?} outside the work directory \
                      {:?} of the load; the driver refuses it", exp.dir));
-                Self::open_null_device("log file")?
+                Box::new(std::io::sink())
             };
             loop {
                 let n = self.read_i32()?;
                 if n == 0 { break; }
                 let block = self.read_n(n as usize)?;
-                f.write_all(&block)?;
+                if let Err(e) = f.write_all(&block) {
+                    self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} of the \
+                                             load: {e}"));
+                    f = Box::new(std::io::sink());
+                }
             }
             return Ok(());
         }
@@ -3690,15 +3706,17 @@ impl Connection {
         if opened.is_none() && skipped.is_none() {
             skipped = self.ext_refused.clone();
         }
-        let mut f = match opened {
-            Some(f) => f,
+        let mut f: Box<dyn Write> = match opened {
+            Some(f) => Box::new(f),
             None => {
                 self.ext_refused = prev_refused; // a log problem must not fail the load
                 let msg = format!("the server's log file {path:?} was not written: {}",
                                   skipped.unwrap_or_else(|| "unknown reason".into()));
                 eprintln!("WARNING: smartwire: {msg}");
                 self.push_notice(format!("WARNING: {msg}"));
-                Self::open_null_device("log file")?
+                // Never fails, on every platform: an error here returned
+                // before 'Z' and closed the connection mid-answer.
+                Box::new(std::io::sink())
             }
         };
         loop {
@@ -3709,6 +3727,12 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+/// The file of a log that the server writes during a bulk load: the
+/// directory (the LOGDIR of the statement) joined with the platform rule.
+pub(crate) fn load_log_path(dir: &str, name: &str, suffix: &str) -> std::path::PathBuf {
+    std::path::Path::new(dir).join(format!("{name}{suffix}"))
 }
 
 // ---- big-endian cursor over a message body ---------------------------------
@@ -7192,7 +7216,8 @@ mod tests {
         input.extend(select_answer("8"));
         let (_server, mut c) = scripted(&input);
         let e = c.query("INSERT INTO t SELECT * FROM EXTERNAL '/f' USING (REMOTESOURCE 'odbc')").unwrap_err();
-        assert!(e.message().contains("parser abort"), "{}", e.message());
+        assert!(e.message().contains("parser abort") && e.message().contains("outcome of the statement is unknown"),
+                "{}", e.message());
         assert!(!c.closed);
         assert_eq!(c.query("SELECT 8").unwrap().unwrap().rows, [[Some("8".to_string())]]);
     }

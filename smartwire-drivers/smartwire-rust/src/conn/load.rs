@@ -404,7 +404,11 @@ impl Connection {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             match b.create(&dir) {
-                Ok(()) => return std::fs::canonicalize(&dir).map_err(|e| {
+                // The path goes into the SQL text (file and LOGDIR) and comes
+                // back from the server in the log exchange. On Windows,
+                // canonicalize() gives the verbatim form \\?\C:\..., which
+                // the server and a '/' join do not treat as a plain path.
+                Ok(()) => return std::fs::canonicalize(&dir).map(plain_path).map_err(|e| {
                     let _ = std::fs::remove_dir(&dir);
                     fail(E_IO, format!("{label}: cannot resolve the temporary directory {dir:?}: {e}"))
                 }),
@@ -481,7 +485,10 @@ impl Connection {
         let kept = if own_tx { "; the load is rolled back" }
                    else { "; the INSERT ran in your open transaction: call rollback()" };
         let mut created = false;
-        let body = |c: &mut Connection, created: &mut bool| -> Result<(u64, Vec<BadRow>)> {
+        // Warnings of the body are written after the transaction ends: the
+        // COMMIT or ROLLBACK is a new call and clears notices().
+        let mut warns: Vec<String> = Vec::new();
+        let body = |c: &mut Connection, created: &mut bool, warns: &mut Vec<String>| -> Result<(u64, Vec<BadRow>)> {
             if let Some(sql) = create_sql {
                 c.execute(sql)?;
                 *created = true;
@@ -490,9 +497,16 @@ impl Connection {
             c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false });
             let r = c.query(&insert_sql);
             let served = c.load_expect.take().is_some_and(|e| e.served);
-            if let Err(e) = r {
-                let bad = bad_rows(work, cols, src);
-                if bad.is_empty() { return Err(e); }
+            if let Err(mut e) = r {
+                let bad = logged_bad_rows(label, work, cols, src, warns);
+                // MAXERRORS is max_errors + 1, so only more bad rows than
+                // max_errors identify the MAXERRORS failure. Any other
+                // server error (a cancel, a disk full) keeps its own text and
+                // SQLSTATE; the logged rows go with it.
+                if (bad.len() as u64) <= max_errors {
+                    e.bad_rows = bad;
+                    return Err(e);
+                }
                 let mut err = fail(E_DATA, format!(
                     "{label}: the server refused {} of {sent} rows, and max_errors is {max_errors}, so nothing is \
                      loaded: {}; server: {}", bad.len(), describe(&bad), e.message()));
@@ -509,7 +523,7 @@ impl Connection {
             if inserted > sent {
                 return Err(fail(E_PROTOCOL, format!("{label}: the server inserted {inserted} rows, but {sent} were sent{kept}")));
             }
-            let bad = bad_rows(work, cols, src);
+            let bad = logged_bad_rows(label, work, cols, src, warns);
             if sent - inserted > max_errors {
                 // MAXERRORS should have failed the statement; a load never
                 // drops a row in silence.
@@ -523,7 +537,7 @@ impl Connection {
         };
         let outcome = if own_tx {
             let mut tx = self.transaction()?;
-            match body(&mut tx, &mut created) {
+            match body(&mut tx, &mut created, &mut warns) {
                 Ok(v) => tx.commit().map(|()| v),
                 Err(e) => {
                     if let Err(re) = tx.rollback() {
@@ -533,13 +547,14 @@ impl Connection {
                 }
             }
         } else {
-            let r = body(self, &mut created);
+            let r = body(self, &mut created, &mut warns);
             if r.is_err() && created {
                 let drop_sql = statement(doc, version, "drop_table", &[("table", qualified)])?;
                 self.drop_created(label, qualified, &drop_sql);
             }
             r
         };
+        for w in warns { self.load_warning(w); }
         let (inserted, bad) = outcome?;
         let rejected = sent - inserted;
         #[cfg(feature = "log")]
@@ -694,8 +709,29 @@ fn resolve_name(label: &str, what: &str, name: &str, case: &str) -> Result<Strin
         return Err(fail(E_NAME, format!(
             "{label}: {what} {name:?}: a plain name must not hold a double quote; write the name in double quotes, \
              with \"\" for a double quote inside")));
+    } else if name.contains('.') {
+        // "sales.orders" is one name to the load, not a schema and a table:
+        // without this refusal it created the table "SALES.ORDERS".
+        return Err(fail(E_NAME, format!(
+            "{label}: {what} {name:?}: a plain name must not hold a '.'; give the schema in LoadOptions::schema, \
+             or write the name in double quotes when the '.' is part of it")));
     }
     catalog::fold_name(case, name)
+}
+
+/// A canonical path without the Windows verbatim prefix: `\\?\C:\x`
+/// becomes `C:\x` and `\\?\UNC\srv\share\x` becomes `\\srv\share\x`.
+/// Any other path is unchanged. Checked on every platform, because the
+/// test needs no Windows file system.
+pub(crate) fn plain_path(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str() else { return p; };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') && rest.as_bytes()[0].is_ascii_alphabetic() => PathBuf::from(rest),
+        _ => p,
+    }
 }
 
 fn ident(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
@@ -1498,15 +1534,34 @@ fn parse_bad_line(line: &str) -> Option<(u64, usize, String, String)> {
 }
 
 /// The bad rows that the server logged in the .nzlog files of the load.
-fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> Vec<BadRow> {
+/// The bad rows that the server logged in the work directory. A log that
+/// cannot be read gives a WARNING with the I/O error: it is never the same
+/// as "no bad row".
+fn logged_bad_rows(label: &str, work: &Path, cols: &[Col], src: &dyn Source, warns: &mut Vec<String>) -> Vec<BadRow> {
+    let (bad, errors) = bad_rows(work, cols, src);
+    warns.extend(errors.into_iter().map(|e| format!("{label}: cannot read the server log of the load: {e}")));
+    bad
+}
+
+fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<String>) {
     let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir(work) else { return out; };
-    let mut names: Vec<PathBuf> = dir.filter_map(|e| e.ok().map(|e| e.path()))
+    let mut errors = Vec::new();
+    let dir = match std::fs::read_dir(work) {
+        Ok(d) => d,
+        Err(e) => { errors.push(format!("{work:?}: {e}")); return (out, errors); }
+    };
+    let mut names: Vec<PathBuf> = dir.filter_map(|e| match e {
+            Ok(e) => Some(e.path()),
+            Err(e) => { errors.push(format!("{work:?}: {e}")); None }
+        })
         .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".nzlog") || n.contains(".nzlog.")))
         .collect();
     names.sort();
     for p in names {
-        let Ok(bytes) = std::fs::read(&p) else { continue; };
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(e) => { errors.push(format!("{p:?}: {e}")); continue; }
+        };
         for line in String::from_utf8_lossy(&bytes).lines() {
             if let Some((row, colno, ty, reason)) = parse_bad_line(line) {
                 let column = cols.get(colno.wrapping_sub(1)).map_or(colno.to_string(), |c| c.name.clone());
@@ -1514,7 +1569,7 @@ fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> Vec<BadRow> {
             }
         }
     }
-    out
+    (out, errors)
 }
 
 fn describe(bad: &[BadRow]) -> String {
