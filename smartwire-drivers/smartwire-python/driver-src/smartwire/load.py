@@ -57,6 +57,7 @@ import os
 import re
 import shutil
 import tempfile
+import bisect
 import threading
 from array import array
 
@@ -681,6 +682,41 @@ def _csv_records(path, delimiter, quote, rules):
 
 # ---------------------------------------------------------------- the load
 
+class _LineMap(object):
+    """SPARSE CSV LINE MAP (review of jdbc #1117): the CSV line of each
+    record that the load sent, for the bad rows. One entry per record costs
+    8 bytes a row (1.6 GB for 200 million rows). The map keeps only the
+    records where the step from record to line changes: the first record,
+    and a record after a skipped empty line or after a quoted line break.
+    Every other record is its last entry plus the record distance."""
+
+    __slots__ = ("count", "records", "lines")
+
+    def __init__(self):
+        self.count = 0
+        # The 1-based record of each kept entry and its CSV line. array("q")
+        # keeps the worst case (a line break in every record) at 16 bytes an
+        # entry, not a Python int object each.
+        self.records = array("q")
+        self.lines = array("q")
+
+    def add(self, line):
+        """Record count + 1 starts on line."""
+        self.count += 1
+        if self.records and \
+                self.lines[-1] + (self.count - self.records[-1]) == line:
+            return
+        self.records.append(self.count)
+        self.lines.append(line)
+
+    def line(self, record):
+        """The line of the 1-based record, or None when it is unknown."""
+        if not 0 < record <= self.count or not self.records:
+            return None
+        k = bisect.bisect_right(self.records, record) - 1
+        return self.lines[k] + (record - self.records[k])
+
+
 def _check_dotted(what, name):
     """Review of the Rust port #1118 (the fourth load refusal of
     CATALOG-AND-LOAD.md 7.2), in every name position: the table, the
@@ -810,8 +846,9 @@ def _bad_rows(work, cols, line_of):
                                        if 0 < colno <= len(cols) else colno),
                             "type": hit.group(3).strip(),
                             "reason": hit.group(4).strip()}
-                    if line_of is not None and 0 < row <= len(line_of):
-                        item["line"] = line_of[row - 1]
+                    line = None if line_of is None else line_of.line(row)
+                    if line is not None:
+                        item["line"] = line
                     bad.append(item)
     return bad
 
@@ -1238,7 +1275,7 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
                                                 "%d has an empty name"
                                                 % first[0])
                 _check_dotted("the CSV header name", n)
-    line_of = array("q")
+    line_of = _LineMap()
     text_rules = []
 
     def checked(line, fields, cols):
@@ -1275,7 +1312,7 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
                     raise _row_error(label, "row %d (line %d)" % (n + 1, line),
                                      col.name, exc) from None
             out.write(writer.delim.join(row) + writer.end)
-            line_of.append(line)
+            line_of.add(line)
             n += 1
         return n
 

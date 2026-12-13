@@ -653,6 +653,43 @@ def test_local_data_dir_bad_rows_without_the_secure_walk():
     print("ok   local_data_dir with no secure walk: the bad rows are read")
 
 
+# ------------------------------------------------------- SPARSE CSV LINE MAP
+
+def test_csv_line_map_is_sparse():
+    # Rule of the jdbc #1117 review: the map from a record to its CSV line
+    # keeps an entry only where the step changes, not 8 bytes per record.
+    m = load._LineMap()
+    for line in range(2, 100002):          # a header, then one record a line
+        m.add(line)
+    assert m.count == 100000 and len(m.records) == 1, len(m.records)
+    assert m.line(1) == 2 and m.line(100000) == 100001
+    assert m.line(0) is None and m.line(100001) is None
+    m = load._LineMap()
+    # Records 1-3 on lines 2-4, an empty line 5, record 4 on lines 6-7 (a
+    # quoted line break), records 5-6 on lines 8-9.
+    for line in (2, 3, 4, 6, 8, 9):
+        m.add(line)
+    assert [m.line(r) for r in range(1, 7)] == [2, 3, 4, 6, 8, 9]
+    assert list(m.records) == [1, 4, 5], list(m.records)
+    # Through load_csv: the bad row names its CSV line after an empty line
+    # and a quoted line break.
+    srv, c = _conn()
+    srv.add_table("ADMIN", "ICX_S", [("ID", "INTEGER"), ("T", "VARCHAR(9)")])
+    tmp, path = bl._csv('id,t\n1,a\n\n2,"b\nc"\n3,d\nx,e\n5,f\n')
+    try:
+        made = []
+        real = load._LineMap
+        with mock.patch.object(load, "_LineMap",
+                               lambda: made.append(real()) or made[-1]):
+            res = load.load_csv(c, "ICX_S", path, max_errors=1)
+    finally:
+        bl.shutil.rmtree(tmp)
+    assert res.inserted == 4 and res.bad_rows[0]["row"] == 4, res.bad_rows
+    assert res.bad_rows[0]["line"] == 7, res.bad_rows
+    assert list(made[0].records) == [1, 2, 3], list(made[0].records)
+    print("ok   SPARSE CSV LINE MAP: one entry per change of step")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -672,3 +709,4 @@ if __name__ == "__main__":
     test_value_refusal_messages_hold_no_field_value()
     test_executemany_bulk_error_holds_no_field_value()
     test_local_data_dir_bad_rows_without_the_secure_walk()
+    test_csv_line_map_is_sparse()
