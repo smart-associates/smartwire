@@ -822,6 +822,21 @@ def _block_comment_end(text: str, i: int) -> int:
     return -1
 
 
+def _line_comment_end(text: str, i: int) -> int:
+    """The index of the character that ends the '--' comment that starts at
+    text[i]: the first CR or LF after it, or len(text). NPS ends a '--'
+    comment at a bare CR as well as at LF (live on NPS 7.2 and 11.2:
+    'SELECT 1 AS a --x' CR ', 2 AS b' gives two columns). A scanner that
+    waits for LF alone reads the code after the CR as comment: it misses a
+    ';', a COMMIT or a SET, and it binds no '?' where the server sees one.
+    Every statement scanner of the driver uses this function."""
+    m = _LINE_END_RE.search(text, i + 2)
+    return m.start() if m else len(text)
+
+
+_LINE_END_RE = re.compile(r"[\r\n]")
+
+
 def _first_keyword(sql: str) -> str:
     """#156: the first SQL word, upper case, after blanks and comments."""
     i, n = 0, len(sql)
@@ -829,8 +844,7 @@ def _first_keyword(sql: str) -> str:
         if sql[i].isspace():
             i += 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
-            i = n if e < 0 else e + 1
+            i = _line_comment_end(sql, i)
         elif sql.startswith("/*", i):
             e = _block_comment_end(sql, i)
             if e < 0:
@@ -874,9 +888,8 @@ def _code_only(sql: str) -> str:
             out.append(" ")
             i = k + 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
             out.append(" ")
-            i = n if e < 0 else e
+            i = _line_comment_end(sql, i)
         elif sql.startswith("/*", i):
             e = _block_comment_end(sql, i)
             if e < 0:
@@ -4464,8 +4477,7 @@ def _code_positions(sql: str, chars: str) -> list:
                 i = k + 1
                 break
         elif sql.startswith("--", i):
-            k = sql.find("\n", i)
-            i = n if k < 0 else k + 1
+            i = _line_comment_end(sql, i)
         elif sql.startswith("/*", i):
             k = _block_comment_end(sql, i)
             if k < 0:

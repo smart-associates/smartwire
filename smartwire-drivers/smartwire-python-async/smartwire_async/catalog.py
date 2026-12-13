@@ -789,8 +789,8 @@ def _all_code_positions(text):
                 i = k + 1
                 break
         elif c == "-" and text.startswith("--", i):
-            k = text.find("\n", i)
-            i = n if k < 0 else k + 1
+            # NPS ends a '--' comment at the first CR or LF.
+            i = _sa._line_comment_end(text, i)
         elif c == "/" and text.startswith("/*", i):
             # NPS nests block comments: the depth decides where one ends.
             k = _sa._block_comment_end(text, i)

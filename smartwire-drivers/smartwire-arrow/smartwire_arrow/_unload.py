@@ -33,6 +33,7 @@ import asyncio
 import codecs
 import logging
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -74,11 +75,14 @@ def _codec(value: str) -> str:
     return codec
 
 
+_LINE_END = re.compile(r"[\r\n]")
+
+
 def _has_top_level_order_by(sql: str) -> bool:
     """True when ORDER BY stands outside every parenthesis, literal, quoted
     identifier and comment. An unterminated literal or comment gives False:
     the server then rejects the SQL with its own error."""
-    i, n, depth, prev = 0, len(sql), 0, ""
+    i, n, depth, prev = 0, len(sql), 0, ""     # depth: of parentheses
     while i < n:
         ch = sql[i]
         if ch in "'\"":
@@ -93,21 +97,26 @@ def _has_top_level_order_by(sql: str) -> bool:
                 break
             i, prev = j + 1, ""
         elif sql.startswith("--", i):
-            j = sql.find("\n", i)
-            i = n if j < 0 else j + 1
+            # NPS ends a '--' comment at the first CR or LF (live on NPS 7.2
+            # and 11.2). Waiting for LF alone read 'x --c' CR 'ORDER BY a'
+            # as all comment, so an unload lost the order with no error.
+            m = _LINE_END.search(sql, i + 2)
+            i = m.start() if m else n
         elif sql.startswith("/*", i):
             # NPS nests block comments (live on NPS 7.2 and 11.2): count the
             # depth, or the text after the first */ of a nested comment
-            # would read as code.
-            depth, j = 1, i + 2
-            while j < n and depth:
+            # would read as code. The comment depth has its own variable:
+            # sharing the parenthesis depth set it to 0 after a comment, so
+            # the ORDER BY of a subquery read as a top-level ORDER BY.
+            nest, j = 1, i + 2
+            while j < n and nest:
                 if sql.startswith("/*", j):
-                    depth, j = depth + 1, j + 2
+                    nest, j = nest + 1, j + 2
                 elif sql.startswith("*/", j):
-                    depth, j = depth - 1, j + 2
+                    nest, j = nest - 1, j + 2
                 else:
                     j += 1
-            if depth:
+            if nest:
                 return False
             i = j
         elif ch.isalnum() or ch == "_":
