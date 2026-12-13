@@ -30,7 +30,7 @@ import java.util.concurrent.Executor;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
  * {@link SQLFeatureNotSupportedException} until later increments.
  */
-final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWireSession {
+final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWireSession, SmartWireLoad {
 
     private final WireConnection wire;
     private final String database;
@@ -1842,6 +1842,36 @@ final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWi
     private String fold(String name) throws SQLException {
         return CatalogQueries.foldName(CatalogQueries.shipped(), this::getIdentifierCase, name);
     }
+
+    // ---- CATALOG-AND-LOAD.md section 7: the bulk load (SmartWireLoad) ----------
+
+    @Override public SmartWireLoad.Result loadRows(String table, java.util.List<?> rows, SmartWireLoad.Options options) throws SQLException {
+        checkOpen();
+        return BulkLoad.loadRows(this, table, rows, options);
+    }
+
+    @Override public SmartWireLoad.Result loadCsv(String table, java.nio.file.Path path, SmartWireLoad.CsvOptions options) throws SQLException {
+        checkOpen();
+        return BulkLoad.loadCsv(this, table, path, options);
+    }
+
+    /** Section 7: the NPS release numbers of this session (the rows of bulk-load.json have version ranges). */
+    int[] loadVersion() throws SQLException { return catalogVersion(); }
+
+    /** Section 7: the rows of the catalog query 'columns' for one relation; empty when it does not exist. */
+    java.util.List<java.util.Map<String, String>> relationColumns(String schema, String relation) throws SQLException {
+        java.util.Map<String, Object> row = CatalogQueries.query(CatalogQueries.shipped(), "columns", catalogVersion());
+        java.util.Map<String, Object> params = new java.util.HashMap<>();
+        params.put("schema", schema);
+        params.put("relation", relation);
+        return catalogRows(row, CatalogQueries.build(row, params));
+    }
+
+    /** Section 7: a statement failed in the open transaction, so the server ignores the rest until ROLLBACK. */
+    boolean txFailedNow() { return txFailed; }
+
+    /** Section 7: the localDataDir of the session, or null. */
+    String localDataDir() { return wire == null ? null : wire.localDataDir; }
 
     @Override public java.util.List<String> exportDdl(String schema, String database, java.util.List<String> objects) throws SQLException {
         checkOpen();

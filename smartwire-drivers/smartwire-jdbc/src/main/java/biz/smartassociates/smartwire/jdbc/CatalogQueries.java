@@ -77,7 +77,7 @@ final class CatalogQueries {
         return 0;
     }
 
-    private static boolean inRange(Map<String, Object> row, int[] version) throws SQLException {
+    static boolean inRange(Map<String, Object> row, int[] version) throws SQLException {
         Object lo = row.get("min_nps"), hi = row.get("max_nps");
         if (lo != null && compareTo(version, parseVersion(lo.toString())) < 0) return false;
         if (hi != null && compareTo(version, parseVersion(hi.toString())) > 0) return false;

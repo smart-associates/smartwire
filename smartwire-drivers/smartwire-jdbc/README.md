@@ -783,6 +783,109 @@ ResultSet any   = cat.catalogQuery("users", Map.of("user_pattern", "A%"));   // 
 - `catalogQuery(key, params)` runs any query of the file with its named
   parameters. A `null` value takes the default of the file.
 
+## Bulk load: `loadRows` and `loadCsv`
+
+`SmartWireLoad` (from `conn.unwrap(SmartWireLoad.class)`, also on a pooled
+handle) loads many rows through ONE external-table statement:
+`INSERT INTO t (...) SELECT * FROM EXTERNAL '<file>' (...) USING
+(REMOTESOURCE 'odbc' ...)`. The driver writes the rows to a private
+temporary file and serves that file to NPS. The same call works on NPS 7.2
+and NPS 11.2. This is a driver extension: `DatabaseMetaData` does not
+change.
+
+Load rows:
+
+```java
+SmartWireLoad load = conn.unwrap(SmartWireLoad.class);
+SmartWireLoad.Result r = load.loadRows("orders",
+    List.of(new Object[]{1, "Café", new BigDecimal("9.50")},
+            new Object[]{2, null, new BigDecimal("12.25")}),
+    new SmartWireLoad.Options().columns("id", "name", "price"));
+System.out.println(r.getSent() + " " + r.getInserted() + " " + r.isCreated());   // 2 2 true
+```
+
+Load a CSV file:
+
+```java
+SmartWireLoad.Result r = load.loadCsv("orders", Path.of("/data/orders.csv"),
+    new SmartWireLoad.CsvOptions().maxErrors(10));
+for (SmartWireLoad.BadRow bad : r.getBadRows())   // the rows that the server left out
+    System.out.println(bad);                       // row 7 line 8 (column PRICE, NUMERIC(5,2)): ...
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| table name, `schema(s)` | the current schema | Names follow the SQL identifier rules. A plain name folds to the identifier case of the server, so `orders` loads `ORDERS` on a default NPS. A name in double quotes, for example `"\"orders\""`, keeps its case; `""` inside it is one double quote. Column names, map keys and CSV header names follow the same rule. |
+| rows (`loadRows`) | required | A `List` of `Object[]`, of `List`, or of `Map`. Every map must have exactly the keys of the first row. |
+| path (`loadCsv`) | required | A UTF-8 CSV file. `header(true)` (the default) reads the column names from the first record. `delimiter(',')` and `quote('"')` set the dialect; `quote(null)` turns quoting off. |
+| `columns(names...)`, `column(name, sqlType)` | none | The loaded columns. `column` gives the type of a new column, for example `column("PRICE", "NUMERIC(12,2)")`. |
+| `create(...)` | `IF_MISSING` | `IF_MISSING` creates a missing table. `NEVER` gives 42704 when the table does not exist. |
+| `maxErrors(n)` | `0` | The number of bad rows that the load may leave out. With `0`, one bad row fails the whole load and nothing is inserted. |
+| `queryTimeout(s)` | the connection's query timeout | The timeout in seconds of each statement of the load; `0` is no timeout. |
+
+The `Result` gives `getTable()`, `getSent()`, `getInserted()`,
+`getRejected()` (sent minus inserted), `isCreated()` and `getBadRows()`.
+
+- `getInserted()` comes from the command tag of the INSERT, never from the
+  number of rows sent. A load never drops a row in silence: each row that
+  the server left out is in `getRejected()` and `getBadRows()`, and the
+  driver logs a WARNING.
+- More bad rows than `maxErrors` give `SmartWireLoad.BadRowsException`
+  (SQLSTATE 22000, a `SQLDataException`) with the bad rows. Any other
+  server error keeps its own SQLSTATE, for example 57014 after a timeout.
+  The bad rows that the server logged are then its next exception
+  (`getNextException()`).
+- The load refuses these names before any statement, with 42602: an empty
+  quoted name, a plain name with a double quote in it, a quoted name that
+  is not complete, and a plain name with a `.` in it. For `sales.orders`,
+  give `schema("sales")` or write `"\"sales.orders\""` for one name with a
+  dot. Two names that are one column (`a` and `A`) are also refused, before
+  the driver writes the file.
+- The load runs in your transaction. With auto-commit off, the load never
+  commits; a table that the load created is dropped when the load fails.
+  Under auto-commit the load runs CREATE TABLE and the INSERT in one
+  transaction of its own. So a failed load leaves no table and no row.
+- An existing table decides the types. For a new table, the type rules of
+  `bulk-load.json` give the type of each column from every value: integers
+  are `BIGINT`, `BigDecimal` values are `NUMERIC(p,s)`, `float` and
+  `double` are `DOUBLE PRECISION`, text is `NVARCHAR(n)`, `byte[]` is
+  `VARBINARY(n)`. The table is `DISTRIBUTE ON RANDOM`.
+- `java.time` values with a time zone (`OffsetDateTime`, `ZonedDateTime`,
+  `Instant`, `OffsetTime`) are refused: NPS has no time zone in a
+  timestamp. Convert them to `LocalDateTime` first.
+- `loadCsv` reads an unquoted empty field as NULL and a quoted empty field
+  (`""`) as the empty string. A bad row names its CSV line.
+- A value that the target column cannot hold fails before the load starts,
+  and the error names the row and the column. Examples: a character that
+  LATIN9 cannot hold in a `VARCHAR` column, a NUL character, and infinity
+  for a `REAL` column.
+- `VARCHAR` and `CHAR` values go as LATIN9. `NVARCHAR`, `NCHAR`, `JSON`,
+  `JSONB` and `JSONPATH` values go as UTF-8.
+- A load with no row into a new table needs the type of each column in
+  `column(name, sqlType)`: no value can choose it.
+- The temporary directory (mode 0700) and file (mode 0600) are deleted in
+  every case; a failed delete logs a WARNING. With `localDataDir` set, they
+  are inside that directory. During the load statement the driver serves
+  only that file. It refuses every other file that the server names and
+  every unload request, and the load fails. The server may write its log
+  files only into that directory.
+- After a timeout or a cancel, the driver reads the answer of the server to
+  its end before it deletes the directory. A log file that the driver
+  cannot write (a full disk, a missing directory) is discarded with a
+  WARNING. It is never the error of the load.
+- On Windows the SQL path has no `\\?\` prefix.
+
+Every rule is data: `bulk-load.json` in the jar, a byte-equal copy of
+`smartwire-drivers/bulk-load.json`. It holds the SQL text, the USING
+options, the type rules, the CSV text rules and the escape rule. A new row
+in the file changes the behaviour with no code change.
+
+The escape rule, proven live on NPS 7.2 and NPS 11.2: the delimiter is
+`|`, the escape character is `\`, and NULL is the bare marker `\N`. The
+writer puts `\` before `\`, `|`, CR and LF. So the empty string, the text
+`\N`, the text `NULL`, a backslash, the delimiter, CR and LF all load as
+the same text.
+
 ## Query timeout and cancel: no cancel after the complete answer (#1064)
 
 A cancel request that reaches NPS after the end of a statement, while the

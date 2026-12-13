@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Added: bulk load, `SmartWireLoad.loadRows` and `loadCsv`
+  (CATALOG-AND-LOAD.md section 7).** `conn.unwrap(SmartWireLoad.class)`
+  loads rows or a CSV file through one external-table INSERT from a private
+  temporary file. The count comes from the command tag. `maxErrors` sets the
+  number of bad rows that the load may leave out, and a load never drops a
+  row in silence. The rules come from `bulk-load.json` in the jar. Example:
+  `load.loadCsv("orders", Path.of("/data/orders.csv"))`. See the README
+  section "Bulk load".
+- **Fixed: a CR did not end a `--` comment in the SQL scanners
+  (CATALOG-AND-LOAD.md 5.1 rule 9).** NPS ends a `--` comment at the first
+  CR or LF. The driver scanners stopped only at LF. So a `?` or a `'` after
+  `--c\r` was read wrong: the placeholder count, the JDBC escapes, the
+  transaction keywords, the DATESTYLE check, the row limit and the
+  REMOTESOURCE rewrite. Now every scanner stops at CR or LF.
+- **Changed: a log file of the server that the driver cannot write is
+  discarded with a WARNING, also when the write fails after the open.**
+  Before, a failed write stopped the read of the answer.
+
 - **Changed: catalog names follow SQL (CATALOG-AND-LOAD.md 5.1).** Each named
   method of `SmartWireCatalog` (the lists, `getExternalTable`, `getDdl`,
   `getDdlStatements` and `exportDdl`) folds a plain name and a plain LIKE

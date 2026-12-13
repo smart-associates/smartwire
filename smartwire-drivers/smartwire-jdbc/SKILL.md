@@ -126,6 +126,19 @@ because today they force a manual `nzjdbc.jar` download from IBM.
     `SmartWireStatus.getStatusMessage()` (the last command tag). callproc is
     `CallableStatement`, rownumber is `ResultSet.getRow()`. No pool stats:
     the driver has no pool. Offline test: `SmallApiB1Test`.
+  - **Bulk load (CATALOG-AND-LOAD.md section 7)**: `SmartWireLoad`
+    (`conn.unwrap(SmartWireLoad.class)`) has `loadRows(table, rows, options)`
+    and `loadCsv(table, path, csvOptions)`. One external-table INSERT reads a
+    private temporary file (directory 0700, file 0600, always deleted). The
+    count comes from the INSERT tag; MAXERRORS is `maxErrors + 1`. The
+    rules come from `bulk-load.json` in the jar (a byte-equal copy of
+    `smartwire-drivers/bulk-load.json`). `WireConnection.FileLoad` serves
+    only that file once, refuses an unload and a log outside the work
+    directory. After a timeout the driver drains to 'Z' before the delete.
+    Example: `load.loadRows("orders", rows, new SmartWireLoad.Options()
+    .columns("id", "name"))`. Offline tests: `BulkLoadB2Test` (with the
+    fake server `LoadNps`) and `CrLineEndB2Test`. Live test:
+    `BulkLoadB2E2E` (both appliances).
   - **Error-drain fix**: on server 'E' consume to ReadyForQuery before
     throwing — otherwise every later statement on the connection reads the
     previous statement's responses (one-off desync found live).

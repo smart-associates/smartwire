@@ -2784,7 +2784,12 @@ public final class WireConnection {
         // the data blocks to nowhere, and fail the statement at 'Z' — the
         // same record-and-continue discipline as the C/Go/Rust/.NET ports.
         java.io.OutputStream f=null;
-        if(memLoad!=null){
+        if(fileLoad!=null){
+            // Section 7: a load of the helper's own file writes no client
+            // file. An unload request in that statement gets nothing written.
+            if(extRefused==null) extRefused="external table: unload refused: the server asked to write '"+fname
+                +"' during a load from the driver's own temporary file; that statement writes no client file";
+        } else if(memLoad!=null){
             // #184: a fast-path load never writes a file.
             if(extRefused==null) extRefused="external table: the server asked to unload to '"+fname+"' during an in-memory batch load; refused";
         } else try {
@@ -3022,6 +3027,66 @@ public final class WireConnection {
     private MemLoad memLoad;
     /** #184: register (or with null, remove) the in-memory load of the next queries. */
     public synchronized void setMemLoad(MemLoad m) { memLoad = m; }
+
+    /**
+     * CATALOG-AND-LOAD.md section 7 (the bulk load of the driver): the one
+     * client file of a load statement, and its private work directory.
+     * While a FileLoad is registered, the server may read only that file,
+     * once, and may write its log files only directly into the work
+     * directory. Any other file, a second read, an unload, or a log file
+     * in another directory is refused: the refusal is recorded, the answer
+     * is read to 'Z' (#188: never close mid-query), and the statement fails
+     * there, so the load rolls back. Without this guard a hostile or
+     * spoofed server could read any client file through the load statement
+     * (also with localDataDir unset), or write a file anywhere.
+     */
+    public static final class FileLoad {
+        final java.nio.file.Path file, dir;
+        private boolean served;
+        /** file must exist; both paths are made real (no link, no ".."). */
+        public FileLoad(java.nio.file.Path file) throws IOException {
+            this.file = file.toRealPath();
+            java.nio.file.Path d = this.file.getParent();
+            if (d == null) throw new IOException("the load file '" + file + "' has no directory");
+            this.dir = d;
+        }
+        /** True once the server read the whole file and the driver sent DONE. */
+        public synchronized boolean served() { return served; }
+        synchronized void markServed() { served = true; }
+        private final java.util.List<String> asked = new java.util.ArrayList<>();
+        /** Each file name that the server asked for in this statement, as the server sent it. */
+        public synchronized java.util.List<String> asked() { return new java.util.ArrayList<>(asked); }
+        synchronized void ask(String name) { asked.add(name); }
+    }
+    private FileLoad fileLoad;
+    /** Section 7: register (or with null, remove) the file guard of the next load statement. */
+    public synchronized void setFileLoad(FileLoad f) { fileLoad = f; }
+    /** Tests: the file guard that is registered now, or null. */
+    public synchronized FileLoad fileLoad() { return fileLoad; }
+
+    /** Section 7: true when the server-named path p is the registered load file. */
+    private static boolean sameFile(FileLoad fl, String p) {
+        try {
+            return java.nio.file.Paths.get(p).toRealPath().equals(fl.file);
+        } catch (IOException | RuntimeException e) {
+            return false;   // a name that does not resolve (missing, NUL, bad characters) is not the file
+        }
+    }
+
+    /** Section 7: true when the log file dir/name lies directly in the work directory of fl. */
+    private static boolean inWorkDir(FileLoad fl, String dir, String name) {
+        try {
+            // The platform path join (Windows separators too), never a '/' join.
+            java.nio.file.Path full = java.nio.file.Paths.get(dir).resolve(name);
+            java.nio.file.Path base = full.getFileName(), parent = full.getParent();
+            if (base == null || parent == null) return false;
+            String b = base.toString();
+            if (b.isEmpty() || b.equals(".") || b.equals("..")) return false;
+            return parent.toRealPath().equals(fl.dir);
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
+    }
 
     private java.io.File checkedExtTabFile(java.io.File candidate) throws IOException {
         if (localDataDir == null) {
@@ -3351,6 +3416,17 @@ public final class WireConnection {
         // used to raise NegativeArraySizeException, 0 an empty DONE load.
         if(blockSize<1 || blockSize>MAX_LOAD_BLOCK)
             { extLoadSend(fn.toString(), "server block size "+blockSize+" out of range 1.."+MAX_LOAD_BLOCK); return; }
+        FileLoad fl=fileLoad;
+        if(fl!=null){
+            fl.ask(fn.toString());   // the helper logs the name (a Windows path must have no \\?\ prefix)
+            // Section 7: the load helper wrote exactly one file for this
+            // statement. The server may read it once. Any other file is
+            // refused, also with localDataDir unset: the server must not read
+            // other client files through the helper's statement.
+            if(fl.served() || !sameFile(fl, fn.toString()))
+                { extLoadSend(fn.toString(), "the load helper sent the file '"+fl.file+"', and the server asked for '"+fn
+                    +"'"+(fl.served()?" a second time":"")); return; }
+        }
         MemLoad m=memLoad;
         if(m!=null){
             // #184: a fast-path load. Only its own token gets its rows, and
@@ -3404,6 +3480,7 @@ public final class WireConnection {
         }
         out.write(new byte[]{0,0,0,EXTAB_SOCK_DONE});
         out.flush();
+        if(fl!=null) fl.markServed();   // section 7: the helper checks that the server read its file
     }
 
     /** (#29) The client file cannot be opened or read. See extLoadSend. */
@@ -3555,6 +3632,21 @@ public final class WireConnection {
             }
         }
         java.io.OutputStream sink=null;
+        FileLoad fl=fileLoad;
+        if(fl!=null && !inWorkDir(fl, logDir, fn.toString()+suffix)){
+            // Section 7: during a load of the helper's own file the server
+            // writes its log files only directly into the private work
+            // directory of the load (its LOGDIR). Another path is refused: the
+            // blocks are read to nowhere (no file, no OS null device) and the
+            // statement fails at 'Z', so the load rolls back.
+            if(extRefused==null) extRefused="external table: the server asked to write the log file '"+fn+suffix
+                +"' in '"+logDir+"', outside the work directory '"+fl.dir+"' of the load; the driver refuses it";
+            while(true){
+                int n=readLen(0, MAX_EXT_BLOCK, "log block length");
+                if(n==0) return;
+                readN(n);
+            }
+        }
         try {
             // #656 (owner decision): the server names the log and bad file. An
             // append wrote into an existing file or followed a link to any
@@ -3572,7 +3664,11 @@ public final class WireConnection {
                 if(extTestBeforeLogOpen!=null) extTestBeforeLogOpen.accept(f);
                 // A file or link that appears after the check makes CREATE_NEW
                 // fail with FileAlreadyExistsException: take the next name.
-                try { sink=openExtOut(f, OUT_CREATE_NEW); used=f; }
+                try {
+                    sink=openExtOut(f, OUT_CREATE_NEW); used=f;
+                    java.util.function.UnaryOperator<java.io.OutputStream> wrap=extTestLogStream;
+                    if(wrap!=null) sink=wrap.apply(sink);
+                }
                 catch(java.nio.file.FileAlreadyExistsException race){ /* taken meanwhile: next name */ }
             }
             if(sink==null)
@@ -3581,23 +3677,55 @@ public final class WireConnection {
             if(!used.getName().equals(base))
                 addNotice("WARNING: external table: the server log file '"+base+"' exists; the driver"
                     +" wrote the log to '"+used.getPath()+"' and did not change the existing file (GH #656).");
-        } catch (IOException refuse) {
+        } catch (IOException | RuntimeException refuse) {
             // #350: the server sends the log AFTER the load, so the rows are
             // already in (and, with autocommit, committed). A failure here
             // made a committed load throw, and a retry loaded the rows twice.
             // The log is diagnostics only: discard it and warn. The data file
             // checks in extLoadFile and extUnloadInit still refuse and fail.
-            addNotice("WARNING: external table: the driver discarded the server log file '"
-                +fn+suffix+"': "+refuse.getMessage()
-                +" Set LOGDIR inside localDataDir to keep the log.");
+            // A RuntimeException (a path that the OS refuses) is the same case:
+            // it must not stop the read before 'Z' (#513, cancel cleanup rule).
+            logDiscarded(fn+suffix, String.valueOf(refuse.getMessage()));
         }
-        try(java.io.OutputStream fo=sink){
+        // Cancel cleanup rule (#513): a log problem is never an error. After a
+        // cancel the server still sends its log, and the directory or the disk
+        // can fail. A failed write or close discards the rest of the log with a
+        // WARNING, and the loop reads every block to the end of the stream, so
+        // the connection stays in step and the statement reaches its 'Z'.
+        java.io.OutputStream fo=sink;
+        try {
             while(true){
                 int n=readLen(0, MAX_EXT_BLOCK, "log block length");
                 if(n==0) break;          // zero length = end of file stream
                 byte[] blk=readN(n);
-                if(fo!=null) fo.write(blk);
+                if(fo==null) continue;
+                try { fo.write(blk); }
+                catch(IOException | RuntimeException w){
+                    logDiscarded(fn+suffix, "the write failed: "+w.getMessage());
+                    closeQuietly(fo);
+                    fo=null;
+                }
+            }
+        } finally {
+            if(fo!=null){
+                try { fo.close(); }
+                catch(IOException | RuntimeException c){ logDiscarded(fn+suffix, "the close failed: "+c.getMessage()); }
             }
         }
     }
+
+    /** A server log that the driver could not keep: a WARNING, never an error. */
+    private void logDiscarded(String name, String why){
+        String m="external table: the driver discarded the server log file '"+name+"': "+why
+            +" Set LOGDIR inside localDataDir to keep the log.";
+        LOG.warning(m);
+        addNotice("WARNING: "+m);
+    }
+
+    private static void closeQuietly(java.io.OutputStream o){
+        try { o.close(); } catch(IOException | RuntimeException ignore){ /* the write failure is already reported */ }
+    }
+
+    /** Tests: wraps the stream of each server log file that the driver opens. */
+    public static volatile java.util.function.UnaryOperator<java.io.OutputStream> extTestLogStream;
 }

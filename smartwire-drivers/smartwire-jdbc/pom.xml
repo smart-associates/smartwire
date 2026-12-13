@@ -368,6 +368,9 @@
                 <!-- CATALOG-AND-LOAD.md batch B2: a CR ends a '-' '-' comment in every SQL scanner (5.1 rule 9) -->
                 <java classname="biz.smartassociates.smartwire.jdbc.CrLineEndB2Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md batch B2: bulk load loadRows / loadCsv against the fake server LoadNps (section 7) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.BulkLoadB2Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>
           </execution>
