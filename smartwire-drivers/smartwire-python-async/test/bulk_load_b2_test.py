@@ -1158,6 +1158,59 @@ async def test_windows_paths_rules(env):
           "never /dev/null")
 
 
+class _WindowsOs(object):
+    """The os module as the driver sees it on Windows: ntpath (backslash
+    paths, \\\\?\\ verbatim prefix) and sep '\\'. ntpath.realpath off Windows
+    is abspath, and it leaves a \\\\?\\ path unchanged ('..' stays), as the
+    Windows realpath does for a verbatim path that does not exist."""
+
+    def __init__(self):
+        import ntpath
+        self.__dict__.update(vars(os))
+        self.path = ntpath
+        self.sep = "\\"
+
+
+async def test_windows_containment_strips_the_prefix_before_resolve(env):
+    # WINDOWS CONTAINMENT (review of #1126): strip \\?\ BEFORE the resolve
+    # and again after it. realpath leaves '..' inside a \\?\ path; a strip
+    # only after the resolve gave C:\root\..\..\evil, which starts with
+    # C:\root\ and passed the inside-root check.
+    nps, c = await env.conn()
+    real_os = sa._os
+    sa._os = _WindowsOs()
+    try:
+        assert sa._realpath("\\\\?\\C:\\root\\..\\..\\evil") == "C:\\evil"
+        assert sa._realpath("\\\\?\\UNC\\srv\\share\\a\\..\\b") == "\\\\srv\\share\\b"
+        assert sa._realpath("\\\\?\\C:\\root") == "C:\\root"
+        for root in ("\\\\?\\C:\\root", "C:\\root"):
+            c._local_data_dir = root
+            for asked in ("\\\\?\\C:\\root\\..\\..\\evil\\x.txt",
+                          "\\\\?\\C:\\root\\..\\evil.txt",
+                          "C:\\root\\..\\evil.txt"):
+                c._ext_refused = None
+                assert c._checked_ext_path(asked) is None, (root, asked)
+                assert "outside the configured" in c._ext_refused, c._ext_refused
+            c._ext_refused = None
+            got = c._checked_ext_path("\\\\?\\C:\\root\\sub\\..\\in.txt")
+            assert got == "C:\\root\\in.txt" and c._ext_refused is None, got
+            assert c._inside_root("C:\\root\\in.txt")
+        # The load file rule compares the server's request in the same form.
+        token = c._ext_expect("\\\\?\\C:\\root\\w\\rows.txt")
+        assert c._ext_expected_load == "C:\\root\\w\\rows.txt", c._ext_expected_load
+        assert c._ext_expected_dir == "C:\\root\\w", c._ext_expected_dir
+        assert c._in_expected_dir("C:\\root\\w\\T.nzlog")
+        assert c._in_expected_dir("\\\\?\\C:\\root\\w\\T.nzlog")
+        assert not c._in_expected_dir("\\\\?\\C:\\root\\w\\..\\T.nzlog")
+        c._ext_expect_end(token)
+    finally:
+        sa._os = real_os
+        c._local_data_dir = None
+        c._ext_refused = None
+    print("ok   Windows containment: \\\\?\\ is stripped before and after the "
+          "resolve; '..' in a \\\\?\\ path cannot leave local_data_dir")
+
+
 async def test_duplicate_column_names_are_refused_before_the_file(env):
     nps, c = await env.conn()
     nps.add_table("ADMIN", "ICX_D", [("A", "INTEGER"), ("B", "INTEGER")])

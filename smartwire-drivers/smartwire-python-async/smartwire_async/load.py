@@ -333,12 +333,8 @@ def _sql_path(path):
     \\\\?\\UNC\\host\\share\\...) for a long path, and the server
     gives that text back in its file request. Rule from the review of PR
     #1118: the SQL holds the plain form (C:\\... or \\\\host\\share\\...);
-    the driver compares paths after realpath, so both forms match."""
-    if path.startswith("\\\\?\\UNC\\"):
-        return "\\\\" + path[8:]
-    if path.startswith("\\\\?\\"):
-        return path[4:]
-    return path
+    the driver compares paths in the same form (smartwire_async._realpath)."""
+    return _sa._no_verbatim(path)
 
 
 def _literal(text):
@@ -977,12 +973,15 @@ async def _load(conn, label, table, schema, create, max_errors, given, names,
         # A private directory (mode 0700), inside local_data_dir when it
         # is set, so that the driver's containment checks pass unchanged.
         work = tempfile.mkdtemp(prefix="smartwire-load-",
-                                dir=os.path.realpath(root) if root else None)
+                                dir=_sa._realpath(root) if root else None)
     except OSError as exc:
         raise ClientFileError("%s: cannot create the temporary directory: %s"
                               % (label, exc), exc) from exc
     try:
-        data = os.path.join(os.path.realpath(work), "rows.txt")
+        # WINDOWS CONTAINMENT: the work directory in the one form that the
+        # SQL, the file rule and the containment checks share.
+        work = _sa._realpath(work)
+        data = os.path.join(work, "rows.txt")
 
         def write(stop):
             try:
@@ -1034,7 +1033,7 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
         "options": " ".join(
             "%s %s" % (r["option"], _PLACEHOLDER_RE.sub(
                 lambda m: {"maxerrors": str(max_errors + 1),
-                           "logdir": _literal(_sql_path(os.path.realpath(work)))}[m.group(1)],
+                           "logdir": _literal(_sql_path(work))}[m.group(1)],
                 r["value"]))
             for r in _first_per_option(doc["using_options"], version)),
     })

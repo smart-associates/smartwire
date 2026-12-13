@@ -3669,8 +3669,11 @@ class Connection:
         root_cfg = getattr(self, "_local_data_dir", None)
         if not root_cfg:
             return candidate                     # unset: behaviour unchanged
+        # WINDOWS CONTAINMENT: a server-sent path is checked only in its
+        # normalised form (no \\?\ prefix; _realpath below resolves '..').
+        candidate = _no_verbatim(candidate)
         try:
-            root = _os.path.realpath(root_cfg)
+            root = _realpath(root_cfg)
         except OSError as e:
             self._ext_refuse(f"external-table containment: local_data_dir "
                              f"{root_cfg!r} cannot be resolved: {e}")
@@ -3686,7 +3689,7 @@ class Connection:
             candidate = _os.path.join(root, candidate)
         parent = _os.path.dirname(candidate) or "."
         try:
-            resolved = _os.path.join(_os.path.realpath(parent), base)
+            resolved = _os.path.join(_realpath(parent), base)
         except OSError as e:
             self._ext_refuse(f"external-table path refused: the server asked for "
                              f"{candidate!r}, whose directory cannot be resolved: {e}")
@@ -3707,7 +3710,7 @@ class Connection:
         that file. Any other file request and any unload is refused, and
         the statement fails after 'Z'. Returns a token for
         _ext_expect_end(), which ends the rule."""
-        real = _os.path.realpath(path)
+        real = _realpath(path)
         token = object()
         self._ext_expected_token = token
         self._ext_expected_load = real
@@ -3737,13 +3740,13 @@ class Connection:
         if not base or base in (".", ".."):
             return False
         try:
-            parent = _os.path.realpath(_os.path.dirname(path) or ".")
+            parent = _realpath(_os.path.dirname(path) or ".")
         except OSError:
             return False
         return parent == self._ext_expected_dir
 
     def _inside_root(self, resolved: str) -> bool:
-        root = _os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(root.rstrip(_os.sep) + _os.sep)
 
     @staticmethod
@@ -3824,7 +3827,7 @@ class Connection:
             # reader gives ENXIO at once, not a hang.
             flags = _os.O_WRONLY | getattr(_os, "O_NONBLOCK", 0)
         flags |= nofollow | getattr(_os, "O_CLOEXEC", 0)
-        root = _os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         before = None
         walk = bool(nofollow) and _os.open in _os.supports_dir_fd
         if walk:
@@ -3856,7 +3859,7 @@ class Connection:
         why = None
         real = self._fd_real_path(fd)
         if real is None and not walk:
-            real = _os.path.realpath(target)
+            real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = f"the opened file is {real!r}, outside local_data_dir"
         elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
@@ -3937,7 +3940,7 @@ class Connection:
             target = self._checked_ext_path(asked)
             if target is None:
                 self._ext_refused = before
-                root = _os.path.realpath(self._local_data_dir)
+                root = _realpath(self._local_data_dir)
                 target = self._checked_ext_path(_os.path.join(root, _os.path.basename(asked)))
                 if target is not None:
                     note = (f"the server asked for the external-table log file {asked!r},"
@@ -4151,7 +4154,7 @@ class Connection:
         block = await self._read_i32()
         asked = bytes(name).decode()
         expected = self._ext_expected_load
-        if expected is not None and _os.path.realpath(asked) != expected:
+        if expected is not None and _realpath(asked) != expected:
             # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly one
             # file for this statement. Any other file that the server names
             # is refused, also when local_data_dir is not set: a server must
@@ -4172,7 +4175,7 @@ class Connection:
             # The parent check does not follow a symlink at the final
             # component. A load reads an existing file, so resolve the full
             # path too: a link inside the root that points out is refused.
-            real = _os.path.realpath(load_from)
+            real = _realpath(load_from)
             if not self._inside_root(real):
                 self._ext_refuse(f"external-table path refused: the server asked "
                                  f"for {load_from!r}, a symlink that resolves to "
@@ -4594,6 +4597,33 @@ def _ends_transaction(sql: str) -> bool:
     except SmartWireError:
         return True
     return any(_first_keyword(code[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT") for k in starts)
+
+
+def _no_verbatim(p: str) -> str:
+    """A Windows path without the verbatim prefix \\\\?\\ (or \\\\?\\UNC\\).
+    The prefix is for the Win32 API only. The driver puts paths into SQL,
+    NPS sends them back in its file requests, and the driver compares the
+    two: both sides must have one form (review of the Rust port #1118). A
+    POSIX path never starts with a backslash, so this changes nothing
+    there."""
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _realpath(p: str) -> str:
+    """WINDOWS CONTAINMENT (review of #1126): realpath with the verbatim
+    prefix stripped BEFORE and AFTER the resolve. Windows does not normalise
+    a \\\\?\\ path, so '..' stays in it: \\\\?\\C:\\root\\..\\..\\evil
+    resolved to itself, the strip after it gave C:\\root\\..\\..\\evil, and
+    that text starts with C:\\root\\ and passed the inside-root check. With
+    the strip first, the resolve removes the '..' (C:\\evil). The strip
+    after the resolve removes a prefix that realpath adds (a long path).
+    Every containment and file check of the driver resolves here, so every
+    compare has one normalised form."""
+    return _no_verbatim(_os.path.realpath(_no_verbatim(p)))
 
 
 _LOG_NAME_TRIES = 1000
