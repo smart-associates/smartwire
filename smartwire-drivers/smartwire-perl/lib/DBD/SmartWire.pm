@@ -344,7 +344,8 @@ sub _catalog {
 # Smart::Wire::Catalog (after the connection) and returns its result, or
 # undef with the DBI error set.
 for my $fn (qw(databases schemas tables views columns procedures synonyms sequences keys
-               ddl ddl_statements)) {
+               ddl ddl_statements table_sizes sessions running_queries query_history users groups
+               group_members functions aggregates objects plain_views external_table export_ddl)) {
     no strict 'refs';
     *{"sw_$fn"} = sub { my $dbh = shift; return _catalog($dbh, $fn, @_) };
 }

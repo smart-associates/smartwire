@@ -43,6 +43,21 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
   NAME attrs, AutoCommit honesty (refuses AutoCommit=0), DESTROY finishes
   prefetched handles (no "cleared whilst still active" warnings).
 
+## Catalog (`Smart::Wire::Catalog`)
+Every query and DDL rule is a row of `lib/Smart/Wire/catalog-queries.json`
+(a byte copy of the shared file: never edit the copy). Wrappers: `tables`,
+`columns`, `keys`, `ddl`, and `table_sizes`, `sessions`, `running_queries`,
+`query_history`, `users`, `groups`, `group_members`, `functions`,
+`aggregates`, `objects`, `plain_views`, `external_table`, `export_ddl`.
+```perl
+my $sizes = Smart::Wire::Catalog::table_sizes($c, schema_pattern => 'ADMIN');
+my $stmts = Smart::Wire::Catalog::export_ddl($c, 'ADMIN', objects => ['table', 'view']);
+```
+`export_ddl` reads its order from the file section `ddl.export`. No such
+schema is an error with `->not_found`. A refused object stops the export.
+The offline test is `test/catalog_1020_test.pl`; `test/catalog_1020_fixture.py`
+rewrites `catalog_1020_expected.json` from `packaging/catalog_queries.py`.
+
 ## Test
 ```bash
 perl test/live_e2e.pl   # full live matrix (Smart::Wire::Client), both gens

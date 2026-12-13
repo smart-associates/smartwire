@@ -36,6 +36,8 @@ package Smart::Wire::Catalog;
 
 use strict;
 use warnings;
+use sort 'stable';
+use B ();
 use Carp ();
 use File::Basename ();
 use File::Spec ();
@@ -78,6 +80,8 @@ sub _file_path {
 sub _is_int  { defined $_[0] && !ref $_[0] && $_[0] =~ /\A-?[0-9]+\z/ }
 sub _is_text { defined $_[0] && !ref $_[0] }
 sub _is_bool { JSON::PP::is_bool($_[0]) }
+# A real string, not a number: the kinds of an export filter are names.
+sub _is_string { _is_text($_[0]) && !(B::svref_2object(\$_[0])->FLAGS & (B::SVp_IOK | B::SVp_NOK) && !(B::svref_2object(\$_[0])->FLAGS & B::SVp_POK)) }
 
 # The structure that this reader relies on. The full validation is the
 # packaging gate; this check makes a damaged or newer file an error at load
@@ -499,6 +503,106 @@ sub sequences {
         sequence_pattern => $o{pattern}, _system(min_objid => $o{include_system}));
 }
 
+# The storage of each table and external table: ALLOCATED_BYTES, USED_BYTES
+# and SKEW. They are undef for a table with no data on disk: undef means
+# "no storage", never 0.
+sub table_sizes {
+    my ($conn, @o) = @_;
+    my %o = _opts('table_sizes', [qw(pattern schema_pattern database include_system)], @o);
+    return query($conn, 'table_sizes', database => $o{database}, schema_pattern => $o{schema_pattern},
+        table_pattern => $o{pattern}, _system(min_objid => $o{include_system}));
+}
+
+# The sessions. A user without the ADMIN privilege sees only its own
+# sessions: a short list is a valid answer, not an error.
+sub sessions {
+    my ($conn, @o) = @_;
+    my %o = _opts('sessions', [qw(user_pattern database_pattern)], @o);
+    return query($conn, 'sessions', user_pattern => $o{user_pattern}, database_pattern => $o{database_pattern});
+}
+
+# The queries that run now. An empty list is a valid answer.
+sub running_queries {
+    my ($conn, @o) = @_;
+    _opts('running_queries', [], @o);
+    return query($conn, 'running_queries');
+}
+
+# The recent queries, newest first. For a user without the ADMIN privilege,
+# NPS gives the rows of other users with QH_USER, QH_DATABASE and QH_SQL
+# undef; a pattern skips them.
+sub query_history {
+    my ($conn, @o) = @_;
+    my %o = _opts('query_history', [qw(user_pattern database_pattern)], @o);
+    return query($conn, 'query_history', user_pattern => $o{user_pattern}, database_pattern => $o{database_pattern});
+}
+
+# The users. Without the ADMIN privilege: only the own user.
+sub users {
+    my ($conn, @o) = @_;
+    my %o = _opts('users', ['pattern'], @o);
+    return query($conn, 'users', user_pattern => $o{pattern});
+}
+
+# The groups that the user may see.
+sub groups {
+    my ($conn, @o) = @_;
+    my %o = _opts('groups', ['pattern'], @o);
+    return query($conn, 'groups', group_pattern => $o{pattern});
+}
+
+# The (GROUPNAME, USERNAME) pairs of the groups.
+sub group_members {
+    my ($conn, @o) = @_;
+    my %o = _opts('group_members', [qw(group_pattern user_pattern)], @o);
+    return query($conn, 'group_members', group_pattern => $o{group_pattern}, user_pattern => $o{user_pattern});
+}
+
+# The user-defined functions, one row for each signature. include_system => 1
+# also lists the built-in functions.
+sub functions {
+    my ($conn, @o) = @_;
+    my %o = _opts('functions', [qw(pattern schema_pattern database include_system)], @o);
+    return query($conn, 'functions', database => $o{database}, schema_pattern => $o{schema_pattern},
+        function_pattern => $o{pattern}, _system(min_objid => $o{include_system}));
+}
+
+# The user-defined aggregates, one row for each signature.
+sub aggregates {
+    my ($conn, @o) = @_;
+    my %o = _opts('aggregates', [qw(pattern schema_pattern database include_system)], @o);
+    return query($conn, 'aggregates', database => $o{database}, schema_pattern => $o{schema_pattern},
+        aggregate_pattern => $o{pattern}, _system(min_objid => $o{include_system}));
+}
+
+# A search across the object types of a database: tables, external tables,
+# views, sequences, synonyms, procedures and more (OBJTYPE).
+sub objects {
+    my ($conn, @o) = @_;
+    my %o = _opts('objects', [qw(pattern schema_pattern objtype_pattern database include_system)], @o);
+    return query($conn, 'objects', database => $o{database}, schema_pattern => $o{schema_pattern},
+        object_pattern => $o{pattern}, objtype_pattern => $o{objtype_pattern},
+        _system(min_objid => $o{include_system}));
+}
+
+# The plain views only (OBJTYPE 'VIEW'): never a materialized, system or
+# management view. The DDL export lists views with it.
+sub plain_views {
+    my ($conn, @o) = @_;
+    my %o = _opts('plain_views', [qw(pattern schema_pattern database)], @o);
+    return query($conn, 'plain_views', database => $o{database}, schema_pattern => $o{schema_pattern},
+        view_pattern => $o{pattern});
+}
+
+# The options of one external table: a list with one row (DATAOBJECT and
+# each option of the USING clause). No such external table raises an error
+# with ->not_found.
+sub external_table {
+    my ($conn, $relation, @o) = @_;
+    my %o = _opts('external_table', [qw(schema database)], @o);
+    return query($conn, 'external_table', database => $o{database}, schema => $o{schema}, relation => $relation);
+}
+
 # The keys of one table: a hash with the lists 'primary_key', 'unique_keys',
 # 'foreign_keys' (keys of this table that refer to other tables) and
 # 'referencing_keys' (keys of other tables that refer to this table). Each
@@ -541,9 +645,13 @@ sub _passes {
 
 sub _format {
     my ($template, $lookup) = @_;
+    # Copy the captures at once. The lookup can render a nested part, which
+    # runs this substitution again and would change $1 and $2 under us:
+    # a nested {x:literal} then came out quoted twice.
     (my $out = $template) =~ s/\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}/
-        my $v = $lookup->($1);
-        !defined $2 ? (defined $v ? "$v" : '') : $2 eq 'ident' ? quote_identifier($v) : _quote_literal($v)/ge;
+        my ($name, $mode) = ($1, $2);
+        my $v = $lookup->($name);
+        !defined $mode ? (defined $v ? "$v" : '') : $mode eq 'ident' ? quote_identifier($v) : _quote_literal($v)/ge;
     return $out;
 }
 
@@ -689,6 +797,124 @@ sub ddl_statements {
 sub ddl {
     my ($conn, $kind, $name, %o) = @_;
     return join "\n", @{ ddl_statements($conn, $kind, $name, %o) };
+}
+
+# ---- DDL export --------------------------------------------------------------------
+
+# The rows of ddl.export.order that apply on the server version, in
+# rule_order. $kinds limits the kinds. A kind with no row is an error: the
+# export must not leave a kind out in silence.
+sub _export_rows {
+    my ($doc, $version, $kinds) = @_;
+    my $export = $doc->{ddl}{export};
+    _fail('the catalog file has no ddl.export order')
+        unless ref $export eq 'HASH' && ref $export->{order} eq 'ARRAY';
+    my @rows = grep { $_->{is_active} && _in_range($_, $version) }
+               sort { $a->{rule_order} <=> $b->{rule_order} } @{ $export->{order} };
+    return @rows unless defined $kinds;
+    # A plain string would read as one kind with no list: refuse it.
+    _fail("objects must be a list of DDL kinds, for example ['table', 'view']")
+        if ref $kinds ne 'ARRAY' || grep { !_is_string($_) } @$kinds;
+    # An empty filter exports nothing: that is a caller error, not an empty schema.
+    _fail('objects is empty: give at least one DDL kind, or undef for every kind') unless @$kinds;
+    my %want = map { lc($_) => 1 } @$kinds;
+    my %have = map { $_->{object} => 1 } @rows;
+    my @missing = sort grep { !$have{$_} } CORE::keys %want;
+    _fail('the DDL export has no active row for ' . join(', ', @missing) . ' on NPS ' . join('.', @$version))
+        if @missing;
+    return grep { $want{ $_->{object} } } @rows;
+}
+
+# The parameters of the list query of an export row or of the schema_check.
+sub _list_params {
+    my ($doc, $version, $row, $args) = @_;
+    my %kind_of = map { $_->{name} => $_->{kind} } @{ _query_row($doc, $row->{list_query}, $version)->{params} };
+    my %params = %{ $row->{list_values} // {} };
+    my $args_of = $row->{list_args} // {};
+    for my $pname (CORE::keys %$args_of) {
+        my $value = $args->{ $args_of->{$pname} };
+        next unless defined $value;
+        # The schema goes to a LIKE parameter: escape it, so that the schema
+        # MY_S does not also list the objects of MYXS.
+        $params{$pname} = $kind_of{$pname} eq 'like' ? escape_like($value) : $value;
+    }
+    return \%params;
+}
+
+sub _cmp_values {
+    my ($x, $y) = @_;
+    return -1 if !defined $x && defined $y;
+    return 1 if defined $x && !defined $y;
+    return 0 if !defined $x;
+    return ($x =~ /\A-?[0-9]+\z/ && $y =~ /\A-?[0-9]+\z/) ? $x <=> $y : $x cmp $y;
+}
+
+# The export algorithm of ddl.export, on the rows that $fetch->($key,
+# \%params) gives. The same algorithm as packaging/catalog_queries.py.
+sub _export {
+    my ($doc, $version, $schema, $database, $kinds, $fetch) = @_;
+    _fail('the DDL export needs a schema name') unless _is_text($schema) && length $schema;
+    my $args = { schema => $schema, database => $database };
+    my @rows = _export_rows($doc, $version, $kinds);
+    my $check = $doc->{ddl}{export}{schema_check};
+    _fail('the catalog file has no ddl.export schema_check') unless ref $check eq 'HASH';
+    my $found = $fetch->($check->{list_query}, _list_params($doc, $version, $check, $args));
+    # The list query matches with LIKE; the check needs the exact name, so an
+    # empty export never stands for a schema that is not there.
+    _not_found("the DDL export found no schema '$schema'"
+        . (defined $database ? " in database '$database'" : '')
+        . ': no such schema (NPS keeps names in upper case unless they were quoted)')
+        unless grep { defined $_->{ $check->{match_field} } && $_->{ $check->{match_field} } eq $schema } @$found;
+    my @statements;
+    for my $row (@rows) {
+        my @listed = @{ $fetch->($row->{list_query}, _list_params($doc, $version, $row, $args)) };
+        if (defined $row->{sort_field}) {
+            my $f = $row->{sort_field};
+            # Perl's sort is stable ('use sort' above); equal values keep the
+            # order of the list. A numeric column (OBJID) sorts as a number.
+            @listed = sort { _cmp_values($a->{$f}, $b->{$f}) } @listed;
+        }
+        for my $item (@listed) {
+            my %p = map { $_ => $item->{ $row->{ddl_params}{$_} } } CORE::keys %{ $row->{ddl_params} };
+            my $st = eval { render($doc, $row->{object}, $version, \%p, $fetch) };
+            if (!$st) {
+                # A refused or vanished object stops the export and names the
+                # object: a skip would give a schema with a hole.
+                my $e = $@;
+                my $ours = Scalar::Util::blessed($e) && $e->isa('Smart::Wire::Catalog::Error');
+                # A server or link failure is not a refusal: it propagates as it is.
+                die $e unless $ours;
+                die Smart::Wire::Catalog::Error->new(
+                    "DDL export of $row->{object} " . _describe(\%p) . ': ' . $e->message,
+                    not_found => $e->not_found);
+            }
+            push @statements, @$st;
+        }
+    }
+    return \@statements;
+}
+
+# The DDL of the objects of one schema as a reference to a list of
+# statements, in the order in which they must run (the ddl.export order of
+# the file). The export holds six kinds: sequence, table, external_table,
+# view, procedure and synonym. It does not export functions, aggregates,
+# libraries or materialized views; a schema that holds them is not an error.
+#
+# $schema is the name as NPS stores it (upper case unless it was quoted). A
+# schema that does not exist, or a name in the wrong case, is an error with
+# ->not_found. database => undef is the current database. objects => [..]
+# limits the kinds (case does not matter); a plain string, an empty list or
+# an unknown kind is an error. A rule that refuses a listed object, or a
+# listed object that is gone, is an error that names the object: the call
+# never returns a partial export. A schema with no object of the six kinds
+# gives an empty list.
+sub export_ddl {
+    my ($conn, $schema, @o) = @_;
+    my %o = _opts('export_ddl', [qw(database objects)], @o);
+    my $c = _client($conn);
+    my ($doc, $version) = (document(), server_version($c));
+    return _export($doc, $version, $schema, $o{database}, $o{objects},
+        sub { _fetch($c, $doc, $_[0], $version, $_[1]) });
 }
 
 1;

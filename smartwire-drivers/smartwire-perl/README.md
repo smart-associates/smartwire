@@ -354,18 +354,46 @@ print Smart::Wire::Catalog::ddl($c, 'table', 'ORDERS', schema => 'ADMIN'), "\n";
 | `keys($c, $table, schema => ..)` | `database` | A hash with the lists `primary_key`, `unique_keys`, `foreign_keys`, `referencing_keys` |
 | `ddl($c, $kind, $name, schema => ..)` | `database`; `arguments` for a procedure | The DDL as one text |
 | `ddl_statements($c, $kind, $name, schema => ..)` | as `ddl` | The DDL as a list of statements, in run order |
+| `table_sizes($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | List of rows with `allocated_bytes`, `used_bytes` and `skew`; `undef` means "no storage", never 0 |
+| `sessions($c)` | `user_pattern`, `database_pattern` | The sessions. Without the ADMIN privilege: only your own |
+| `running_queries($c)` | none | The queries that run now; an empty list is a valid answer |
+| `query_history($c)` | `user_pattern`, `database_pattern` | The recent queries, newest first |
+| `users($c)` | `pattern` | The users; without the ADMIN privilege, only your own |
+| `groups($c)` | `pattern` | The groups that you may see |
+| `group_members($c)` | `group_pattern`, `user_pattern` | `groupname` and `username` pairs |
+| `functions($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | One row for each signature of a user-defined function |
+| `aggregates($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | One row for each signature of a user-defined aggregate |
+| `objects($c)` | `pattern`, `schema_pattern`, `objtype_pattern`, `database`, `include_system` | A search across all object types |
+| `plain_views($c)` | `pattern`, `schema_pattern`, `database` | Plain views only (`objtype` `VIEW`) |
+| `external_table($c, $relation, schema => ..)` | `database` | One row with `dataobject` and each option of the `USING` clause |
+| `export_ddl($c, $schema)` | `database`, `objects` | The DDL of a whole schema as a list of statements, in run order |
 | `query($c, $key, %params)` | the parameters of the row | The rows of one query of the file |
 
 - A row is a hash. Its keys are the column names of the file, in lower case. SQL NULL is `undef`.
 - A pattern is a `LIKE` pattern. `Smart::Wire::Catalog::escape_like($name)` puts a backslash before each `_`, `%` and backslash, so that the pattern matches only that name.
 - A name (`$relation`, `schema`, `database`) is the name as NPS stores it: `ORDERS`, not `orders`.
-- `$kind` is `table`, `view`, `procedure`, `synonym` or `sequence`. The DDL of a sequence needs `database`.
+- `$kind` is `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. The DDL of a sequence needs `database`.
 - `include_system => 1` also lists the system objects.
 - Each value goes to the server as a literal through the parameter code of the driver. Each name goes as a quoted identifier. The driver refuses a NUL character and an empty name.
 - **Not found is an error.** `columns`, `keys`, `ddl` and `ddl_statements` raise a `Smart::Wire::Catalog::Error` with `->not_found` true and `->sqlstate` `42704` for an object that does not exist. They never give an empty answer for it. The list functions give an empty list when nothing matches.
 - **A failed read is an error.** A server error (no permission, no such database) comes through as the `Smart::Wire::Client::Error` of the driver.
-- The DDL of a table has the columns, `NOT NULL`, `DEFAULT`, the primary, unique and foreign keys, `DISTRIBUTE ON`, `ORGANIZE ON` and the comments. The driver refuses the DDL of an external table or a temporary table, with the reason from the file.
+- The DDL of a table has the columns, `NOT NULL`, `DEFAULT`, the primary, unique and foreign keys, `DISTRIBUTE ON`, `ORGANIZE ON` and the comments. `ddl($c, 'external_table', $name, schema => ..)` gives `CREATE EXTERNAL TABLE` with the options of the `USING` clause. The driver refuses a fixed-length, compressed or cloud external table, an external table with an option that it cannot render, and a temporary table. The error holds the reason from the file.
 - The text of a view is the text that NPS stores. NPS rewrites it at `CREATE VIEW`, so it can differ from the text that you wrote.
+
+### Export the DDL of a schema
+
+```perl
+my $statements = Smart::Wire::Catalog::export_ddl($c, 'ADMIN');
+my $tables_and_views = Smart::Wire::Catalog::export_ddl($c, 'ADMIN', database => 'DEV', objects => ['table', 'view']);
+print "$_\n" for @$statements;
+my $one = Smart::Wire::Catalog::external_table($c, 'EXT_ORDERS', schema => 'ADMIN')->[0]{dataobject};
+```
+
+- `export_ddl` exports six kinds, in this order: `sequence`, `table`, `external_table`, `view`, `procedure` and `synonym`. The order is a section of `catalog-queries.json`, not code. It does not export functions, aggregates, libraries or materialized views. A schema that holds them is not an error.
+- The schema must exist, with the exact name as NPS stores it. No such schema (also a name in the wrong case) raises an error with `->not_found`. A schema with none of the six kinds gives an empty list.
+- `objects` limits the kinds. The case does not matter. A plain string, an empty list, a value that is not text, and a kind that the export does not know are errors.
+- A rule can refuse an object, for example a fixed-length external table. The error names the object. The call never skips an object and never gives a partial list.
+- Tables and views come in creation order, so that a view that reads another view comes after it. A foreign key that `ALTER TABLE` added later can refer to a table with a higher `OBJID`: the export then fails when you run it.
 
 ### DBI
 
@@ -393,7 +421,7 @@ my $rows = $dbh->func(schema_pattern => 'ADMIN', 'sw_tables');
 my $keys = $dbh->func('ORDERS', schema => 'ADMIN', 'sw_keys');
 ```
 
-The methods are `sw_databases`, `sw_schemas`, `sw_tables`, `sw_views`, `sw_columns`, `sw_procedures`, `sw_synonyms`, `sw_sequences`, `sw_keys`, `sw_ddl`, `sw_ddl_statements` and `sw_catalog_query`. They take the arguments of the function of the same name, with no connection argument. An error, also "not found" with the state `42704`, is a DBI error.
+The methods are `sw_databases`, `sw_schemas`, `sw_tables`, `sw_views`, `sw_columns`, `sw_procedures`, `sw_synonyms`, `sw_sequences`, `sw_keys`, `sw_ddl`, `sw_ddl_statements`, `sw_catalog_query`, `sw_table_sizes`, `sw_sessions`, `sw_running_queries`, `sw_query_history`, `sw_users`, `sw_groups`, `sw_group_members`, `sw_functions`, `sw_aggregates`, `sw_objects`, `sw_plain_views`, `sw_external_table` and `sw_export_ddl`. They take the arguments of the function of the same name, with no connection argument. An error, also "not found" with the state `42704`, is a DBI error.
 
 ## A failed unload (#862)
 
@@ -421,6 +449,8 @@ this. Use a `local_data_dir` that only the driver user can write.
 - **Behaviour change (#1066): no cancel after the complete answer.** `cancel`, a `die` from an alarm handler and `disconnect` hold the cancel request while bytes of the answer are already received. See "No cancel after the complete answer" above. `$sth->cancel` no longer cancels the stream of another handle.
 - **Behaviour change (#1063): JSON, JSONB and JSONPATH decode.** A value with LATIN9 bytes now reads; before, it failed with `22021`. The option `json_encoding` forces one decode.
 - **New (#1020): catalog API and DDL.** `Smart::Wire::Catalog` lists databases, schemas, tables, views, columns, keys, procedures, synonyms and sequences, and gives the DDL of an object. DBI has `table_info`, `column_info`, `primary_key_info` and `foreign_key_info`. See "Catalog and DDL" above.
+- **New: catalog extension.** `Smart::Wire::Catalog` also has `table_sizes`, `sessions`, `running_queries`, `query_history`, `users`, `groups`, `group_members`, `functions`, `aggregates`, `objects`, `plain_views` and `external_table`. `ddl` now renders an external table. `export_ddl` gives the DDL of a whole schema. DBI has the matching `sw_*` methods. See "Export the DDL of a schema" above.
+- **Fix: external-table DDL.** A DDL text with a nested `{name:literal}` part no longer quotes the value twice.
 - **ST_GEOMETRY with no FROM** now gives the raw bytes, as a table row does. Before, it gave the text `X'<hex>'`.
 - **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
 
@@ -570,6 +600,7 @@ eval { $c->query('SELECT * FROM no_such_table'); 1 }
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 | Catalog lists and DDL of tables, views, procedures, synonyms and sequences (#1020) | ✅ |
+| Catalog extension: sizes, sessions, users, groups, functions, aggregates, external-table DDL and whole-schema DDL export | ✅ |
 | Kerberos authentication (`kerberos=1`, needs the Perl module GSSAPI) | ✅ see "Kerberos" below |
 
 ## Kerberos

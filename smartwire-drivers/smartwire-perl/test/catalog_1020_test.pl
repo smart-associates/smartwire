@@ -261,6 +261,195 @@ my @FK = ({ database => 'DB', schema => 'ADMIN', relation => 'I1020_T', constrai
     fails { Smart::Wire::Catalog::tables({}) } qr/first argument must be/, 'a wrong connection argument is refused';
 }
 
+# ---- 3b. the catalog extension: named lists, external table, DDL export -------------
+{   # Each named list runs its own query row, with the values as literals.
+    local %ANSWER = ('_v_table_storage_stat' => [{ schema => 'ADMIN', tablename => 'I1020_T', allocated_bytes => undef, used_bytes => undef, skew => undef }],
+                     '_v_user' => [{ username => 'ADMIN' }], '_v_groupusers' => [{ groupname => 'G', username => 'U' }]);
+    my @cases = (
+        [ table_sizes    => [pattern => 'I1020\\_%', schema_pattern => 'ADMIN', database => 'DB'],
+          qr/FROM "DB"\.\._v_table_storage_stat WHERE schema LIKE 'ADMIN' AND tablename LIKE 'I1020\\_%' AND objid >  200000 /s ],
+        [ table_sizes    => [include_system => 1], qr/_v_table_storage_stat .*objid >  0 /s ],
+        [ sessions       => [user_pattern => 'A%', database_pattern => 'D%'], qr/FROM _v_session WHERE COALESCE\(username, ''\) LIKE 'A%' AND COALESCE\(dbname, ''\) LIKE 'D%'/ ],
+        [ running_queries => [], qr/FROM _v_qrystat ORDER BY/ ],
+        [ query_history  => [user_pattern => 'ADM%'], qr/FROM _v_qryhist WHERE COALESCE\(qh_user, ''\) LIKE 'ADM%' AND COALESCE\(qh_database, ''\) LIKE '%'/ ],
+        [ users          => [pattern => 'AD%'], qr/FROM _v_user WHERE username LIKE 'AD%'/ ],
+        [ groups         => [pattern => 'G%'], qr/FROM _v_group WHERE groupname LIKE 'G%'/ ],
+        [ group_members  => [group_pattern => 'G%', user_pattern => 'U%'], qr/FROM _v_groupusers WHERE groupname LIKE 'G%' AND username LIKE 'U%'/ ],
+        [ functions      => [pattern => 'F%', schema_pattern => 'ADMIN'], qr/FROM _v_function WHERE schema LIKE 'ADMIN' AND function LIKE 'F%' AND objid >  200000 / ],
+        [ functions      => [include_system => 1], qr/FROM _v_function .*objid >  0 /s ],
+        [ aggregates     => [pattern => 'A%', database => 'DB'], qr/FROM "DB"\.\._v_aggregate WHERE schema LIKE '%' AND aggregate LIKE 'A%' AND objid >  200000 / ],
+        [ aggregates     => [include_system => 1], qr/FROM _v_aggregate .*objid >  0 /s ],
+        [ objects        => [pattern => 'O%', objtype_pattern => 'VIEW'], qr/FROM _v_objects WHERE schema LIKE '%' AND objname LIKE 'O%' AND objtype LIKE 'VIEW' AND objid >  200000 / ],
+        [ objects        => [include_system => 1], qr/FROM _v_objects .*objid >  0 /s ],
+        [ plain_views    => [pattern => 'V%', schema_pattern => 'ADMIN'], qr/FROM _v_view WHERE schema LIKE 'ADMIN' AND viewname LIKE 'V%' AND objtype = 'VIEW'/ ],
+    );
+    for my $case (@cases) {
+        my ($fn, $args, $re) = @$case;
+        @SENT = ();
+        my $rows = eval { $CAT->can($fn)->($c, @$args) };
+        check(ref $rows eq 'ARRAY' && @SENT == 1 && $SENT[0] =~ $re, "$fn(@$args): the SQL of its query row (" . ($@ || $SENT[0] // 'nothing sent') . ')');
+    }
+    my $sz = Smart::Wire::Catalog::table_sizes($c);
+    check(@$sz == 1 && exists $sz->[0]{allocated_bytes} && !defined $sz->[0]{allocated_bytes} && !defined $sz->[0]{skew},
+        'table_sizes: no storage is undef, never 0');
+    check(@{ Smart::Wire::Catalog::users($c) } == 1 && Smart::Wire::Catalog::group_members($c)->[0]{username} eq 'U', 'users and group_members: rows are hashes');
+    # No rows is a valid answer for a list; a failed read is an error, never an empty list.
+    local %ANSWER = ();
+    check(@{ Smart::Wire::Catalog::sessions($c) } == 0 && @{ Smart::Wire::Catalog::running_queries($c) } == 0, 'sessions and running_queries: an empty list is a valid answer');
+    { local $DIE = Smart::Wire::Client::Error->new("ERROR:  Permission denied\n");
+      fails { Smart::Wire::Catalog::sessions($c) } qr/Permission denied/, 'sessions: a failed read raises, never an empty list'; }
+    fails { Smart::Wire::Catalog::users($c, user_pattern => 'x') } qr/users has no option user_pattern/, 'users: an unknown option is refused';
+    fails { Smart::Wire::Catalog::running_queries($c, pattern => 'x') } qr/running_queries has no option pattern/, 'running_queries: it takes no option';
+    fails { Smart::Wire::Catalog::aggregates($c, database => '') } qr/must not be empty/, 'aggregates: an empty database is refused';
+    fails { Smart::Wire::Catalog::groups($c, pattern => "a\0b") } qr/NUL/, 'groups: a NUL in a pattern is refused';
+    # external_table: one exact lookup; no row is not_found.
+    @SENT = ();
+    my $e = fails { Smart::Wire::Catalog::external_table($c, 'NONE', schema => 'ADMIN') } qr/no such object/, 'external_table: no such table raises';
+    check($e->not_found && $e->sqlstate eq '42704' && $SENT[0] =~ /_v_external/, 'external_table: the error is not_found (42704)');
+    fails { Smart::Wire::Catalog::external_table($c, 'T') } qr/needs the parameter 'schema'/, 'external_table: the schema is required';
+}
+
+{   # The DDL of an external table: rendered from rows by the rules of the file.
+    my $case = (grep { $_->{kind} eq 'external_table' && !$_->{error} } @{ $expected->{ddl} })[0];
+    check(defined $case && join("\n", @{ $case->{statements} }) =~ /\ACREATE EXTERNAL TABLE "ADMIN"\."I1020_E"\n\(\n    "ID" INTEGER NOT NULL,\n.*\nUSING\n\(\n    DATAOBJECT \('\/tmp\/i1020 it''s\.csv'\)/s,
+        'ddl external_table: the reference gives CREATE EXTERNAL TABLE with the path as a literal');
+    check(scalar(grep { $_ eq 'external_table' } Smart::Wire::Catalog::ddl_kinds()), 'ddl_kinds: external_table is a kind');
+    my $n = grep { $_->{kind} eq 'external_table' && $_->{error} } @{ $expected->{ddl} };
+    check($n == 10, "ddl external_table: five refusals for each of two versions are in the comparison ($n)");
+}
+
+# The export: replay the calls that the reference reader makes and compare.
+sub replay_export {
+    my ($case, $d) = @_;
+    my @calls = @{ $case->{calls} };
+    my (@seen_lists, $mismatch);
+    my %is_list = map { $_->{list_query} => 1 } @{ $d->{ddl}{export}{order} }, $d->{ddl}{export}{schema_check};
+    my $canon = JSON::PP->new->canonical;
+    # The reference reader fetches the sources of one DDL object in the order
+    # of the file, this reader in name order: a call is found by its key and
+    # its parameters. The order of the LIST queries is checked on its own.
+    my $fetch = sub {
+        my ($key, $params) = @_;
+        push @seen_lists, $key if $is_list{$key};
+        my ($i) = grep { $calls[$_][0] eq $key && $canon->encode($calls[$_][1]) eq $canon->encode($params) } 0 .. $#calls;
+        if (!defined $i) { $mismatch //= "$key " . $canon->encode($params); return [] }
+        my ($want) = splice @calls, $i, 1;
+        my $row = Smart::Wire::Catalog::_query_row($d, $key, $case->{version});
+        Smart::Wire::Catalog::_not_found('no row') if !@{ $want->[2] } && $row->{empty_means} eq 'not_found';
+        return $want->[2];
+    };
+    my $got = eval { Smart::Wire::Catalog::_export($d, Smart::Wire::Catalog::parse_version($case->{version}),
+        $case->{schema}, $case->{database}, $case->{objects}, $fetch) };
+    my $err = $@;
+    my @want_lists = map { $_->[0] } grep { $is_list{ $_->[0] } } @{ $case->{calls} };
+    $mismatch //= 'the order of the list queries: ' . join(',', @seen_lists) . ' (wanted ' . join(',', @want_lists) . ')'
+        if "@seen_lists" ne "@want_lists";
+    return ($got, $err, $mismatch, scalar @calls);
+}
+{
+    my ($ok, $n) = (0, 0);
+    for my $case (@{ $expected->{export} }) {
+        my $what = "export_ddl $case->{schema} " . JSON::PP->new->canonical->allow_nonref->encode($case->{objects}) . " on $case->{version}";
+        my ($got, $err, $mismatch, $left) = replay_export($case, $doc);
+        check(!defined $mismatch && !$left, "$what: the same queries, in the same order, with the same parameters as the reference" . ($mismatch ? " (got $mismatch)" : $left ? " ($left calls unmade)" : ''));
+        if ($case->{error}) { check(!$got && ref $err eq 'Smart::Wire::Catalog::Error', "$what: an error, as the reference ($err)"); next }
+        my $same = $got && join("\n--\n", @$got) eq join("\n--\n", @{ $case->{statements} });
+        $n++ if $same;
+        check($same, "$what: the statements of the reference" . ($same ? '' : ' (got: ' . ($got ? scalar(@$got) . ' statements' : $err) . ')'));
+    }
+    check($n >= 5, "the export comparison ran ($n exports)");
+    my @full = @{ $expected->{export}[0]{statements} };
+    my @creates = map { /\ACREATE (?:OR REPLACE )?(\w+(?: TABLE)?) (?:"[^"]*"\.)?"([^"]+)"/ ? "$1 $2" : () } @full;
+    check("@creates[0..5]" eq 'SEQUENCE I1020_SEQ TABLE I1020_T1 TABLE I1020_T2 TABLE I1020_T10 EXTERNAL TABLE I1020_E VIEW I1020_V1',
+        'export_ddl: the sequence first, then tables in creation order (OBJID as a number), then the external table, then views (' . "@creates[0..5]" . ')');
+    check($full[-1] =~ /CREATE SYNONYM/ || $full[-1] =~ /SYNONYM/, 'export_ddl: the synonym comes last');
+    my ($bad) = grep { $_->{error} && $_->{schema} eq 'ADMIN' && !defined $_->{objects} } @{ $expected->{export} };
+    my (undef, $err) = replay_export($bad, $doc);
+    check("$err" =~ /DDL export of external_table .*I1020_E.*format is 'FIXED'/s, "export_ddl: a refused object stops the export and is named ($err)");
+}
+{   # The name of the objects filter: folding, string, empty, numbers.
+    my $version = [11, 2, 1, 10];
+    my $none = sub { [] };
+    check(join(',', map { $_->{object} } Smart::Wire::Catalog::_export_rows($doc, $version, ['VIEW', 'Table'])) eq 'table,view', 'export: kinds fold to lower case; the order is the order of the file');
+    fails { Smart::Wire::Catalog::_export_rows($doc, $version, 'table') } qr/must be a list of DDL kinds/, 'export: a plain string is an error';
+    fails { Smart::Wire::Catalog::_export_rows($doc, $version, []) } qr/objects is empty/, 'export: an empty filter is an error';
+    fails { Smart::Wire::Catalog::_export_rows($doc, $version, [1]) } qr/must be a list of DDL kinds/, 'export: a number is an error';
+    fails { Smart::Wire::Catalog::_export_rows($doc, $version, [{}]) } qr/must be a list of DDL kinds/, 'export: a reference is an error';
+    fails { Smart::Wire::Catalog::_export_rows($doc, $version, ['function']) } qr/no active row for function/, 'export: a kind that the file does not export is an error';
+    check(join(',', map { $_->{object} } Smart::Wire::Catalog::_export_rows($doc, $version, undef)) eq 'sequence,table,external_table,view,procedure,synonym',
+        'export: no filter gives the six kinds');
+}
+{   # The order is DATA: a changed file changes the export, with no code change.
+    my $version = [11, 2, 1, 10];
+    my $run = sub {
+        my ($d, $kinds) = @_;
+        my @asked;
+        Smart::Wire::Catalog::_export($d, $version, 'ADMIN', undef, $kinds, sub {
+            my ($key, $p) = @_;
+            push @asked, $key . ($p->{objtype_pattern} ? ":$p->{objtype_pattern}" : '');
+            return $key eq 'schemas' ? [{ schema => 'ADMIN' }] : [];
+        });
+        return join ',', grep { $_ ne 'schemas' } @asked;
+    };
+    my $fresh = sub { JSON::PP->new->utf8->decode(slurp($shipped)) };
+    check($run->($fresh->(), undef) eq 'sequences,tables:TABLE,tables:EXTERNAL TABLE,plain_views,procedures,synonyms', 'export order: the shipped rows');
+    my $d = $fresh->();
+    $_->{rule_order} = 100 - $_->{rule_order} for @{ $d->{ddl}{export}{order} };
+    check($run->($d, undef) eq 'synonyms,procedures,plain_views,tables:EXTERNAL TABLE,tables:TABLE,sequences', 'export order: new rule_order values reverse the export');
+    $d = $fresh->();
+    (grep { $_->{object} eq 'view' } @{ $d->{ddl}{export}{order} })[0]{is_active} = JSON::PP::false;
+    check($run->($d, undef) eq 'sequences,tables:TABLE,tables:EXTERNAL TABLE,procedures,synonyms', 'export order: an inactive row is skipped');
+    fails { $run->($d, ['view']) } qr/no active row for view/, 'export order: a kind with no active row is an error, never a skip';
+    $d = $fresh->();
+    (grep { $_->{object} eq 'procedure' } @{ $d->{ddl}{export}{order} })[0]{max_nps} = '7.2';
+    check($run->($d, undef) eq 'sequences,tables:TABLE,tables:EXTERNAL TABLE,plain_views,synonyms', 'export order: max_nps keeps a row off NPS 11');
+    $d = $fresh->();
+    my ($syn) = grep { $_->{object} eq 'synonym' } @{ $d->{ddl}{export}{order} };
+    push @{ $d->{ddl}{export}{order} }, { %$syn, rule_order => 5, list_query => 'sequences', ddl_params => { database => 'database', schema => 'schema', sequence => 'seqname' }, object => 'sequence' };
+    check($run->($d, undef) =~ /\Asequences,sequences,/, 'export order: a new row of the file runs first, with no code change');
+}
+{   # The schema is checked first, with the exact name; a name that is not there is not_found.
+    my $sent = 0;
+    my $e = fails { Smart::Wire::Catalog::_export($doc, [11, 2], 'admin', undef, undef, sub { $sent++; [{ schema => 'ADMIN' }] }) }
+        qr/found no schema 'admin'/, 'export: a schema in the wrong case is an error';
+    check($e->not_found && $e->sqlstate eq '42704' && $sent == 1, 'export: the schema error is not_found, and no object was listed');
+    fails { Smart::Wire::Catalog::_export($doc, [11, 2], '', undef, undef, sub { [] }) } qr/needs a schema name/, 'export: an empty schema is an error';
+    fails { Smart::Wire::Catalog::_export($doc, [11, 2], undef, undef, undef, sub { [] }) } qr/needs a schema name/, 'export: no schema is an error';
+    my $first;
+    Smart::Wire::Catalog::_export($doc, [11, 2], 'MY_S', 'DB', undef, sub { $first //= $_[1]; $_[0] eq 'schemas' ? [{ schema => 'MY_S' }] : [] });
+    check($first->{schema_pattern} eq 'MY\\_S' && $first->{database} eq 'DB' && $first->{min_schemaid} == 0, 'export: the schema goes to the LIKE parameter escaped');
+    # A listed object that vanishes, a server failure.
+    my $r = fails { Smart::Wire::Catalog::_export($doc, [11, 2], 'ADMIN', undef, ['table'], sub {
+        my ($k, $p) = @_;
+        return [{ schema => 'ADMIN' }] if $k eq 'schemas';
+        return [{ database => 'DB', schema => 'ADMIN', tablename => 'GONE', objid => 1 }] if $k eq 'tables';
+        Smart::Wire::Catalog::_not_found('no row') }) } qr/DDL export of table .*GONE.*no row/s, 'export: a listed object that is gone stops the export and is named';
+    # A server failure in the middle of an export is not a refusal: the driver error comes through unchanged.
+    my $srv = Smart::Wire::Client::Error->new("ERROR:  link lost\n");
+    my $e3 = fails { Smart::Wire::Catalog::_export($doc, [11, 2], 'ADMIN', undef, ['table'], sub {
+        my ($k) = @_;
+        return [{ schema => 'ADMIN' }] if $k eq 'schemas';
+        return [{ database => 'DB', schema => 'ADMIN', tablename => 'T', objid => 1 }] if $k eq 'tables';
+        die $srv }) } qr/link lost/, 'export: a server failure while it renders an object raises';
+    check(ref $e3 eq 'Smart::Wire::Client::Error', 'export: the server failure is the driver error, not a refusal');
+    local $DIE = Smart::Wire::Client::Error->new("ERROR:  Permission denied\n");
+    my $e2 = fails { Smart::Wire::Catalog::export_ddl($c, 'ADMIN') } qr/Permission denied/, 'export: a failed read raises';
+    check(ref $e2 eq 'Smart::Wire::Client::Error', 'export: the error object of the driver, unchanged');
+}
+{   # The public call on a client: the schema check goes to the server first.
+    local %ANSWER = ('_v_schema' => [{ database => 'DB', schema => 'ADMIN', owner => 'ADMIN', schemaid => 300000 }]);
+    @SENT = ();
+    my $st = Smart::Wire::Catalog::export_ddl($c, 'ADMIN');
+    check(ref $st eq 'ARRAY' && !@$st && $SENT[0] =~ /FROM _v_schema WHERE schema LIKE 'ADMIN' AND schemaid >  0 / && @SENT == 7,
+        'export_ddl: an existing schema with no object gives an empty list (' . scalar(@SENT) . ' queries)');
+    fails { Smart::Wire::Catalog::export_ddl($c, 'ADMIN', objects => 'table') } qr/must be a list of DDL kinds/, 'export_ddl: a plain string is an error';
+    fails { Smart::Wire::Catalog::export_ddl($c, 'ADMIN', object => ['table']) } qr/export_ddl has no option object/, 'export_ddl: an unknown option is an error';
+    local %ANSWER = ();
+    @SENT = ();
+    my $e = fails { Smart::Wire::Catalog::export_ddl($c, 'NOPE') } qr/found no schema 'NOPE'/, 'export_ddl: no such schema is an error, never an empty list';
+    check($e->not_found && @SENT == 1, 'export_ddl: no such schema is not_found and asks nothing more');
+}
+
 # ---- 4. DBI ------------------------------------------------------------------------
 my $drh = DBI->install_driver('SmartWire');
 my ($dbh, $inner) = DBI::_new_dbh($drh, { Name => 'fake' });
@@ -347,7 +536,15 @@ $dbh->{RaiseError} = 0; $dbh->{PrintError} = 0;
     }
     check(ref $dbh->func('I1020_T', schema => 'ADMIN', 'sw_keys') eq 'HASH', 'func sw_keys: the four lists');
     check(ref $dbh->func('I1020_T', schema => 'ADMIN', 'sw_columns') eq 'ARRAY', 'func sw_columns: a list');
+    for my $m (qw(sw_table_sizes sw_sessions sw_running_queries sw_query_history sw_users sw_groups sw_group_members
+                  sw_functions sw_aggregates sw_objects sw_plain_views)) {
+        check(ref $dbh->func($m) eq 'ARRAY', "func $m: a list");
+    }
     local %ANSWER = ();
+    check(!defined $dbh->func('NONE', schema => 'ADMIN', 'sw_external_table') && $dbh->state eq '42704', 'func sw_external_table: no such table is a DBI error with state 42704');
+    check(!defined $dbh->func('NOPE', 'sw_export_ddl') && $dbh->errstr =~ /found no schema 'NOPE'/ && $dbh->state eq '42704', 'func sw_export_ddl: no such schema is a DBI error with state 42704');
+    { local %ANSWER = ('_v_schema' => [{ database => 'DB', schema => 'ADMIN' }]);
+      my $x = $dbh->func('ADMIN', 'sw_export_ddl'); check(ref $x eq 'ARRAY' && !@$x, 'func sw_export_ddl: the statements'); }
     my $r = $dbh->func('NONE', schema => 'ADMIN', 'sw_columns');
     check(!defined $r && $dbh->errstr =~ /no such object/ && $dbh->state eq '42704', 'func sw_columns: no such relation is a DBI error with state 42704 (' . ($dbh->state // '') . ')');
     $r = $dbh->func('table', 'NONE', schema => 'ADMIN', 'sw_ddl');
