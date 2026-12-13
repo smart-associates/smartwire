@@ -368,6 +368,10 @@ build/live_1065_e2e: test/live_1065_e2e.c src/smartwire.c include/smartwire.h
 build/live_948_catalog_e2e: test/live_948_catalog_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_948_catalog_e2e.c build/libsmartwire.a $(LDLIBS)
 
+# (CATALOG-AND-LOAD.md sections 3 to 5) Live proof of the catalog extension and the DDL export. Opt-in.
+build/live_catalog_ext_e2e: test/live_catalog_ext_e2e.c build/libsmartwire.a
+	$(CC) $(CFLAGS) -o $@ test/live_catalog_ext_e2e.c build/libsmartwire.a $(LDLIBS)
+
 # (#981) Live proof: transactions, batches, prepared statements, typed accessors. Opt-in.
 build/live_981_e2e: test/live_981_e2e.c build/libsmartwire.a
 	$(CC) $(CFLAGS) -o $@ test/live_981_e2e.c build/libsmartwire.a $(LDLIBS)

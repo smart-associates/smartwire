@@ -240,7 +240,18 @@ The header `smartwire.h` has the full contract of each function.
 | `smartwire_catalog_tables`, `_views`, `_procedures`, `_synonyms`, `_sequences` `(c, database, schema_pattern, name_pattern)` | result, or `NULL` | The objects of one kind. A pattern `NULL` matches every name. |
 | `smartwire_catalog_columns(c, database, schema, relation)` | result, or `NULL` | The columns of one table or view. |
 | `smartwire_catalog_keys(c, kind, database, schema, relation)` | result, or `NULL` | The key columns of one table. `kind` is `"primary"`, `"unique"`, `"foreign"` or `"referencing"`. |
-| `smartwire_result *smartwire_catalog_ddl(c, object, params)` | result, or `NULL` | The DDL of one table, view, procedure, synonym or sequence: one row for each statement. |
+| `smartwire_result *smartwire_catalog_ddl(c, object, params)` | result, or `NULL` | The DDL of one table, external table, view, procedure, synonym or sequence: one row for each statement. |
+| `smartwire_catalog_plain_views(c, database, schema_pattern, view_pattern)` | result, or `NULL` | The plain views only (never a materialized, system or management view). |
+| `smartwire_catalog_table_sizes(c, database, schema_pattern, table_pattern)` | result, or `NULL` | The storage of each table: allocated bytes, used bytes and skew. |
+| `smartwire_catalog_sessions(c, user_pattern, database_pattern)` | result, or `NULL` | The sessions. |
+| `smartwire_catalog_running_queries(c)` | result, or `NULL` | The queries that run now. |
+| `smartwire_catalog_query_history(c, user_pattern, database_pattern)` | result, or `NULL` | The recent queries, newest first. |
+| `smartwire_catalog_users(c, user_pattern)`, `_groups(c, group_pattern)` | result, or `NULL` | The users and the groups. |
+| `smartwire_catalog_group_members(c, group_pattern, user_pattern)` | result, or `NULL` | The (group, user) pairs. |
+| `smartwire_catalog_functions`, `_aggregates` `(c, database, schema_pattern, name_pattern)` | result, or `NULL` | The user-defined functions and aggregates, one row for each signature. |
+| `smartwire_catalog_objects(c, database, schema_pattern, object_pattern, objtype_pattern)` | result, or `NULL` | A search across the object types. |
+| `smartwire_catalog_external_table(c, database, schema, relation)` | result, or `NULL` | The options of one external table. No such table is an error. |
+| `smartwire_result *smartwire_catalog_export_ddl(c, database, schema, objects)` | result, or `NULL` | The DDL of the objects of one schema, in the order of the file: one row for each statement. |
 
 ## Session settings (#981)
 
@@ -377,9 +388,16 @@ for (int i = 0; d && i < smartwire_nrows(d); i++)
 smartwire_result_free(d);
 ```
 
-- A name is the name as NPS stores it: an unquoted name is upper case. Do
-  not add quotes. The library quotes an identifier and binds every other
-  value as a literal.
+- A named function reads a name the way an SQL statement reads it. A plain
+  name, and a plain LIKE pattern, folds to the case of the server (upper case
+  on NPS): `"admin"` finds ADMIN. A name in double quotes keeps its case:
+  `"\"MixedCase\""` finds MixedCase, and `""` is one quote. A quoted name
+  that is not complete is an error and the library sends nothing. The
+  library reads the `identifier_case` of the server once for each
+  connection, and only for a plain name. `smartwire_catalog_query()` does not
+  fold: it takes a name as NPS stores it. To use a name that a list
+  returned, put it in double quotes. The library quotes an identifier and
+  binds every other value as a literal.
 - A pattern is a LIKE pattern. NPS takes the backslash as the escape
   character: `I948\_%` matches `I948_T` and not `I948XT`.
 - `database` names another database of the same appliance. `NULL` is the
@@ -390,13 +408,14 @@ smartwire_result_free(d);
   server text. A lookup of one object that finds no row returns `NULL`
   ("no such object"). A list with no match returns a result with 0 rows.
 - The result columns of each key are the `columns` of its row in the file.
-- The DDL parameters: `table` takes `schema` and `relation`; `view` takes
-  `schema` and `view`; `procedure` takes `schema`, `procedure` and
+- The DDL parameters: `table` and `external_table` take `schema` and
+  `relation`; `view` takes `schema` and `view`; `procedure` takes `schema`, `procedure` and
   `arguments` (the text of the ARGUMENTS column, for example `(INTEGER)`);
   `synonym` takes `schema` and `synonym`; `sequence` takes `database`,
   `schema` and `sequence`.
 - The DDL names the schema and not the database. A rule refuses an object
-  that it cannot rebuild (an EXTERNAL TABLE, a TEMP TABLE). The DDL of a
+  that it cannot rebuild (a TEMP TABLE, an external table of the wrong kind
+  for `"table"`, a fixed-length or compressed external table). The DDL of a
   table with a foreign key needs the referred table first.
 - **Review the DDL of an object that another user owns before you run it.**
   A column default, a view definition and a procedure source are text that
@@ -406,6 +425,10 @@ smartwire_result_free(d);
   is allowed), a literal, a quoted name or a comment with no end, and
   `END_PROC` in a procedure source. The library cannot judge what the text
   itself does.
+- The new lists show the user-defined objects. To list the system objects
+  too, call `smartwire_catalog_query()` with `"min_objid", "0"`. A user
+  without the ADMIN privilege sees only some sessions, users and recent
+  queries: a short list is a valid answer, not an error.
 - A list reads the view of one database. The file also names an `_xdb` view
   for some lists; the library does not use it.
 - Live proof on NPS 7.2 and 11.2 (`build/live_948_catalog_e2e`): for a
@@ -413,6 +436,40 @@ smartwire_result_free(d);
   view, a synonym, a sequence and a procedure, the library built the DDL,
   dropped the object, ran the DDL and got the same DDL and the same catalog
   rows again.
+
+### More lists, external table DDL and DDL export of a schema
+
+Each call below returns a result, or `NULL` with `smartwire_error()`.
+
+```c
+smartwire_result *s = smartwire_catalog_table_sizes(c, NULL, "admin", "sales%");
+smartwire_result *e = smartwire_catalog_external_table(c, NULL, "admin", "ext_sales");
+
+const char *p[] = { "schema", "admin", "relation", "ext_sales", NULL };
+smartwire_result *d = smartwire_catalog_ddl(c, "external_table", p);
+
+const char *kinds[] = { "table", "view", NULL };          /* NULL: every kind */
+smartwire_result *x = smartwire_catalog_export_ddl(c, NULL, "admin", kinds);
+for (int i = 0; x && i < smartwire_nrows(x); i++)
+    puts(smartwire_value(x, i, 0));                       /* one statement each */
+```
+
+- The DDL of an external table holds `DATAOBJECT` and the options of the
+  `USING` clause. A rule refuses a fixed-length or compressed external
+  table, a table with an option that the rule does not render, and a
+  `DATAOBJECT` path with a single quote. The error gives the reason.
+- `smartwire_catalog_export_ddl()` takes the order from the section
+  `ddl.export` of the file: sequences, tables, external tables, views,
+  procedures, synonyms. It does not export functions, aggregates, libraries
+  or materialized views, and a schema that holds them is not an error.
+- A schema that does not exist is an error (`"admin"` finds ADMIN;
+  `"\"admin\""` finds no schema on an upper-case system). An existing schema
+  with no object of the six kinds gives 0 rows.
+- An empty `objects` list (`{ NULL }`) and a kind that the export does not
+  hold are errors. The case of a kind does not matter.
+- A rule that refuses a listed object, or a listed object that is gone, is
+  an error that names the object. The call never skips an object and never
+  returns a partial export.
 
 ## JSON, JSONB and JSONPATH encoding (#1063)
 

@@ -95,7 +95,7 @@ __attribute__((unused)) static void answer_tag(const char *tag) { frame_C(tag); 
 /* 'T' with ncols columns; names[i], oids[i] */
 __attribute__((unused)) static void frame_T(int ncols, const char *const *names, const int *oids)
 {
-    unsigned char b[1024];
+    unsigned char b[4096];         /* the external_table query has 44 columns */
     size_t o = 2;
     b[0] = (unsigned char)(ncols >> 8); b[1] = (unsigned char)ncols;
     for (int i = 0; i < ncols; i++) {
@@ -165,6 +165,7 @@ static void end_conn(void)
     C.fd = -1;
     results_clear(&C);
     notices_clear(&C);
+    free(C.srv_err); C.srv_err = NULL;      /* the text of a server error (sw_note_server_error) */
 }
 
 /* Every SQL text the client sent since the last call, each followed by

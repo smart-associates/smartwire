@@ -304,6 +304,10 @@ struct smartwire_conn {
      * by the first catalog call; nps_nver = 0 means not read yet. */
     int nps_ver[8];
     int nps_nver;
+    /* The identifier_case of the server ("UPPERCASE" on NPS), read once by
+     * the first named catalog call that gets a plain name; "" = not read
+     * yet. A plain name folds with it (CATALOG-AND-LOAD.md section 5.1). */
+    char ident_case[24];
 };
 #define SW_MAX_NOTICES 100
 
@@ -11738,6 +11742,18 @@ static int sw_ver_cmp(const int *ver, int nver, const char *bound)
     return 0;
 }
 
+/* A row of the catalog file is in use when it is active, has a rule_order
+ * and its version range holds ver (nver = 0 takes no range). */
+static int sw_row_applies(const sw_json *row, const int *ver, int nver)
+{
+    const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+    if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) return 0;
+    const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
+    if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) return 0;
+    if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) return 0;
+    return 1;
+}
+
 /* The first active row of rows[] whose field `kf` is `key` and whose version
  * range holds ver, in rule_order. nver = 0 takes no version range (only for
  * the version query itself). NULL with c->err when there is none. */
@@ -11752,11 +11768,8 @@ static const sw_json *sw_cq_pick(smartwire_conn *c, const sw_json *rows, const c
         const char *k = sw_cq_str(row, kf);
         if (!k || strcmp(k, key) != 0) continue;
         known = 1;
-        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
-        if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) continue;
-        const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
-        if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) continue;
-        if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) continue;
+        if (!sw_row_applies(row, ver, nver)) continue;
+        const sw_json *ord = swj_get(row, "rule_order");
         if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
     }
     if (!best) {
@@ -12057,6 +12070,184 @@ static int sw_cq_begin(smartwire_conn *c)
     return sw_begin_call(c, "catalog") ? -1 : 0;
 }
 
+/* ---- names (CATALOG-AND-LOAD.md section 5.1) ----
+ * A named catalog function reads a name the way an SQL statement reads it:
+ * a plain name folds to the case of the server, a name in double quotes
+ * keeps its case. The rows of the section identifier_folds hold the rule. */
+
+/* The fold ("upper" or "lower") of the first active row of identifier_folds
+ * for the identifier_case of the server. An unknown case is an error, never
+ * a guess. NULL with c->err on an error. */
+static const char *sw_fold_of(smartwire_conn *c, const sw_json *doc, const char *icase)
+{
+    const sw_json *rows = swj_get(swj_get(doc, "identifier_folds"), "rows");
+    const sw_json *best = NULL;
+    double best_order = 0;
+    for (int i = 0; rows && rows->t == SWJ_ARR && i < rows->n; i++) {
+        const sw_json *row = rows->items[i];
+        const char *k = sw_cq_str(row, "identifier_case");
+        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+        if (!k || strcmp(k, icase) != 0 || !act || act->t != SWJ_BOOL || !act->b ||
+            !ord || ord->t != SWJ_NUM) continue;
+        if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
+    }
+    char shown[64];
+    sw_utf8_cut(shown, sizeof shown, icase);
+    if (!best) {
+        nz_set_err(c, "catalog: no active identifier_folds row for identifier_case \"%s\"; "
+                      "nothing was sent", shown);
+        return NULL;
+    }
+    const char *fold = sw_cq_str(best, "fold");
+    if (!fold || (strcmp(fold, "upper") != 0 && strcmp(fold, "lower") != 0)) {
+        nz_set_err(c, "catalog: the identifier_folds row \"%s\" has an unknown fold", shown);
+        return NULL;
+    }
+    return fold;
+}
+
+/* The fold of the server. The query identifier_case runs once for each
+ * connection. NULL with c->err on an error. */
+static const char *sw_ident_fold(smartwire_conn *c, const sw_json *doc)
+{
+    if (c->ident_case[0]) return sw_fold_of(c, doc, c->ident_case);
+    const char *qkey = sw_cq_str(swj_get(doc, "identifier_folds"), "query");
+    if (!qkey) {
+        nz_set_err(c, "catalog: the catalog file has no identifier_folds section");
+        return NULL;
+    }
+    smartwire_result *r = sw_cq_run(c, qkey, NULL);
+    if (!r) return NULL;
+    const char *v = smartwire_nrows(r) == 1 && smartwire_ncols(r) >= 1 ? smartwire_value(r, 0, 0) : NULL;
+    if (!v) {
+        int n = smartwire_nrows(r);
+        smartwire_result_free(r);
+        nz_set_err(c, "catalog: the server gave %d identifier_case rows with a value, not 1", n);
+        return NULL;
+    }
+    const char *fold = sw_fold_of(c, doc, v);       /* an unknown case is an error now */
+    if (fold) {
+        if (strlen(v) >= sizeof c->ident_case) {
+            nz_set_err(c, "catalog: the identifier_case of the server is too long");
+            fold = NULL;
+        } else {
+            memcpy(c->ident_case, v, strlen(v) + 1);
+        }
+    }
+    smartwire_result_free(r);
+    return fold;
+}
+
+/* One name or LIKE pattern as an SQL statement reads it. *out is a new
+ * string. A plain name folds. A name in double quotes keeps its case: the
+ * quotes go and "" is one quote; it needs no identifier_case. A name that
+ * starts with a double quote must end with one, with every quote inside
+ * doubled. Returns 0, or -1 with c->err. */
+static int sw_fold_name(smartwire_conn *c, const sw_json *doc, const char *text, char **out)
+{
+    size_t n = strlen(text);
+    if (text[0] == '"') {
+        int ok = n >= 2 && text[n - 1] == '"';
+        char *o = ok ? malloc(n) : NULL;
+        if (ok && !o) { nz_set_err(c, "out of memory"); return -1; }
+        size_t k = 0;
+        for (size_t i = 1; ok && i + 1 < n; i++) {
+            if (text[i] != '"') o[k++] = text[i];
+            else if (i + 2 < n && text[i + 1] == '"') { o[k++] = '"'; i++; }   /* "" is one quote */
+            else ok = 0;                                                       /* a single quote inside */
+        }
+        if (!ok) {
+            free(o);
+            char shown[64];
+            sw_utf8_cut(shown, sizeof shown, text);
+            nz_set_err(c, "catalog: the quoted name %s is not complete: it must end with a double "
+                          "quote and every quote inside must be doubled; nothing was sent", shown);
+            return -1;
+        }
+        o[k] = 0;
+        *out = o;
+        return 0;
+    }
+    const char *fold = sw_ident_fold(c, doc);
+    if (!fold) return -1;
+    char *o = strdup(text);
+    if (!o) { nz_set_err(c, "out of memory"); return -1; }
+    int up = strcmp(fold, "upper") == 0;
+    for (char *q = o; *q; q++)
+        if (up ? (*q >= 'a' && *q <= 'z') : (*q >= 'A' && *q <= 'Z')) *q = (char)(*q ^ 0x20);
+    *out = o;
+    return 0;
+}
+
+static int sw_str_in(const sw_json *list, const char *s)
+{
+    for (int i = 0; list && list->t == SWJ_ARR && i < list->n; i++)
+        if (list->items[i]->t == SWJ_STR && strcmp(list->items[i]->s, s) == 0) return 1;
+    return 0;
+}
+
+static void sw_pairs_free(char **p)
+{
+    for (size_t i = 0; p && p[i]; i += 2) free(p[i + 1]);
+    free(p);
+}
+
+/* A copy of a NULL-ended list of name, value pairs. Each value of a name
+ * parameter and of a pattern parameter (the lists name_params and
+ * pattern_params of identifier_folds) is folded. A number, an object type,
+ * the arguments of a procedure and a NULL value stay as they are. The names
+ * are borrowed, the values are new strings: free with sw_pairs_free().
+ * NULL with c->err on an error. */
+static char **sw_fold_params(smartwire_conn *c, const sw_json *doc, const char *const *params)
+{
+    size_t np = 0;
+    while (params && params[np]) np += 2;
+    char **out = calloc(np + 1, sizeof *out);
+    if (!out) { nz_set_err(c, "out of memory"); return NULL; }
+    const sw_json *spec = swj_get(doc, "identifier_folds");
+    for (size_t i = 0; i < np; i += 2) {
+        out[i] = (char *)params[i];
+        const char *v = params[i + 1];
+        if (!v) continue;
+        int fold = sw_str_in(swj_get(spec, "name_params"), params[i]) ||
+                   sw_str_in(swj_get(spec, "pattern_params"), params[i]);
+        int bad = 0;
+        if (fold) bad = sw_fold_name(c, doc, v, &out[i + 1]);
+        else if (!(out[i + 1] = strdup(v))) { nz_set_err(c, "out of memory"); bad = -1; }
+        if (bad) {
+            /* the entries after this one are still NULL: the list ends here */
+            sw_pairs_free(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+
+/* The start of a catalog call that takes names: refuse like a query call,
+ * then fold the names. A plain name needs the identifier_case of the server
+ * (one query for each connection). Returns the folded pairs, or NULL with
+ * c->err. */
+static char **sw_named_begin(smartwire_conn *c, const sw_json **doc, const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    *doc = sw_cq(c);
+    if (!*doc) return NULL;
+    return sw_fold_params(c, *doc, params);
+}
+
+/* Run a catalog query for a named function: a plain name folds first. The
+ * generic smartwire_catalog_query() does not fold. */
+static smartwire_result *sw_cq_named(smartwire_conn *c, const char *key, const char *const *params)
+{
+    const sw_json *doc;
+    char **fp = sw_named_begin(c, &doc, params);
+    if (!fp) return NULL;
+    smartwire_result *r = sw_cq_run(c, key, (const char *const *)fp);
+    sw_pairs_free(fp);
+    return r;
+}
+
 smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
                                           const char *const *params)
 {
@@ -12068,7 +12259,7 @@ smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
 smartwire_result *smartwire_catalog_databases(smartwire_conn *c, const char *database_pattern)
 {
     const char *p[] = { "database_pattern", database_pattern, NULL };
-    return smartwire_catalog_query(c, "databases", p);
+    return sw_cq_named(c, "databases", p);
 }
 
 static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const char *database,
@@ -12078,7 +12269,7 @@ static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const ch
     /* name_param NULL (schemas) ends the list after the schema pattern */
     const char *p[] = { "database", database, "schema_pattern", schema_pattern,
                         name_param, name_pattern, NULL };
-    return smartwire_catalog_query(c, key, p);
+    return sw_cq_named(c, key, p);
 }
 
 smartwire_result *smartwire_catalog_schemas(smartwire_conn *c, const char *database,
@@ -12100,11 +12291,78 @@ smartwire_result *smartwire_catalog_sequences(smartwire_conn *c, const char *dat
                                               const char *schema_pattern, const char *sequence_pattern)
 { return sw_cq_list(c, "sequences", database, schema_pattern, "sequence_pattern", sequence_pattern); }
 
+/* (CATALOG-AND-LOAD.md section 3) The lists that the extension adds. */
+smartwire_result *smartwire_catalog_plain_views(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *view_pattern)
+{ return sw_cq_list(c, "plain_views", database, schema_pattern, "view_pattern", view_pattern); }
+smartwire_result *smartwire_catalog_table_sizes(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *table_pattern)
+{ return sw_cq_list(c, "table_sizes", database, schema_pattern, "table_pattern", table_pattern); }
+smartwire_result *smartwire_catalog_functions(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern, const char *function_pattern)
+{ return sw_cq_list(c, "functions", database, schema_pattern, "function_pattern", function_pattern); }
+smartwire_result *smartwire_catalog_aggregates(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern, const char *aggregate_pattern)
+{ return sw_cq_list(c, "aggregates", database, schema_pattern, "aggregate_pattern", aggregate_pattern); }
+
+smartwire_result *smartwire_catalog_objects(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern, const char *object_pattern,
+                                            const char *objtype_pattern)
+{
+    const char *p[] = { "database", database, "schema_pattern", schema_pattern,
+                        "object_pattern", object_pattern, "objtype_pattern", objtype_pattern, NULL };
+    return sw_cq_named(c, "objects", p);
+}
+
+smartwire_result *smartwire_catalog_sessions(smartwire_conn *c, const char *user_pattern,
+                                             const char *database_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, "database_pattern", database_pattern, NULL };
+    return sw_cq_named(c, "sessions", p);
+}
+
+smartwire_result *smartwire_catalog_running_queries(smartwire_conn *c)
+{ return sw_cq_named(c, "running_queries", NULL); }
+
+smartwire_result *smartwire_catalog_query_history(smartwire_conn *c, const char *user_pattern,
+                                                  const char *database_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, "database_pattern", database_pattern, NULL };
+    return sw_cq_named(c, "query_history", p);
+}
+
+smartwire_result *smartwire_catalog_users(smartwire_conn *c, const char *user_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, NULL };
+    return sw_cq_named(c, "users", p);
+}
+
+smartwire_result *smartwire_catalog_groups(smartwire_conn *c, const char *group_pattern)
+{
+    const char *p[] = { "group_pattern", group_pattern, NULL };
+    return sw_cq_named(c, "groups", p);
+}
+
+smartwire_result *smartwire_catalog_group_members(smartwire_conn *c, const char *group_pattern,
+                                                  const char *user_pattern)
+{
+    const char *p[] = { "group_pattern", group_pattern, "user_pattern", user_pattern, NULL };
+    return sw_cq_named(c, "group_members", p);
+}
+
 smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *database,
                                             const char *schema, const char *relation)
 {
     const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
-    return smartwire_catalog_query(c, "columns", p);
+    return sw_cq_named(c, "columns", p);
+}
+
+/* The options of ONE external table. No such external table is an error. */
+smartwire_result *smartwire_catalog_external_table(smartwire_conn *c, const char *database,
+                                                   const char *schema, const char *relation)
+{
+    const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
+    return sw_cq_named(c, "external_table", p);
 }
 
 smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, const char *database,
@@ -12116,7 +12374,7 @@ smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, co
     };
     const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
     for (size_t i = 0; kind && i < sizeof kinds / sizeof kinds[0]; i++)
-        if (strcmp(kind, kinds[i].kind) == 0) return smartwire_catalog_query(c, kinds[i].key, p);
+        if (strcmp(kind, kinds[i].kind) == 0) return sw_cq_named(c, kinds[i].key, p);
     if (sw_cq_begin(c)) return NULL;
     nz_set_err(c, "catalog: the key kind must be primary, unique, foreign or referencing; "
                   "nothing was sent");
@@ -12350,13 +12608,14 @@ static int sw_ddl_row_passes(const sw_json *clause, const smartwire_result *r, i
 }
 
 #define SW_DDL_MAX_SRC 16
-smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
-                                        const char *const *params)
+
+/* The DDL rule of one object kind, checked before anything is sent: the rule
+ * is complete, and every parameter in params is one that the rule knows (a
+ * wrong name would be dropped in silence and change the lookup). NULL with
+ * c->err on an error. */
+static const sw_json *sw_ddl_prepare(smartwire_conn *c, const sw_json *doc, const char *object,
+                                     const char *const *params)
 {
-    if (sw_cq_begin(c)) return NULL;
-    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
-    const sw_json *doc = sw_cq(c);
-    if (!doc || sw_cq_version(c)) return NULL;
     const sw_json *ddl = swj_get(doc, "ddl");
     const sw_json *obj = sw_cq_pick(c, swj_get(ddl, "objects"), "object", object,
                                     c->nps_ver, c->nps_nver, "DDL object");
@@ -12370,8 +12629,6 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
         nz_set_err(c, "catalog: the DDL rule of \"%s\" is not complete", object);
         return NULL;
     }
-    /* A parameter that the rule does not know is a mistake of the caller
-     * (a wrong name would be dropped in silence and change the lookup). */
     for (int i = 0; params && params[i]; i += 2)
         if (!sw_cq_def(obj, params[i], strlen(params[i]))) {
             char shown[64];
@@ -12380,6 +12637,44 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
                        object, shown);
             return NULL;
         }
+    return obj;
+}
+
+/* A result with the one column "DDL". NULL when out of memory. */
+static smartwire_result *sw_ddl_result_new(void)
+{
+    smartwire_result *out = result_new();
+    if (!out) return NULL;
+    out->names = calloc(1, sizeof(char *));
+    out->oids = calloc(1, sizeof(int32_t));
+    if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
+    if (out->ncols != 1) { smartwire_result_free(out); return NULL; }
+    return out;
+}
+
+/* Add a copy of one statement as the last row of a DDL result. 0, or -1 when out of memory. */
+static int sw_ddl_result_add(smartwire_result *out, const char *text, size_t len)
+{
+    char **row = calloc(1, sizeof(char *));
+    size_t *lens = calloc(1, sizeof(size_t));
+    char *copy = malloc(len + 1);
+    if (!row || !lens || !copy) { free(row); free(lens); free(copy); return -1; }
+    memcpy(copy, text, len); copy[len] = 0;
+    row[0] = copy; lens[0] = len;
+    if (result_add_row(out, row, lens)) { free(row); free(lens); free(copy); return -1; }
+    return 0;
+}
+
+/* The DDL of one object by its rule `obj` (from sw_ddl_prepare). The names in
+ * params are used as they are: the caller folds them. */
+static smartwire_result *sw_ddl_render(smartwire_conn *c, const sw_json *doc, const sw_json *obj,
+                                       const char *object, const char *const *params)
+{
+    const sw_json *ddl = swj_get(doc, "ddl");
+    const char *term = sw_cq_str(ddl, "statement_terminator");
+    const sw_json *sources = swj_get(obj, "sources"), *order = swj_get(obj, "clause_order");
+    const sw_json *clauses = swj_get(obj, "clauses");
+    const char *osrc = sw_cq_str(obj, "object_source");
 
     smartwire_result *res[SW_DDL_MAX_SRC] = {0};
     smartwire_result *out = NULL;
@@ -12556,13 +12851,8 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
     if (!nstmts) { nz_set_err(c, "no DDL of the %s: the rule rendered no statement", object); goto done; }
 
     /* One row for each statement, each with the terminator. */
-    out = result_new();
-    if (out) {
-        out->names = calloc(1, sizeof(char *));
-        out->oids = calloc(1, sizeof(int32_t));
-        if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
-    }
-    if (!out || out->ncols != 1) { nz_set_err(c, "out of memory"); goto done; }
+    out = sw_ddl_result_new();
+    if (!out) { nz_set_err(c, "out of memory"); goto done; }
     size_t tl = strlen(term);
     for (int i = 0; i < nstmts; i++) {
         nz_buf *b = &stmts[i];
@@ -12586,6 +12876,339 @@ done:
     for (int s = 0; s < SW_DDL_MAX_SRC; s++) smartwire_result_free(res[s]);
     for (int i = 0; i < nstmts; i++) free(stmts[i].p);
     free(stmts);
+    if (!ok) { smartwire_result_free(out); out = NULL; }
+    return out;
+}
+
+smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
+                                        const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    /* The kind of the file is lower case; the case of the call does not matter. */
+    char kind[48];
+    size_t kl = strlen(object);
+    if (kl >= sizeof kind) kl = sizeof kind - 1;    /* a longer text is no kind: the pick refuses it */
+    for (size_t i = 0; i < kl; i++)
+        kind[i] = object[i] >= 'A' && object[i] <= 'Z' ? (char)(object[i] ^ 0x20) : object[i];
+    kind[kl] = 0;
+    const sw_json *obj = sw_ddl_prepare(c, doc, kind, params);
+    if (!obj) return NULL;
+    /* The names fold like an SQL statement reads them (section 5.1). The
+     * parameter check came first: a refused call sends nothing. */
+    char **fp = sw_fold_params(c, doc, params);
+    if (!fp) return NULL;
+    smartwire_result *r = sw_ddl_render(c, doc, obj, kind, (const char *const *)fp);
+    sw_pairs_free(fp);
+    return r;
+}
+
+/* ---- DDL export of one schema (CATALOG-AND-LOAD.md section 5) ---- */
+
+#define SW_EXP_MAX 16
+/* The parameters of one catalog query of the export, as name, value pairs. */
+typedef struct {
+    const char *kv[2 * SW_EXP_MAX + 1];
+    int n;                              /* the pairs */
+    char *own[SW_EXP_MAX];              /* the escaped patterns */
+    int nown;
+    char num[SW_EXP_MAX][24];           /* the numbers of list_values */
+} sw_exp_args;
+
+static void sw_exp_args_free(sw_exp_args *a)
+{
+    for (int i = 0; i < a->nown; i++) free(a->own[i]);
+    a->nown = 0;
+}
+
+/* The parameters of the list query of an export row, or of the schema_check:
+ * the fixed list_values, then the arguments of list_args. An argument that
+ * is NULL is not given. A schema that goes to a LIKE parameter is escaped
+ * (parameter_contract.like_escape), so that MY_S does not also list the
+ * objects of MYXS. Returns 0, or -1 with c->err. */
+static int sw_exp_list_params(smartwire_conn *c, const sw_json *doc, const sw_json *row,
+                              const char *schema, const char *database, sw_exp_args *a)
+{
+    memset(a, 0, sizeof *a);
+    const char *lq = sw_cq_str(row, "list_query");
+    const sw_json *qrow = lq ? sw_cq_pick(c, swj_get(doc, "queries"), "key", lq, c->nps_ver,
+                                          c->nps_nver, "query") : NULL;
+    if (!qrow) {
+        if (!lq) nz_set_err(c, "catalog: a DDL export row has no list_query");
+        return -1;
+    }
+    const sw_json *vals = swj_get(row, "list_values"), *args = swj_get(row, "list_args");
+    for (int i = 0; vals && vals->t == SWJ_OBJ && i < vals->n; i++) {
+        const sw_json *v = vals->items[i];
+        if (a->n >= SW_EXP_MAX) goto toomany;
+        if (v->t == SWJ_STR) a->kv[2 * a->n + 1] = v->s;
+        else if (v->t == SWJ_NUM) {
+            snprintf(a->num[a->n], sizeof a->num[0], "%.0f", v->num);
+            a->kv[2 * a->n + 1] = a->num[a->n];
+        } else {
+            nz_set_err(c, "catalog: list_values \"%s\" of the DDL export is not text or a number",
+                       vals->keys[i]);
+            return -1;
+        }
+        a->kv[2 * a->n] = vals->keys[i];
+        a->n++;
+    }
+    const char *esc = sw_cq_str(swj_get(doc, "parameter_contract"), "like_escape");
+    for (int i = 0; args && args->t == SWJ_OBJ && i < args->n; i++) {
+        const char *arg = args->items[i]->t == SWJ_STR ? args->items[i]->s : "";
+        const char *v = strcmp(arg, "schema") == 0 ? schema : strcmp(arg, "database") == 0 ? database : NULL;
+        if (strcmp(arg, "schema") && strcmp(arg, "database")) {
+            nz_set_err(c, "catalog: list_args \"%s\" of the DDL export names the unknown argument "
+                          "\"%s\"", args->keys[i], arg);
+            return -1;
+        }
+        if (!v) continue;
+        if (a->n >= SW_EXP_MAX) goto toomany;
+        const sw_json *def = sw_cq_def(qrow, args->keys[i], strlen(args->keys[i]));
+        const char *dk = def ? sw_cq_str(def, "kind") : NULL;
+        if (!dk) {
+            nz_set_err(c, "catalog: list_args \"%s\" of the DDL export is not a parameter of the "
+                          "query \"%s\"", args->keys[i], lq);
+            return -1;
+        }
+        if (strcmp(dk, "like") == 0) {
+            if (!esc || strlen(esc) != 1) {
+                nz_set_err(c, "catalog: parameter_contract.like_escape is not one character");
+                return -1;
+            }
+            size_t n = strlen(v);
+            char *e = malloc(2 * n + 1), *w = e;
+            if (!e) { nz_set_err(c, "out of memory"); return -1; }
+            for (const char *q = v; *q; q++) {
+                if (*q == '_' || *q == '%' || *q == esc[0]) *w++ = esc[0];
+                *w++ = *q;
+            }
+            *w = 0;
+            a->own[a->nown++] = e;
+            v = e;
+        }
+        a->kv[2 * a->n] = args->keys[i];
+        a->kv[2 * a->n + 1] = v;
+        a->n++;
+    }
+    a->kv[2 * a->n] = NULL;
+    return 0;
+toomany:
+    nz_set_err(c, "catalog: the DDL export row for \"%s\" has too many parameters", lq);
+    return -1;
+}
+
+/* Two values of a sort_field: numbers by value (OBJID), else by text. NULL first. */
+static int sw_exp_cmp(const char *a, const char *b)
+{
+    if (!a || !b) return a ? 1 : b ? -1 : 0;
+    char *ea, *eb;
+    long long x = strtoll(a, &ea, 10), y = strtoll(b, &eb, 10);
+    if (*a && !*ea && *b && !*eb) return x < y ? -1 : x > y;
+    return strcmp(a, b);
+}
+
+/* The rows of ddl.export.order that apply on the server version, in
+ * rule_order, limited to the kinds in `objects` (a NULL-ended list, or NULL
+ * for every kind). An empty list is a caller error, not an empty schema. A
+ * kind with no row is an error: the export must not leave a kind out in
+ * silence. On success *sel is a new array of *nsel rows. */
+static int sw_exp_rows(smartwire_conn *c, const sw_json *order, const char *const *objects,
+                       const sw_json ***sel, int *nsel)
+{
+    if (objects && !objects[0]) {
+        nz_set_err(c, "catalog: objects is empty: give at least one DDL kind, or NULL for every "
+                      "kind; nothing was sent");
+        return -1;
+    }
+    const sw_json **rows = calloc((size_t)(order->n ? order->n : 1), sizeof *rows);
+    if (!rows) { nz_set_err(c, "out of memory"); return -1; }
+    int n = 0;
+    for (int i = 0; i < order->n; i++)
+        if (sw_row_applies(order->items[i], c->nps_ver, c->nps_nver)) {
+            /* an insertion sort by rule_order: stable, and the list is short */
+            const sw_json *row = order->items[i];
+            int k = n++;
+            while (k > 0 && swj_get(rows[k - 1], "rule_order")->num > swj_get(row, "rule_order")->num) {
+                rows[k] = rows[k - 1];
+                k--;
+            }
+            rows[k] = row;
+        }
+    if (objects) {
+        char missing[200] = "";
+        for (int o = 0; objects[o]; o++) {
+            int found = 0;
+            for (int i = 0; i < n && !found; i++) {
+                const char *kind = sw_cq_str(rows[i], "object");
+                found = kind && sw_ascii_ieq(kind, objects[o]);
+            }
+            if (!found) {
+                char shown[48];
+                sw_utf8_cut(shown, sizeof shown, objects[o]);
+                size_t l = strlen(missing);
+                snprintf(missing + l, sizeof missing - l, "%s%s", l ? ", " : "", shown);
+            }
+        }
+        if (missing[0]) {
+            free(rows);
+            nz_set_err(c, "catalog: the DDL export has no active row for %s on this NPS version; "
+                          "nothing was sent", missing);
+            return -1;
+        }
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const char *kind = sw_cq_str(rows[i], "object");
+            for (int o = 0; kind && objects[o]; o++)
+                if (sw_ascii_ieq(kind, objects[o])) { rows[m++] = rows[i]; break; }
+        }
+        n = m;
+    }
+    *sel = rows;
+    *nsel = n;
+    return 0;
+}
+
+smartwire_result *smartwire_catalog_export_ddl(smartwire_conn *c, const char *database,
+                                               const char *schema, const char *const *objects)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!schema || !*schema) {
+        nz_set_err(c, "catalog: the DDL export needs a schema name; nothing was sent");
+        return NULL;
+    }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    const sw_json *exp_sec = swj_get(swj_get(doc, "ddl"), "export");
+    const sw_json *order = swj_get(exp_sec, "order"), *check = swj_get(exp_sec, "schema_check");
+    if (!order || order->t != SWJ_ARR) { nz_set_err(c, "catalog: the catalog file has no ddl.export order"); return NULL; }
+    if (!check || check->t != SWJ_OBJ) { nz_set_err(c, "catalog: the catalog file has no ddl.export schema_check"); return NULL; }
+    const sw_json **sel = NULL;
+    int nsel = 0;
+    if (sw_exp_rows(c, order, objects, &sel, &nsel)) return NULL;
+
+    smartwire_result *out = NULL, *found = NULL, *listed = NULL;
+    char **names = NULL;
+    sw_exp_args a = {0};
+    int ok = 0;
+    const char *const pn[] = { "database", database, "schema", schema, NULL };
+    names = sw_fold_params(c, doc, pn);         /* names[1] database, names[3] schema */
+    if (!names) goto done;
+    const char *dbname = names[1], *scname = names[3];
+
+    out = sw_ddl_result_new();
+    if (!out) { nz_set_err(c, "out of memory"); goto done; }
+
+    /* The list query matches with LIKE, and the check needs the exact name,
+     * so that an empty export never stands for a schema that is not there. */
+    if (sw_exp_list_params(c, doc, check, scname, dbname, &a)) goto done;
+    found = sw_cq_run(c, sw_cq_str(check, "list_query"), a.kv);
+    sw_exp_args_free(&a);
+    if (!found) goto done;
+    const char *mf = sw_cq_str(check, "match_field");
+    int mcol = mf ? sw_res_col(found, mf) : -1;
+    if (mcol < 0) { nz_set_err(c, "catalog: the DDL export schema_check has no match_field in the list"); goto done; }
+    int hit = 0;
+    for (int i = 0; i < smartwire_nrows(found) && !hit; i++) {
+        const char *v = smartwire_value(found, i, mcol);
+        hit = v && strcmp(v, scname) == 0;
+    }
+    if (!hit) {
+        char shown[64], shown_db[64];
+        sw_utf8_cut(shown, sizeof shown, scname);
+        sw_utf8_cut(shown_db, sizeof shown_db, dbname ? dbname : "");
+        nz_set_err(c, "catalog: the DDL export found no schema \"%s\"%s%s%s: no such schema (NPS keeps "
+                      "names in upper case unless they were quoted)", shown,
+                   dbname ? " in database \"" : "", shown_db, dbname ? "\"" : "");
+        goto done;
+    }
+    smartwire_result_free(found); found = NULL;
+
+    for (int s = 0; s < nsel; s++) {
+        const sw_json *row = sel[s];
+        const char *kind = sw_cq_str(row, "object"), *sort = sw_cq_str(row, "sort_field");
+        const sw_json *dp = swj_get(row, "ddl_params");
+        if (!kind || !dp || dp->t != SWJ_OBJ || dp->n > SW_EXP_MAX) {
+            nz_set_err(c, "catalog: a DDL export row has no object or no ddl_params");
+            goto done;
+        }
+        if (sw_exp_list_params(c, doc, row, scname, dbname, &a)) goto done;
+        listed = sw_cq_run(c, sw_cq_str(row, "list_query"), a.kv);
+        sw_exp_args_free(&a);
+        if (!listed) goto done;
+        int nr = smartwire_nrows(listed);
+        int *idx = malloc(sizeof(int) * (size_t)(nr ? nr : 1));
+        if (!idx) { nz_set_err(c, "out of memory"); goto done; }
+        int scol = sort ? sw_res_col(listed, sort) : -1;
+        if (sort && scol < 0) {
+            free(idx);
+            nz_set_err(c, "catalog: the DDL export sort_field \"%s\" is not a column of the list", sort);
+            goto done;
+        }
+        for (int i = 0; i < nr; i++) {
+            /* a stable insertion sort: equal values keep the order of the list */
+            int k = i;
+            while (scol >= 0 && k > 0 &&
+                   sw_exp_cmp(smartwire_value(listed, idx[k - 1], scol), smartwire_value(listed, i, scol)) > 0) {
+                idx[k] = idx[k - 1];
+                k--;
+            }
+            idx[k] = i;
+        }
+        for (int q = 0; q < nr; q++) {
+            const char *kv[2 * SW_EXP_MAX + 1];
+            int nk = 0;
+            for (int d = 0; d < dp->n; d++) {
+                int col = dp->items[d]->t == SWJ_STR ? sw_res_col(listed, dp->items[d]->s) : -1;
+                if (col < 0) {
+                    free(idx);
+                    nz_set_err(c, "catalog: the DDL export row for \"%s\" names a column that the "
+                                  "list does not hold", kind);
+                    goto done;
+                }
+                kv[nk++] = dp->keys[d];
+                kv[nk++] = smartwire_value(listed, idx[q], col);
+            }
+            kv[nk] = NULL;
+            smartwire_result *one = NULL;
+            const sw_json *obj = sw_ddl_prepare(c, doc, kind, kv);
+            if (obj) one = sw_ddl_render(c, doc, obj, kind, kv);
+            if (!one) {
+                /* A refused or vanished object stops the export and names the
+                 * object: a skip would give a schema with a hole. */
+                char was[400], what[200] = "";
+                sw_utf8_cut(was, sizeof was, c->err);
+                for (int d = 0; d < nk; d += 2) {
+                    size_t l = strlen(what);
+                    if (l + 2 >= sizeof what) break;
+                    snprintf(what + l, sizeof what - l, "%s%s=%s", l ? ", " : "", kv[d], kv[d + 1] ? kv[d + 1] : "NULL");
+                }
+                free(idx);
+                nz_set_err(c, "DDL export of %s (%s): %s", kind, what, was);
+                goto done;
+            }
+            for (int i = 0; i < smartwire_nrows(one); i++)
+                if (sw_ddl_result_add(out, smartwire_value(one, i, 0), (size_t)smartwire_value_len(one, i, 0))) {
+                    smartwire_result_free(one);
+                    free(idx);
+                    nz_set_err(c, "out of memory");
+                    goto done;
+                }
+            smartwire_result_free(one);
+        }
+        free(idx);
+        smartwire_result_free(listed); listed = NULL;
+    }
+    c->err[0] = 0;
+    ok = 1;
+done:
+    sw_exp_args_free(&a);
+    smartwire_result_free(found);
+    smartwire_result_free(listed);
+    sw_pairs_free(names);
+    free(sel);
     if (!ok) { smartwire_result_free(out); out = NULL; }
     return out;
 }

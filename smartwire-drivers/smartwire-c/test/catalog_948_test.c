@@ -41,10 +41,37 @@ static void answer_rows(int ncols, const char *const *names, int nrows,
 /* An answer with ncols columns named C1.. and no row. */
 static void answer_empty(int ncols)
 {
-    static const char *names[CASE_MAX_COLS] = {
-        "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10",
-        "C11", "C12", "C13", "C14", "C15", "C16", "C17", "C18", "C19", "C20" };
+    static char store[CASE_MAX_COLS][8];
+    static const char *names[CASE_MAX_COLS];
+    for (int i = 0; i < CASE_MAX_COLS; i++) { snprintf(store[i], sizeof store[i], "C%d", i + 1); names[i] = store[i]; }
     answer_rows(ncols, names, 0, NULL);
+}
+
+/* An answer with the real column names of the catalog query `key`, and no row. */
+static void answer_empty_key(const char *key)
+{
+    const sw_json *rows = swj_get(sw_cq(&C), "queries");
+    for (int i = 0; i < rows->n; i++)
+        if (strcmp(sw_cq_str(rows->items[i], "key"), key) == 0) {
+            const sw_json *cols = swj_get(rows->items[i], "columns");
+            static char store[CASE_MAX_COLS][64];
+            const char *names[CASE_MAX_COLS];
+            for (int k = 0; k < cols->n; k++) {
+                snprintf(store[k], sizeof store[k], "%s", cols->items[k]->s);
+                for (char *q = store[k]; *q; q++) *q = (char)toupper((unsigned char)*q);
+                names[k] = store[k];
+            }
+            answer_rows(cols->n, names, 0, NULL);
+            return;
+        }
+    assert(!"no such key");
+}
+
+/* The answer to the identifier_case query ("UPPERCASE" on the lab appliances). */
+static void answer_case(const char *value)
+{
+    const char *n[] = {"IDENTIFIER_CASE"}; const int t[] = {1043}; const char *v[] = {value};
+    frame_T(1, n, t); frame_D(1, v); frame_C("SELECT 1"); frame_Z();
 }
 
 static int ncols_of(const char *key)
@@ -95,6 +122,7 @@ static void test_results(void)
     /* rows come back; the version is read once for each connection */
     begin_conn();
     answer_version("Release 7.2.1.11-P2 [Build 7]");
+    answer_case("UPPERCASE");                   /* the plain schema name "ADMIN" folds */
     const char *names[] = {"DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID"};
     const char *const rows[2][CASE_MAX_COLS] = {
         {"TESTDB", "ADMIN", "I948_A", "TABLE", "ADMIN", NULL, "300001"},
@@ -284,6 +312,24 @@ static void test_build(void)
     swj_free(j);
 }
 
+/* Does a DDL call read the identifier_case of the server? Only when the rule
+ * of the object kind exists, every parameter is one that the rule knows, and
+ * a name parameter has a plain value (a quoted name needs no case). */
+static int ddl_reads_case(const char *object, const char *const *params)
+{
+    const sw_json *doc = sw_cq(&C);
+    const sw_json *obj = sw_cq_pick(&C, swj_get(swj_get(doc, "ddl"), "objects"), "object", object,
+                                    NULL, 0, "DDL object");
+    int plain = 0;
+    if (!obj) return 0;
+    for (int i = 0; params[i]; i += 2) {
+        if (!sw_cq_def(obj, params[i], strlen(params[i]))) return 0;
+        if (params[i + 1] && params[i + 1][0] != '"' &&
+            sw_str_in(swj_get(swj_get(doc, "identifier_folds"), "name_params"), params[i])) plain = 1;
+    }
+    return plain;
+}
+
 static void test_ddl(void)
 {
     for (size_t i = 0; i < sizeof ddl_cases / sizeof ddl_cases[0]; i++) {
@@ -291,6 +337,12 @@ static void test_ddl(void)
         begin_conn();
         answer_version(CASE_VERSION_TEXT);
         char want[1 << 15] = "SELECT version() AS version|";
+        sw_cq(&C);
+        if (ddl_reads_case(d->object, d->params)) {
+            /* a plain name folds: the identifier_case of the server comes first */
+            answer_case("UPPERCASE");
+            strcat(want, "SELECT identifier_case|");
+        }
         for (int s = 0; s < d->nsrc; s++) {
             answer_rows(d->src[s].ncols, d->src[s].names, d->src[s].nrows, d->src[s].vals);
             strcat(want, d->src[s].sql); strcat(want, "|");
@@ -322,6 +374,7 @@ static void test_ddl(void)
     /* the texts of the refusals say why */
     begin_conn();
     answer_version(CASE_VERSION_TEXT);
+    answer_case("UPPERCASE");
     const char *n7[] = {"DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID"};
     const char *const ext[1][CASE_MAX_COLS] = {{"TESTDB", "ADMIN", "X", "EXTERNAL TABLE", "ADMIN", NULL, "300001"}};
     answer_rows(7, n7, 1, ext);
@@ -358,6 +411,7 @@ static smartwire_result *ddl_with(const char *case_name, int src, int col, const
     const struct ddl_case *d = case_named(case_name);
     begin_conn();
     answer_version(CASE_VERSION_TEXT);
+    answer_case("UPPERCASE");
     for (int s = 0; s < d->nsrc; s++) {
         const char *vals[CASE_MAX_ROWS][CASE_MAX_COLS];
         memcpy(vals, d->src[s].vals, sizeof vals);
@@ -411,6 +465,322 @@ static void test_ddl_untrusted(void)
     }
 }
 
+
+/* ---- (CATALOG-AND-LOAD.md section 3) the new lists ---- */
+
+static void test_new_wrappers(void)
+{
+    begin_conn();
+    answer_version(CASE_VERSION_TEXT);
+    answer_case("UPPERCASE");
+    static const struct { const char *key, *from, *like; } w[] = {
+        {"plain_views", "FROM \"D\".._v_view ", "viewname LIKE 'X%'"},
+        {"table_sizes", "FROM \"D\".._v_table_storage_stat ", "tablename LIKE 'X%'"},
+        {"sessions", "FROM _v_session ", "username, '') LIKE 'X%'"},
+        {"running_queries", "FROM _v_qrystat", NULL},
+        {"query_history", "FROM _v_qryhist ", "qh_user, '') LIKE 'X%'"},
+        {"users", "FROM _v_user ", "username LIKE 'X%'"},
+        {"groups", "FROM _v_group ", "groupname LIKE 'X%'"},
+        {"group_members", "FROM _v_groupusers ", "groupname LIKE 'X%'"},
+        {"functions", "FROM \"D\".._v_function ", "function LIKE 'X%'"},
+        {"aggregates", "FROM \"D\".._v_aggregate ", "aggregate LIKE 'X%'"},
+        {"objects", "FROM \"D\".._v_objects ", "objname LIKE 'X%'"},
+        {"external_table", "FROM \"D\".._v_external e", "e.tablename = 'X'"},
+    };
+    for (size_t i = 0; i < sizeof w / sizeof w[0]; i++) {
+        answer_empty(ncols_of(w[i].key));
+        smartwire_result *r =
+            i == 0 ? smartwire_catalog_plain_views(&C, "D", "S%", "X%")
+          : i == 1 ? smartwire_catalog_table_sizes(&C, "D", "S%", "X%")
+          : i == 2 ? smartwire_catalog_sessions(&C, "X%", "Y%")
+          : i == 3 ? smartwire_catalog_running_queries(&C)
+          : i == 4 ? smartwire_catalog_query_history(&C, "X%", "Y%")
+          : i == 5 ? smartwire_catalog_users(&C, "X%")
+          : i == 6 ? smartwire_catalog_groups(&C, "X%")
+          : i == 7 ? smartwire_catalog_group_members(&C, "X%", "Y%")
+          : i == 8 ? smartwire_catalog_functions(&C, "D", "S%", "X%")
+          : i == 9 ? smartwire_catalog_aggregates(&C, "D", "S%", "X%")
+          : i == 10 ? smartwire_catalog_objects(&C, "D", "S%", "X%", "T%")
+          :           smartwire_catalog_external_table(&C, "D", "S", "X");
+        const char *sent = sent_sql();
+        int lookup = i == 11;               /* one object: no row is "no such object" */
+        CHECK((lookup ? !r && strstr(smartwire_error(&C), "no such object") != NULL
+                      : r && smartwire_nrows(r) == 0) &&
+              strstr(sent, w[i].from) && (!w[i].like || strstr(sent, w[i].like)),
+              "wrapper %s: its query, its parameters (%s)", w[i].key, sent);
+        smartwire_result_free(r);
+    }
+    /* the pattern of objects is a pattern of the type, it does not fold */
+    answer_empty(ncols_of("objects"));
+    smartwire_result *r = smartwire_catalog_objects(&C, NULL, NULL, NULL, "external table");
+    CHECK(r && strstr(sent_sql(), "objtype LIKE 'external table'"),
+          "objects: the objtype_pattern is not a name and stays as it is");
+    smartwire_result_free(r);
+    end_conn();
+}
+
+/* ---- (CATALOG-AND-LOAD.md section 5.1) names ---- */
+
+/* A conn with the version read; the server answers the identifier_case. */
+static void names_conn(const char *icase)
+{
+    begin_conn();
+    answer_version(CASE_VERSION_TEXT);
+    if (icase) answer_case(icase);
+}
+
+static void test_names(void)
+{
+    /* a plain lower-case name finds the upper-case object */
+    names_conn("UPPERCASE");
+    answer_empty(ncols_of("tables"));
+    smartwire_result *r = smartwire_catalog_tables(&C, "mydb", "admin", "i948\\_%");
+    const char *sent = sent_sql();
+    CHECK(r && strstr(sent, "SELECT identifier_case|") && strstr(sent, "\"MYDB\"..") &&
+          strstr(sent, "schema LIKE 'ADMIN'") && strstr(sent, "tablename LIKE 'I948\\_%'"),
+          "fold: a plain name and a plain pattern fold to upper case (%s)", sent);
+    smartwire_result_free(r);
+    /* the identifier_case is read once for each connection */
+    answer_empty(ncols_of("tables"));
+    r = smartwire_catalog_tables(&C, NULL, "admin", NULL);
+    sent = sent_sql();
+    CHECK(r && !strstr(sent, "identifier_case") && strstr(sent, "schema LIKE 'ADMIN'"),
+          "fold: the identifier_case is read once for each connection (%s)", sent);
+    smartwire_result_free(r);
+    /* the generic call does not fold */
+    answer_empty(ncols_of("tables"));
+    const char *gp[] = { "schema_pattern", "admin", NULL };
+    r = smartwire_catalog_query(&C, "tables", gp);
+    sent = sent_sql();
+    CHECK(r && strstr(sent, "schema LIKE 'admin'"), "fold: smartwire_catalog_query() keeps the name (%s)", sent);
+    smartwire_result_free(r);
+    end_conn();
+
+    /* a quoted name keeps its case, "" is one quote, and no identifier_case is read */
+    names_conn(NULL);
+    answer_empty(ncols_of("tables"));
+    r = smartwire_catalog_tables(&C, "\"myDb\"", "\"admin\"", "\"a\"\"b%\"");
+    sent = sent_sql();
+    CHECK(r && !strstr(sent, "identifier_case") && strstr(sent, "\"myDb\"..") &&
+          strstr(sent, "schema LIKE 'admin'") && strstr(sent, "tablename LIKE 'a\"b%'"),
+          "fold: a quoted name keeps its case; \"\" is one quote; no identifier_case query (%s)", sent);
+    smartwire_result_free(r);
+    end_conn();
+
+    /* a quoted name that is not complete: an error, nothing sent */
+    static const char *const bad[] = { "\"abc", "\"a\"b\"", "\"", "\"a\"\"", "\"\"\"" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        begin_conn();
+        r = smartwire_catalog_tables(&C, NULL, bad[i], NULL);
+        CHECK(!r && strstr(smartwire_error(&C), "not complete") && strcmp(sent_sql(), "") == 0,
+              "fold: the quoted name %s is refused, nothing sent (%s)", bad[i], smartwire_error(&C));
+        end_conn();
+    }
+
+    /* a LOWERCASE server folds to lower case */
+    names_conn("LOWERCASE");
+    answer_empty(ncols_of("tables"));
+    r = smartwire_catalog_tables(&C, NULL, "ADMIN", "I948%");
+    sent = sent_sql();
+    CHECK(r && strstr(sent, "schema LIKE 'admin'") && strstr(sent, "tablename LIKE 'i948%'"),
+          "fold: a LOWERCASE server folds to lower case (%s)", sent);
+    smartwire_result_free(r);
+    end_conn();
+
+    /* an identifier_case that no row knows is an error; no catalog query follows; the next call asks again */
+    names_conn("MIXEDCASE");
+    r = smartwire_catalog_tables(&C, NULL, "admin", NULL);
+    CHECK(!r && strstr(smartwire_error(&C), "no active identifier_folds row") &&
+          strcmp(sent_sql(), "SELECT version() AS version|SELECT identifier_case|") == 0,
+          "fold: an unknown identifier_case is an error, no catalog query sent (%s)", smartwire_error(&C));
+    answer_case("UPPERCASE");
+    answer_empty(ncols_of("tables"));
+    r = smartwire_catalog_tables(&C, NULL, "admin", NULL);
+    CHECK(r && strstr(sent_sql(), "SELECT identifier_case|") != NULL,
+          "fold: a failed read of the identifier_case is not kept (%s)", smartwire_error(&C));
+    smartwire_result_free(r);
+    end_conn();
+
+    /* the answer has no value: an error */
+    names_conn(NULL);
+    answer_case(NULL);
+    r = smartwire_catalog_tables(&C, NULL, "admin", NULL);
+    CHECK(!r && strstr(smartwire_error(&C), "identifier_case"), "fold: a NULL identifier_case is an error (%s)",
+          smartwire_error(&C));
+    end_conn();
+    /* the read fails on the server */
+    names_conn(NULL);
+    frame_E("ERROR:  no identifier_case for you\n"); frame_Z();
+    r = smartwire_catalog_tables(&C, NULL, "admin", NULL);
+    CHECK(!r && strstr(smartwire_error(&C), "identifier_case") && strstr(smartwire_error(&C), "no identifier_case for you"),
+          "fold: a failed identifier_case query is an error (%s)", smartwire_error(&C));
+    end_conn();
+
+    /* the names of a DDL call fold; the kind may be in any case; the ARGUMENTS text stays */
+    const struct ddl_case *d = case_named("procedure");
+    begin_conn();
+    answer_version(CASE_VERSION_TEXT);
+    answer_case("UPPERCASE");
+    for (int s = 0; s < d->nsrc; s++)
+        answer_rows(d->src[s].ncols, d->src[s].names, d->src[s].nrows, d->src[s].vals);
+    const char *pp[] = { "schema", "admin", "procedure", "i948_p", "arguments", "(integer)", NULL };
+    r = smartwire_catalog_ddl(&C, "PROCEDURE", pp);
+    sent = sent_sql();
+    CHECK(r && smartwire_nrows(r) == d->nstmts && strcmp(smartwire_value(r, 0, 0), d->stmts[0]) == 0 &&
+          strstr(sent, "'ADMIN'") && strstr(sent, "'I948_P'") && strstr(sent, "'(integer)'"),
+          "fold: ddl folds the names, not the arguments; the kind has any case (%s) [%s]", smartwire_error(&C), sent);
+    smartwire_result_free(r);
+    end_conn();
+
+    /* the keys and the columns fold too */
+    names_conn("UPPERCASE");
+    answer_empty(ncols_of("primary_key"));
+    r = smartwire_catalog_keys(&C, "primary", NULL, "admin", "t1");
+    sent = sent_sql();
+    CHECK(r && strstr(sent, "'ADMIN'") && strstr(sent, "'T1'"), "fold: keys fold the names (%s)", sent);
+    smartwire_result_free(r);
+    end_conn();
+}
+
+/* ---- (CATALOG-AND-LOAD.md section 5) the DDL export ---- */
+
+static void test_export(void)
+{
+    for (size_t i = 0; i < sizeof exp_cases / sizeof exp_cases[0]; i++) {
+        const struct exp_case *e = &exp_cases[i];
+        begin_conn();
+        answer_version(CASE_VERSION_TEXT);
+        char want[1 << 16] = "SELECT version() AS version|";
+        if (e->icase) { answer_case(e->icase); strcat(want, "SELECT identifier_case|"); }
+        for (int s = 0; s < e->nsrc; s++) {
+            answer_rows(e->src[s].ncols, e->src[s].names, e->src[s].nrows, e->src[s].vals);
+            strcat(want, e->src[s].sql); strcat(want, "|");
+        }
+        smartwire_result *r = smartwire_catalog_export_ddl(&C, e->database, e->schema,
+                                                           e->has_objects ? e->objects : NULL);
+        const char *sent = sent_sql();
+        int same = strcmp(sent, want) == 0;
+        int ok;
+        if (e->nstmts >= 0) {
+            ok = r && smartwire_ncols(r) == 1 && strcmp(smartwire_col_name(r, 0), "DDL") == 0 &&
+                 smartwire_nrows(r) == e->nstmts;
+            for (int k = 0; ok && k < e->nstmts; k++)
+                ok = strcmp(smartwire_value(r, k, 0), e->stmts[k]) == 0;
+            if (!ok || !same) {
+                fprintf(stderr, "  err %s\n", smartwire_error(&C));
+                for (int k = 0; r && k < smartwire_nrows(r); k++) fprintf(stderr, "  got  %d [%s]\n", k, smartwire_value(r, k, 0));
+            }
+        } else {
+            ok = !r && strstr(smartwire_error(&C), e->err_has) != NULL;
+            if (!ok) fprintf(stderr, "  err %s\n", smartwire_error(&C));
+        }
+        CHECK(ok && same, "export %s: the statements and the queries of the reference reader", e->name);
+        if (!same) fprintf(stderr, "  sent [%s]\n  want [%s]\n", sent, want);
+        smartwire_result_free(r);
+        end_conn();
+    }
+}
+
+/* A row of ddl.export.order of the loaded catalog, to change it for one test. */
+static sw_json *export_row(const char *kind)
+{
+    const sw_json *order = swj_get(swj_get(swj_get(sw_cq(&C), "ddl"), "export"), "order");
+    for (int i = 0; i < order->n; i++)
+        if (strcmp(sw_cq_str(order->items[i], "object"), kind) == 0) return order->items[i];
+    assert(!"no such export row");
+    return NULL;
+}
+
+/* The order of an export is data: a change of the rows changes the export, with no code change. */
+static void test_export_order_is_data(void)
+{
+    begin_conn();
+    sw_json *syn = export_row("synonym"), *proc = export_row("procedure"), *view = export_row("view");
+    double syn_order = swj_get(syn, "rule_order")->num;
+    int proc_active = swj_get(proc, "is_active")->b;
+    char *view_min = swj_get(view, "min_nps")->s;
+    ((sw_json *)swj_get(syn, "rule_order"))->num = 5;                    /* the synonyms first */
+    ((sw_json *)swj_get(proc, "is_active"))->b = 0;         /* no procedures */
+    ((sw_json *)swj_get(view, "min_nps"))->s = "99";        /* no views on this server */
+    answer_version(CASE_VERSION_TEXT);
+    const char *sn[] = {"DATABASE", "SCHEMA", "OWNER", "SCHEMAID"};
+    const char *const srow[1][CASE_MAX_COLS] = {{"TESTDB", "ADMIN", "ADMIN", "300000"}};
+    answer_rows(4, sn, 1, srow);
+    static const char *const lists[] = {"synonyms", "sequences", "tables", "tables"};
+    for (int i = 0; i < 4; i++) answer_empty_key(lists[i]);
+    smartwire_result *r = smartwire_catalog_export_ddl(&C, NULL, "\"ADMIN\"", NULL);
+    const char *sent = sent_sql();
+    const char *syn_at = strstr(sent, "_v_synonym"), *seq_at = strstr(sent, "_v_sequence"),
+               *tab_at = strstr(sent, "_v_table"), *proc_at = strstr(sent, "_v_procedure"),
+               *view_at = strstr(sent, "_v_view");
+    CHECK(r && smartwire_nrows(r) == 0 && syn_at && seq_at && tab_at && syn_at < seq_at && seq_at < tab_at &&
+          !proc_at && !view_at,
+          "export order: the rule_order, is_active and min_nps of the rows decide (%s) [%s]", smartwire_error(&C), sent);
+    smartwire_result_free(r);
+    /* a kind whose row is off is an error, not a silent skip */
+    const char *k1[] = { "procedure", NULL };
+    r = smartwire_catalog_export_ddl(&C, NULL, "\"ADMIN\"", k1);
+    CHECK(!r && strstr(smartwire_error(&C), "no active row for procedure") && strcmp(sent_sql(), "") == 0,
+          "export order: a kind with no active row is an error, nothing sent (%s)", smartwire_error(&C));
+    ((sw_json *)swj_get(syn, "rule_order"))->num = syn_order;
+    ((sw_json *)swj_get(proc, "is_active"))->b = proc_active;
+    ((sw_json *)swj_get(view, "min_nps"))->s = view_min;
+    end_conn();
+}
+
+static void test_export_refusals(void)
+{
+    begin_conn();
+    smartwire_result *r = smartwire_catalog_export_ddl(&C, NULL, NULL, NULL);
+    CHECK(!r && strstr(smartwire_error(&C), "needs a schema") && strcmp(sent_sql(), "") == 0,
+          "export: a NULL schema is an error, nothing sent (%s)", smartwire_error(&C));
+    r = smartwire_catalog_export_ddl(&C, NULL, "", NULL);
+    CHECK(!r && strstr(smartwire_error(&C), "needs a schema") && strcmp(sent_sql(), "") == 0,
+          "export: an empty schema is an error, nothing sent (%s)", smartwire_error(&C));
+    end_conn();
+    static const char *const empty[] = { NULL };
+    static const char *const unknown[] = { "table", "function", NULL };
+    static const char *const kinds[] = { "table", NULL };
+    for (int i = 0; i < 2; i++) {
+        begin_conn();
+        answer_version(CASE_VERSION_TEXT);
+        r = smartwire_catalog_export_ddl(&C, NULL, "\"ADMIN\"", i == 0 ? empty : unknown);
+        const char *sent = sent_sql();
+        if (i == 0)
+            CHECK(!r && strstr(smartwire_error(&C), "objects is empty") && strcmp(sent, "SELECT version() AS version|") == 0,
+                  "export: an empty objects list is an error, not an empty schema (%s)", smartwire_error(&C));
+        else
+            CHECK(!r && strstr(smartwire_error(&C), "no active row for function") &&
+                  strcmp(sent, "SELECT version() AS version|") == 0,
+                  "export: a kind that the export does not hold (functions) is an error (%s)", smartwire_error(&C));
+        end_conn();
+    }
+    /* a failed schema check is an error, never "no schema" read as an empty export */
+    begin_conn();
+    answer_version(CASE_VERSION_TEXT);
+    frame_E("ERROR:  Permission denied on \"_V_SCHEMA\".\n"); frame_Z();
+    r = smartwire_catalog_export_ddl(&C, NULL, "\"ADMIN\"", kinds);
+    CHECK(!r && strstr(smartwire_error(&C), "Permission denied"),
+          "export: a failed schema query is an error (%s)", smartwire_error(&C));
+    end_conn();
+    CHECK(smartwire_catalog_export_ddl(NULL, NULL, "ADMIN", NULL) == NULL, "export: a NULL connection gives NULL");
+}
+
+/* A NULL in a literal or identifier placeholder is an error, never an empty text. */
+static void test_null_literal(void)
+{
+    const struct ddl_case *d = case_named("external_table: a NULL DATAOBJECT is an error, not an empty literal");
+    begin_conn();
+    answer_version(CASE_VERSION_TEXT);
+    answer_case("UPPERCASE");
+    for (int s = 0; s < d->nsrc; s++) answer_rows(d->src[s].ncols, d->src[s].names, d->src[s].nrows, d->src[s].vals);
+    smartwire_result *r = smartwire_catalog_ddl(&C, d->object, d->params);
+    CHECK(!r && strstr(smartwire_error(&C), "\"dataobject\"") && strstr(smartwire_error(&C), "NULL") &&
+          strstr(smartwire_error(&C), "literal"),
+          "ddl: a NULL in a literal placeholder is an error that names the field (%s)", smartwire_error(&C));
+    end_conn();
+}
+
 int main(void)
 {
     test_pick();
@@ -419,6 +789,12 @@ int main(void)
     test_results();
     test_ddl();
     test_ddl_untrusted();
+    test_new_wrappers();
+    test_names();
+    test_export();
+    test_export_order_is_data();
+    test_export_refusals();
+    test_null_literal();
     if (failures) { printf("catalog_948_test: %d FAILED\n", failures); return 1; }
     printf("catalog_948_test: all passed\n");
     return 0;

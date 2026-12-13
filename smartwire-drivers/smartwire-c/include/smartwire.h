@@ -963,11 +963,23 @@ void smartwire_stmt_free(smartwire_stmt *st);
  *   const char *p[] = { "schema", "ADMIN", "relation", "T1", NULL };
  * or NULL for no parameter. A value NULL means "not given": the parameter
  * takes the default of its row (a pattern takes '%'). The parameter names
- * and kinds of each key are in the file. A name is the name exactly as NPS
- * stores it: an unquoted name is upper case. Do not add quotes. The library
- * quotes an identifier parameter and binds every other value as a literal.
- * A pattern is a LIKE pattern; a backslash before '_' or '%' matches that
- * character as such.
+ * and kinds of each key are in the file. The library quotes an identifier
+ * parameter and binds every other value as a literal. A pattern is a LIKE
+ * pattern; a backslash before '_' or '%' matches that character as such.
+ *
+ * Names. The named functions (the lists, columns, keys, external_table,
+ * smartwire_catalog_ddl() and smartwire_catalog_export_ddl()) read a name the
+ * way an SQL statement reads it. A plain name, and a plain LIKE pattern,
+ * folds to the identifier_case of the server (upper case on NPS): "admin"
+ * finds ADMIN. A name in double quotes keeps its exact case: the quotes go
+ * away and "" is one quote, so "\"MixedCase\"" finds MixedCase. A name that
+ * starts with a double quote must end with one and double every quote inside;
+ * else the call returns NULL and sends nothing. The library reads the
+ * identifier_case once for each connection (one query, and only for a plain
+ * name). A number, an object type, the ARGUMENTS text of a procedure and a
+ * kind of the DDL export are not names and stay as they are. The generic
+ * smartwire_catalog_query() does NOT fold: it takes a name as NPS stores it.
+ * To use a name that a list returned, put it in double quotes.
  *
  * `database` (or the parameter "database") names another database of the
  * same appliance; NULL is the current database.
@@ -1013,11 +1025,59 @@ smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *datab
 smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
                                          const char *database, const char *schema,
                                          const char *relation);
+
+/*
+ * (CATALOG-AND-LOAD.md sections 3 and 4) More lists. Each returns the rows of
+ * its catalog query, or NULL with smartwire_error(). A pattern NULL matches
+ * every name. A list with no row is a result with 0 rows. The user-defined
+ * objects only (system objects are hidden: use smartwire_catalog_query() with
+ * "min_objid" "0" to list them too). A user without the ADMIN privilege sees
+ * only some rows of sessions, users and query history: a short list is a
+ * valid answer, not an error.
+ */
+/* The plain views only (OBJTYPE 'VIEW'), never a materialized, system or management view. */
+smartwire_result *smartwire_catalog_plain_views(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *view_pattern);
+/* The storage of each table: ALLOCATED_BYTES, USED_BYTES and SKEW are NULL for a table with no data. */
+smartwire_result *smartwire_catalog_table_sizes(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *table_pattern);
+smartwire_result *smartwire_catalog_sessions(smartwire_conn *c, const char *user_pattern,
+                                             const char *database_pattern);
+/* The queries that run now. 0 rows is a valid answer. */
+smartwire_result *smartwire_catalog_running_queries(smartwire_conn *c);
+/* The recent queries, newest first. */
+smartwire_result *smartwire_catalog_query_history(smartwire_conn *c, const char *user_pattern,
+                                                  const char *database_pattern);
+smartwire_result *smartwire_catalog_users(smartwire_conn *c, const char *user_pattern);
+smartwire_result *smartwire_catalog_groups(smartwire_conn *c, const char *group_pattern);
+/* The (GROUPNAME, USERNAME) pairs. */
+smartwire_result *smartwire_catalog_group_members(smartwire_conn *c, const char *group_pattern,
+                                                  const char *user_pattern);
+/* The user-defined functions and aggregates, one row for each signature. */
+smartwire_result *smartwire_catalog_functions(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern, const char *function_pattern);
+smartwire_result *smartwire_catalog_aggregates(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern, const char *aggregate_pattern);
+/* A search across the object types (OBJTYPE): tables, external tables, views,
+ * sequences, synonyms, procedures and more. objtype_pattern is a LIKE
+ * pattern of the object type, for example "EXTERNAL TABLE"; it does not fold. */
+smartwire_result *smartwire_catalog_objects(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern, const char *object_pattern,
+                                            const char *objtype_pattern);
+/* The options of ONE external table: one row with DATAOBJECT and each option
+ * of the USING clause. No such external table is an error. */
+smartwire_result *smartwire_catalog_external_table(smartwire_conn *c, const char *database,
+                                                   const char *schema, const char *relation);
 /*
  * The DDL of one object, built from the catalog rows. object is "table",
- * "view", "procedure", "synonym" or "sequence". The parameters:
+ * "view", "external_table", "procedure", "synonym" or "sequence" (the case
+ * does not matter). The names fold as the "Names" paragraph above says. The
+ * parameters:
  *   table      schema, relation            (database optional)
  *   view       schema, view                (database optional)
+ *   external_table  schema, relation       (database optional; a fixed-length or
+ *              compressed external table, and one with an option that the
+ *              rule does not render, is refused with the reason)
  *   procedure  schema, procedure, arguments (the text of the ARGUMENTS
  *              column of smartwire_catalog_procedures(); database optional)
  *   synonym    schema, synonym             (database optional)
@@ -1041,6 +1101,36 @@ smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
  */
 smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
                                         const char *const *params);
+
+/*
+ * (CATALOG-AND-LOAD.md section 5) The DDL of the objects of ONE schema, as
+ * one result with the column "DDL" and one row for each statement, in the
+ * order in which they must run. The order is data: the section ddl.export of
+ * the catalog file (sequences, tables, external tables, views, procedures,
+ * synonyms). Each statement ends with ';'. Functions, aggregates, libraries
+ * and materialized views are not exported, and a schema that holds them is
+ * not an error. database NULL is the current database. schema and database
+ * are names as the "Names" paragraph above says.
+ *
+ * objects is NULL for every kind, or a NULL-ended list of kinds, for example
+ *   const char *k[] = { "table", "view", NULL };
+ * The case of a kind does not matter. An empty list ({ NULL }) and a kind
+ * that the export does not hold are errors.
+ *
+ * Returns NULL with smartwire_error() when:
+ *   - schema is NULL or empty; objects is an empty list; a kind has no row;
+ *   - the schema does not exist (NPS keeps a name in upper case unless it
+ *     was quoted: "admin" finds ADMIN, "\"admin\"" finds no schema);
+ *   - a rule refuses a listed object, or a listed object is gone: the error
+ *     names the object ("DDL export of table (...)"). The call never skips
+ *     an object and never returns a partial export.
+ * An existing schema with no object of the six kinds gives 0 rows.
+ *
+ * WARNING: see smartwire_catalog_ddl(). The DDL holds text that the owner of
+ * an object wrote.
+ */
+smartwire_result *smartwire_catalog_export_ddl(smartwire_conn *c, const char *database,
+                                               const char *schema, const char *const *objects);
 
 #ifdef __cplusplus
 }
