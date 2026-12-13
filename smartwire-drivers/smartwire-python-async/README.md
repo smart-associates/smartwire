@@ -414,6 +414,21 @@ actual `kerberos=True` connect attempt fails there, with a clear message.
 auth without it (or vice versa), you get an actionable error rather than
 a silent fallback.
 
+## Behaviour changes in 0.3.30
+
+- **The named catalog functions fold a plain name.** `tables()`,
+  `columns()`, `ddl()` and the other functions that take a name now fold a
+  plain name and a plain LIKE pattern to the `identifier_case` of the
+  server, as SQL does. Before, they used the name as it was. A caller that
+  passes a stored mixed-case name (for example `MixedCase` from a list)
+  must now put it in double quotes: `'"MixedCase"'`, with `""` for a double
+  quote inside. This also applies to a pattern from
+  `catalog.escape_like()`: write `'"' + catalog.escape_like(name).replace('"', '""') + '"'`.
+  An upper-case stored name works with no change.
+- **conn.transaction() refuses COMMIT and ROLLBACK in the SQL text.** A
+  procedure body (`AS BEGIN_PROC ... END_PROC`) is exempt; the statements
+  around it are not.
+
 ## Behaviour changes in 0.2.9
 
 - **VARBINARY, BINARY and ST_GEOMETRY return `bytes` (#449).** Before, they
@@ -712,16 +727,21 @@ for bad in res.bad_rows:                     # up to 5 bad rows are left out
   `rejected` is `sent - inserted`. With `max_errors=0` (the default) one bad
   row fails the load and nothing is inserted (`BadRowsError`, with
   `bad_rows`). With `max_errors=n` up to n bad rows are left out, and the
-  result counts and names them. A row is never dropped in silence.
+  result counts and names them. A row is never dropped in silence. A
+  failed INSERT raises `BadRowsError` only when the server logged more bad
+  rows than `max_errors`. Another server error (a cancel, 57014) keeps its
+  own SQLSTATE, and its `bad_rows` lists the rows that the server logged.
 - A table that does not exist is created (`create="if_missing"`, the
   default; `create="never"` raises). The type of each column comes from
   `columns=[("id", "INTEGER"), ...]` or from every value of the rows or the
   file. For an existing table, the table's types decide. A view is refused.
 - Names: a plain name folds to the `identifier_case` of the server, so
   `orders` loads ORDERS. A name in double quotes keeps its case. An empty
-  quoted name, a plain name with a double quote and a lone quote are
-  refused. Two column names that are one name are refused before any file
-  is written.
+  quoted name, a plain name with a double quote, a lone quote and a plain
+  name with a dot (`sales.orders`) are refused before any statement. Give
+  the schema with `schema=`, or write `'"a.b"'` when the dot is part of the
+  name. Two column names that are one name are refused before any file is
+  written.
 - Transactions: with no open transaction, the helper runs CREATE TABLE and
   the INSERT in one transaction of its own. In your transaction (`begin()`
   or `async with conn.transaction()`) it never commits. A table that the
@@ -735,9 +755,11 @@ for bad in res.bad_rows:                     # up to 5 bad rows are left out
   inside `local_data_dir` when it is set, and are deleted in every case.
   During the load the driver serves only that file, takes the server's log
   files only into that directory, and refuses any other file and any
-  unload; the load then fails.
-- The event loop: the rows and the CSV file are read, and the temporary
-  file is written, in a worker thread (`asyncio.to_thread`). The driver
+  unload; the load then fails. When you cancel the load during the INSERT,
+  this rule stays until the driver has read the rest of the server answer.
+- The event loop: the rows (also a generator) and the CSV file are read,
+  and the temporary file is written, in a worker thread
+  (`asyncio.to_thread`). The driver
   sends the file one server block at a time and gives the other tasks a
   turn after each block. Do not change the list of rows until the call
   returns.

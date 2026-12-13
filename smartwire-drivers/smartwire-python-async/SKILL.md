@@ -127,7 +127,11 @@ res.inserted, res.rejected, res.bad_rows
   from the command tag. `max_errors=0` fails the load on one bad row.
 - No open transaction: CREATE and INSERT run in the helper's own
   transaction. An open transaction: the helper never commits.
-- Names fold like SQL (`catalog.fold_name`). During the load the server can
-  read only the helper's file and write logs only into its directory.
+- Names fold like SQL (`catalog.fold_name`). A plain name with a dot
+  (`sales.orders`) is refused: use `schema=` or `'"a.b"'`. During the load
+  the server can read only the helper's file and write logs only into its
+  directory, also while the driver drains the answer after a cancel.
+- `BadRowsError` only when the logged bad rows are more than `max_errors`.
+  Another server error keeps its SQLSTATE and carries `bad_rows`.
 - The rows, the CSV file and the temporary file are handled in a worker
   thread, so the event loop stays free.
