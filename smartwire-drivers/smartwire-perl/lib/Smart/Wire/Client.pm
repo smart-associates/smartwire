@@ -1083,7 +1083,15 @@ sub _sets_datestyle {
     while (pos($sql) < length $sql) {
         # A '--' comment ends at the first CR or LF, as on NPS: after a bare
         # CR the server runs the text as code, so the check must read it too.
-        if ($sql =~ m{\G(?:'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\r\n]*)}gc) { $code .= ' '; next }
+        if ($sql =~ m{\G(?:'(?:[^']|'')*'|--[^\r\n]*)}gc) { $code .= ' '; next }
+        # A quoted name counts by its content (review of #1126, live on NPS
+        # 7.2 and 11.2): NPS takes SET "DATESTYLE" and SET "datestyle" as SET
+        # DATESTYLE. Any other quoted name is not the word.
+        if ($sql =~ m{\G"((?:[^"]|"")*)"}gc) {
+            (my $name = $1) =~ s/""/"/g;
+            $code .= lc($name) eq 'datestyle' ? ' DATESTYLE ' : ' ';
+            next;
+        }
         if ($sql =~ m{\G/\*}gc) {
             my $at = pos($sql) - 2;
             my $end = _block_comment_end($sql, $at);
