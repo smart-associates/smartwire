@@ -843,6 +843,22 @@ use constant MAX_MESSAGE    => 1 << 30;
 # its end, before any of it is parsed. Returns the type byte (consumed).
 sub _next_type {
     my $self = shift;
+    # PERF: the whole message is usually in the buffer already. Frame it with
+    # no helper call. The result is the same as in the full path below.
+    if (!$self->{hold} && defined $self->{rbuf} && defined $self->{rpos}) {
+        my $avail = length($self->{rbuf}) - $self->{rpos};
+        if ($avail >= 9) {
+            my $t = substr($self->{rbuf}, $self->{rpos}, 1);
+            if (index(STANDARD_TYPES, $t) >= 0) {
+                my $len = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
+                if ($len >= 0 && $len <= MAX_MESSAGE && $avail >= 9 + $len) {
+                    $self->{resync} = $self->{rpos} + 9 + $len;
+                    $self->{rpos}++;
+                    return $t;
+                }
+            }
+        }
+    }
     $self->_hold_deadline if $self->{hold};    # #1066: the 30 s bound
     $self->{resync} = $self->{rpos};      # at a boundary
     $self->_fill(1);
@@ -3496,6 +3512,35 @@ sub _pull {
     my ($st, $header) = @_;
     return undef if $st->{done};
     my $c = $st->{c};
+    # PERF: a row that is already whole in the read buffer needs no socket
+    # I/O and no write, so SIGPIPE cannot arise and the local of $SIG{PIPE}
+    # (about 2 us for each row) is not needed. A message in the buffer is the
+    # normal case: one read of 64 KB holds hundreds of rows. Any other case,
+    # and any failure, goes through the full path below, with the same rules.
+    if (!$header && !$c->{hold} && defined $c->{rbuf} && defined $c->{rpos}
+        && length($c->{rbuf}) - $c->{rpos} >= 9) {
+        my $t = substr($c->{rbuf}, $c->{rpos}, 1);
+        if ($t eq 'Y' || $t eq 'D') {
+            my $len = unpack('l>', substr($c->{rbuf}, $c->{rpos} + 5, 4));
+            if ($len >= 0 && length($c->{rbuf}) - $c->{rpos} >= 9 + $len) {
+                my ($r, $fail);
+                my $okf = eval {
+                    local $c->{reading} = 1;
+                    $r = $c->_step;
+                    1;
+                };
+                unless ($okf) {
+                    $fail = $@;
+                    local $SIG{PIPE} = 'IGNORE';
+                    $st->_end($fail, undef);
+                    return undef;
+                }
+                # 'row': take the row out at once, as the full path does.
+                return pop @{ $c->{rq}{res}{rows} } if $r eq 'row';
+                # '' (a dropped row after an error): go on in the full path.
+            }
+        }
+    }
     local $SIG{PIPE} = 'IGNORE';
     my ($row, $end);
     my $ok = eval {
