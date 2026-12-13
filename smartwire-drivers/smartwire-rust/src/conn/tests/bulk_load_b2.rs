@@ -66,6 +66,8 @@ struct St {
     /// Whether the work directory and the data file existed when the server
     /// began its answer (that is, during the drain after a cancel).
     dir_seen: Option<bool>,
+    /// The fake removed the work directory (remove_dir_before_log).
+    dir_removed: Option<bool>,
 }
 
 struct Nps { st: Arc<Mutex<St>>, srv: FakeNps }
@@ -76,7 +78,7 @@ impl Nps {
             db: Db::default(), snap: None, in_tx: false, aborted: false, case: "UPPERCASE".into(), ask_path: None,
             honour_maxerrors: true, read_file: true, extra_count: 0, tag_override: None, log_dir_override: None,
             error_after_log: None, unreadable_log: false, log_name: "T.ADMIN.DB1".into(), unload_target: None, created: Vec::new(), inserts: Vec::new(),
-            files: Vec::new(), modes: Vec::new(), cancel_wait: None, remove_dir_before_log: false, dir_seen: None,
+            files: Vec::new(), modes: Vec::new(), cancel_wait: None, remove_dir_before_log: false, dir_seen: None, dir_removed: None,
         }));
         let s2 = st.clone();
         let srv = fake_nps(move |q| handle(&s2, q));
@@ -315,7 +317,7 @@ fn exchange(st: &Arc<Mutex<St>>, sock: &mut TcpStream, key: Key, ext_defs: Vec<(
     }
     let mut s = st.lock().unwrap();
     s.dir_seen = Some(Path::new(&logdir).is_dir() && Path::new(&asked).exists());
-    if s.remove_dir_before_log { let _ = std::fs::remove_dir_all(&logdir); }
+    if s.remove_dir_before_log { s.dir_removed = Some(std::fs::remove_dir_all(&logdir).is_ok()); }
     s.files.push(data.clone());
     let (mut good, mut bad) = (Vec::new(), Vec::new());
     for (k, rec) in parse_file(&data).into_iter().enumerate() {
@@ -1094,6 +1096,29 @@ fn windows_load_with_plain_paths() {
     assert_eq!(c.query("SELECT CURRENT_SCHEMA").map(|_| ()).err().map(|e| e.to_string()), None, "the connection stays open");
 }
 
+/// (GH #122, review of PR #1127) Windows with local_data_dir: the work
+/// directory is a subdirectory of it, and the server's log is still written
+/// there (relative to the open directory), so the bad row comes back and no
+/// WARNING is given. Nothing is left in local_data_dir. A second load into
+/// the same directory works too.
+#[cfg(windows)]
+#[test]
+fn windows_load_in_local_data_dir_reads_bad_rows() {
+    let root = tmpdir("winldd");
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn_in(&root);
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    for _ in 0..2 {
+        let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+        assert_eq!((res.inserted, res.rejected), (1, 1), "{res:?}");
+        assert_eq!(res.bad_rows.iter().map(|b| (b.row, b.column.as_str())).collect::<Vec<_>>(), [(2, "T")], "{res:?}");
+        assert!(!c.notices().iter().any(|x| x.contains("log file") || x.contains("server log")), "{:?}", c.notices());
+        assert_eq!(entries(&root), Vec::<String>::new(), "a work directory is left");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 
 // ---- CANCEL CLEANUP RULE: a cancel or timeout in the middle of the INSERT ----
 // The server then sends the log frame and the error. The driver drains to 'Z'
@@ -1139,17 +1164,29 @@ fn cancel_mid_insert_keeps_the_work_dir_until_the_drain_ends() {
         assert_eq!(e.sqlstate(), Some("57014"), "{e}");
         assert!(e.message().contains("Query was cancelled") && !e.message().contains("refused"), "{e}");
         assert_eq!(n.st().dir_seen, Some(true), "the work directory was gone during the drain");
-        // Windows has no safe descriptor walk for a write below a subdirectory
-        // of local_data_dir (GH #122), and the work directory of the load is
-        // one. So there the log is a WARNING and a sink, and no bad row is
-        // read back; the rule (no error, the drain reaches 'Z') still holds.
-        if cfg!(unix) {
-            assert_eq!(e.bad_rows().iter().map(|b| b.row).collect::<Vec<_>>(), [2], "the log was not written into the work directory");
-        } else {
-            assert!(c.notices().iter().any(|x| x.starts_with("WARNING:") && x.contains("log file")), "{:?}", c.notices());
-        }
+        // (GH #122) Windows too: the log is created relative to the open
+        // work directory, so the bad row is read back on every platform.
+        assert_eq!(e.bad_rows().iter().map(|b| b.row).collect::<Vec<_>>(), [2], "the log was not written into the work directory");
+        assert!(!c.notices().iter().any(|x| x.contains("log file")), "{:?}", c.notices());
         assert_clean_after_cancel(&n, &mut c, &root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// The fake removes the work directory before it sends the log.
+/// - Unix: the removal works, so the log cannot be written: a WARNING and a
+///   sink, never an error, and no bad row.
+/// - Windows with local_data_dir (GH #122): the driver holds the work
+///   directory open without FILE_SHARE_DELETE, so the removal fails, the log
+///   is written and the bad row comes back.
+fn assert_gone_dir_outcome(n: &Nps, c: &Connection, bad_rows: usize) {
+    let warned = c.notices().iter().any(|x| x.starts_with("WARNING:") && x.contains("log file"));
+    if cfg!(windows) {
+        assert_eq!(n.st().dir_removed, Some(false), "the open work directory must not be removable");
+        assert!(!warned && bad_rows == 1, "bad rows {bad_rows}, notices {:?}", c.notices());
+    } else {
+        assert_eq!(n.st().dir_removed, Some(true));
+        assert!(warned, "no WARNING: {:?}", c.notices());
     }
 }
 
@@ -1167,7 +1204,7 @@ fn log_failure_during_the_cancel_drain_is_a_warning_not_an_error() {
         assert_eq!(e.sqlstate(), Some("57014"), "{e}");
         assert!(e.message().contains("Query was cancelled"), "{e}");
         assert!(!e.message().contains("refused") && !e.message().contains("outside"), "a log problem became part of the error: {e}");
-        assert!(c.notices().iter().any(|x| x.starts_with("WARNING:") && x.contains("log file")), "no WARNING: {:?}", c.notices());
+        assert_gone_dir_outcome(&n, &c, e.bad_rows().len());
         assert!(!c.notices().iter().any(|x| x.contains("cannot remove the temporary directory")), "{:?}", c.notices());
         assert_clean_after_cancel(&n, &mut c, &root);
         let _ = std::fs::remove_dir_all(&root);
@@ -1186,7 +1223,7 @@ fn log_failure_in_a_good_load_is_a_warning() {
     let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
     let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
     assert_eq!((res.inserted, res.rejected), (1, 1), "{res:?}");
-    assert!(c.notices().iter().any(|x| x.starts_with("WARNING:") && x.contains("log file")), "{:?}", c.notices());
+    assert_gone_dir_outcome(&n, &c, res.bad_rows.len());
     assert!(c.query("SELECT CURRENT_SCHEMA").is_ok());
     assert_eq!(entries(&root), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&root);

@@ -498,7 +498,19 @@ impl Connection {
                 *created = true;
             }
             if sent == 0 { return Ok((0, Vec::new())); }
-            c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false, warnings: Vec::new() });
+            // (GH #122) Windows with local_data_dir: keep the work directory
+            // open, so that the server's log (the bad rows) is written into it
+            // relative to the handle. A directory that is not the one the
+            // driver created fails the load before the INSERT.
+            #[cfg(windows)]
+            let work_dir = match &c.local_data_dir {
+                Some(root) => Some(crate::extopen::WorkDir::open(work, root).map_err(|e| fail(E_IO, format!(
+                    "{label}: cannot open the work directory {work:?}: {}",
+                    match e { crate::extopen::OpenFail::Violation(w) => w, crate::extopen::OpenFail::Io(e) => e.to_string() })))?),
+                None => None,
+            };
+            c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false,
+                                              warnings: Vec::new(), #[cfg(windows)] work: work_dir });
             let r = c.query(&insert_sql);
             let expect = c.load_expect.take();
             let served = expect.as_ref().is_some_and(|e| e.served);

@@ -135,6 +135,10 @@ pub(crate) struct LoadExpect {
     /// Log files that the driver could not write. They are WARNINGS of the
     /// load, never errors (#513): the helper reports them when the call ends.
     pub(crate) warnings: Vec<String>,
+    /// (GH #122, Windows) The open work directory, with `local_data_dir`
+    /// set: the server's log is created relative to it (extopen::WorkDir).
+    #[cfg(windows)]
+    pub(crate) work: Option<extopen::WorkDir>,
 }
 
 /// Driver error: the message and, when known, the SQLSTATE.
@@ -3664,8 +3668,18 @@ impl Connection {
             // close mid-query restarts NPS 7.2 (#188).
             let mut warn: Option<String> = None;
             let mut f: Box<dyn Write> = if inside {
-                match self.open_log_unique(&path) {
-                    Ok((f, _)) => Box::new(f),
+                // (GH #122) Windows with local_data_dir: create the log relative
+                // to the open work directory; a write below a subdirectory by
+                // name is refused there.
+                #[cfg(windows)]
+                let opened = match (&exp.work, joined.file_name().and_then(|b| b.to_str())) {
+                    (Some(wd), Some(leaf)) => open_unique_in(wd, leaf),
+                    _ => self.open_log_unique(&path).map(|(f, _)| f),
+                };
+                #[cfg(not(windows))]
+                let opened = self.open_log_unique(&path).map(|(f, _)| f);
+                match opened {
+                    Ok(f) => Box::new(f),
                     Err(e) => {
                         let why = match e { OpenFail::Violation(w) => w, OpenFail::Io(e) => e.to_string() };
                         warn = Some(format!("external table: the driver cannot write the log file {path:?} of the \
@@ -3755,6 +3769,22 @@ impl Connection {
 
 /// The file of a log that the server writes during a bulk load: the
 /// directory (the LOGDIR of the statement) joined with the platform rule.
+
+/// (GH #122, Windows) `open_log_unique` in the open work directory of a
+/// load: `leaf`, then `leaf.2` to `leaf.1000` when a name exists (#656).
+#[cfg(windows)]
+fn open_unique_in(wd: &extopen::WorkDir, leaf: &str) -> std::result::Result<std::fs::File, OpenFail> {
+    const MAX_SUFFIX: u32 = 1000;
+    for n in 1..=MAX_SUFFIX {
+        let name = if n == 1 { leaf.to_string() } else { format!("{leaf}.{n}") };
+        match wd.create(&name) {
+            Err(e) if extopen::is_exists_refusal(&e) => continue,
+            r => return r,
+        }
+    }
+    Err(OpenFail::Violation(format!("{leaf:?} and the names {leaf:?}.2 to .{MAX_SUFFIX} exist already (#656)")))
+}
+
 pub(crate) fn load_log_path(dir: &str, name: &str, suffix: &str) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("{name}{suffix}"))
 }
