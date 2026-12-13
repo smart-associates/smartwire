@@ -135,7 +135,7 @@ impl Plan {
             M_UTF8 => std::str::from_utf8(raw).ok().map(std::borrow::Cow::Borrowed),
             M_LATIN9 => {
                 if raw.is_ascii() {
-                    return Some(std::borrow::Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(raw) }));
+                    return std::str::from_utf8(raw).ok().map(std::borrow::Cow::Borrowed);
                 }
                 Some(std::borrow::Cow::Owned(raw.iter().map(|b| self.latin9[*b as usize]).collect()))
             }
@@ -149,7 +149,7 @@ impl Plan {
             M_LATIN9 => {
                 if raw.is_ascii() {
                     // ASCII bytes are the same text in LATIN9 and UTF-8.
-                    return Some(PyString::new(py, unsafe { std::str::from_utf8_unchecked(raw) }));
+                    return std::str::from_utf8(raw).ok().map(|s| PyString::new(py, s));
                 }
                 let s: String = raw.iter().map(|b| self.latin9[*b as usize]).collect();
                 Some(PyString::new(py, &s))
