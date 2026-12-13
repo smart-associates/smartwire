@@ -2729,6 +2729,9 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 	if len(dest) < n {
 		malformed("'D' row has %d columns, the destination has %d", n, len(dest))
 	}
+	// One check per row, not per field: the Debug line below runs for every
+	// field of every row.
+	debugOn := logEnabled(&Debug)
 	for i := 0; i < n; i++ {
 		if bitmap[i/8]&(0x80>>(uint(i)%8)) == 0 {
 			dest[i] = nil
@@ -2750,7 +2753,9 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 			}
 			return err
 		}
-		elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
+		if debugOn {
+			elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
+		}
 	}
 	return nil
 }
