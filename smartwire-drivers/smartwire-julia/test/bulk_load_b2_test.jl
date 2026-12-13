@@ -216,7 +216,7 @@ function handle_insert(f::Fake, s, take!, sql)
         push!(t.rows, Any[(k = findfirst(==(n), targets)) === nothing ? nothing : g[k] for (n, _) in t.cols])
     end
     n = f.mode == :tag_over ? 99 : length(good)
-    write(s, vcat(eframe(dir, nzlog(bad)), tagf("INSERT 0 $n"), frame('Z')))
+    write(s, vcat(eframe(dir, nzlog(bad)), tagf(f.mode == :bad_tag ? "COPY $n" : "INSERT 0 $n"), frame('Z')))
 end
 
 function answer(f::Fake, s, take!, sql)
@@ -381,7 +381,13 @@ check(st[1] == "SELECT identifier_case" && st[2] == "SELECT CURRENT_SCHEMA" && o
       "1: identifier_case, schema, columns, then BEGIN, CREATE, INSERT, COMMIT: $(first.(st, 30))")
 check(occursin("MAXERRORS 1 ", loads(f)[1]) && occursin("REMOTESOURCE 'odbc'", loads(f)[1]), "1: max_errors 0 sends MAXERRORS 1")
 check(occursin(r"LOGDIR '[^']*smartwire-load-[^']*'\)$", loads(f)[1]), "1: LOGDIR is the work directory")
-check(get(f.modes, "dir", 0) == 0o700 && get(f.modes, "file", 0) == 0o600, "1: the work directory is 0700 and the file 0600: $(f.modes)")
+if Sys.iswindows()
+    # Windows has no POSIX modes: the work directory is in the per-user
+    # temporary directory and takes its ACL.
+    check(startswith(lowercase(f.sql_file), lowercase(realpath(RUN_TMP))), "1: the work directory is in the user's temporary directory: $(f.sql_file)")
+else
+    check(get(f.modes, "dir", 0) == 0o700 && get(f.modes, "file", 0) == 0o600, "1: the work directory is 0700 and the file 0600: $(f.modes)")
+end
 check(!ispath(dirname(f.sql_file)) && no_new_dirs(), "1: the work directory is removed after the load")
 check(f.blocks > 1, "1: the file goes in blocks of the server's size ($(f.blocks))")
 check(SW.status_message(c) == "COMMIT" && !c.in_tx, "1: the load committed its own transaction")
@@ -436,6 +442,11 @@ f3.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER")], [])
 e = threw(() -> SW.load_rows(c3, "ICX_M", [(1,)]))
 check(e isa SW.SmartWireError && occursin("inserted 99 rows, but 1 were sent", e.msg) && "ROLLBACK" in f3.seen &&
       isempty(f3.tables[("ADMIN", "ICX_M")].rows), "4: inserted > sent fails and rolls back: $(emsg(e))")
+f4 = fake(mode=:bad_tag); c4 = conn(f4)
+f4.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER")], [])
+e = threw(() -> SW.load_rows(c4, "ICX_M", [(1,)]))
+check(e isa SW.SmartWireError && occursin("gave the command tag \"COPY 1\"", e.msg) && "ROLLBACK" in f4.seen &&
+      isempty(f4.tables[("ADMIN", "ICX_M")].rows), "4: a tag that is not INSERT fails and rolls back: $(emsg(e))")
 
 # ---- 5. the file guard: only the load's own file, no unload, logs only in the work dir ---------
 victim = joinpath(OUTSIDE, "victim.txt"); write(victim, "PRIVATE")

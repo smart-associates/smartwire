@@ -656,6 +656,9 @@ r.rejected, r.bad_rows                          # rows the server refused, by ro
   reason is in `bad_rows` and in the DEBUG log.
 - `local_data_dir` (a `connect` keyword) puts the work directory under that
   directory instead of the system temporary directory.
+- On Linux and macOS the work directory has mode 0700 and the file 0600. On
+  Windows the work directory is in the user's temporary directory (or in
+  `local_data_dir`) and takes the ACL of that directory.
 
 ## Catalog and DDL (#1041)
 
