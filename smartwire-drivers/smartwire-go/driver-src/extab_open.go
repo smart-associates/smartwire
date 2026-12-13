@@ -28,20 +28,16 @@ func isWriteFlag(flag int) bool {
 // canonical root, that is, its directory is not the root itself (#122). An
 // unresolvable directory counts as below, so the caller refuses.
 func belowSubdir(root, path string) bool {
-	dir := filepath.Dir(path)
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := resolvePlain(filepath.Dir(plainPath(path)))
 	if err != nil {
 		return true
 	}
-	if real, err = filepath.Abs(real); err != nil {
-		return true
-	}
-	return filepath.Clean(real) != filepath.Clean(root)
+	return filepath.Clean(real) != filepath.Clean(plainPath(root))
 }
 
 // pathInside reports whether real is root or lies below it.
 func pathInside(root, real string) bool {
-	real = filepath.Clean(real)
+	root, real = plainPath(root), filepath.Clean(plainPath(real))
 	if runtime.GOOS == "windows" { // NTFS names compare without case
 		root, real = strings.ToLower(root), strings.ToLower(real)
 	}
@@ -101,12 +97,28 @@ func (cn *conn) extTabRoot() string {
 	if cfg == "" {
 		return ""
 	}
-	root, err := filepath.EvalSymlinks(cfg)
+	root, err := resolvePlain(cfg)
 	if err != nil {
 		return ""
 	}
-	root, _ = filepath.Abs(root)
 	return root
+}
+
+// resolvePlain resolves p through every symbolic link to an absolute path
+// in the normal form. WINDOWS CONTAINMENT (review of #1126): the \\?\
+// prefix is removed BEFORE the resolve, so that a ".." inside a verbatim
+// path is normalised before any inside-root check, and again AFTER it, so
+// that the result compares with the other paths of the driver. On other
+// platforms no path starts with the prefix, and plainPath changes nothing.
+func resolvePlain(p string) (string, error) {
+	real, err := filepath.EvalSymlinks(plainPath(p))
+	if err != nil {
+		return "", err
+	}
+	if real, err = filepath.Abs(real); err != nil {
+		return "", err
+	}
+	return plainPath(real), nil
 }
 
 // openExtTab opens a path that checkedExtTabPath accepted (#51).
@@ -266,11 +278,8 @@ func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, 
 		return nil, fmt.Errorf("%w: the server asked for %q, but the opened file is %q, outside the configured localdatadir (#98)", errExtTabRefused, path, real)
 	}
 	if !forWrite {
-		real, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			real, err = filepath.Abs(real)
-		}
-		if root == "" || err != nil || (real != root && !strings.HasPrefix(real, root+string(filepath.Separator))) {
+		real, err := resolvePlain(path)
+		if root == "" || err != nil || !pathInside(root, real) {
 			f.Close()
 			return nil, refuse(fmt.Sprintf("which resolves to %q, outside the configured localdatadir", real))
 		}
