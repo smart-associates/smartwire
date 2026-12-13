@@ -15,7 +15,7 @@ function check(ok: boolean, what: string, detail = ""): void {
   console.log(`  ${ok ? "PASS" : "FAIL"} ${what}${detail ? " -> " + detail : ""}`);
 }
 
-const NAMES = ["ICX_NODE_B2_NEW", "ICX_NODE_B2_TXT", "ICX_NODE_B2_CSV", "ICX_NODE_B2_E", "ICX_NODE_B2_E2", "ICX_NODE_B2_RB", "ICX_NODE_B2_STRAßE"];
+const NAMES = ["ICX_NODE_B2_NEW", "ICX_NODE_B2_TXT", "ICX_NODE_B2_CSV", "ICX_NODE_B2_E", "ICX_NODE_B2_E2", "ICX_NODE_B2_RB", "ICX_NODE_B2_STRAßE", "ICX_NODE_B2_TRIM"];
 const TEXTS: (string | null)[] = [null, "", "\\", "|", "\r", "\n", "\r\n", "\\N", "\\\\N", "NULL", "\t", " a ", "€Š", "a\\|b"];
 const arr = { rowMode: "array" } as const;
 const show = (v: unknown): string => JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? `${x}n` : Buffer.isBuffer(x) ? `0x${x.toString("hex")}` : x));
@@ -102,6 +102,24 @@ async function main(): Promise<void> {
     check(show(cback.map((r) => r.map((v) => (v === null ? null : String(v))))) === show([["1", "00123", "1.50", "0.001", 'a, "q"\nline'], ["2", "77", "-12.50", "250", null], ["3", "78", "0.25", "0", ""]]),
       "the CSV values load back (NULL and '' kept apart)", show(cback));
 
+    // ---- 3b. blanks around the header names; a quoted SET DATESTYLE is refused
+    console.log(" Header blanks and the quoted DATESTYLE name");
+    const trimCsv = path.join(work, "trim.csv");
+    fs.writeFileSync(trimCsv, "id, name\n1,a\n");
+    const r3b = await loadCsv(c, "icx_node_b2_trim", trimCsv);
+    const tcols = (await cat.columns({ schema: '"' + r3b.table.split(".")[0].slice(1, -1) + '"', relation: "ICX_NODE_B2_TRIM" })).map((r) => String(r.attname));
+    check(r3b.inserted === 1 && show(tcols) === show(["ID", "NAME"]), "the header 'id, name' gives the columns ID and NAME", show(tcols));
+    for (const sql of [`SET "DATESTYLE" TO 'SQL'`, `SET "datestyle" TO 'SQL'`]) {
+      try {
+        await c.query(sql);
+        check(false, `${sql} is refused`, "it ran");
+      } catch (e) {
+        check(/SET DATESTYLE is refused/.test((e as Error).message), `${sql} is refused before the send`, (e as Error).message.slice(0, 80));
+      }
+    }
+    const day = (await rows(c, "SELECT DATE '2024-01-02'"))[0][0];
+    check(day instanceof Date || String(day).startsWith("2024-01-02"), "dates still read in the ISO style", String(day));
+
     // ---- 4. bad rows: maxErrors 0 fails, maxErrors 1 counts
     console.log(" Bad rows");
     await c.execute("CREATE TABLE ICX_NODE_B2_E (I INTEGER, T VARCHAR(1)) DISTRIBUTE ON RANDOM");
@@ -110,6 +128,8 @@ async function main(): Promise<void> {
       check(false, "maxErrors 0: one bad row fails the load", "no error");
     } catch (e) {
       check(e instanceof BadRowsError && e.badRows?.[0]?.row === 2 && e.badRows[0].column === "T", "maxErrors 0: one bad row fails the load and is named", (e as Error).message.slice(0, 200));
+      check(!/toolong|"t"|\[o\]/.test((e as Error).message) && /"t"/.test((e as BadRowsError).badRows?.[0]?.reason ?? ""),
+        "the error text holds no field value; badRows keeps the full server reason", (e as BadRowsError).badRows?.[0]?.reason ?? "");
     }
     check(String((await rows(c, "SELECT COUNT(*) FROM ICX_NODE_B2_E"))[0][0]) === "0", "nothing is inserted");
     check(!c.isClosed && String((await rows(c, "SELECT 1"))[0][0]) === "1", "the connection stays usable after the failed load");
