@@ -422,4 +422,44 @@ stopifnot(no_user(srv_anon) || identical(r, "connected"),
 srv_anon$stop()
 cat("ok anonymous_suites_refused_with_a_certificate_check\n")
 
+# 24. (PR #1105, R-1) A pause in the middle of a message is no close. NPS
+#     can stall for minutes in the middle of a row. The read limit
+#     (smartwire.io_seconds, 60 s) is 1 s here, and the server stops the row
+#     message for 4 s: more than the limit plus the 1 s of each compiled
+#     read. The driver must wait while the socket is alive, on the compiled
+#     transport (TLS) and on the base R socket (plain). A real end of file
+#     in the middle of a message says "closed"; a query_timeout there says
+#     "timeout", and the driver cancels before it closes.
+old_io <- options(smartwire.io_seconds = 1)
+for (case in list(list(s = srv, level = 3, nio = TRUE), list(s = srv_refuse, level = 0, nio = FALSE))) {
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level)
+  stopifnot(identical(!is.null(con$nio), case$nio))
+  t0 <- Sys.time()
+  r <- tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e)
+  took <- as.numeric(Sys.time() - t0, units = "secs")
+  if (inherits(r, "error")) stop("a pause in a message failed the statement: ", conditionMessage(r))
+  stopifnot(identical(r$A, "1"), took > 3.5, any(case$s$log() == "mid-pause-end"))
+  stopifnot(identical(sw_query(con, "select 2")$A, "1"))
+  # A real end of file in the middle of a message.
+  e <- tryCatch(sw_query(con, "select MIDCLOSE"), error = function(e) e)
+  stopifnot(inherits(e, "error"),
+            grepl("the server closed the connection", conditionMessage(e), fixed = TRUE),
+            !grepl("timeout", conditionMessage(e), fixed = TRUE),
+            !any(grepl("^cancel", case$s$log())))
+  sw_close(con)
+  # A query_timeout in the middle of a message: a timeout, never "closed".
+  # The stream position is lost, so the driver cancels, drains and closes.
+  case$s$reset()
+  con <- connect(case$s, security_level = case$level, query_timeout = 1)
+  e <- suppressWarnings(tryCatch(sw_query(con, "select MIDPAUSE"), error = function(e) e))
+  stopifnot(inherits(e, "error"), identical(e$sqlstate, "57014"),
+            grepl("query_timeout", conditionMessage(e), fixed = TRUE),
+            !grepl("closed the connection", conditionMessage(e), fixed = TRUE),
+            any(grepl("^cancel", case$s$log())))
+  sw_close(con)
+}
+options(old_io)
+cat("ok pause_in_a_message_is_no_close\n")
+
 cat("ALL TLS TESTS PASSED\n")

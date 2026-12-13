@@ -17,6 +17,9 @@ CANCEL <- "cancel 16 80877102 4711 -12345"
 # 1. The server never acknowledges the first cancel (it keeps that connection
 # open) and sends a ReadyForQuery look-alike, then nothing. The driver must
 # not end the drain on that silence: it waits for the deadline (8 s).
+# (PR #1105, R-1) The answer stops in the middle of a message, and a pause
+# there is no close: the query_timeout (1 s) ends the call, and the call
+# cancels and drains before it closes.
 local({
   op <- options(smartwire.cancel_seconds = 3, smartwire.drain_seconds = 8)
   on.exit(options(op))
@@ -28,14 +31,15 @@ local({
     send(charToRaw("Z"), raw(8))
     watch(); watch()
     close(cs)', sock_timeout = 1)
-  invisible(fake_err(sw_query(f$con, "select long")))
+  f$con$query_timeout <- 1
   t0 <- Sys.time()
+  e <- suppressWarnings(fake_err(sw_query(f$con, "select long")))
   suppressWarnings(sw_close(f$con))
   took <- as.numeric(Sys.time() - t0, units = "secs")
-  stopifnot(isTRUE(f$con$sock_closed))
-  # The drain deadline of 8 s began before the 3 s cancel wait: about 8 s in
-  # all, and never the 1 s of silence after the look-alike.
-  stopifnot(took >= 5)
+  stopifnot(identical(e$sqlstate, "57014"), isTRUE(f$con$sock_closed))
+  # The drain deadline of 8 s began before the 3 s cancel wait: about 1 + 8 s
+  # in all, and never the 1 s of silence after the look-alike.
+  stopifnot(took >= 6)
   cat(sprintf("ok look_alike_ready_for_query_needs_an_acknowledged_cancel (%.1f s)\n", took))
 })
 

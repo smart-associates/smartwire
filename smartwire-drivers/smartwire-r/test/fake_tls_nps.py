@@ -28,7 +28,9 @@ SQL that the helper knows:
   a text with SLOW   no answer until a cancel request comes; then 'E' and 'Z'
   a text with DELAY  the answer of one row after 0.6 s
   a text with PAUSE  two rows, a pause of 2.5 s, then 48 rows and the end
-  a text with LATE   the complete answer at once; after a cancel request,
+  a text with MIDPAUSE  the row message stops in the middle for 4 s
+  a text with MIDCLOSE  the row message stops in the middle; then the close
+a text with LATE   the complete answer at once; after a cancel request,
                      one more 'E' and 'Z' (the late cancel of NPS 11.2)
   select ...         one row with the value 1
   any other text     a command tag and 'Z'
@@ -190,6 +192,23 @@ def session(args, sock):
                     sock.sendall(frame(b"E", b"ERROR:  Query was cancelled.\n\x00") + frame(b"Z"))
                 else:
                     sock.sendall(row_answer())
+            elif "MIDPAUSE" in sql:
+                # The row message stops after 5 of its bytes, for 4 s.
+                whole = row_answer()
+                cut = whole.index(b"D\x00\x00\x00\x00") + 5
+                sock.sendall(whole[:cut])
+                log(args, "mid-pause")
+                time.sleep(4)
+                sock.sendall(whole[cut:])
+                log(args, "mid-pause-end")
+            elif "MIDCLOSE" in sql:
+                # The row message stops after 5 of its bytes; then the server
+                # closes the connection.
+                whole = row_answer()
+                sock.sendall(whole[:whole.index(b"D\x00\x00\x00\x00") + 5])
+                time.sleep(0.3)
+                log(args, "mid-close")
+                return
             elif "DELAY" in sql:
                 time.sleep(0.6)
                 sock.sendall(row_answer())
