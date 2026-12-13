@@ -622,3 +622,203 @@ pub(crate) mod test_hook {
     thread_local! { pub static NO_PROC: std::cell::Cell<bool> = std::cell::Cell::new(false); }
     pub fn fire() { HOOK.with(|h| if let Some(f) = h.borrow_mut().take() { f() }); }
 }
+
+/// (review of PR #1127, GH #122 for the bulk load) Windows: the open work
+/// directory of one load under `local_data_dir`.
+///
+/// Windows has no safe descriptor walk for a write below a subdirectory of
+/// the root by NAME, so `open_checked_full` refuses such a write. The work
+/// directory of a load is such a subdirectory, and the server writes its
+/// log (with the bad rows) there. The driver created that directory, so it
+/// keeps a handle of it here and creates each log file RELATIVE to the
+/// handle: `NtCreateFile` with `RootDirectory` and one name component, as
+/// openat(2) does on Unix. No directory name is resolved again, so a
+/// directory swapped for a junction cannot redirect the create. The handle
+/// denies `FILE_SHARE_DELETE`: nobody can rename or remove the directory
+/// while the load runs.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct WorkDir { dir: File }
+
+#[cfg(windows)]
+mod nt {
+    use core::ffi::c_void;
+    #[repr(C)]
+    pub struct UnicodeString { pub length: u16, pub maximum_length: u16, pub buffer: *mut u16 }
+    #[repr(C)]
+    pub struct ObjectAttributes {
+        pub length: u32,
+        pub root_directory: *mut c_void,
+        pub object_name: *const UnicodeString,
+        pub attributes: u32,
+        pub security_descriptor: *mut c_void,
+        pub security_quality_of_service: *mut c_void,
+    }
+    /// The first member is a union of NTSTATUS and a pointer.
+    #[repr(C)]
+    pub struct IoStatusBlock { pub status: usize, pub information: usize }
+    #[link(name = "ntdll")]
+    extern "system" {
+        #[allow(clippy::too_many_arguments)]
+        pub fn NtCreateFile(handle: *mut *mut c_void, access: u32, oa: *const ObjectAttributes,
+                            iosb: *mut IoStatusBlock, allocation: *const i64, attributes: u32, share: u32,
+                            disposition: u32, options: u32, ea: *mut c_void, ea_len: u32) -> i32;
+        pub fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+    pub const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+    /// FILE_GENERIC_WRITE (with SYNCHRONIZE) and FILE_READ_ATTRIBUTES.
+    pub const ACCESS: u32 = 0x0012_0116 | 0x80;
+    pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    pub const FILE_SHARE_READ: u32 = 1;
+    /// Create a new file; fail when the name exists.
+    pub const FILE_CREATE: u32 = 2;
+    pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
+    pub const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+    pub const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    pub const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
+}
+
+#[cfg(windows)]
+impl WorkDir {
+    /// Open the work directory `dir` that the driver created inside `root`,
+    /// and check the OPENED handle: a directory, not a reparse point, and
+    /// its real path is `dir` inside the canonical root.
+    pub(crate) fn open(dir: &Path, root: &str) -> Result<WorkDir, OpenFail> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        // FILE_LIST_DIRECTORY, FILE_ADD_FILE, FILE_TRAVERSE,
+        // FILE_READ_ATTRIBUTES, SYNCHRONIZE.
+        const ACCESS: u32 = 0x1 | 0x2 | 0x20 | 0x80 | 0x0010_0000;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE: no FILE_SHARE_DELETE, so the
+        // directory cannot be renamed or removed while the handle is open.
+        const SHARE: u32 = 0x1 | 0x2;
+        // FILE_FLAG_BACKUP_SEMANTICS (a directory) | FILE_FLAG_OPEN_REPARSE_POINT.
+        const FLAGS: u32 = 0x0200_0000 | 0x0020_0000;
+        let f = OpenOptions::new().access_mode(ACCESS).share_mode(SHARE).custom_flags(FLAGS)
+            .open(dir).map_err(OpenFail::Io)?;
+        let meta = f.metadata().map_err(OpenFail::Io)?;
+        if meta.file_attributes() & 0x400 != 0 || !meta.is_dir() {
+            return Err(violation(format!(
+                "external-table path refused: the work directory {dir:?} is not a plain directory (GH #122)")));
+        }
+        let real_root = std::fs::canonicalize(root).map_err(OpenFail::Io)?;
+        let want = std::fs::canonicalize(dir).map_err(OpenFail::Io)?;
+        match fd_path(&f) {
+            Some(real) if real == want && real.starts_with(&real_root) && real != real_root => {}
+            real => return Err(violation(format!(
+                "external-table path refused: the opened work directory {dir:?} is {real:?}, not a \
+                 directory inside local_data_dir {real_root:?} (GH #122)"))),
+        }
+        Ok(WorkDir { dir: f })
+    }
+
+    /// Create the new file `leaf` in the work directory, relative to the
+    /// handle. `leaf` is one plain name: no separator, no stream (':'), not
+    /// "." or "..". A name that exists gives `exists_refusal`, so the log
+    /// moves on to a fresh name (#656).
+    pub(crate) fn create(&self, leaf: &str) -> Result<File, OpenFail> {
+        use std::os::windows::fs::MetadataExt;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        if leaf.is_empty() || leaf == "." || leaf == ".."
+            || leaf.chars().any(|c| matches!(c, '\\' | '/' | ':' | '\0')) {
+            return Err(violation(format!(
+                "external-table path refused: the log name {leaf:?} is not one plain file name (GH #122)")));
+        }
+        let mut name: Vec<u16> = leaf.encode_utf16().collect();
+        let bytes = u16::try_from(name.len() * 2).map_err(|_| violation(format!(
+            "external-table path refused: the log name {leaf:?} is too long (GH #122)")))?;
+        let us = nt::UnicodeString { length: bytes, maximum_length: bytes, buffer: name.as_mut_ptr() };
+        let oa = nt::ObjectAttributes {
+            length: std::mem::size_of::<nt::ObjectAttributes>() as u32,
+            root_directory: self.dir.as_raw_handle() as _,
+            object_name: &us,
+            attributes: nt::OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = nt::IoStatusBlock { status: 0, information: 0 };
+        let mut h: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: every pointer points to a live local value for the call;
+        // the name buffer outlives it; the directory handle is open.
+        let status = unsafe {
+            nt::NtCreateFile(&mut h, nt::ACCESS, &oa, &mut iosb, std::ptr::null(), nt::FILE_ATTRIBUTE_NORMAL,
+                             nt::FILE_SHARE_READ, nt::FILE_CREATE,
+                             nt::FILE_NON_DIRECTORY_FILE | nt::FILE_SYNCHRONOUS_IO_NONALERT
+                             | nt::FILE_OPEN_REPARSE_POINT,
+                             std::ptr::null_mut(), 0)
+        };
+        if status == nt::STATUS_OBJECT_NAME_COLLISION { return Err(exists_refusal(leaf)); }
+        if status < 0 {
+            // SAFETY: a pure conversion of a status code.
+            let code = unsafe { nt::RtlNtStatusToDosError(status) };
+            return Err(OpenFail::Io(io::Error::from_raw_os_error(code as i32)));
+        }
+        // SAFETY: NtCreateFile succeeded, so `h` is a new handle that we own.
+        let file = unsafe { File::from_raw_handle(h as _) };
+        let meta = file.metadata().map_err(OpenFail::Io)?;
+        if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
+            return Err(violation(format!(
+                "external-table path refused: the created log {leaf:?} is not a regular file (GH #122)")));
+        }
+        Ok(file)
+    }
+}
+
+/// (GH #122, review of PR #1127) The open work directory of a Windows load.
+#[cfg(all(test, windows))]
+mod workdir_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn root(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("sw-wd-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("work")).unwrap();
+        d
+    }
+
+    /// A log is created in the directory through the handle; a name that
+    /// exists is the #656 refusal; a name that is not one plain component is
+    /// refused; the directory cannot be renamed or removed while it is open.
+    #[test]
+    fn creates_relative_to_the_open_directory() {
+        let r = root("rel");
+        let work = r.join("work");
+        let wd = WorkDir::open(&work, r.to_str().unwrap()).unwrap();
+        let mut f = wd.create("T.nzlog").unwrap();
+        f.write_all(b"bad row").unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(work.join("T.nzlog")).unwrap(), b"bad row");
+        assert!(is_exists_refusal(&wd.create("T.nzlog").unwrap_err()), "an existing name must be the #656 refusal");
+        for bad in ["", ".", "..", r"..\x", "a/b", r"a\b", "a:stream", "a\0b"] {
+            assert!(matches!(wd.create(bad), Err(OpenFail::Violation(_))), "{bad:?} must be refused");
+        }
+        assert!(!r.join("x").exists() && !r.join("b").exists(), "a refused name created a file");
+        assert!(std::fs::rename(&work, r.join("moved")).is_err(), "the open work directory was renamed");
+        assert!(std::fs::remove_dir_all(&work).is_err() || work.exists(), "the open work directory was removed");
+        drop(wd);
+        std::fs::rename(&work, r.join("moved")).expect("after the close, the rename works");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    /// The root itself, a directory outside the root and a junction are not
+    /// a work directory.
+    #[test]
+    fn refuses_a_directory_that_is_not_the_work_directory() {
+        let r = root("ref");
+        let other = root("refo");
+        let rs = r.to_str().unwrap();
+        assert!(matches!(WorkDir::open(&r, rs), Err(OpenFail::Violation(_))), "the root itself");
+        assert!(matches!(WorkDir::open(&other.join("work"), rs), Err(OpenFail::Violation(_))), "outside the root");
+        let link = r.join("junction");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(other.join("work"))
+            .output().map(|o| o.status.success()).unwrap_or(false);
+        if made {
+            assert!(matches!(WorkDir::open(&link, rs), Err(OpenFail::Violation(_))), "a junction");
+            std::fs::remove_dir(&link).unwrap();
+        } else {
+            eprintln!("SKIP: mklink /J failed; the junction case did not run");
+        }
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+}

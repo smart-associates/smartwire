@@ -124,6 +124,31 @@ fn main() {
               r.as_ref().is_ok_and(|r| (r.sent, r.inserted, r.rejected) == (3, 2, 1) && r.bad_rows.len() == 1),
               format!("{r:?}"));
 
+        // 5b. (GH #122) The same with local_data_dir: the work directory is
+        // a subdirectory of it. The server log is written there (on Windows
+        // relative to the open directory), so the bad row comes back with no
+        // WARNING, and nothing is left in local_data_dir.
+        let ldd = std::env::temp_dir().join(format!("sw-b2-ldd-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&ldd);
+        let mut lo_opts = opts.clone();
+        lo_opts.local_data_dir = Some(ldd.to_string_lossy().into_owned());
+        match Connection::connect(&lo_opts) {
+            Ok(mut lc) => {
+                let r = lc.load_rows("ICX_RUST_B2_E", &bad, &lo().max_errors(1));
+                // The "rows rejected" WARNING is by design; a log WARNING is the defect.
+                let warned: Vec<String> = lc.notices().iter()
+                    .filter(|n| n.contains("log file") || n.contains("server log")).cloned().collect();
+                check("local_data_dir: the bad row is read back, no log WARNING",
+                      r.as_ref().is_ok_and(|r| r.rejected == 1 && r.bad_rows.first().is_some_and(|b| b.row == 2 && b.column == "T"))
+                          && warned.is_empty(),
+                      format!("{:?} {warned:?}", r.map(|r| r.bad_rows)));
+                let left: Vec<_> = std::fs::read_dir(&ldd).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+                check("local_data_dir: nothing is left", left.is_empty(), format!("{left:?}"));
+            }
+            Err(e) => check("local_data_dir: connect", false, e.to_string()),
+        }
+        let _ = std::fs::remove_dir_all(&ldd);
+
         // 6. Rollback: a failed load into a new table leaves no table; a load
         // in the caller's transaction is gone after rollback().
         let r = c.load_rows("ICX_RUST_B2_RB", &[vec![Value::Int(1), Value::Text("toolong".into())]],
