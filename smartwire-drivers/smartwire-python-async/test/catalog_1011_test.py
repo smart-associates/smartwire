@@ -336,12 +336,35 @@ async def t_ddl_guards(conn, nps):
     # Two object rows: refuse, never the DDL of one of them.
     nps.answers[key] = (cols, [rows[0], rows[0]])
     await raises(catalog.CatalogError, catalog.ddl(conn, "table", "I1011_R", SCHEMA), "two object rows", "2 object rows")
+    # A materialized, system or management view is in _v_view for an ADMIN
+    # user: the view rule refuses it, never a CREATE VIEW.
+    key = sql_of("view", {"schema": SCHEMA, "view": "I1011_V"})
+    cols, rows = nps.answers[key]
+    for objtype in ("MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW"):
+        nps.answers[key] = (cols, [dict(rows[0], objtype=objtype)])
+        await raises(catalog.CatalogError, catalog.ddl(conn, "view", "I1011_V", SCHEMA),
+                     "the DDL of a " + objtype, "not rendered as CREATE VIEW")
+    nps.answers[key] = (cols, rows)
     # A sequence with an unknown type OID.
     key = sql_of("sequence_attributes", {"database": DB, "schema": SCHEMA, "sequence": "I1011_SEQ"})
     cols, rows = nps.answers[key]
     nps.answers[key] = (cols, [dict(rows[0], data_type=None)])
     await raises(catalog.CatalogError, catalog.ddl(conn, "sequence", "I1011_SEQ", SCHEMA, database=DB),
                  "a sequence of an unknown type", "DATATYPE")
+
+
+def t_a_null_literal_or_identifier_is_an_error():
+    # A NULL in {field:literal} or {field:ident} must never become the text
+    # 'None' or an empty literal in DDL.
+    for spec, text in ((":literal", "a literal"), (":ident", "an identifier")):
+        try:
+            catalog._format("IS {description%s}" % spec, lambda name: None)
+        except catalog.CatalogError as e:
+            check("description' is NULL and cannot be " + text in str(e), "the error names the field: " + str(e))
+        else:
+            check(False, "a NULL in " + spec + " raised no error")
+    check(catalog._format("IS {description}", lambda name: None) == "IS ",
+          "a NULL in a raw placeholder stays empty (if_set leaves the clause out)")
 
 
 def t_the_file():
@@ -406,6 +429,8 @@ def t_the_file():
 
 async def amain():
     t_the_file()
+    t_a_null_literal_or_identifier_is_an_error()
+    print("  ok t_a_null_literal_or_identifier_is_an_error")
     for t in (t_lists_give_the_recorded_rows, t_ddl_is_the_text_of_the_gate_reader,
               t_values_and_identifiers_are_safe, t_a_failed_read_raises, t_ddl_guards):
         await with_conn(t)

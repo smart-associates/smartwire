@@ -113,7 +113,7 @@
     "schema": "ADMIN",
     "view": "V"
    },
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
    "values": [
     "ADMIN",
     "V"
@@ -877,7 +877,8 @@
       "viewname": "V",
       "owner": "ADMIN",
       "description": null,
-      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+      "objtype": "VIEW"
      }
     ]
    },
@@ -885,6 +886,30 @@
     "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
    ],
    "error": null
+  },
+  {
+   "title": "view, a materialized view is refused",
+   "kind": "view",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "view": "V"
+   },
+   "rows": {
+    "view": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "viewname": "V",
+      "owner": "ADMIN",
+      "description": null,
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+      "objtype": "MATERIALIZED VIEW"
+     }
+    ]
+   },
+   "statements": null,
+   "error": "view {'schema': 'ADMIN', 'view': 'V'}: objtype is 'MATERIALIZED VIEW': a materialized view, system view or management view is not rendered as CREATE VIEW"
   },
   {
    "title": "view with a comment",
@@ -902,7 +927,8 @@
       "viewname": "V",
       "owner": "ADMIN",
       "description": "{schema:ident} is not a placeholder here",
-      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+      "objtype": "VIEW"
      }
     ]
    },

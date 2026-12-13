@@ -163,12 +163,13 @@ def run(label, host, db):
         cur.execute("SELECT current_schema, current_user, current_sid")
         schema, user, sid = cur.fetchall()[0]
         query_checks(label, r, conn, db, schema, user, sid)
+        fold_each_character(label, r, conn, schema)
         external_round_trip(label, r, conn, db, schema)
         export_round_trip(label, r, conn, db, schema)
         full_export_info(label, r, conn, db, schema)
     finally:
         drop_all(cur)
-        cur.execute("SELECT count(*) FROM _v_objects WHERE objname LIKE 'ICX\\_CAT\\_%'")
+        cur.execute("SELECT count(*) FROM _v_objects WHERE objname LIKE 'ICX\\_CAT\\_%' OR objname LIKE 'ICX\\_R2\\_%'")
         left = cur.fetchall()[0][0]
         check(label, "every ICX_CAT_* object dropped", left == 0, "%s left" % left)
         conn.close()
@@ -302,6 +303,26 @@ def ext_snapshot(r, db, schema, name):
             r.fetch("columns", {"database": db, "schema": schema, "relation": name}))
 
 
+def fold_each_character(label, r, conn, schema):
+    """NPS folds each character of an unquoted name on its own: icx_r2_straße is stored as ICX_R2_STRAßE (the
+    sharp s has no single-character upper case). A fold of the whole text (ICX_R2_STRASSE) finds nothing."""
+    stored = "ICX_R2_STRA\u00dfE"
+    r.cur.execute("CREATE TABLE icx_r2_stra\u00dfe (id INTEGER)")
+    try:
+        _, rows = r.run_sql("SELECT tablename FROM _v_table WHERE schema = ? AND tablename LIKE 'ICX\\_R2\\_%'",
+                            (schema,))
+        check(label, "NPS stores the unquoted name with the sharp s kept", [x["tablename"] for x in rows] == [stored],
+              str([x["tablename"] for x in rows]))
+        got = catalog.columns(conn, "icx_r2_stra\u00dfe", schema)
+        check(label, "columns() finds the table by the plain lower-case name",
+              [x["attname"] for x in got] == ["ID"], str(got)[:90])
+        tables = catalog.tables(conn, "icx_r2\\_stra\u00dfe", schema_pattern=schema)
+        check(label, "tables() finds the table by a plain lower-case pattern",
+              [x["tablename"] for x in tables] == [stored], str(tables)[:90])
+    finally:
+        r.cur.execute("DROP TABLE icx_r2_stra\u00dfe")
+
+
 def external_round_trip(label, r, conn, db, schema):
     for name in EXT_TABLES:
         params = {"database": db, "schema": schema, "relation": name}
@@ -382,13 +403,34 @@ def export_round_trip(label, r, conn, db, schema):
     # The objects filter: only the views.
     views = cq.export_ddl(r.doc, r.version, schema, fetch, database=db, objects=["view"])
     check(label, "export objects=['view']", len(views) == 2 and all("VIEW" in s for s in views), str(len(views)))
-    # A schema that does not exist, and a name in the wrong case, are errors, never an empty export.
+    # A schema that does not exist is an error, never an empty export. The reference reader takes a name as
+    # NPS stores it, so a lower-case name is an error there.
     for bad in ("ICX_CAT_NO_SCHEMA", schema.lower()):
         try:
             got = cq.export_ddl(r.doc, r.version, bad, fetch, database=db)
             check(label, "export of schema %r is an error" % bad, False, "%d statements" % len(got))
         except cq.CatalogError as exc:
             check(label, "export of schema %r is an error" % bad, "no such schema" in str(exc), str(exc)[:90])
+    # The Python API folds a plain name like SQL does, and a quoted name keeps its case.
+    case = catalog.identifier_case(conn)
+    check(label, "identifier_case of the server is UPPERCASE or LOWERCASE", case in ("UPPERCASE", "LOWERCASE"), case)
+    folded_in = schema.lower() if case == "UPPERCASE" else schema.upper()
+    # The shared schema holds the objects of other tests: keep the ICX_CAT_* list rows only (test-only).
+    real_fetch = catalog._fetch
+    catalog._fetch = lambda c, d, k, v, p: only_test_objects(lambda k2, p2: real_fetch(c, d, k2, v, p2), d)(k, p)
+    try:
+        got = catalog.export_ddl(conn, folded_in, database=db)
+        check(label, "python export of the plain name %r equals the export of %r" % (folded_in, schema),
+              got == first, "%d statements" % len(got))
+    except catalog.CatalogError as exc:
+        check(label, "python export of the plain name %r equals the export of %r" % (folded_in, schema),
+              False, str(exc)[:90])
+    finally:
+        catalog._fetch = real_fetch
+    # The reference reader folds as well when it gets the identifier_case.
+    got = cq.export_ddl(r.doc, r.version, folded_in, fetch, database=db, identifier_case=case)
+    check(label, "reference export with identifier_case folds the plain name", got == first, "%d statements" % len(got))
+    for bad in ("ICX_CAT_NO_SCHEMA", '"%s"' % folded_in):
         try:
             got = catalog.export_ddl(conn, bad, database=db)
             check(label, "python export of schema %r raises ObjectNotFoundError" % bad, False,
