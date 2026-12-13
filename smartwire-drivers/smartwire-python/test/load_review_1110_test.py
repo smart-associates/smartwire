@@ -233,6 +233,44 @@ def test_login_value_seeds_the_catalog_cache():
           "second query")
 
 
+# NPS ends a '--' comment at a bare CR as well as at LF (proven live on NPS
+# 7.2 and 11.2: 'SELECT 1 AS a --x\\r, 2 AS b' gives two columns). A driver
+# scanner that waits for LF alone reads code as comment: a lexer differential.
+# Three scanners of core.py, each with a test that fails when its site goes
+# back to LF only.
+
+def test_dash_comment_ends_at_cr_in_the_fragment_check():
+    # catalog._check_fragment and core._code_positions.
+    for bad in ('x --c\r; DROP TABLE t', 'x --c\r\n; DROP TABLE t',
+                'x --c\n; DROP TABLE t'):
+        _raises(catalog.CatalogError, catalog._check_fragment, "f", bad, False)
+    # the ';' after the CR is code; after only a LF-less comment it is not
+    assert 13 in core._code_positions("SELECT 1 --c\r; SELECT 2")
+    assert 13 not in core._code_positions("SELECT 1 --c;; SELECT 2")
+    _raises(catalog.CatalogError, catalog._check_fragment, "f", "x --c", False)
+    print("ok   CR: a '--' comment ends at CR in the fragment check")
+
+
+def test_dash_comment_ends_at_cr_in_the_placeholder_converter():
+    out, _ = core.convert_paramstyle("format", "SELECT 1 --c\r, %s")
+    assert out == "SELECT 1 --c\r, $1", out
+    out, _ = core.convert_paramstyle("format", "SELECT 1 --c\n, %s")
+    assert out == "SELECT 1 --c\n, $1", out
+    out, _ = core.convert_paramstyle("format", "SELECT 1 --c, %s")
+    assert out == "SELECT 1 --c, %s", out     # still a comment: no CR, no LF
+    assert core._placeholder_positions("SELECT 1 --c\r, ?") == [15]
+    assert core._placeholder_positions("SELECT 1 --c, ?") == []
+    print("ok   CR: the placeholder converter binds a ? and a %s after '--c' CR")
+
+
+def test_dash_comment_ends_at_cr_in_the_first_keyword_scanner():
+    assert core._first_keyword("--c\r SELECT 1") == "SELECT"
+    assert core._first_keyword("--c\rCOMMIT") == "COMMIT"
+    assert core._first_keyword("--c\nCOMMIT") == "COMMIT"
+    assert core._first_keyword("--c COMMIT") == ""
+    print("ok   CR: the first-keyword scanner sees the keyword after '--c' CR")
+
+
 # S1: JSON, JSONB and JSONPATH take UTF-8 (a data row of bulk-load.json).
 
 def test_json_columns_take_utf8():

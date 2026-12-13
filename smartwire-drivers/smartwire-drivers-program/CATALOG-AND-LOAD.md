@@ -229,6 +229,11 @@ a synonym, a sequence and a database, for the `schema` and `database` of
    name as NPS stores it. A tool that lists objects and then asks for the
    DDL of each one passes a name as NPS stores it, so it must put the name
    in double quotes.
+9. Every SQL scanner of a driver (the `;` check of a DDL fragment, the
+   placeholder scanner, the first-keyword scan) ends a `--` comment at the
+   first CR or LF; proven live on NPS 7.2 and NPS 11.2 (`SELECT 1 AS a --x`
+   CR `, 2 AS b` gives two columns). A scanner that waits for LF alone reads
+   code as comment.
 
 The reference is `fold_name`, `fold_params` and the `identifier_case`
 argument of `export_ddl` in `packaging/catalog_queries.py`. The Python driver

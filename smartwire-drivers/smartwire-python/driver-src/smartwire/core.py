@@ -906,6 +906,19 @@ def _block_comment_end(text, i):
     return -1
 
 
+def _line_comment_end(text, start):
+    """The index of the character that ends a '--' comment that starts at
+    start: the first CR or LF, or -1 when the comment runs to the end of the
+    text. NPS ends the comment at a bare CR as well as at LF (proven live on
+    NPS 7.2 and 11.2: 'SELECT 1 AS a --x\\r, 2 AS b' gives two columns). A
+    scanner that waits for LF alone reads code as comment, and a ';' after a
+    bare CR would pass the check for a fragment of one statement."""
+    cr, lf = text.find("\r", start), text.find("\n", start)
+    if cr < 0 or (0 <= lf < cr):
+        return lf
+    return cr
+
+
 def _code_positions(query):
     """Return the indexes of the code characters of the SQL text: every
     non-blank character outside comments. A literal or quoted identifier
@@ -932,7 +945,7 @@ def _code_positions(query):
                 i = k + 1
                 break
         elif c == '-' and query.startswith('--', i):
-            k = query.find('\n', i)
+            k = _line_comment_end(query, i)
             i = n if k < 0 else k + 1
         elif c == '/' and query.startswith('/*', i):
             # Block comments nest, as on the server (N6 of the PR #1110
@@ -1072,7 +1085,9 @@ def convert_paramstyle(style, query):
 
         elif state == INSIDE_CO:
             output_query.append(c)
-            if c == '\n':
+            # NPS ends a -- comment at CR as well as at LF (proven live on
+            # 7.2 and 11.2); the driver must end it at the same place.
+            if c == '\n' or c == '\r':
                 state = OUTSIDE
 
         prev_c = c
@@ -2441,7 +2456,7 @@ def _first_keyword(sql):
         if sql[i].isspace():
             i += 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
+            e = _line_comment_end(sql, i)
             i = n if e < 0 else e + 1
         elif sql.startswith("/*", i):
             e = _block_comment_end(sql, i)
