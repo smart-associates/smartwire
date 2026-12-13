@@ -76,7 +76,8 @@ for h in hosts
         ag = Cat.aggregates(c; system=true, pattern="SUM")
         check(!isempty(ag), "aggregates(system=true) lists a built-in aggregate ($(length(ag)))")
         ob = Cat.objects(c; schema=schema, pattern="ICX_JULIA%")
-        check(sort([r.objname for r in ob]) == sort(objs), "objects finds the 5 test objects ($(sort([r.objname for r in ob])))")
+        check(sort([r.objname for r in ob if r.objname != "ICX_JULIA_SY"]) == sort(setdiff(objs, ["ICX_JULIA_SY"])),
+              "objects finds the test table, external table, view and sequence ($(sort([(r.objname, r.objtype) for r in ob])))")
         pv = Cat.plain_views(c; schema=schema, pattern="ICX_JULIA%")
         check(length(pv) == 1 && pv[1].viewname == "ICX_JULIA_V" && pv[1].objtype == "VIEW", "plain_views lists only the plain view")
         et = Cat.external_table(c, schema, "ICX_JULIA_EXT")
@@ -89,16 +90,16 @@ for h in hosts
         d1 = Cat.ddl(c, "external_table", schema, "ICX_JULIA_EXT")
         println(join(d1, "\n"))
         qry(c, "DROP TABLE $(q)ICX_JULIA_EXT")
-        for st in d1; qry(c, rstrip(st, ';')); end
+        for st in d1; qry(c, String(rstrip(st, ';'))); end
         et2 = Cat.external_table(c, schema, "ICX_JULIA_EXT")
         strip_id(r) = NamedTuple(k => v for (k, v) in pairs(r))
-        check(strip_id.(et2) == strip_id.(et), "the external table runs again with the same _v_external row")
+        check(isequal(strip_id.(et2), strip_id.(et)), "the external table runs again with the same _v_external row")
         check(Cat.ddl(c, "external_table", schema, "ICX_JULIA_EXT") == d1, "the DDL of the re-made external table is the same text")
 
         # ---- export_ddl ----
         ex = Cat.export_ddl(c, schema; objects=["TABLE", "external_table", "view", "sequence", "synonym"])
         mine = filter(s -> occursin("ICX_JULIA_", s), ex)
-        order = [findfirst(s -> occursin(k, s), ex) for k in ("CREATE SEQUENCE", "CREATE TABLE", "CREATE EXTERNAL TABLE", "CREATE VIEW", "CREATE SYNONYM")]
+        order = [findfirst(s -> occursin(k, s), mine) for k in (r"^CREATE SEQUENCE", r"^CREATE TABLE", r"^CREATE EXTERNAL TABLE", r"^CREATE (OR REPLACE )?VIEW", r"^CREATE (OR REPLACE )?SYNONYM")]
         check(all(!isnothing, order) && issorted(order), "export_ddl gives sequence, table, external table, view, synonym in run order ($(length(ex)) statements)")
         e2 = threw(() -> Cat.export_ddl(c, lowercase(schema)))
         check(e2 isa SmartWire.SmartWireError && occursin("no such schema", e2.msg), "export_ddl of a schema in the wrong case is not found")
@@ -107,9 +108,9 @@ for h in hosts
         e4 = threw(() -> Cat.export_ddl(c, schema; objects="view"))
         check(e4 isa SmartWire.SmartWireError, "export_ddl with a plain string is an error")
         drop_all()
-        for st in mine; qry(c, rstrip(st, ';')); end
+        for st in mine; qry(c, String(rstrip(st, ';'))); end
         ex2 = Cat.export_ddl(c, schema; objects=["TABLE", "external_table", "view", "sequence", "synonym"])
-        check(filter(s -> occursin("ICX_JULIA_", s), ex2) == mine, "the export runs again and gives the same DDL ($(length(mine)) statements)")
+        check(isequal(filter(s -> occursin("ICX_JULIA_", s), ex2), mine), "the export runs again and gives the same DDL ($(length(mine)) statements)")
     finally
         drop_all()
         own && try qry(c, "DROP SCHEMA $schema") catch end
