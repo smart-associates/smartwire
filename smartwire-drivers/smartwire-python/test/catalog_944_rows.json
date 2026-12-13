@@ -11,6 +11,15 @@
    ]
   },
   {
+   "key": "identifier_case",
+   "params": {},
+   "rows": [
+    {
+     "identifier_case": "UPPERCASE"
+    }
+   ]
+  },
+  {
    "key": "table",
    "params": {
     "relation": "I944_PARENT",

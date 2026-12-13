@@ -291,6 +291,41 @@ def test_dialect_source_holds_no_catalog_sql():
     print("ok   #1019 base.py holds no catalog SQL of its own")
 
 
+def test_dialect_needs_a_smartwire_that_folds_a_name():
+    """The dialect quotes every stored name (get_ddl_statements), so it
+    needs the fold of smartwire 0.2.14: a plain name folds, a quoted name
+    keeps its case. A smartwire with no fold_name must stop the import
+    with a clear error, not report a table that is there as missing."""
+    import importlib
+    doc = catalog.document()
+    assert hasattr(catalog, "fold_name")
+    assert catalog.fold_name(doc, "UPPERCASE", "admin") == "ADMIN"
+    assert catalog.fold_name(doc, "UPPERCASE", '"admin"') == "admin"
+    # The pin of setup.py names the version that has the fold.
+    setup = os.path.join(HERE, "..", "driver-src", "setup.py")
+    with open(setup, encoding="utf8") as f:
+        assert '"smartwire>=0.2.14"' in f.read()
+    # A smartwire with no fold_name: the import of the dialect fails.
+    saved_fold = catalog.fold_name
+    saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules)
+                  if k == "smartwire_sqlalchemy"
+                  or k.startswith("smartwire_sqlalchemy.")}
+    del catalog.fold_name
+    try:
+        try:
+            importlib.import_module("smartwire_sqlalchemy.base")
+        except ImportError as e:
+            assert "0.2.14" in str(e) and "fold" in str(e), str(e)
+        else:
+            raise AssertionError("the import worked with no fold_name")
+    finally:
+        catalog.fold_name = saved_fold
+        for k in [k for k in sys.modules if k.startswith("smartwire_sqlalchemy")]:
+            del sys.modules[k]
+        sys.modules.update(saved_mods)
+    print("ok   #1019 the dialect refuses a smartwire with no fold_name")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]

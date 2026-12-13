@@ -71,6 +71,10 @@ class ReplayConnection(object):
 
     def __init__(self, calls=None, doc=None):
         self.calls = copy.deepcopy(RECORDED if calls is None else calls)
+        if not any(c["key"] == "identifier_case" for c in self.calls):
+            # Every named function reads the identifier_case once.
+            self.calls.append({"key": "identifier_case", "params": {},
+                               "rows": [{"identifier_case": "UPPERCASE"}]})
         self.doc = doc or catalog.document()
         self.executed = []
         self.cursors = []
@@ -435,7 +439,10 @@ def test_ddl_equals_the_reference_renderer():
               dict(database="TESTDB")),
              ("synonym", "I944_S", dict(schema=S, synonym="I944_S"), {})]
     for kind, name, params, more in plan:
-        got = catalog.ddl_statements(c, kind, name, S, **more)
+        # A plain name folds to upper case; the recorded objects have mixed
+        # case, so the name goes in double quotes.
+        got = catalog.ddl_statements(
+            c, kind, '"%s"' % name.replace('"', '""'), S, **more)
         assert got == _reference_ddl(c, kind, params), (kind, name, got)
         assert all(s.rstrip().endswith(";") for s in got), got
     print("ok   #944 ddl_statements() equals the reference renderer for "
@@ -733,7 +740,9 @@ def test_new_list_functions_run_the_file_sql():
         assert call(conn) == rows, key
         sql, values = gate.build(gate.query(catalog.document(), key, VERSION),
                                  params)
-        assert conn.executed == [(sql, values)], (key, conn.executed)
+        executed = [e for e in conn.executed
+                    if e[0] != "SELECT identifier_case"]
+        assert executed == [(sql, values)], (key, conn.executed)
     # No such external table: ObjectNotFoundError, never an empty list.
     conn = _replay([{"key": "external_table",
                      "params": {"schema": S, "relation": "NONE"}, "rows": []}])
@@ -857,12 +866,17 @@ def test_export_ddl():
     missing = _replay([_schema_call("NO_S", None)])
     expect(catalog.ObjectNotFoundError,
            lambda: catalog.export_ddl(missing, "NO_S"), "no such schema")
-    assert len(missing.executed) == 1, missing.executed
+    assert [e[0] for e in missing.executed].count(
+        "SELECT identifier_case") == 1, missing.executed
+    assert len(missing.executed) == 2, missing.executed
     # A name in the wrong case: a LIKE that ignored case would give MY_S,
     # and the exact compare still refuses.
     expect(catalog.ObjectNotFoundError,
            lambda: catalog.export_ddl(_replay([_schema_call("my_s")]),
-                                      "my_s"), "no such schema")
+                                      '"my_s"'), "no such schema")
+    # A plain name folds: my_s exports MY_S.
+    assert catalog.export_ddl(_replay(_view_export_calls()), "my_s",
+                              objects=["view"]) == got
     # An existing schema with no view is an empty export.
     empty = _replay([_schema_call(),
                      {"key": "plain_views",
@@ -920,6 +934,74 @@ class CatalogNps(FakeNps):
         return FakeNps._run(self, stmt)
 
 
+def test_names_fold_like_sql_does():
+    """A plain name folds to the identifier_case of the server; a name in
+    double quotes keeps its case ("" is one quote); a LIKE pattern follows
+    the same rule; an unknown identifier_case is an error."""
+    # UPPERCASE: a plain lower-case name finds the UPPER object.
+    c = ReplayConnection()
+    got = catalog.columns(c, "i944_t", "admin")
+    assert got == c.rows("columns", schema="ADMIN", relation="I944_T")
+    # A quoted name keeps its case; the plain schema folds.
+    got = catalog.columns(c, '"I944_Mixed"', "admin")
+    assert got == c.rows("columns", schema="ADMIN", relation="I944_Mixed")
+    # "" is one quote and a quoted name keeps blanks and hyphens.
+    assert catalog.fold_name(catalog.document(), "UPPERCASE",
+                             '"a""b c-d"') == 'a"b c-d'
+    # A LIKE pattern: plain folds, quoted keeps; '\_' stays.
+    pat = _replay([{"key": "tables", "params": {
+        "schema_pattern": "ADMIN", "table_pattern": "I944\\_%",
+        "min_objid": 200000}, "rows": []}])
+    assert catalog.tables(pat, "i944\\_%", schema_pattern="admin") == []
+    # A number, an object type and the arguments of a procedure stay.
+    assert catalog._fold_params(c, dict(min_objid=5, objtype_pattern="view",
+                                        arguments="(integer)")) == dict(
+        min_objid=5, objtype_pattern="view", arguments="(integer)")
+    # A LOWERCASE server folds to lower case.
+    low = _replay([
+        {"key": "identifier_case", "params": {},
+         "rows": [{"identifier_case": "LOWERCASE"}]},
+        {"key": "columns", "params": {"schema": "admin", "relation": "t"},
+         "rows": [_row_of("columns", attname="x")]}])
+    assert catalog.columns(low, "T", "ADMIN")[0]["attname"] == "x"
+    # An unknown identifier_case is an error and sends no catalog query.
+    odd = _replay([
+        {"key": "identifier_case", "params": {},
+         "rows": [{"identifier_case": "MIXEDCASE"}]}])
+    expect(catalog.CatalogError, lambda: catalog.columns(odd, "t", "admin"),
+           "no active identifier_folds row")
+    assert not any("_v_relation_column" in sql for sql, _ in odd.executed), \
+        odd.executed
+    # A quoted name that is not complete is an error.
+    for bad in ('"abc', '"a"b"', '"'):
+        expect(catalog.CatalogError,
+               lambda: catalog.fold_name(catalog.document(), "UPPERCASE", bad),
+               "not complete")
+    print("ok   names fold like SQL: plain folds, quoted keeps, a LOWERCASE "
+          "server folds to lower case, an unknown case is an error")
+
+
+def test_fold_keeps_a_character_with_no_single_character_form():
+    """NPS folds each character on its own: it stores icx_stra\u00dfe as
+    ICX_STRA\u00dfE (live 7.2 and 11.2), while str.upper() on the whole
+    text gives ICX_STRASSE. The lower case of a dotted capital I (two
+    characters in Python) stays a capital. An apostrophe in a quoted name
+    is a normal character."""
+    doc = catalog.document()
+    assert catalog.fold_name(doc, "UPPERCASE", "icx_stra\u00dfe") \
+        == "ICX_STRA\u00dfE"
+    assert catalog.fold_name(doc, "UPPERCASE", "\u00e4\u00f6\u00fc") \
+        == "\u00c4\u00d6\u00dc"
+    assert catalog.fold_name(doc, "LOWERCASE", "ICX_\u0130") \
+        == "icx_\u0130"
+    assert catalog.fold_name(doc, "LOWERCASE", "ICX_\u00c4B") \
+        == "icx_\u00e4b"
+    assert catalog.fold_name(doc, "UPPERCASE", '"O\'Brien"') == "O'Brien"
+    assert catalog.fold_name(doc, "UPPERCASE", "o'brien") == "O'BRIEN"
+    print("ok   fold keeps a character with no single-character form; "
+          "'O'Brien' in quotes is O'Brien")
+
+
 def test_through_the_real_driver():
     """The boundary with the driver: the values arrive as quoted literals,
     the '?' in a quoted database name is not a placeholder, and the rows
@@ -929,8 +1011,10 @@ def test_through_the_real_driver():
                   ((b"D", b"S", b"Q1", b"O", b"1"),))
     c = _connection(srv, autocommit=True)
     setattr(c, catalog._VERSION_ATTR, VERSION)
-    rows = catalog.sequences(c, "it's_%", schema_pattern="S",
-                             database='odd?"db')
+    setattr(c, catalog._CASE_ATTR, "UPPERCASE")
+    # Double quotes keep the case of the odd names ("" is one quote).
+    rows = catalog.sequences(c, '"it\'s_%"', schema_pattern="S",
+                             database='"odd?""db"')
     assert rows == [{"database": "D", "schema": "S", "seqname": "Q1",
                      "owner": "O", "objid": "1"}], rows
     # The driver first sends its describe form of a SELECT with

@@ -17,8 +17,13 @@ file, not of this code.
 
 Rules (the parameter contract of the file):
 
-* A name is the name as NPS stores it: an unquoted name is upper case, a
-  quoted name keeps its case. This module does not fold the case.
+* A name that a named function takes (a list, columns, keys, ddl,
+  export_ddl) is read as an SQL statement reads it (the section
+  ``identifier_folds`` of the file): a plain name folds to the
+  identifier_case of the server (``admin`` finds ADMIN) and a name in double
+  quotes keeps its case (``'"MixedCase"'``; ``""`` is one quote). A LIKE
+  pattern follows the same rule. ``query()`` is the generic call: it takes a
+  name as NPS stores it and does not fold.
 * A pattern is a LIKE pattern. ``escape_like()`` makes a pattern that
   matches a name exactly. None means "every name".
 * A value goes to the server through the parameter API of the driver. An
@@ -49,6 +54,7 @@ __all__ = [
     "groups", "group_members", "functions", "aggregates", "objects",
     "plain_views", "external_table", "export_ddl",
     "ddl_statements", "query", "build", "server_version", "escape_like",
+    "identifier_case", "fold_name",
     "quote_identifier", "document", "DDL_KINDS", "FILE_NAME",
     "SUPPORTED_FILE_VERSION", "VERSION_ATTRIBUTE", "parse_version",
 ]
@@ -458,6 +464,112 @@ def _describe(params):
                      if v is not None)
 
 
+_CASE_ATTR = "_catalog_identifier_case"
+
+
+def identifier_case(conn):
+    """The identifier_case of the server ('UPPERCASE' on both lab
+    appliances), read once for each connection."""
+    cached = getattr(conn, _CASE_ATTR, None)
+    if cached is not None:
+        return cached
+    doc, version = document(), server_version(conn)
+    spec = _folds(doc)
+    found = _fetch(conn, doc, spec["query"], version, {})
+    if len(found) != 1:
+        raise CatalogError("the server gave %d identifier_case rows, not 1"
+                           % len(found))
+    value = found[0]["identifier_case"]
+    _fold_row(doc, value)       # an unknown case is an error now
+    try:
+        setattr(conn, _CASE_ATTR, value)
+    except AttributeError:
+        pass        # an object with no such slot: read it again next time
+    return value
+
+
+def _folds(doc):
+    spec = doc.get("identifier_folds")
+    if not isinstance(spec, dict) or not isinstance(spec.get("rows"), list) \
+            or not isinstance(spec.get("query"), str):
+        raise CatalogError("the catalog file has no identifier_folds section")
+    return spec
+
+
+def _fold_each(fold):
+    """A fold that works on one character at a time. NPS folds each
+    character on its own and keeps a character that has no
+    single-character form: it stores icx_straße as ICX_STRAßE, while
+    Python's str.upper() gives ICX_STRASSE (the same for the lower case of
+    a dotted capital I)."""
+    def apply(text):
+        return "".join(c if len(fold(c)) != 1 else fold(c) for c in text)
+    return apply
+
+
+_FOLDS = {"upper": _fold_each(str.upper), "lower": _fold_each(str.lower)}
+
+
+def _fold_row(doc, case):
+    """The first active row of identifier_folds.rows in rule_order for the
+    identifier_case of the server. An unknown case is an error, never a
+    guess."""
+    rows = [r for r in _folds(doc)["rows"]
+            if r.get("is_active") and r.get("identifier_case") == case]
+    if not isinstance(case, str) or not rows:
+        raise CatalogError("no active identifier_folds row for "
+                           "identifier_case %r" % (case,))
+    row = sorted(rows, key=lambda r: r["rule_order"])[0]
+    if row.get("fold") not in _FOLDS:
+        raise CatalogError("identifier_folds row %r has the unknown fold %r"
+                           % (case, row.get("fold")))
+    return row
+
+
+def fold_name(doc, case, text):
+    """A plain name folds the way the server folds an unquoted name. A name
+    in double quotes keeps its case: the quotes go and a doubled quote is
+    one quote. A name that starts with a double quote must end with one,
+    with every quote inside doubled."""
+    if not isinstance(text, str):
+        raise CatalogError("a name must be text, not %s"
+                           % type(text).__name__)
+    if text.startswith('"'):
+        # A quoted name keeps its case: it needs no identifier_case.
+        body = text[1:-1] if len(text) >= 2 and text.endswith('"') else None
+        if body is None or body.replace('""', "").count('"'):
+            raise CatalogError("the quoted name %r is not complete: a quote "
+                               "inside must be doubled" % (text,))
+        return body.replace('""', '"')
+    return _FOLDS[_fold_row(doc, case)["fold"]](text)
+
+
+def _fold_params(conn, params):
+    """The parameters of a named function with each name and LIKE pattern
+    read by fold_name (the section identifier_folds). A number, an object
+    type, the arguments of a procedure and None stay as they are."""
+    doc = document()
+    spec = _folds(doc)
+    names = set(spec["name_params"]) | set(spec["pattern_params"])
+    todo = [k for k, v in params.items() if k in names and v is not None]
+    out = dict(params)
+    case = None
+    for k in todo:
+        value = params[k]
+        if case is None and not (isinstance(value, str)
+                                 and value.startswith('"')):
+            case = identifier_case(conn)    # read once, only for a plain name
+        out[k] = fold_name(doc, case, value)
+    return out
+
+
+def _named(conn, key, **params):
+    """query() for a named function: a plain name folds first."""
+    doc = document()
+    return _fetch(conn, doc, key, server_version(conn),
+                  _fold_params(conn, params))
+
+
 def query(conn, key, **params):
     """Run the catalog query `key` of the file with its named parameters
     and return the rows as a list of dicts.
@@ -477,12 +589,12 @@ def _system(params, name, include_system):
 
 def databases(conn, pattern=None):
     """The databases whose name matches the LIKE pattern (None: all)."""
-    return query(conn, "databases", database_pattern=pattern)
+    return _named(conn, "databases", database_pattern=pattern)
 
 
 def schemas(conn, pattern=None, database=None, include_system=False):
     """The schemas of `database` (None: the current database)."""
-    return query(conn, "schemas", **_system(
+    return _named(conn, "schemas", **_system(
         dict(database=database, schema_pattern=pattern),
         "min_schemaid", include_system))
 
@@ -490,7 +602,7 @@ def schemas(conn, pattern=None, database=None, include_system=False):
 def tables(conn, pattern=None, schema_pattern=None, database=None,
            objtype_pattern=None, include_system=False):
     """The tables. OBJTYPE is 'TABLE', 'EXTERNAL TABLE' or 'TEMP TABLE'."""
-    return query(conn, "tables", **_system(
+    return _named(conn, "tables", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              table_pattern=pattern, objtype_pattern=objtype_pattern),
         "min_objid", include_system))
@@ -499,7 +611,7 @@ def tables(conn, pattern=None, schema_pattern=None, database=None,
 def views(conn, pattern=None, schema_pattern=None, database=None,
           include_system=False):
     """The views. include_system=True also lists the built-in views."""
-    return query(conn, "views", **_system(
+    return _named(conn, "views", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              view_pattern=pattern), "min_objid", include_system))
 
@@ -507,26 +619,26 @@ def views(conn, pattern=None, schema_pattern=None, database=None,
 def columns(conn, relation, schema, database=None):
     """The columns of one table, view or sequence, in column order. No
     such relation raises ObjectNotFoundError."""
-    return query(conn, "columns", database=database, schema=schema,
+    return _named(conn, "columns", database=database, schema=schema,
                  relation=relation)
 
 
 def procedures(conn, pattern=None, schema_pattern=None, database=None):
     """The stored procedures, one row for each overload."""
-    return query(conn, "procedures", database=database,
+    return _named(conn, "procedures", database=database,
                  schema_pattern=schema_pattern, procedure_pattern=pattern)
 
 
 def synonyms(conn, pattern=None, schema_pattern=None, database=None):
     """The synonyms and the objects that they name."""
-    return query(conn, "synonyms", database=database,
+    return _named(conn, "synonyms", database=database,
                  schema_pattern=schema_pattern, synonym_pattern=pattern)
 
 
 def sequences(conn, pattern=None, schema_pattern=None, database=None,
               include_system=False):
     """The sequences."""
-    return query(conn, "sequences", **_system(
+    return _named(conn, "sequences", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              sequence_pattern=pattern), "min_objid", include_system))
 
@@ -536,7 +648,7 @@ def table_sizes(conn, pattern=None, schema_pattern=None, database=None,
     """The storage of each table and external table: ALLOCATED_BYTES,
     USED_BYTES and SKEW. They are NULL for a table with no data on disk:
     NULL means "no storage", never 0."""
-    return query(conn, "table_sizes", **_system(
+    return _named(conn, "table_sizes", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              table_pattern=pattern), "min_objid", include_system))
 
@@ -544,13 +656,13 @@ def table_sizes(conn, pattern=None, schema_pattern=None, database=None,
 def sessions(conn, user_pattern=None, database_pattern=None):
     """The sessions. A user without the ADMIN privilege sees only its own
     sessions: a short list is a valid answer, not an error."""
-    return query(conn, "sessions", user_pattern=user_pattern,
+    return _named(conn, "sessions", user_pattern=user_pattern,
                  database_pattern=database_pattern)
 
 
 def running_queries(conn):
     """The queries that run now. An empty list is a valid answer."""
-    return query(conn, "running_queries")
+    return _named(conn, "running_queries")
 
 
 def query_history(conn, user_pattern=None, database_pattern=None):
@@ -558,23 +670,23 @@ def query_history(conn, user_pattern=None, database_pattern=None):
     For a user without the ADMIN privilege, NPS gives the rows of other
     users with QH_USER, QH_DATABASE and QH_SQL NULL; a pattern skips
     them."""
-    return query(conn, "query_history", user_pattern=user_pattern,
+    return _named(conn, "query_history", user_pattern=user_pattern,
                  database_pattern=database_pattern)
 
 
 def users(conn, pattern=None):
     """The users. Without the ADMIN privilege: only the own user."""
-    return query(conn, "users", user_pattern=pattern)
+    return _named(conn, "users", user_pattern=pattern)
 
 
 def groups(conn, pattern=None):
     """The groups that the user may see."""
-    return query(conn, "groups", group_pattern=pattern)
+    return _named(conn, "groups", group_pattern=pattern)
 
 
 def group_members(conn, group_pattern=None, user_pattern=None):
     """The (GROUPNAME, USERNAME) pairs of the groups."""
-    return query(conn, "group_members", group_pattern=group_pattern,
+    return _named(conn, "group_members", group_pattern=group_pattern,
                  user_pattern=user_pattern)
 
 
@@ -582,7 +694,7 @@ def functions(conn, pattern=None, schema_pattern=None, database=None,
               include_system=False):
     """The user-defined functions, one row for each signature.
     include_system=True also lists the built-in functions."""
-    return query(conn, "functions", **_system(
+    return _named(conn, "functions", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              function_pattern=pattern), "min_objid", include_system))
 
@@ -591,7 +703,7 @@ def aggregates(conn, pattern=None, schema_pattern=None, database=None,
                include_system=False):
     """The user-defined aggregates, one row for each signature.
     include_system=True also lists the built-in aggregates."""
-    return query(conn, "aggregates", **_system(
+    return _named(conn, "aggregates", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              aggregate_pattern=pattern), "min_objid", include_system))
 
@@ -600,7 +712,7 @@ def objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None,
             database=None, include_system=False):
     """A search across the object types of a database: tables, external
     tables, views, sequences, synonyms, procedures and more (OBJTYPE)."""
-    return query(conn, "objects", **_system(
+    return _named(conn, "objects", **_system(
         dict(database=database, schema_pattern=schema_pattern,
              object_pattern=pattern, objtype_pattern=objtype_pattern),
         "min_objid", include_system))
@@ -609,7 +721,7 @@ def objects(conn, pattern=None, schema_pattern=None, objtype_pattern=None,
 def plain_views(conn, pattern=None, schema_pattern=None, database=None):
     """The plain views only (OBJTYPE 'VIEW'): never a materialized, system
     or management view. The DDL export lists views with it."""
-    return query(conn, "plain_views", database=database,
+    return _named(conn, "plain_views", database=database,
                  schema_pattern=schema_pattern, view_pattern=pattern)
 
 
@@ -617,7 +729,7 @@ def external_table(conn, relation, schema, database=None):
     """The options of one external table: a list with one row (DATAOBJECT
     and each option of the USING clause). No such external table raises
     ObjectNotFoundError."""
-    return query(conn, "external_table", database=database, schema=schema,
+    return _named(conn, "external_table", database=database, schema=schema,
                  relation=relation)
 
 
@@ -634,11 +746,11 @@ def keys(conn, relation, schema, database=None):
     The table must exist: with no such table the call raises
     ObjectNotFoundError, so "no keys" never hides a wrong name."""
     doc, version = document(), server_version(conn)
+    params = _fold_params(conn, dict(database=database, schema=schema,
+                                     relation=relation))
     # The key queries give no row for a table with no key and for a table
     # that does not exist. The 'table' query tells the two cases apart.
-    _fetch(conn, doc, "table", version,
-           dict(database=database, schema=schema, relation=relation))
-    params = dict(database=database, schema=schema, relation=relation)
+    _fetch(conn, doc, "table", version, params)
     return {key: _fetch(conn, doc, key, version, params)
             for key in _KEY_QUERIES}
 
@@ -888,8 +1000,10 @@ def ddl_statements(conn, kind, name, schema, database=None, **more):
     which they must run. Each statement ends with ';'.
 
     kind is 'table', 'external_table', 'view', 'procedure', 'synonym' or
-    'sequence' (see DDL_KINDS). name and schema are the names as NPS
-    stores them. A procedure also needs arguments=, the ARGUMENTS text of
+    'sequence' (see DDL_KINDS). name, schema and database are names as an
+    SQL statement reads them: a plain name folds to the identifier_case of
+    the server (admin finds ADMIN) and a name in double quotes keeps its
+    case ('"MixedCase"'; "" is one quote). A procedure also needs arguments=, the ARGUMENTS text of
     procedures(), for example '(INTEGER)'. A sequence needs database=.
 
     The object is not found: ObjectNotFoundError. The rules of the file
@@ -902,6 +1016,7 @@ def ddl_statements(conn, kind, name, schema, database=None, **more):
                            % ", ".join(DDL_KINDS))
     obj = _ddl_object(doc, kind.lower(), version)
     params = _ddl_params(obj, kind.lower(), name, schema, database, more)
+    params = _fold_params(conn, params)
 
     def fetch(key, query_params):
         return _fetch(conn, doc, key, version, query_params)
@@ -1019,9 +1134,10 @@ def export_ddl(conn, schema, database=None, objects=None):
     aggregates, libraries or materialized views, and a schema that holds
     them is not an error.
 
-    schema is the name as NPS stores it (upper case unless it was quoted).
-    A schema that does not exist, or a name in the wrong case, raises
-    ObjectNotFoundError. database None is the current database. objects
+    schema and database are names as an SQL statement reads them: a plain
+    name folds to the identifier_case of the server (admin finds ADMIN) and
+    a name in double quotes keeps its case ('"MixedCase"'; "" is one
+    quote). A schema that does not exist raises ObjectNotFoundError. database None is the current database. objects
     limits the kinds, for example ['table', 'view'] (case does not
     matter); a plain string, an empty list or an unknown kind raises
     CatalogError. A rule that refuses a listed object, or a listed object
@@ -1029,6 +1145,10 @@ def export_ddl(conn, schema, database=None, objects=None):
     returns a partial export. An existing schema with no object of the six
     kinds gives an empty list."""
     doc, version = document(), server_version(conn)
+    if not isinstance(schema, str) or not schema:
+        raise CatalogError("the DDL export needs a schema name")
+    folded = _fold_params(conn, dict(schema=schema, database=database))
+    schema, database = folded["schema"], folded["database"]
 
     def fetch(key, query_params):
         return _fetch(conn, doc, key, version, query_params)

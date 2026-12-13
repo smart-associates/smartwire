@@ -548,6 +548,41 @@
   },
   {
    "version": "Release 7.2.1.11-P2 [Build 7]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 7.2.1.11-P2 [Build 7]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 7.2.1.11-P2 [Build 7]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 7.2.1.11-P2 [Build 7]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 7.2.1.11-P2 [Build 7]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 7.2.1.11-P2 [Build 7]",
    "key": "nps_version",
    "params": {},
    "sql": "SELECT version() AS version",
@@ -2504,6 +2539,41 @@
    "values": [
     "%"
    ]
+  },
+  {
+   "version": "Release 11.2.1.10 [Build 3]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 11.2.1.10 [Build 3]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 11.2.1.10 [Build 3]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 11.2.1.10 [Build 3]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
+  },
+  {
+   "version": "Release 11.2.1.10 [Build 3]",
+   "key": "identifier_case",
+   "params": {},
+   "sql": "SELECT identifier_case",
+   "values": []
   },
   {
    "version": "Release 11.2.1.10 [Build 3]",

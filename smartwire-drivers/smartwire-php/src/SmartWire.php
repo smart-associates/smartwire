@@ -4518,7 +4518,7 @@ final class SmartWireCatalog
   "parameter_contract": {
     "_about": "How a driver passes parameters. Read it as data; a driver must not guess.",
     "identifier_case": "stored",
-    "identifier_case_about": "A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\"invalid character\", live 7.2 and 11.2); the reader still doubles one.",
+    "identifier_case_about": "This is the rule of a query row (a generic query call): a 'value' or 'identifier' parameter is the name exactly as NPS stores it. The named functions of a driver (a list, columns, keys, ddl, export_ddl) fold a plain name first: see identifier_folds. An unquoted name is stored in upper case on an UPPERCASE system, a quoted name keeps its case, spaces and hyphens. A generic query call must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\"invalid character\", live 7.2 and 11.2); the reader still doubles one.",
     "null_means_default": true,
     "null_means_default_about": "A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.",
     "like_escape": "\\",
@@ -4529,6 +4529,59 @@ final class SmartWireCatalog
     ],
     "empty_means_about": "Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).",
     "xdb_view_about": "Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name."
+  },
+  "identifier_folds": {
+    "_about": "How a driver reads a name that its caller gives to a named catalog function (a list function, columns, keys, external_table, ddl, ddl_statements and export_ddl). Run the query 'query' once for each connection and read its column 'identifier_case'. Take the first active row of 'rows' in rule_order with that identifier_case; none is an error, never a guess. A plain name folds with the 'fold' of the row: 'upper' on an UPPERCASE system, 'lower' on a LOWERCASE system. The fold works on each character on its own and keeps a character that has no single-character form (NPS stores icx_straße as ICX_STRAßE, and a language fold of the whole text would give ICX_STRASSE). A name in double quotes keeps its exact case: the quotes go away and a doubled quote inside is one quote. A name that starts with a double quote must end with one and hold no lone double quote inside (a doubled quote is one quote, and a single quote is a normal character); else it is an error. This holds for each parameter in 'name_params' and, for a LIKE pattern, in 'pattern_params'; a plain pattern folds and a quoted pattern keeps its case. Any other parameter (a number, an object type, the arguments of a procedure) is not changed. A generic query call (query) does not fold: it takes the name as NPS stores it. The bulk load uses this section too.",
+    "query": "identifier_case",
+    "name_params": [
+      "database",
+      "schema",
+      "relation",
+      "view",
+      "procedure",
+      "synonym",
+      "sequence"
+    ],
+    "pattern_params": [
+      "aggregate_pattern",
+      "database_pattern",
+      "function_pattern",
+      "group_pattern",
+      "object_pattern",
+      "procedure_pattern",
+      "schema_pattern",
+      "sequence_pattern",
+      "synonym_pattern",
+      "table_pattern",
+      "user_pattern",
+      "view_pattern"
+    ],
+    "rows": [
+      {
+        "rule_order": 10,
+        "is_active": true,
+        "status": "enabled",
+        "identifier_case": "UPPERCASE",
+        "fold": "upper",
+        "source": "live run 2026-12-13 on NPS 7.2.1.11-P2 and 11.2.1.10: identifier_case is UPPERCASE",
+        "first_seen": "2026-12-13",
+        "last_confirmed": "2026-12-13",
+        "reason_excluded": null,
+        "notes": "An unquoted name is stored in upper case."
+      },
+      {
+        "rule_order": 20,
+        "is_active": true,
+        "status": "enabled",
+        "identifier_case": "LOWERCASE",
+        "fold": "lower",
+        "source": "the SQL rule for a system with lower case identifiers; no lab appliance has it",
+        "first_seen": "2026-12-13",
+        "last_confirmed": null,
+        "reason_excluded": null,
+        "notes": "Not seen live: only a scripted server tests this row."
+      }
+    ]
   },
   "queries": [
     {
@@ -6266,6 +6319,30 @@ final class SmartWireCatalog
       "last_confirmed": "2026-12-12",
       "reason_excluded": null,
       "notes": "One external table: _v_external joined with _v_extobject (RELID = OBJID; EXTOBJNAME is the DATAOBJECT path) and _v_table (the comment). No row means no such external table. Live facts (7.2 and 11.2): NPS fills a default for an option that the CREATE does not give (DELIM '|', DATESTYLE 'YMD', NULLVALUE 'NULL', QUOTEDVALUE 'NO', BOOLSTYLE '1_0', TIMESTYLE '24HOUR', DATEDELIM '-', TIMEDELIM ':', DATETIMEDELIM ' ', MERIDIANDELIM ' ', LOGDIR '/tmp', MAXERRORS 1, SOCKETBUFSIZE 8388608, RECORDDELIM newline, FORMAT 'TEXT', COMPRESS 'FALSE', ENCODING 'INTERNAL'). A BOOLEAN option reads back true, or NULL for FALSE and for not given. REMOTESOURCE reads back upper case ('ODBC') or NULL. DELIMITER '\\t' and DELIMITER 9 both store a TAB character; RECORDDELIM '\\r\\n' stores the 4 characters as typed. Normalisations: DATEDELIM '', TIMEDELIM '', DATETIMEDELIM '' and MERIDIANDELIM '' read back as NULL, so COALESCE gives '' (NULL here means 'empty', not 'default'); NULLVALUE '' and RECORDDELIM '' read back as '', so the rule tests NULLVALUE_GIVEN and RECORDDELIM_GIVEN and not the text; the default RECORDDELIM (a newline) reads as NULL so that the DDL does not repeat a newline as text. TIMEROUNDNANOS TRUE reads back as TIMEEXTRAZEROS true: the catalog cannot tell the two options apart. OTHER_OPTIONS is 'SET' when an option that the DDL rule does not render has a value (REJECTFILE, CODESET, DISTSTATS, NULLINDICATOR, LAYOUT, LOGFILE, BADFILE, RECORDLENGTH and, on NPS 11, CLOUD_CONNSTRING); NPS refuses LOGFILE and BADFILE ('not yet supported') and RECORDLENGTH for the TEXT format (live). DATAOBJECT_QUOTE is 'YES' when the path holds a single quote: NPS stores such a path one character short ('/tmp/a''b''c.dat' reads back as /tmp/a'b'c.da, live 7.2 and 11.2), so the catalog does not hold the path and the DDL rule refuses the table. NPS 7.2 has no CLOUD_CONNSTRING column, and it reads MAXERRORS 0 back as NULL (NPS 11 reads 0, live 11.2; both fill 1 when the option is not given, live), so COALESCE gives 0."
+    },
+    {
+      "key": "identifier_case",
+      "rule_order": 10,
+      "is_active": true,
+      "status": "enabled",
+      "min_nps": "7.2",
+      "max_nps": null,
+      "view": null,
+      "xdb_view": null,
+      "empty_means": "not_found",
+      "sql": "SELECT identifier_case",
+      "params": [],
+      "columns": [
+        "identifier_case"
+      ],
+      "used_by": [
+        "identifier_folds"
+      ],
+      "source": "live run 2026-12-13 on NPS 7.2.1.11-P2 and 11.2.1.10",
+      "first_seen": "2026-12-13",
+      "last_confirmed": "2026-12-13",
+      "reason_excluded": null,
+      "notes": "Gives 'UPPERCASE' on both lab appliances. The column is IDENTIFIER_CASE; an alias 'AS identifier_case' is a syntax error on NPS (a keyword). The section identifier_folds says what a driver does with the value."
     }
   ],
   "ddl": {
@@ -6925,7 +7002,7 @@ final class SmartWireCatalog
       }
     ],
     "export": {
-      "_about": "The order of a DDL export of one schema (CATALOG-AND-LOAD.md section 5). The export holds six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries, materialized views or other kinds, and it does not refuse a schema that holds them. First the reader runs 'schema_check': it runs that 'list_query' with its 'list_args' and 'list_values' (as below) and needs a row whose 'match_field' equals the schema exactly; no such row is a not-found error (a schema that does not exist, or a name in the wrong case: NPS keeps names in upper case unless they were quoted). An empty or missing schema name is an error. Then the reader takes the rows of 'order' in rule_order that are active and whose version range holds the server version. An 'objects' filter is a list of kinds; the reader folds each kind to lower case. A filter that is a plain string, holds a value that is not text, or is empty is an error, and a kind in the filter with no such row is an error. For each row it runs 'list_query' with these parameters: each 'list_args' entry {param: argument} gives the export argument 'schema' or 'database' (an argument that goes to a 'like' parameter is escaped with parameter_contract.like_escape, so it matches the name exactly; an argument that is None is not given); each 'list_values' entry {param: value} gives the value as it is. With 'sort_field', the rows are sorted by that column, ascending, and rows with the same value keep the list order; without it they keep the order of the list query. For each listed row it renders the DDL object 'object' with the parameters 'ddl_params' {DDL param: list column}. The statements of the objects follow one another in that order. A DDL rule that refuses a listed object (a guard) or does not find it is an error that names the object; the export never skips a listed object and never returns a partial list. An existing schema with no object of the six kinds gives an empty list. Each object is at most once in the list.",
+      "_about": "The order of a DDL export of one schema (CATALOG-AND-LOAD.md section 5). The export holds six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries, materialized views or other kinds, and it does not refuse a schema that holds them. First the reader runs 'schema_check': it runs that 'list_query' with its 'list_args' and 'list_values' (as below) and needs a row whose 'match_field' equals the schema exactly; no such row is a not-found error (a schema that does not exist; the reader has folded a plain name first, see identifier_folds, so 'admin' finds ADMIN and the quoted name '\"admin\"' finds no schema on an UPPERCASE system). An empty or missing schema name is an error. Then the reader takes the rows of 'order' in rule_order that are active and whose version range holds the server version. An 'objects' filter is a list of kinds; the reader folds each kind to lower case. A filter that is a plain string, holds a value that is not text, or is empty is an error, and a kind in the filter with no such row is an error. For each row it runs 'list_query' with these parameters: each 'list_args' entry {param: argument} gives the export argument 'schema' or 'database' (an argument that goes to a 'like' parameter is escaped with parameter_contract.like_escape, so it matches the name exactly; an argument that is None is not given); each 'list_values' entry {param: value} gives the value as it is. With 'sort_field', the rows are sorted by that column, ascending, and rows with the same value keep the list order; without it they keep the order of the list query. For each listed row it renders the DDL object 'object' with the parameters 'ddl_params' {DDL param: list column}. The statements of the objects follow one another in that order. A DDL rule that refuses a listed object (a guard) or does not find it is an error that names the object; the export never skips a listed object and never returns a partial list. An existing schema with no object of the six kinds gives an empty list. Each object is at most once in the list.",
       "schema_check": {
         "list_query": "schemas",
         "list_args": {
@@ -6936,7 +7013,7 @@ final class SmartWireCatalog
           "min_schemaid": 0
         },
         "match_field": "schema",
-        "notes": "NPS compares schema names with LIKE case by case: 'admin' does not find ADMIN (live 7.2 and 11.2). min_schemaid 0 lets the check find every schema that exists."
+        "notes": "NPS compares schema names with LIKE case by case: a name that reaches this query as 'admin' does not find ADMIN (live 7.2 and 11.2). The named export_ddl function folds a plain name first (identifier_folds), so 'admin' finds ADMIN and '\"admin\"' does not. min_schemaid 0 lets the check find every schema that exists."
       },
       "order": [
         {
