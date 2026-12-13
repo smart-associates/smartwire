@@ -67,7 +67,17 @@ public sealed class SmartWireCatalog
     internal CatalogStatement BuildFor(string key, IReadOnlyDictionary<string, object?>? parameters, int[] version)
         => CatalogQueries.Build(_doc.Query(key ?? throw new ArgumentNullException(nameof(key)), version), parameters, SmartWireCommand.Literal);
 
-    private async ValueTask<DataTable> FetchA(CatalogStatement st, bool async, CancellationToken ct)
+    /// <summary>Batch B2 (bulk load): the rows of the catalog 'columns'
+    /// query for a relation, with the names as NPS stores them (the load
+    /// folds before), or null when the relation does not exist. Any other
+    /// failure throws.</summary>
+    internal async ValueTask<DataTable?> ColumnsOrNullA(string schema, string relation, bool async, CancellationToken ct)
+    {
+        var t = await FetchA(Build("columns", P(("schema", schema), ("relation", relation))), async, ct, checkRows: false).ConfigureAwait(false);
+        return t.Rows.Count == 0 ? null : t;
+    }
+
+    private async ValueTask<DataTable> FetchA(CatalogStatement st, bool async, CancellationToken ct, bool checkRows = true)
     {
         string key = CatalogQueries.Str(st.Row, "key") ?? "?";
         var t = new DataTable(key) { Locale = CultureInfo.InvariantCulture };
@@ -90,7 +100,7 @@ public sealed class SmartWireCatalog
         {
             if (async) await r.DisposeAsync().ConfigureAwait(false); else r.Dispose();
         }
-        CatalogQueries.CheckRows(st.Row, t.Rows.Count);
+        if (checkRows) CatalogQueries.CheckRows(st.Row, t.Rows.Count);
         t.AcceptChanges();
         return t;
     }

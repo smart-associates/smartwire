@@ -1006,6 +1006,106 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>True while a transaction is open on this connection.</summary>
     public bool InTransaction => _inTx;
 
+    /// <summary>Batch B2: a statement of the open transaction failed.</summary>
+    internal bool TxFailed => _txFailed;
+
+    // ---- batch B2: the bulk load (CATALOG-AND-LOAD.md section 7) --------------
+
+    /// <summary>
+    /// Load rows from memory into a table through ONE external-table
+    /// statement (<c>INSERT INTO t SELECT * FROM EXTERNAL '&lt;file&gt;'</c>)
+    /// from a private temporary file. Each row is an array of values in the
+    /// order of the columns: <paramref name="columns"/>, or the columns of
+    /// the existing table. For a new table a column with a type uses it; a
+    /// column with no type takes its type from the rules of bulk-load.json
+    /// (every value counts). For an existing table its types decide. A plain
+    /// name folds to the case of the server (<c>orders</c> loads ORDERS); a
+    /// name in double quotes keeps its case. <paramref name="schema"/> null
+    /// is the current schema. <paramref name="maxErrors"/> is the number of
+    /// bad rows that the load may leave out (0: one bad row fails the load).
+    /// With no open transaction the load runs CREATE TABLE and the INSERT in
+    /// one transaction of its own; in the caller's transaction it never
+    /// commits. A table that the load created does not stay after a failed
+    /// load. The result counts the rows from the command tag of the INSERT.
+    /// </summary>
+    /// <exception cref="ArgumentException">A name, a column list or a row
+    /// is not usable; nothing was sent to the server.</exception>
+    /// <exception cref="SmartWireException">The load failed. SQLSTATE 22000:
+    /// the server refused more rows than maxErrors allows
+    /// (<see cref="SmartWireException.BadRows"/> names them).</exception>
+    public SmartWireLoadResult LoadRows(string table, IEnumerable<object?[]> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0)
+        => LoadRowsA(table, rows, null, columns, schema, create, maxErrors, false, default).GetAwaiter().GetResult();
+
+    /// <summary>Load mapping rows: each row maps a column name to its value.
+    /// With no <paramref name="columns"/> the names are the keys of the first
+    /// row, and every row must have exactly these keys. See
+    /// <see cref="LoadRows(string, IEnumerable{object?[]}, IEnumerable{SmartWireLoadColumn}?, string?, SmartWireLoadCreate, int)"/>.</summary>
+    public SmartWireLoadResult LoadRows(string table, IEnumerable<IReadOnlyDictionary<string, object?>> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0)
+        => LoadRowsA(table, null, rows, columns, schema, create, maxErrors, false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of LoadRows (array rows).</summary>
+    public Task<SmartWireLoadResult> LoadRowsAsync(string table, IEnumerable<object?[]> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0, CancellationToken cancellationToken = default)
+        => LoadRowsA(table, rows, null, columns, schema, create, maxErrors, true, cancellationToken).AsTask();
+
+    /// <summary>The async form of LoadRows (mapping rows).</summary>
+    public Task<SmartWireLoadResult> LoadRowsAsync(string table, IEnumerable<IReadOnlyDictionary<string, object?>> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0, CancellationToken cancellationToken = default)
+        => LoadRowsA(table, null, rows, columns, schema, create, maxErrors, true, cancellationToken).AsTask();
+
+    /// <summary>
+    /// Load a CSV file into a table. The file is UTF-8 (a BOM is removed).
+    /// <paramref name="header"/> true: the first record names the columns,
+    /// and <paramref name="columns"/> replaces those names. An unquoted empty
+    /// field is NULL; a quoted empty field ("") is the empty string. For a
+    /// new table the type of each column comes from the text rules and the
+    /// type rules of bulk-load.json: the load reads EVERY row of the file
+    /// before it decides. A bad row names its CSV line. The other rules are
+    /// those of LoadRows.
+    /// </summary>
+    public SmartWireLoadResult LoadCsv(string table, string path, bool header = true, char delimiter = ',', char? quote = '"',
+        IEnumerable<SmartWireLoadColumn>? columns = null, string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0)
+        => LoadCsvA(table, path, header, delimiter, quote, columns, schema, create, maxErrors, false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of <see cref="LoadCsv"/>.</summary>
+    public Task<SmartWireLoadResult> LoadCsvAsync(string table, string path, bool header = true, char delimiter = ',', char? quote = '"',
+        IEnumerable<SmartWireLoadColumn>? columns = null, string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0,
+        CancellationToken cancellationToken = default)
+        => LoadCsvA(table, path, header, delimiter, quote, columns, schema, create, maxErrors, true, cancellationToken).AsTask();
+
+    private async ValueTask<SmartWireLoadResult> LoadRowsA(string table, IEnumerable<object?[]>? seq, IEnumerable<IReadOnlyDictionary<string, object?>>? maps,
+        IEnumerable<SmartWireLoadColumn>? columns, string? schema, SmartWireLoadCreate create, int maxErrors, bool async, CancellationToken ct)
+    {
+        BulkLoad.CheckCommon(table, schema, create, maxErrors);
+        var given = BulkLoad.ParseColumns(columns);
+        if (seq is null && maps is null) throw new ArgumentNullException("rows", "LoadRows: rows must not be null");
+        var seqList = seq is null ? null : seq as IReadOnlyList<object?[]> ?? seq.ToList();
+        var mapList = maps is null ? null : maps as IReadOnlyList<IReadOnlyDictionary<string, object?>> ?? maps.ToList();
+        List<string>? names = null;
+        if (mapList is { Count: > 0 } && given is null)
+            names = (mapList[0] ?? throw new ArgumentException("LoadRows: row 1 is null")).Keys.ToList();
+        return await BulkLoad.LoadA(this, new RowsSource(seqList, mapList), table, schema, create, maxErrors, given, names, async, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask<SmartWireLoadResult> LoadCsvA(string table, string path, bool header, char delimiter, char? quote,
+        IEnumerable<SmartWireLoadColumn>? columns, string? schema, SmartWireLoadCreate create, int maxErrors, bool async, CancellationToken ct)
+    {
+        BulkLoad.CheckCommon(table, schema, create, maxErrors);
+        var given = BulkLoad.ParseColumns(columns);
+        ArgumentNullException.ThrowIfNull(path);
+        if (delimiter is '\r' or '\n')
+            throw new ArgumentException("LoadCsv: the delimiter must not be CR or LF", nameof(delimiter));
+        if (quote is '\r' or '\n')
+            throw new ArgumentException("LoadCsv: the quote must not be CR or LF", nameof(quote));
+        if (quote == delimiter)
+            throw new ArgumentException("LoadCsv: the quote and the delimiter must differ", nameof(quote));
+        var src = new CsvSource(path, header, delimiter, quote, LoadRules.Shipped.Section("csv_rules"));
+        var names = src.HeaderNames(wanted: given is null);
+        return await BulkLoad.LoadA(this, src, table, schema, create, maxErrors, given, names, async, ct).ConfigureAwait(false);
+    }
+
     internal const string RolledBackNotCommitted = "the transaction was rolled back, not committed";
 
     /// <summary>#248: the error for a connection lost during the COMMIT

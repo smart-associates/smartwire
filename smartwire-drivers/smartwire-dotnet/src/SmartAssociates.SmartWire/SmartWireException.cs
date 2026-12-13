@@ -36,4 +36,12 @@ public sealed class SmartWireException : DbException
     /// (SQLSTATE 22021) and the server statement did not fail. A data
     /// reader that was closed before the row does not throw this error.</summary>
     internal bool DecodeOnly { get; init; }
+
+    /// <summary>Batch B2 (bulk load): the rows that the server logged as bad
+    /// in a failed load (<see cref="SmartWireConnection.LoadRows(string, IEnumerable{object?[]}, IEnumerable{SmartWireLoadColumn}?, string?, SmartWireLoadCreate, int)"/>).
+    /// Empty for every other error.</summary>
+    public IReadOnlyList<SmartWireBadRow> BadRows { get; init; } = Array.Empty<SmartWireBadRow>();
+
+    /// <summary>Batch B2: the number of rows that a failed load sent, else null.</summary>
+    public long? RowsSent { get; init; }
 }

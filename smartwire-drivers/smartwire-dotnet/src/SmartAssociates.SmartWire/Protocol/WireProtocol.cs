@@ -2915,6 +2915,43 @@ public sealed class WireProtocol : IDisposable
         _extRefused ??= message;   // keep the FIRST reason
     }
 
+    // ---- batch B2: the file guard of the bulk load ---------------------------
+
+    /// <summary>CATALOG-AND-LOAD.md section 7: during a load statement of the
+    /// load helper, the server may read ONLY the helper's own file, and may
+    /// write its log files only into the private work directory of that
+    /// file. Any other file and any unload is refused, and the statement
+    /// fails after 'Z'. Null when no load runs.</summary>
+    private string? _loadFile, _loadDir;
+    private bool _loadServed;
+
+    /// <summary>Start the guard for one load statement. <paramref name="file"/>
+    /// is the full path that the INSERT names.</summary>
+    internal void LoadExpect(string file)
+    {
+        _loadFile = file;
+        _loadDir = Path.GetDirectoryName(file);
+        _loadServed = false;
+    }
+
+    /// <summary>End the guard. True when the server read the helper's file
+    /// to its end (the driver sent DONE).</summary>
+    internal bool LoadExpectEnd()
+    {
+        bool served = _loadServed;
+        _loadFile = _loadDir = null;
+        _loadServed = false;
+        return served;
+    }
+
+    /// <summary>The full form of a path that the server names, for the
+    /// guard's comparison; null when the path cannot be resolved.</summary>
+    private static string? FullOrNull(string path)
+    {
+        try { return Path.GetFullPath(path); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException) { return null; }
+    }
+
     /// <summary>
     /// Resolve a server-supplied external-table path and confirm it stays inside
     /// LocalDataDir. Returns null when the path is refused.
@@ -3567,7 +3604,16 @@ public sealed class WireProtocol : IDisposable
         // the bytes nowhere, so nothing lands outside the allowlist. The statement
         // fails at 'Z'.
         // Stream.Null, not a temp file: a refusal must not leave litter on disk.
-        string? target = CheckedExtTabPath(path);
+        string? target;
+        if (_loadFile is not null)
+        {
+            // Batch B2: a load of the helper's own file writes no client
+            // file. An unload that the server asks for in that statement gets
+            // nothing written (Stream.Null), and the statement fails at 'Z'.
+            ExtRefuse($"unload refused: the server asked to write \"{path}\" during a load from the driver's own temporary file; that statement writes no client file");
+            target = null;
+        }
+        else target = CheckedExtTabPath(path);
         string? before = _extRefused;
         Stream f = target is null
             ? Stream.Null
@@ -3679,6 +3725,15 @@ public sealed class WireProtocol : IDisposable
         if (blockSize <= 0 || blockSize > MaxBlockBytes)
             throw new SmartWireException($"external table load: server block size {blockSize} is out of range");
         string path = Encoding.UTF8.GetString(name.ToArray());
+        if (_loadFile is { } expected && FullOrNull(path) != expected)
+        {
+            // Batch B2: the load helper wrote exactly one file for this
+            // statement. Any other file that the server names is refused,
+            // also when LocalDataDir is not set: a server must not read
+            // other client files through the helper.
+            ExtLoadRefused(path, $"the load helper sent the file \"{expected}\", and the server asked for \"{path}\"");
+            return;
+        }
         string? loadFrom = CheckedExtTabPath(path);
         if (loadFrom is null)
         {
@@ -3758,6 +3813,8 @@ public sealed class WireProtocol : IDisposable
             }
             _s.Write(I32(EXTAB_SOCK_DONE));
             _s.Flush();
+            // Batch B2: the load helper checks that the server read its file.
+            if (_loadFile is not null) _loadServed = true;
         }
         finally { _extSending = false; }
     }
@@ -3890,10 +3947,28 @@ public sealed class WireProtocol : IDisposable
         Stream f = Stream.Null;
         string? skipped = null;
         string? keep = _extRefused;
+        string? loadRefusal = null;
         _extRefused = null;
         try
         {
-            if (LocalDataDir is not null)
+            if (_loadDir is not null)
+            {
+                // Batch B2: during a load of the helper's file the server
+                // writes its log files only into the private work directory
+                // (the LOGDIR of the statement). Another place is refused:
+                // the stream goes to Stream.Null, and the statement fails at
+                // 'Z', so the load fails and its transaction rolls back.
+                string? full = FullOrNull(path);
+                bool inside = full is not null && file.IndexOfAny(new[] { '/', '\\' }) < 0
+                    && file is not ("." or "..") && Path.GetDirectoryName(full) == _loadDir;
+                if (inside) path = full!;
+                else
+                {
+                    loadRefusal = $"external table: the server asked to write the log file \"{path}\" outside the work directory \"{_loadDir}\" of the load; the driver refuses it";
+                    ExtRefuse(loadRefusal);
+                }
+            }
+            else if (LocalDataDir is not null)
             {
                 string bare = Path.GetFileName(file.Replace('\\', '/'));
                 path = Path.Combine(LocalDataDir, bare);
@@ -3935,6 +4010,7 @@ public sealed class WireProtocol : IDisposable
         }
         if (_extRefused is not null) { skipped = _extRefused; f = Stream.Null; }
         _extRefused = keep;
+        if (loadRefusal is not null) ExtRefuse(loadRefusal);   // batch B2: this one fails the statement
         using (f)
         {
             while (true)

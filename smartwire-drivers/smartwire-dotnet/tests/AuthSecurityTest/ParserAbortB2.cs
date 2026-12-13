@@ -44,6 +44,7 @@ internal static class ParserAbortB2
 
     public static void Run()
     {
+        using var tmp = new PrivateTemp("ParserAbortB2");
         string dir = Directory.CreateTempSubdirectory("dnb2x-").FullName;
         try
         {

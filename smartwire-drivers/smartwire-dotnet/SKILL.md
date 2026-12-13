@@ -60,6 +60,23 @@ Small API: `conn.OnConnect`, `SmartWireConnection.GetPoolStats`,
 `cmd.StatusMessage`, `CommandType.StoredProcedure`; transactions are the
 ADO.NET `BeginTransaction()` / `Commit()` / `Dispose()`.
 
+## Bulk load (`LoadRows`, `LoadCsv`)
+`conn.LoadRows(table, rows, columns, schema, create, maxErrors)` and
+`conn.LoadCsv(table, path, header, delimiter, quote, columns, ...)` (each with
+an `Async` form) load through ONE external-table INSERT from a private
+temporary file. Rules: the embedded `bulk-load.json` (byte-equal copy of
+`smartwire-drivers/bulk-load.json`). Names fold with `Catalog.FoldName`; a
+plain dotted name, an empty quoted name and a stray quote throw
+`ArgumentException` before any statement. `maxErrors` sends MAXERRORS
+`maxErrors + 1`; too many bad rows: SQLSTATE 22000 with `BadRows`; other server
+errors keep their SQLSTATE. No open transaction: CREATE + INSERT in an own
+transaction; in the caller's transaction: never commits. During the INSERT the
+wire serves only the helper's file and takes logs only into its work
+directory (`WireProtocol.LoadExpect`). Example:
+`conn.LoadRows("orders", rows, new SmartWireLoadColumn[] { "id", ("amount", "NUMERIC(12,2)") })`.
+Offline tests: `tests/AuthSecurityTest/LoadB2.cs` (fake NPS in `LoadB2Fake.cs`);
+live: `tests/LiveB2`.
+
 ## Build / test
 ```bash
 dotnet build src/SmartAssociates.SmartWire

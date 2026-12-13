@@ -78,7 +78,7 @@ internal sealed class CatalogQueries
         return 0;
     }
 
-    private static bool InRange(JsonElement row, int[] version)
+    internal static bool InRange(JsonElement row, int[] version)
     {
         if (Str(row, "min_nps") is { } lo && ComparePrefix(version, ParseVersion(lo)) < 0) return false;
         if (Str(row, "max_nps") is { } hi && ComparePrefix(version, ParseVersion(hi)) > 0) return false;

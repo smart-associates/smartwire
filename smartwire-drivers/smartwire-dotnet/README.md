@@ -758,6 +758,90 @@ CLR type that `GetFieldType` gives:
   ends at its own `*/`, as on NPS.
 - `CommandType.TableDirect` throws; `CommandType.StoredProcedure` works.
 
+## Bulk load (batch B2)
+
+`LoadRows` and `LoadCsv` load many rows with ONE external-table statement
+(`INSERT INTO t SELECT * FROM EXTERNAL '<file>' ... USING (...)`) from a
+private temporary file. The rules come from the embedded `bulk-load.json`, a
+copy of the file that every SmartWire driver shares. Each method has an
+`Async` form.
+
+```csharp
+// Rows from memory: a new table gets its column types from the values.
+var r = conn.LoadRows("orders",
+    new List<object?[]> { new object?[] { 1, "a", 9.5m }, new object?[] { 2, null, 12m } },
+    columns: new SmartWireLoadColumn[] { "id", "name", ("amount", "NUMERIC(12,2)") });
+Console.WriteLine($"{r.Inserted} of {r.Sent} rows into {r.Table}");
+
+// A CSV file with a header line.
+var c = conn.LoadCsv("orders", "/data/orders.csv", maxErrors: 10);
+foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}: {bad.Reason}");
+```
+
+- **Names.** A plain name folds to the case of the server (`orders` loads
+  ORDERS, `straße` loads STRAßE); a name in double quotes keeps its case. The
+  load uses `Catalog.FoldName`, the one fold of the driver. The load refuses
+  these names before any statement, with `ArgumentException`: an empty quoted
+  name, a plain name with a double quote, a quoted name that is not complete,
+  and a plain name with a `.` (`sales.orders`): give `schema: "sales"` or
+  write `"\"sales.orders\""`. Two column names that fold to one name are
+  refused before any file or statement.
+- **Rows.** `LoadRows` takes `object?[]` rows (in the order of `columns`, or
+  of the columns of an existing table) or mapping rows
+  (`IReadOnlyDictionary<string, object?>`; every row must have the same
+  keys). Values: integers, `decimal`, `float`, `double`, `bool`, `DateTime`,
+  `DateTimeOffset` with offset zero, `DateOnly`, `TimeOnly`, `TimeSpan` (a
+  time of day), `string`, `char`, `Guid` and `byte[]`. Another type, a NUL
+  character, a time with a part smaller than a microsecond, an infinite value
+  for a REAL column and a character that a VARCHAR column (LATIN9) cannot
+  hold throw a `SmartWireException` that names the row and the column. The
+  load never changes or drops a value in silence.
+- **CSV.** The file is UTF-8 (a BOM is removed). An unquoted empty field is
+  NULL; a quoted empty field (`""`) is the empty string. Empty lines are
+  skipped. For a new table the load reads every row before it picks the
+  types. An error and a bad row name the CSV line.
+- **New table.** `create: SmartWireLoadCreate.IfMissing` (the default)
+  creates a missing table, `Never` throws (SQLSTATE 42P01). A column with a
+  type in `columns` uses it; a column without one takes the type from the
+  values (`BIGINT`, `NUMERIC(p,s)`, `DOUBLE PRECISION`, `BOOLEAN`, `DATE`,
+  `TIMESTAMP`, `TIME`, `NVARCHAR(n)`, `VARBINARY(n)`). An empty load with a
+  column that has no type throws. For an existing table its types decide.
+- **Bad rows.** `maxErrors: 0` (the default): one bad row fails the load and
+  nothing is inserted. `maxErrors: n`: up to n bad rows are left out, and
+  `Rejected` and `BadRows` count and name them. When the server refuses more
+  rows than `maxErrors` allows, the error has SQLSTATE 22000 and
+  `SmartWireException.BadRows`. Any other server error (a cancel: 57014)
+  keeps its own SQLSTATE, with the logged bad rows attached.
+- **Transactions.** With no open transaction the load runs CREATE TABLE and
+  the INSERT in one transaction of its own: a failure leaves neither the
+  table nor rows. In your transaction (`BeginTransaction()`) the load never
+  commits; after a failed load call `Rollback()`.
+- **Files.** The temporary directory (mode 0700 on Unix; the user's
+  temporary directory on Windows) and the file (mode 0600) are inside
+  `LocalDataDir` when it is set. During the load the driver sends only that
+  file, and the server may write its log files only into that directory. A
+  request for another file, an unload and a log file in another place are
+  refused, and the load fails. The directory is deleted after the server
+  answer is read to its end, also after a cancel; a failed delete is a
+  WARNING. A log file that the driver cannot write is a WARNING, not an
+  error. The path in the SQL is a plain platform path (no `\\?\` prefix on
+  Windows).
+- **Count.** `Inserted` comes from the command tag of the INSERT, never from
+  the number of rows sent. A tag that gives fewer rows than were sent, with
+  no bad row allowed, is an error.
+
+### Release notes: behaviour changes in batch B2
+
+- A `--` comment now ends at the first CR or LF in every SQL scanner of the
+  driver, as on NPS. Before, the scanners waited for LF: code after a bare
+  CR looked like a comment, so a `;` passed the DDL check and an `@name`
+  after a CR inside a server literal was bound. Such a text now throws as an
+  unterminated literal before it is sent.
+- When the bad rows of an external-table load reach MAXERRORS, the driver
+  now reads the server answer to its end, throws the server error and keeps
+  the connection. Before, it closed the connection in the middle of the
+  answer (on NPS 7.2 that can restart the appliance).
+
 ## Client type and REMOTESOURCE (#107)
 
 Since 0.2.7 the driver announces client type 2 (ODBC), as every other
