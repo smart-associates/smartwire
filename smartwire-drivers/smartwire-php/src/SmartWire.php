@@ -1918,16 +1918,17 @@ final class SmartWire
      * a site added (setCatalog()).
      *
      * Rules of the parameters (the file is the contract):
-     * - A name is the name as NPS stores it: an unquoted name is upper
-     *   case, a quoted name keeps its case. The driver does not fold the
-     *   case and adds the quotes itself.
+     * - This generic call takes a name as NPS stores it: an unquoted name
+     *   is upper case, a quoted name keeps its case. It does not fold the
+     *   case and adds the quotes itself. The named methods (tables(),
+     *   columns(), ...) fold a plain name first; see foldName().
      * - A parameter that is absent or null takes its default; for a
      *   pattern that is '%', which matches every name.
      * - A pattern is an NPS LIKE pattern. '_' matches any one character and
      *   backslash is the escape character: 'I952\_T' matches only I952_T.
      * - 'database' reads the catalog of another database.
      *
-     * A failed read throws. A query for one object (columns(), the DDL
+     * A failed read throws. A query for one object (columns(), keys(), the DDL
      * sources) throws with SQLSTATE 42704 when the object does not exist;
      * it never gives an empty list for it.
      *
@@ -2192,8 +2193,10 @@ final class SmartWire
 
     /**
      * (#952) The DDL of one object as one text: the statements of
-     * ddlStatements(), each on a new line. $name is the object name as NPS
-     * stores it. $arguments is needed for a procedure, and $database for a
+     * ddlStatements(), each on a new line. $schema, $name and $database are
+     * names as an SQL statement reads them (a plain name folds to the
+     * identifier_case of the server, a name in double quotes keeps its case;
+     * see foldName()). $arguments is needed for a procedure, and $database for a
      * sequence.
      *
      *     echo $nz->ddl('table', 'ADMIN', 'ORDERS');
@@ -2227,9 +2230,10 @@ final class SmartWire
      * The export holds six kinds: sequence, table, external_table, view,
      * procedure and synonym. It does not export functions, aggregates,
      * libraries or materialized views, and a schema that holds them is not
-     * an error. $schema is the name as NPS stores it (upper case unless it
-     * was quoted). A schema that does not exist, or a name in the wrong
-     * case, throws with SQLSTATE 42704. $database null is the current
+     * an error. $schema and $database are names as an SQL statement reads them: a
+     * plain name folds to the identifier_case of the server ('admin' finds
+     * ADMIN), a name in double quotes keeps its case ('"admin"' finds no
+     * schema on an UPPERCASE system). A schema that does not exist throws with SQLSTATE 42704. $database null is the current
      * database. $objects limits the kinds (case does not matter); an empty
      * list, a value that is not a list of text or an unknown kind throws.
      * A rule that refuses a listed object, or a listed object that is

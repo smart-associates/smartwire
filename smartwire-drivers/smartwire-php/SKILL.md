@@ -55,7 +55,16 @@ $statements = $nz->exportDdl('ADMIN', null, ['table', 'view']); // order comes f
 `exportDdl()` exports six kinds (sequence, table, external_table, view,
 procedure, synonym). A missing schema throws `42704`. An empty `objects` list
 throws. A refused object stops the export and is named in the error.
-Test: `test/catalog_952_test.php` (offline). Live: `test/catalog_ext_live.php`.
+Names follow SQL: a plain name folds to the server's `identifier_case`
+(`$nz->exportDdl('admin')` exports ADMIN; `columns('admin','orders')` reads
+ADMIN.ORDERS); `'"Orders"'` keeps its case. `catalogQuery()` does not fold.
+`foldName()` is the one fold function. A raw catalog fragment with a `;`
+outside literals, an open literal, a trailing `--` comment, or `END_PROC` in
+a body is refused (#944); `/* */` nests and `--` ends at CR or LF.
+Small API: `transaction($fn)` refuses nesting and `commit()`, `rollBack()` or
+COMMIT/ROLLBACK SQL inside; `connect(..., onConnect: fn)`; `statusMessage()`.
+Tests: `test/catalog_952_test.php`, `test/catalog_names_b1_test.php`,
+`test/api_b1_test.php` (offline). Live: `test/catalog_ext_live.php`, `test/b1_live.php`.
 
 ## Test
 ```bash

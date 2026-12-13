@@ -111,8 +111,9 @@ foreach (array_filter(explode(',', getenv('SMARTWIRE_TEST_HOSTS'))) as $i => $ho
         $only = $mine($nz->exportDdl($S, $db, ['VIEW']));
         check(count($only) === 1 && str_starts_with($only[0], 'CREATE OR REPLACE VIEW'), 'a filtered export (objects = [VIEW]) gives the view only');
         $msg = null;
-        try { $nz->exportDdl(strtolower($S), $db); } catch (SmartWireException $e) { $msg = $e->getSqlState(); }
-        check($msg === '42704', 'a schema name in the wrong case is not found (42704)');
+        // A plain lower-case name folds to the schema (names rule); the same name in double quotes is the exact name.
+        try { $nz->exportDdl('"' . strtolower($S) . '"', $db); } catch (SmartWireException $e) { $msg = $e->getSqlState(); }
+        check($msg === '42704', 'a quoted schema name in the wrong case is not found (42704)');
         $msg = null;
         try { $nz->exportDdl($S, $db, []); } catch (SmartWireException $e) { $msg = $e->getMessage(); }
         check($msg !== null && str_contains($msg, 'objects is empty'), 'an empty objects list is an error');

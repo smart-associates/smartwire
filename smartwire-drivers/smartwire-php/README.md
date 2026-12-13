@@ -469,6 +469,20 @@ The methods call the C transaction API (`smartwire_begin()`, `smartwire_commit()
 - `inTransaction()` is true for `TX_ACTIVE` and `TX_FAILED`.
 - `transaction($fn)` commits when `$fn` returns and rolls back when it throws. A failed roll-back is logged at WARNING and never hides the exception of `$fn`.
 - A client decode error (SQLSTATE `22021`) does not fail the transaction. A server error does.
+- `transaction($fn)` needs a clean start. A nested `transaction()`, and a call with a transaction already open (also a failed one), throw `25001` and run nothing, because NPS has no savepoints. Inside `$fn`, `commit()`, `rollBack()`, `beginTransaction()` and a `COMMIT`, `END`, `ROLLBACK` or `ABORT` in the SQL text throw and send nothing: only the end of the block ends the transaction. If a statement of the block failed and `$fn` caught the error, the commit at the end sends ROLLBACK and throws `40000`.
+
+### On connect and the status message
+
+```php
+$nz = SmartWire::connect($host, $db, $user, $pw, onConnect: function (SmartWire $c) {
+    $c->query('SELECT CURRENT_SCHEMA');                // runs after the login, before connect() returns
+});
+echo $nz->statusMessage();                            // the command tag of the last statement, e.g. "INSERT 0 5"
+```
+
+- `onConnect` gets the new connection. If it throws, the driver closes the connection and the exception goes to the caller. If it leaves a transaction open, the driver closes the connection and throws `25001`: call `commit()` or `rollBack()` in it. A value that is not callable throws a `TypeError` before any network I/O.
+- `statusMessage()` is the tag of the last statement (the tag of the last one of several). It is `null` before the first statement, after a failed statement and after a stream.
+- PHP has no cursor object and no connection pool in this driver, so `callproc`, `rownumber` and pool statistics do not apply.
 
 ## Session settings per connection (#985)
 
@@ -591,15 +605,17 @@ $statements = $nz->exportDdl('ADMIN', null, ['table', 'view']); // only these ki
 ```
 
 - Each row is an array keyed by lower-case column names. An integer, an object id and a BOOLEAN column give `int` and `bool`; `null` is SQL NULL.
-- A name is the name as NPS stores it: an unquoted name is upper case (`ORDERS`), a quoted name keeps its case (`Orders`). The driver does not fold the case. It quotes each name itself, so do not add quotes.
+- A name follows the SQL rule. A plain name folds to the `identifier_case` of the server (upper case on both lab appliances): `$nz->columns('admin', 'orders')` reads ADMIN.ORDERS, and `$nz->exportDdl('admin')` exports ADMIN. A name in double quotes keeps its case, and `""` inside is one quote: `'"Orders"'` is `Orders`, `'"O\'Brien"'` is `O'Brien`. A quoted name that is not complete (`'"abc'`) is an error, and so is an `identifier_case` that the file does not know. A LIKE pattern follows the same rule; the escape character stays. A number, an object type and the `$arguments` of a procedure stay as given. `catalogQuery()` does not fold: it takes a name as NPS stores it. The driver quotes each name itself, so do not add SQL quotes. `$nz->foldName($name)` gives the folded name, and `$nz->identifierCase()` the value that the server reported, read once for each connection. The fold keeps a character that has no one-character upper case (NPS stores `icx_straße` as `ICX_STRAßE`). A plain name with a character that is not ASCII needs the PHP extension mbstring: without it the call throws, and a quoted name still works.
 - A pattern is an NPS LIKE pattern. `_` matches any one character, and backslash is the escape character: `'ORD\_1'` matches only `ORD_1`. No pattern (or `null`) matches every name.
 - The last argument `$database` of each method reads the catalog of another database.
 - The table DDL has the columns, types, NOT NULL, DEFAULT, primary, unique and foreign keys, DISTRIBUTE ON and ORGANIZE ON, then one COMMENT ON statement for each comment. `ddl()` gives one text. `ddlStatements()` gives the list of statements. For a procedure, give the `arguments` text of `procedures()`.
-- A failed read throws. `columns()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. A TEMP TABLE has no DDL rule: `ddl()` throws with SQLSTATE `0A000`. An external table has its own kind, `external_table`. Its rule refuses (`0A000`) a fixed-length or compressed table and a table with an option that the rule does not render, because the DDL would lose it.
+- A failed read throws. `columns()`, `keys()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. A TEMP TABLE has no DDL rule: `ddl()` throws with SQLSTATE `0A000`. An external table has its own kind, `external_table`. Its rule refuses (`0A000`) a fixed-length or compressed table and a table with an option that the rule does not render, because the DDL would lose it.
 - `sessions()`, `users()` and `queryHistory()` show only some rows to a user without the ADMIN privilege. That is a valid answer, not an error. `tableSizes()` gives `null`, not 0, for a table with no data on disk.
 - `exportDdl($schema, $database = null, $objects = null)` gives the statements of one schema in the order of the `ddl.export` section of the file. It exports six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries or materialized views, and a schema that holds them is not an error. A schema that does not exist, or a name in the wrong case, throws with SQLSTATE `42704`. An empty `$objects` list, a value that is not a list of text and an unknown kind throw. A rule that refuses a listed object, or a listed object that is gone, throws an error that names the object. The export never skips an object and never gives a partial list.
 - NPS records primary, unique and foreign keys and does not enforce them.
 - The lists leave out the system objects (object id up to 200000). `catalogQuery('tables', ['min_objid' => 0])` lists them too.
+
+The DDL text of an object comes from the catalog, and another user can own the object. The renderer refuses what would break out of its statement (#944): a `;` outside a literal, a quoted name or a comment in a default or a view definition; a literal, name or block comment that does not end; a `--` comment at the end of a fragment; and the word `END_PROC` in a procedure body. NPS block comments nest (`/* a /* b */ c */` is one comment), and a `--` comment ends at CR or LF; every scanner of the driver follows both rules. A NULL value in a `{field:literal}` or `{field:ident}` placeholder of a rule is an error, never an empty text.
 
 Every catalog query and every DDL rule is data: the driver carries a copy of `smartwire-drivers/catalog-queries.json`, the same file for every SmartWire driver. The driver holds no catalog SQL of its own. It picks the row for the version of the server (NPS 7.2 or 11.2), binds each value as a literal with the quotes doubled, and quotes each identifier. `catalogQuery($key, $params)` runs any query of the file by its key, with the parameter names of the file. `catalogQuery($key, $params, true)` reads the view of every database for the keys that have one; the user needs the right to read that view. `setCatalog($json)` gives one connection another document, for a site that adds or changes a row; `setCatalog(null)` goes back to the shipped copy.
 
@@ -634,14 +650,16 @@ public static function connect(string $host, string $database, string $user,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null): SmartWire
+    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null,
+    ?callable $onConnect = null): SmartWire
 
 public static function connectKerberos(string $host, string $database,
     string $user = '', int $port = 5480, int $securityLevel = 0,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null): SmartWire
+    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null,
+    ?callable $onConnect = null): SmartWire
 ```
 
 Both throw `SmartWireException` when the connect fails. The message holds the reason from libsmartwire. `connectKerberos()` uses the ticket cache (`KRB5CCNAME`) and has no `$password`. `$host` must be the fully qualified name in the appliance keytab.
@@ -663,6 +681,7 @@ Both throw `SmartWireException` when the connect fails. The message holds the re
 | `$charVarcharEncoding` | `?string` | `null` (LATIN9) | Decode of CHAR and VARCHAR: `'latin9'`, `'latin1'` or `'utf8'`, with the spellings in [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-952). An unknown value throws before any network I/O. |
 | `$session` | `array` | `[]` | Session settings of this connection. See [Session settings per connection](#session-settings-per-connection-985). |
 | `$jsonEncoding` | `?string` | `null` (auto) | Decode of JSON, JSONB and JSONPATH: `'auto'`, `'utf8'` or `'latin9'`. See [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063). An unknown value throws before any network I/O. |
+| `$onConnect` | `?callable` | `null` | Called with the new connection after the login. See [On connect and the status message](#on-connect-and-the-status-message). |
 
 TCP keepalive has no PHP option. The driver leaves it at the libsmartwire default, which is on.
 
@@ -713,6 +732,9 @@ $results = $nz->queryMulti('SELECT 1; SELECT 2');   // two SmartWireResult
 | `setUnloadOverwrite(bool $on): void` | none | `true` lets an unload replace an existing client file. Default off. |
 | `setUnloadTimestamp(bool $on): void` | none | `true` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. Default off. Overwrite wins when both are on. |
 | `transactionStatus(): int` | `TX_IDLE`, `TX_ACTIVE` or `TX_FAILED` | Transaction state. A closed connection is `TX_IDLE`. |
+| `statusMessage(): ?string` | the tag, or `null` | The command tag of the last statement, for example `INSERT 0 5`. |
+| `identifierCase(): string` | `'UPPERCASE'` | The `identifier_case` of the server, read once for each connection. |
+| `foldName(string $name): string` | the folded name | Read a name like SQL: plain folds, `"quoted"` keeps its case. |
 | `notices(): array` | `list<string>` | Notices of the last query call, oldest first. The driver keeps the newest 100, at most 1 MiB. |
 | `setNoticeHandler(?callable $handler): void` | none | Call `$handler(string $notice)` once for each notice after each query call. An exception from the handler is logged and dropped. `null` removes it. |
 | `tlsInfo(): ?array` | `['protocol' => string, 'cipher' => string, 'forward_secret' => bool]`, or `null` without TLS | The TLS session of this connection. |
@@ -722,7 +744,7 @@ Details: [Multi-statement results, notices and transactions](#multi-statement-re
 
 ### SmartWire: catalog and DDL (#952)
 
-Unreleased: the catalog lists `tableSizes()` to `plainViews()`, `externalTable()`, the DDL kind `external_table` and `exportDdl()` are new. No C function changed.
+Unreleased: the catalog lists `tableSizes()` to `plainViews()`, `externalTable()`, the DDL kind `external_table` and `exportDdl()` are new. The named methods now fold a plain name to the `identifier_case` of the server (`exportDdl('admin')` exports ADMIN; use `'"admin"'` for an exact lower-case name). `keys()` of a table that does not exist throws `42704`. The DDL renderer refuses unsafe catalog text (#944). `transaction()` refuses nesting and an early commit. `connect()` takes `onConnect`, and `statusMessage()` is new. No C function changed.
 
 Every method returns `list<array<string, string|int|float|bool|null>>` unless the table says otherwise, and throws `SmartWireException` when the read fails. See [Catalog and DDL](#catalog-and-ddl-952).
 
