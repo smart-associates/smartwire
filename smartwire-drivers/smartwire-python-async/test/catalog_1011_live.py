@@ -63,6 +63,12 @@ DROPS = ["DROP SYNONYM I1011_S", "DROP VIEW I1011_V", "DROP PROCEDURE I1011_P(IN
          "DROP SEQUENCE I1011_SEQ", 'DROP TABLE "I1011_Mixed"', "DROP TABLE I1011_T",
          "DROP TABLE I1011_PARENT", "DROP TABLE I1011_R"]
 TABLES = ["I1011_PARENT", "I1011_R", "I1011_T", "I1011_Mixed"]
+
+
+def q(name):
+    """A name with lower-case letters goes in double quotes: a plain name
+    folds to upper case (CATALOG-AND-LOAD.md 5.1)."""
+    return name if name == name.upper() else '"%s"' % name
 ARGS = "(INTEGER, CHARACTER VARYING(20))"
 # A re-create changes these values.
 VOLATILE = {"objid", "createdate", "schemaid", "proceduresignature"}
@@ -106,8 +112,8 @@ async def snapshot(conn, db, schema):
     out = {}
     for name in TABLES:
         out["table", name] = await catalog.query(conn, "table", schema=schema, relation=name)
-        out["columns", name] = await catalog.columns(conn, name, schema)
-        out["keys", name] = await catalog.keys(conn, name, schema)
+        out["columns", name] = await catalog.columns(conn, q(name), schema)
+        out["keys", name] = await catalog.keys(conn, q(name), schema)
         for key in ("distribution_columns", "organize_columns"):
             out[key, name] = await catalog.query(conn, key, schema=schema, relation=name)
     out["view"] = await catalog.query(conn, "view", schema=schema, view="I1011_V")
@@ -177,8 +183,8 @@ async def run_host(n, host):
         check(len(system) >= 1, "views(include_system=True) lists a built-in view", f"{len(system)} row(s)")
         for name in TABLES:
             p = {"schema": schema, "relation": name}
-            await same(f"columns {name}", await catalog.columns(conn, name, schema), "columns", p)
-            keys = await catalog.keys(conn, name, schema)
+            await same(f"columns {name}", await catalog.columns(conn, q(name), schema), "columns", p)
+            keys = await catalog.keys(conn, q(name), schema)
             want = {k: ref.fetch(k, p) for k in ("primary_key", "unique_keys", "foreign_keys", "referencing_keys")}
             recorded[f"keys {name}"] = keys
             check({k: plain(v) for k, v in keys.items()} == want, f"keys {name}: equal to the reference",
@@ -193,10 +199,10 @@ async def run_host(n, host):
                     ("sequence", "I1011_SEQ", {"database": db}, {"sequence": "I1011_SEQ", "database": db})]
         ddls = []
         for kind, name, more, refp in objects:
-            got = await catalog.ddl_statements(conn, kind, name, schema, **more)
+            got = await catalog.ddl_statements(conn, kind, q(name), schema, **more)
             want = ref.ddl(kind, dict(refp, schema=schema))
             check(got == want and got, f"ddl {kind} {name}: equal to the reference", f"{len(got)} statement(s)")
-            text = await catalog.ddl(conn, kind, name, schema, **more)
+            text = await catalog.ddl(conn, kind, q(name), schema, **more)
             check(text == "\n".join(got), f"ddl() {kind} {name} is the joined statements")
             ddls.append((kind, name, got))
         recorded["view"] = await catalog.query(conn, "view", schema=schema, view="I1011_V")

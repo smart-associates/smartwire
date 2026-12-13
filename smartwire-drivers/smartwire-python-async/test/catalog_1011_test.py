@@ -84,6 +84,12 @@ def recorded_calls():
     return calls
 
 
+def q(name):
+    """The name as a caller writes it for a name with lower-case letters:
+    in double quotes (a plain name would fold to upper case)."""
+    return name if name == name.upper() else '"%s"' % name
+
+
 def sql_of(key, params):
     """The SQL text that the driver must send: the query row of the file,
     built by the gate reader, with the literals of the driver."""
@@ -92,7 +98,9 @@ def sql_of(key, params):
 
 
 def answers():
-    out = {sql_of("nps_version", {}): (["version"], [{"version": VERSION_TEXT}])}
+    out = {sql_of("nps_version", {}): (["version"], [{"version": VERSION_TEXT}]),
+           # Every named function reads the identifier_case once (CATALOG-AND-LOAD.md 5.1).
+           sql_of("identifier_case", {}): (["identifier_case"], [{"identifier_case": "UPPERCASE"}])}
     for name, (key, params) in recorded_calls().items():
         out[sql_of(key, params)] = (cq.query(DOC, key, VERSION)["columns"], REC[name])
     for t in TABLES:
@@ -209,8 +217,8 @@ async def t_lists_give_the_recorded_rows(conn, nps):
     check(await catalog.sequences(conn, pattern="I1011%", schema_pattern=SCHEMA) == REC["sequences"],
           "sequences()")
     for t in TABLES:
-        check(await catalog.columns(conn, t, SCHEMA) == REC[f"columns {t}"], f"columns({t})")
-        check(await catalog.keys(conn, t, SCHEMA) == REC[f"keys {t}"], f"keys({t})")
+        check(await catalog.columns(conn, q(t), SCHEMA) == REC[f"columns {t}"], f"columns({t})")
+        check(await catalog.keys(conn, q(t), SCHEMA) == REC[f"keys {t}"], f"keys({t})")
     k = await catalog.keys(conn, "I1011_R", SCHEMA)
     check(k == {"primary_key": [], "unique_keys": [], "foreign_keys": [], "referencing_keys": []},
           f"a table with no key gives four empty lists: {k!r}")
@@ -234,12 +242,12 @@ async def t_ddl_is_the_text_of_the_gate_reader(conn, nps):
     def fetch(key, params):
         return by_sql[key, json.dumps({k: v for k, v in params.items() if v is not None}, sort_keys=True)]
     for kind, name, more, refp in objects:
-        got = await catalog.ddl_statements(conn, kind, name, SCHEMA, **more)
+        got = await catalog.ddl_statements(conn, kind, q(name), SCHEMA, **more)
         check(got == REC["ddl"][f"{kind} {name}"], f"ddl_statements({kind}, {name}) is the recorded DDL: {got!r}")
         want = cq.render_ddl(DOC, kind, VERSION, dict(refp, schema=SCHEMA), fetch)
         check(got == want, f"ddl_statements({kind}, {name}) is the text of the gate reader")
         check(all(s.endswith(";") for s in got), f"each statement of {name} ends with the terminator")
-        check(await catalog.ddl(conn, kind.upper(), name, SCHEMA, **more) == "\n".join(got),
+        check(await catalog.ddl(conn, kind.upper(), q(name), SCHEMA, **more) == "\n".join(got),
               f"ddl({kind}, {name}) is the statements, one on each line")
     t = REC["ddl"]["table I1011_T"]
     check('DEFAULT \'x\'' in t[0] and "DISTRIBUTE ON (\"CUST\", \"ID\")" in t[0]
@@ -257,12 +265,12 @@ async def t_values_and_identifiers_are_safe(conn, nps):
     check("tablename LIKE 'X'' OR ''1''=''1'" in nps.sql[-1].replace("TABLENAME", "tablename"),
           f"the quote is doubled in the SQL text: {nps.sql[-1]!r}")
     # A database name with a double quote stays inside its quotes.
-    await raises(SmartWireError, catalog.tables(conn, database='a"b; DROP TABLE t --'), "a database with a quote")
+    await raises(SmartWireError, catalog.tables(conn, database='"a""b; DROP TABLE t --"'), "a database with a quote")
     check('FROM "a""b; DROP TABLE t --".._v_table' in nps.sql[-1],
           f"the identifier is quoted and its quote doubled: {nps.sql[-1]!r}")
     # A '?' in a database name is not a placeholder.
-    await raises(SmartWireError, catalog.tables(conn, database="odd?name", pattern="p"), "a database with '?'")
-    check('"odd?name".._v_table' in nps.sql[-1] and "LIKE 'p'" in nps.sql[-1],
+    await raises(SmartWireError, catalog.tables(conn, database='"odd?name"', pattern="P"), "a database with '?'")
+    check('"odd?name".._v_table' in nps.sql[-1] and "LIKE 'P'" in nps.sql[-1],
           f"a '?' inside a quoted name is no placeholder: {nps.sql[-1]!r}")
     sent = len(nps.sql)
     await raises(catalog.CatalogError, catalog.tables(conn, pattern="a\0b"), "a NUL in a value", "NUL")
@@ -671,15 +679,154 @@ def t_extension_export_order_is_data():
     print("  ok t_extension_export_order_is_data")
 
 
+# ---- names: one rule for catalog and load (CATALOG-AND-LOAD.md 5.1) -----------
+
+ICASE_SQL = sql_of("identifier_case", {})
+
+
+async def t_names_fold_like_sql_does(conn, nps):
+    """A plain name folds to the identifier_case of the server. A name in double
+    quotes keeps its case ("" is one quote). A LIKE pattern follows the same
+    rule. The generic query() does not fold."""
+    # A fully quoted call needs no identifier_case, so it sends no such query.
+    got = await catalog.columns(conn, '"I1011_Mixed"', '"%s"' % SCHEMA)
+    check(got == REC["columns I1011_Mixed"], "a quoted name keeps its case")
+    check(ICASE_SQL not in nps.sql, f"a fully quoted call sends no identifier_case query: {nps.sql!r}")
+    # A plain lower-case name finds the upper-case object, and the server is asked once.
+    check(await catalog.columns(conn, "i1011_t", SCHEMA.lower()) == REC["columns I1011_T"],
+          "columns(): a plain lower-case name finds the upper-case table")
+    check(await catalog.keys(conn, "i1011_t", SCHEMA.lower()) == REC["keys I1011_T"], "keys() folds")
+    check(await catalog.ddl_statements(conn, "table", "i1011_t", SCHEMA.lower()) == REC["ddl"]["table I1011_T"],
+          "ddl_statements() folds")
+    check(await catalog.ddl(conn, "table", "i1011_t", SCHEMA.lower()) == "\n".join(REC["ddl"]["table I1011_T"]),
+          "ddl() folds")
+    check(nps.sql.count(ICASE_SQL) == 1, "the identifier_case is read once for a connection")
+    # A LIKE pattern folds; a quoted pattern keeps its case; the escape character stays.
+    check(await catalog.tables(conn, "i1011%", schema_pattern=SCHEMA.lower()) == REC["tables"], "tables() pattern folds")
+    put(nps, "tables", {"table_pattern": "i1011%", "schema_pattern": SCHEMA}, [])
+    check(await catalog.tables(conn, '"i1011%"', schema_pattern=SCHEMA.lower()) == [],
+          "a quoted pattern keeps its case")
+    put(nps, "tables", {"table_pattern": "I1011\\_%", "schema_pattern": SCHEMA}, [])
+    check(await catalog.tables(conn, "i1011\\_%", schema_pattern=SCHEMA) == [], "the escape character stays")
+    # "" is one quote, and a quote of a plain name that is not at the start is a character.
+    check(catalog.fold_name(DOC, "UPPERCASE", '"a""b c-d"') == 'a"b c-d', '"" is one quote')
+    check(catalog.fold_name(DOC, "UPPERCASE", '"O\'Brien"') == "O'Brien", "a single quote inside is fine")
+    # A value that is no name stays as it is.
+    check(await catalog._fold_params(conn, dict(min_objid=5, objtype_pattern="view", arguments="(integer)",
+                                                database=None)) ==
+          dict(min_objid=5, objtype_pattern="view", arguments="(integer)", database=None), "no name: no fold")
+    # The generic call takes the name as NPS stores it.
+    put(nps, "columns", {"schema": SCHEMA, "relation": "i1011_t"}, [])
+    nps.sql.clear()
+    await raises(catalog.ObjectNotFoundError, catalog.query(conn, "columns", schema=SCHEMA, relation="i1011_t"),
+                 "query() does not fold", "i1011_t")
+    check(not any("I1011_T" in s for s in nps.sql), f"query() sent the name as it is: {nps.sql!r}")
+    # An incomplete quoted name is an error and sends nothing.
+    nps.sql.clear()
+    for bad in ('"abc', '"a"b"', '"'):
+        await raises(catalog.CatalogError, catalog.columns(conn, bad, SCHEMA), f"the name {bad!r}", "not complete")
+    check(nps.sql == [], f"a refused name sends nothing: {nps.sql!r}")
+    # A name that is no text is an error.
+    await raises(catalog.CatalogError, catalog.columns(conn, 5, SCHEMA), "a number as a name", "must be text")
+
+
+async def t_names_export_ddl_folds(conn, nps):
+    """export_ddl(conn, "my_s") exports MY_S; the quoted form "my_s" finds no schema."""
+    S, esc = "MY_S", "MY\\_S"
+    put(nps, "schemas", {"schema_pattern": esc, "min_schemaid": 0}, [row_of("schemas", schema=S)])
+    put(nps, "plain_views", {"schema_pattern": esc}, [])
+    got = await catalog.export_ddl(conn, "my_s", objects=["view"])
+    check(got == [], f"a plain lower-case schema is found: {got!r}")
+    put(nps, "schemas", {"schema_pattern": "my\\_s", "min_schemaid": 0}, [])
+    await raises(catalog.ObjectNotFoundError, catalog.export_ddl(conn, '"my_s"', objects=["view"]),
+                 "the quoted lower-case schema is another name", "my_s")
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, '"my_s', objects=["view"]), "an incomplete name", "not complete")
+    await raises(catalog.CatalogError, catalog.export_ddl(conn, S, database=5, objects=["view"]), "a number as database",
+                 "must be text")
+
+
+async def t_names_a_lowercase_server_and_an_unknown_case(conn, nps):
+    """The fold is the row of identifier_folds for the identifier_case of the server."""
+    nps.answers[ICASE_SQL] = (["identifier_case"], [{"identifier_case": "LOWERCASE"}])
+    put(nps, "columns", {"schema": "testschema", "relation": "i1011_t"}, REC["columns I1011_T"])
+    check(await catalog.columns(conn, "I1011_T", SCHEMA) == REC["columns I1011_T"], "a LOWERCASE server folds to lower case")
+    # An unknown identifier_case is an error and no catalog query follows.
+    delattr(conn, catalog._CASE_ATTR)
+    nps.answers[ICASE_SQL] = (["identifier_case"], [{"identifier_case": "MIXEDCASE"}])
+    nps.sql.clear()
+    await raises(catalog.CatalogError, catalog.columns(conn, "t", SCHEMA), "an unknown identifier_case",
+                 "no active identifier_folds row")
+    check(not any("_v_relation_column" in s for s in nps.sql), f"no catalog query follows: {nps.sql!r}")
+    check(nps.sql.count(ICASE_SQL) == 1, "the error is not cached as a case")
+    # A quoted call needs no identifier_case: it still works on this server.
+    put(nps, "columns", {"schema": SCHEMA, "relation": "t"}, REC["columns I1011_T"])
+    check(await catalog.columns(conn, '"t"', '"%s"' % SCHEMA) == REC["columns I1011_T"], "a quoted call needs no case")
+    # Two rows or none are an error too.
+    nps.answers[ICASE_SQL] = (["identifier_case"], [])
+    await raises(catalog.ObjectNotFoundError, catalog.columns(conn, "t", SCHEMA), "no identifier_case row")
+    nps.answers[ICASE_SQL] = (["identifier_case"], [{"identifier_case": "UPPERCASE"}, {"identifier_case": "UPPERCASE"}])
+    await raises(catalog.CatalogError, catalog.columns(conn, "t", SCHEMA), "two identifier_case rows", "2 identifier_case rows")
+
+
+def t_fold_keeps_a_character_with_no_single_character_form():
+    """NPS folds each character on its own: it stores icx_stra\u00dfe as
+    ICX_STRA\u00dfE (live 7.2 and 11.2); str.upper() of the whole text gives
+    ICX_STRASSE. The lower case of a dotted capital I stays a capital."""
+    up, lo = "UPPERCASE", "LOWERCASE"
+    check(catalog.fold_name(DOC, up, "icx_stra\u00dfe") == "ICX_STRA\u00dfE", "ss stays")
+    check(catalog.fold_name(DOC, up, "\u00e4\u00f6\u00fc") == "\u00c4\u00d6\u00dc", "umlauts fold")
+    check(catalog.fold_name(DOC, lo, "ICX_\u0130") == "icx_\u0130", "dotted capital I stays")
+    check(catalog.fold_name(DOC, lo, "ICX_\u00c4B") == "icx_\u00e4b", "a plain capital folds")
+    check(catalog.fold_name(DOC, up, "o'brien") == "O'BRIEN", "an apostrophe in a plain name")
+    # An unknown case, a case that is no text and a name that is no text are errors.
+    for case in ("MIXEDCASE", None, 5):
+        try:
+            catalog.fold_name(DOC, case, "x")
+            check(False, f"fold_name with the case {case!r} must raise")
+        except catalog.CatalogError:
+            check(True, "an unknown identifier_case is an error")
+    print("  ok t_fold_keeps_a_character_with_no_single_character_form")
+
+
+def t_the_fold_is_data():
+    """A row of identifier_folds changes the fold with no code change."""
+    import copy
+    doc = copy.deepcopy(DOC)
+    check(catalog.fold_name(doc, "UPPERCASE", "abc") == "ABC", "the file row folds to upper")
+    doc["identifier_folds"]["rows"][0]["fold"] = "lower"
+    check(catalog.fold_name(doc, "UPPERCASE", "ABC") == "abc", "a changed row changes the fold")
+    doc["identifier_folds"]["rows"][0]["is_active"] = False
+    try:
+        catalog.fold_name(doc, "UPPERCASE", "abc")
+        check(False, "an inactive row must not fold")
+    except catalog.CatalogError:
+        check(True, "an inactive row is no fold")
+    doc["identifier_folds"]["rows"].append(dict(doc["identifier_folds"]["rows"][0], is_active=True,
+                                                rule_order=5, fold="upper"))
+    check(catalog.fold_name(doc, "UPPERCASE", "abc") == "ABC", "a new row with a lower rule_order wins")
+    bad = copy.deepcopy(DOC)
+    bad["identifier_folds"]["rows"][0]["fold"] = "title"
+    try:
+        catalog.fold_name(bad, "UPPERCASE", "abc")
+        check(False, "an unknown fold must raise")
+    except catalog.CatalogError:
+        check(True, "an unknown fold is an error")
+    print("  ok t_the_fold_is_data")
+
+
 async def amain():
     t_the_file()
     t_a_null_literal_or_identifier_is_an_error()
     print("  ok t_a_null_literal_or_identifier_is_an_error")
     for t in (t_lists_give_the_recorded_rows, t_ddl_is_the_text_of_the_gate_reader,
               t_values_and_identifiers_are_safe, t_a_failed_read_raises, t_ddl_guards,
-              t_extension_list_functions, t_extension_external_table_ddl, t_extension_export_ddl, t_untrusted_catalog_text):
+              t_extension_list_functions, t_extension_external_table_ddl, t_extension_export_ddl, t_untrusted_catalog_text,
+              t_names_fold_like_sql_does, t_names_export_ddl_folds,
+              t_names_a_lowercase_server_and_an_unknown_case):
         await with_conn(t)
     t_extension_export_order_is_data()
+    t_fold_keeps_a_character_with_no_single_character_form()
+    t_the_fold_is_data()
 
 
 def main():
