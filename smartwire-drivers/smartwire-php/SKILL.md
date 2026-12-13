@@ -43,6 +43,20 @@ SHA-256): full type matrix (D + dbos, via smartwire), injection-safe params,
 update counts, external tables round-trip, TLS levels 2+3, error-drain
 (dropping a nonexistent table then continuing).
 
+## Catalog extension (CATALOG-AND-LOAD.md sections 3 to 5)
+All of it runs on the SQL path through `catalogQuery()`; no C function is new.
+```php
+$nz->tableSizes('ADMIN'); $nz->sessions(); $nz->runningQueries(); $nz->queryHistory();
+$nz->users(); $nz->groups(); $nz->groupMembers(); $nz->functions('ADMIN'); $nz->aggregates('ADMIN');
+$nz->objects('ADMIN', 'ORD%', 'VIEW'); $nz->plainViews('ADMIN'); $nz->externalTable('ADMIN', 'EXT_T');
+echo $nz->ddl('external_table', 'ADMIN', 'EXT_T');
+$statements = $nz->exportDdl('ADMIN', null, ['table', 'view']); // order comes from ddl.export in the file
+```
+`exportDdl()` exports six kinds (sequence, table, external_table, view,
+procedure, synonym). A missing schema throws `42704`. An empty `objects` list
+throws. A refused object stops the export and is named in the error.
+Test: `test/catalog_952_test.php` (offline). Live: `test/catalog_ext_live.php`.
+
 ## Test
 ```bash
 # build smartwire first (once): (cd ../smartwire-c && make)

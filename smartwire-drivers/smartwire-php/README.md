@@ -567,9 +567,27 @@ echo $nz->ddl('view', 'ADMIN', 'V_ORDERS');
 echo $nz->ddl('procedure', 'ADMIN', 'P', null, '(INTEGER, CHARACTER VARYING(20))');
 echo $nz->ddl('synonym', 'ADMIN', 'S');
 echo $nz->ddl('sequence', 'ADMIN', 'SEQ', 'SALES');   // a sequence needs the database name
+echo $nz->ddl('external_table', 'ADMIN', 'EXT_ORDERS');   // CREATE EXTERNAL TABLE ... USING ( DATAOBJECT (...) ... )
 foreach ($nz->ddlStatements('table', ['schema' => 'ADMIN', 'relation' => 'ORDERS']) as $statement) {
     $other->execute($statement);           // run the statements one by one
 }
+```
+
+More lists and a whole-schema export (CATALOG-AND-LOAD.md sections 3 to 5):
+
+```php
+$nz->tableSizes('ADMIN');                  // schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid
+$nz->sessions('ADM%');                     // id, pid, username, dbname, status, command, ...
+$nz->runningQueries();                     // the queries that run now
+$nz->queryHistory('ADM%');                 // the recent queries, newest first
+$nz->users();  $nz->groups();  $nz->groupMembers('DEV%');
+$nz->functions('ADMIN');  $nz->aggregates('ADMIN');
+$nz->objects('ADMIN', 'ORD%', 'VIEW');     // a search across object types
+$nz->plainViews('ADMIN');                  // OBJTYPE 'VIEW' only
+$nz->externalTable('ADMIN', 'EXT_ORDERS'); // one row: dataobject and each option of the USING clause
+
+$statements = $nz->exportDdl('ADMIN');                         // every object of the schema, in the order of the file
+$statements = $nz->exportDdl('ADMIN', null, ['table', 'view']); // only these kinds
 ```
 
 - Each row is an array keyed by lower-case column names. An integer, an object id and a BOOLEAN column give `int` and `bool`; `null` is SQL NULL.
@@ -577,7 +595,9 @@ foreach ($nz->ddlStatements('table', ['schema' => 'ADMIN', 'relation' => 'ORDERS
 - A pattern is an NPS LIKE pattern. `_` matches any one character, and backslash is the escape character: `'ORD\_1'` matches only `ORD_1`. No pattern (or `null`) matches every name.
 - The last argument `$database` of each method reads the catalog of another database.
 - The table DDL has the columns, types, NOT NULL, DEFAULT, primary, unique and foreign keys, DISTRIBUTE ON and ORGANIZE ON, then one COMMENT ON statement for each comment. `ddl()` gives one text. `ddlStatements()` gives the list of statements. For a procedure, give the `arguments` text of `procedures()`.
-- A failed read throws. `columns()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. An EXTERNAL TABLE and a TEMP TABLE have no DDL rule: `ddl()` throws with SQLSTATE `0A000`.
+- A failed read throws. `columns()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. A TEMP TABLE has no DDL rule: `ddl()` throws with SQLSTATE `0A000`. An external table has its own kind, `external_table`. Its rule refuses (`0A000`) a fixed-length or compressed table and a table with an option that the rule does not render, because the DDL would lose it.
+- `sessions()`, `users()` and `queryHistory()` show only some rows to a user without the ADMIN privilege. That is a valid answer, not an error. `tableSizes()` gives `null`, not 0, for a table with no data on disk.
+- `exportDdl($schema, $database = null, $objects = null)` gives the statements of one schema in the order of the `ddl.export` section of the file. It exports six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries or materialized views, and a schema that holds them is not an error. A schema that does not exist, or a name in the wrong case, throws with SQLSTATE `42704`. An empty `$objects` list, a value that is not a list of text and an unknown kind throw. A rule that refuses a listed object, or a listed object that is gone, throws an error that names the object. The export never skips an object and never gives a partial list.
 - NPS records primary, unique and foreign keys and does not enforce them.
 - The lists leave out the system objects (object id up to 200000). `catalogQuery('tables', ['min_objid' => 0])` lists them too.
 
@@ -715,7 +735,18 @@ Every method returns `list<array<string, string|int|float|bool|null>>` unless th
 | `synonyms(?string $schemaPattern = null, ?string $synonymPattern = null, ?string $database = null)` | The synonyms. |
 | `sequences(?string $schemaPattern = null, ?string $sequencePattern = null, ?string $database = null)` | The sequences. |
 | `keys(string $schema, string $relation, ?string $database = null): array` | `['primary_key' => rows, 'unique_keys' => rows, 'foreign_keys' => rows, 'referencing_keys' => rows]` of one table. |
-| `ddl(string $kind, string $schema, string $name, ?string $database = null, ?string $arguments = null): string` | The DDL of a `table`, `view`, `procedure`, `synonym` or `sequence` as one text. |
+| `tableSizes(?string $schemaPattern = null, ?string $tablePattern = null, ?string $database = null, ?int $minObjId = null)` | The storage of each table. |
+| `sessions(?string $userPattern = null, ?string $databasePattern = null)` | The sessions. |
+| `runningQueries()` | The queries that run now. |
+| `queryHistory(?string $userPattern = null, ?string $databasePattern = null)` | The recent queries, newest first. |
+| `users(?string $userPattern = null)`, `groups(?string $groupPattern = null)` | The users and the groups. |
+| `groupMembers(?string $groupPattern = null, ?string $userPattern = null)` | The (groupname, username) pairs. |
+| `functions(...)`, `aggregates(...)` | The user-defined functions and aggregates: `(?string $schemaPattern, ?string $namePattern, ?string $database, ?int $minObjId)`. |
+| `objects(?string $schemaPattern = null, ?string $objectPattern = null, ?string $objtypePattern = null, ?string $database = null, ?int $minObjId = null)` | A search across object types. |
+| `plainViews(?string $schemaPattern = null, ?string $viewPattern = null, ?string $database = null)` | The plain views only. |
+| `externalTable(string $schema, string $relation, ?string $database = null)` | The options of one external table. Throws `42704` when it does not exist. |
+| `exportDdl(string $schema, ?string $database = null, ?array $objects = null): array` | The DDL of one schema as `list<string>`, in the order of the file. |
+| `ddl(string $kind, string $schema, string $name, ?string $database = null, ?string $arguments = null): string` | The DDL of a `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence` as one text. |
 | `ddlStatements(string $kind, array $params): array` | The DDL as `list<string>`, one statement in each entry, with the parameter names of the file. |
 | `catalogQuery(string $key, array $params = [], bool $allDatabases = false): array` | Run a query of `catalog-queries.json` by its key. |
 | `npsVersion(): array` | The version numbers of the server, for example `[11, 2, 1, 10]`. Read once for each connection. |

@@ -1874,6 +1874,122 @@ final class SmartWire
     }
 
     /**
+     * (CATALOG-AND-LOAD.md section 3) The storage of each table and
+     * external table: schema, tablename, objtype, owner, reldistmethod,
+     * allocated_bytes, used_bytes, skew, objid. The byte and skew columns
+     * are null for a table with no data on disk: null means "no storage",
+     * never 0. $minObjId 0 lists the system tables too.
+     */
+    public function tableSizes(?string $schemaPattern = null, ?string $tablePattern = null,
+                               ?string $database = null, ?int $minObjId = null): array
+    {
+        return $this->catalogQuery('table_sizes', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                   'table_pattern' => $tablePattern, 'min_objid' => $minObjId]);
+    }
+
+    /**
+     * The sessions: id, pid, username, dbname, type, conntime, status,
+     * command, priority, ipaddr, client_os_username. A user without the
+     * ADMIN privilege sees only some sessions: a short list is a valid
+     * answer, not an error.
+     */
+    public function sessions(?string $userPattern = null, ?string $databasePattern = null): array
+    {
+        return $this->catalogQuery('sessions', ['user_pattern' => $userPattern,
+                                                'database_pattern' => $databasePattern]);
+    }
+
+    /** The queries that run now (qs_sessionid, qs_sql, qs_state, ...). An empty list is a valid answer. */
+    public function runningQueries(): array
+    {
+        return $this->catalogQuery('running_queries');
+    }
+
+    /**
+     * The recent queries, newest first (qh_user, qh_database, qh_sql,
+     * qh_tsubmit, ...). NPS keeps only the recent ones. Without the ADMIN
+     * privilege NPS gives the rows of other users with qh_user,
+     * qh_database and qh_sql null; a pattern skips them.
+     */
+    public function queryHistory(?string $userPattern = null, ?string $databasePattern = null): array
+    {
+        return $this->catalogQuery('query_history', ['user_pattern' => $userPattern,
+                                                     'database_pattern' => $databasePattern]);
+    }
+
+    /** The users (username, owner, createdate, ...). Without the ADMIN privilege: only the own user. */
+    public function users(?string $userPattern = null): array
+    {
+        return $this->catalogQuery('users', ['user_pattern' => $userPattern]);
+    }
+
+    /** The groups that the user may see (groupname, owner, ...). */
+    public function groups(?string $groupPattern = null): array
+    {
+        return $this->catalogQuery('groups', ['group_pattern' => $groupPattern]);
+    }
+
+    /** The (groupname, username) pairs of the groups. */
+    public function groupMembers(?string $groupPattern = null, ?string $userPattern = null): array
+    {
+        return $this->catalogQuery('group_members', ['group_pattern' => $groupPattern,
+                                                     'user_pattern' => $userPattern]);
+    }
+
+    /**
+     * The user-defined functions, one row for each signature (function,
+     * arguments, returns, functionsignature, ...). $minObjId 0 also lists
+     * the built-in functions.
+     */
+    public function functions(?string $schemaPattern = null, ?string $functionPattern = null,
+                              ?string $database = null, ?int $minObjId = null): array
+    {
+        return $this->catalogQuery('functions', ['database' => $database, 'schema_pattern' => $schemaPattern,
+            'function_pattern' => $functionPattern, 'min_objid' => $minObjId]);
+    }
+
+    /** The user-defined aggregates, one row for each signature. $minObjId 0 also lists the built-in ones. */
+    public function aggregates(?string $schemaPattern = null, ?string $aggregatePattern = null,
+                               ?string $database = null, ?int $minObjId = null): array
+    {
+        return $this->catalogQuery('aggregates', ['database' => $database, 'schema_pattern' => $schemaPattern,
+            'aggregate_pattern' => $aggregatePattern, 'min_objid' => $minObjId]);
+    }
+
+    /**
+     * A search across the object types of a database: tables, external
+     * tables, views, sequences, synonyms, procedures and more (objtype).
+     */
+    public function objects(?string $schemaPattern = null, ?string $objectPattern = null,
+                            ?string $objtypePattern = null, ?string $database = null, ?int $minObjId = null): array
+    {
+        return $this->catalogQuery('objects', ['database' => $database, 'schema_pattern' => $schemaPattern,
+            'object_pattern' => $objectPattern, 'objtype_pattern' => $objtypePattern, 'min_objid' => $minObjId]);
+    }
+
+    /**
+     * The plain views only (objtype 'VIEW'): never a materialized, system
+     * or management view. The DDL export lists views with it.
+     */
+    public function plainViews(?string $schemaPattern = null, ?string $viewPattern = null,
+                               ?string $database = null): array
+    {
+        return $this->catalogQuery('plain_views', ['database' => $database, 'schema_pattern' => $schemaPattern,
+                                                   'view_pattern' => $viewPattern]);
+    }
+
+    /**
+     * The options of one external table: a list with one row (dataobject
+     * and each option of the USING clause). Throws with SQLSTATE 42704 when
+     * the external table does not exist.
+     */
+    public function externalTable(string $schema, string $relation, ?string $database = null): array
+    {
+        return $this->catalogQuery('external_table', ['database' => $database, 'schema' => $schema,
+                                                      'relation' => $relation]);
+    }
+
+    /**
      * (#952) The keys of one table: ['primary_key' => rows, 'unique_keys'
      * => rows, 'foreign_keys' => rows, 'referencing_keys' => rows]. Each
      * list has one row for each key column, in key order. foreign_keys are
@@ -1895,8 +2011,8 @@ final class SmartWire
 
     /**
      * (#952) The CREATE statements of one object, built from the catalog
-     * with the DDL rules of catalog-queries.json. $kind is 'table', 'view',
-     * 'procedure', 'synonym' or 'sequence'. The list holds the CREATE
+     * with the DDL rules of catalog-queries.json. $kind is 'table', 'external_table',
+     * 'view', 'procedure', 'synonym' or 'sequence'. The list holds the CREATE
      * statement first, then one COMMENT ON statement for each comment.
      * Each statement ends with ';'. Run them one by one with execute().
      *
@@ -1949,6 +2065,38 @@ final class SmartWire
             }
         }
         return implode("\n", $this->ddlStatements($kind, $params));
+    }
+
+    /**
+     * The DDL of the objects of one schema, as a list of statements in the
+     * order in which they must run (the ddl.export order of the file).
+     *
+     *     foreach ($nz->exportDdl('ADMIN', null, ['table', 'view']) as $stmt) { $target->execute($stmt); }
+     *
+     * The export holds six kinds: sequence, table, external_table, view,
+     * procedure and synonym. It does not export functions, aggregates,
+     * libraries or materialized views, and a schema that holds them is not
+     * an error. $schema is the name as NPS stores it (upper case unless it
+     * was quoted). A schema that does not exist, or a name in the wrong
+     * case, throws with SQLSTATE 42704. $database null is the current
+     * database. $objects limits the kinds (case does not matter); an empty
+     * list, a value that is not a list of text or an unknown kind throws.
+     * A rule that refuses a listed object, or a listed object that is
+     * gone, throws an error that names the object: the call never returns
+     * a partial export. An existing schema with no object of the six kinds
+     * gives an empty list.
+     * @param list<string>|null $objects
+     * @return list<string>
+     * @throws SmartWireException
+     */
+    public function exportDdl(string $schema, ?string $database = null, ?array $objects = null): array
+    {
+        $doc = $this->catalogDoc();
+        $version = $this->npsVersion();
+        return $doc->exportDdl($version, $schema, $database, $objects, function (string $key, array $p) use ($doc, $version): array {
+            $row = $doc->query($key, $version);
+            return SmartWireCatalog::checkRows($row, $this->catalogRun($row, $p));
+        });
     }
 
     /**
@@ -4196,6 +4344,144 @@ final class SmartWireCatalog
             throw new SmartWireException("$name $shown: the DDL rule gave no statement");
         }
         return array_map(fn($s) => str_ends_with(rtrim($s), $term) ? $s : rtrim($s, "\n") . $term, $statements);
+    }
+
+    /**
+     * A LIKE pattern that matches $name and nothing else: the escape
+     * character of the file before each '_', '%' and escape character.
+     */
+    public function escapeLike(string $name): string
+    {
+        $esc = $this->doc['parameter_contract']['like_escape'] ?? null;
+        if (!is_string($esc) || $esc === '') {
+            throw new SmartWireException('the catalog file has no parameter_contract.like_escape');
+        }
+        return preg_replace_callback('/[_%' . preg_quote($esc, '/') . ']/', fn($m) => $esc . $m[0], $name);
+    }
+
+    /**
+     * The rows of ddl.export.order that hold for $version, in rule_order.
+     * A kind of $kinds with no row is an error: the export must not leave
+     * a kind out in silence. The kinds fold to lower case. A filter that is
+     * not a list of text, or is empty, is an error (a caller error, not an
+     * empty schema).
+     * @param list<string>|null $kinds
+     */
+    private function exportRows(array $version, ?array $kinds): array
+    {
+        $export = $this->doc['ddl']['export'] ?? null;
+        if (!is_array($export) || !is_array($export['order'] ?? null)) {
+            throw new SmartWireException('the catalog file has no ddl.export order');
+        }
+        $rows = $export['order'];
+        usort($rows, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        $rows = array_values(array_filter($rows,
+            fn($r) => ($r['is_active'] ?? false) === true && self::inRange($r, $version)));
+        if ($kinds === null) {
+            return $rows;
+        }
+        if ($kinds !== array_values($kinds)) {
+            throw new SmartWireException("objects must be a list of DDL kinds, for example ['table', 'view']");
+        }
+        foreach ($kinds as $k) {
+            if (!is_string($k)) {
+                throw new SmartWireException("objects must be a list of DDL kinds, for example ['table', 'view']");
+            }
+        }
+        if ($kinds === []) {
+            // An empty filter exports nothing: that is a caller error, not an empty schema.
+            throw new SmartWireException('objects is empty: give at least one DDL kind, or null for every kind');
+        }
+        $kinds = array_map('strtolower', $kinds);
+        $missing = array_diff($kinds, array_column($rows, 'object'));
+        if ($missing !== []) {
+            sort($missing);
+            throw new SmartWireException(sprintf('the DDL export has no active row for %s on NPS %s',
+                implode(', ', $missing), implode('.', $version)));
+        }
+        return array_values(array_filter($rows, fn($r) => in_array($r['object'], $kinds, true)));
+    }
+
+    /** The parameters of the list query of an export row or of the schema_check. */
+    private function exportListParams(array $version, array $row, array $args): array
+    {
+        $kinds = [];
+        foreach ($this->query($row['list_query'], $version)['params'] ?? [] as $p) {
+            $kinds[$p['name']] = $p['kind'] ?? '';
+        }
+        $params = $row['list_values'] ?? [];
+        foreach ($row['list_args'] ?? [] as $pname => $arg) {
+            $value = $args[$arg] ?? null;
+            if ($value === null) {
+                continue;
+            }
+            // The schema goes to a LIKE parameter: escape it, so that the
+            // schema MY_S does not also list the objects of MYXS.
+            $params[$pname] = ($kinds[$pname] ?? '') === 'like' ? $this->escapeLike($value) : $value;
+        }
+        return $params;
+    }
+
+    /**
+     * The DDL export of one schema: the algorithm of ddl.export of the file
+     * (CATALOG-AND-LOAD.md section 5), on the rows that $fetch gives.
+     *
+     * @param callable(string, array): list<array<string, mixed>> $fetch as for renderDdl()
+     * @param list<string>|null $kinds
+     * @return list<string> the statements, in the order of the file
+     * @throws SmartWireException (SQLSTATE 42704 for a schema that is not there)
+     */
+    public function exportDdl(array $version, string $schema, ?string $database, ?array $kinds, callable $fetch): array
+    {
+        if ($schema === '') {
+            throw new SmartWireException('the DDL export needs a schema name');
+        }
+        $args = ['schema' => $schema, 'database' => $database];
+        $rows = $this->exportRows($version, $kinds);
+        $check = $this->doc['ddl']['export']['schema_check'] ?? null;
+        if (!is_array($check)) {
+            throw new SmartWireException('the catalog file has no ddl.export schema_check');
+        }
+        $found = $fetch($check['list_query'], $this->exportListParams($version, $check, $args));
+        // The list query matches with LIKE; the check needs the exact name,
+        // so an empty export never stands for a schema that is not there.
+        $has = false;
+        foreach ($found as $r) {
+            if (($r[$check['match_field']] ?? null) === $schema) {
+                $has = true;
+            }
+        }
+        if (!$has) {
+            throw new SmartWireException(sprintf(
+                'the DDL export found no schema %s%s: no such schema (NPS keeps names in upper case unless they were quoted)',
+                var_export($schema, true), $database === null ? '' : ' in database ' . var_export($database, true)),
+                '42704');
+        }
+        $statements = [];
+        foreach ($rows as $row) {
+            $listed = $fetch($row['list_query'], $this->exportListParams($version, $row, $args));
+            if (!empty($row['sort_field'])) {
+                // usort is stable since PHP 8.0: equal values keep the list order.
+                $f = $row['sort_field'];
+                usort($listed, fn($a, $b) => ($a[$f] ?? null) <=> ($b[$f] ?? null));
+            }
+            foreach ($listed as $item) {
+                $ddlParams = [];
+                foreach ($row['ddl_params'] as $p => $col) {
+                    $ddlParams[$p] = $item[$col] ?? null;
+                }
+                try {
+                    array_push($statements, ...$this->renderDdl($row['object'], $version, $ddlParams, $fetch));
+                } catch (SmartWireException $e) {
+                    // A refused or vanished object stops the export and names
+                    // the object: a skip would give a schema with a hole.
+                    throw new SmartWireException(sprintf('DDL export of %s %s: %s', $row['object'],
+                        json_encode($ddlParams, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), $e->getMessage()),
+                        $e->getSqlState(), [], $e);
+                }
+            }
+        }
+        return $statements;
     }
 
     /**
