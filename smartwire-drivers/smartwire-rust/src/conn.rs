@@ -139,7 +139,22 @@ pub(crate) struct LoadExpect {
     /// set: the server's log is created relative to it (extopen::WorkDir).
     #[cfg(windows)]
     pub(crate) work: Option<extopen::WorkDir>,
+    /// (LOCAL_DATA_DIR LOGS OFF LINUX, review of jdbc #1117) The logs of the
+    /// load, by file name, when the platform has no safe descriptor walk
+    /// for a write below local_data_dir: they stay in memory, so the bad
+    /// rows are still named.
+    pub(crate) memory_logs: Vec<(String, Vec<u8>)>,
 }
+
+/// The most bytes of one load log that the driver keeps in memory
+/// (`LoadExpect::memory_logs`). More bytes go nowhere with a WARNING: the
+/// bad rows in them are not named, and the counts still come from the
+/// INSERT tag, so no row is lost in silence.
+#[cfg(not(test))]
+const MEMORY_LOG_LIMIT: usize = 64 << 20;
+/// The tests reach the limit with a few hundred bad rows.
+#[cfg(test)]
+const MEMORY_LOG_LIMIT: usize = 4096;
 
 /// Driver error: the message and, when known, the SQLSTATE.
 ///
@@ -3701,6 +3716,36 @@ impl Connection {
             // a return before 'Z' closes the connection mid-answer, and a
             // close mid-query restarts NPS 7.2 (#188).
             let mut warn: Option<String> = None;
+            // (LOCAL_DATA_DIR LOGS OFF LINUX, review of jdbc #1117) With
+            // local_data_dir set and no safe descriptor walk (Linux without
+            // /proc), a write below the root by name is refused (GH #122),
+            // so the log of the load was lost with its bad rows. Keep it in
+            // memory instead. Windows creates it relative to the open work
+            // directory (extopen::WorkDir).
+            #[cfg(not(windows))]
+            let to_memory = inside && self.local_data_dir.is_some() && !extopen::has_secure_walk();
+            #[cfg(windows)]
+            let to_memory = false;
+            if to_memory {
+                let leaf = joined.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut buf = Vec::new();
+                loop {
+                    let n = self.read_i32()?;
+                    if n == 0 { break; }
+                    let block = self.read_n(n as usize)?;
+                    let room = MEMORY_LOG_LIMIT.saturating_sub(buf.len());
+                    if block.len() > room && warn.is_none() {
+                        warn = Some(format!("external table: the log file {path:?} of the load is longer than \
+                                             {MEMORY_LOG_LIMIT} bytes; the bad rows after that are not named"));
+                    }
+                    buf.extend_from_slice(&block[..block.len().min(room)]);
+                }
+                if let Some(exp) = &mut self.load_expect {
+                    exp.memory_logs.push((leaf, buf));
+                    if let Some(w) = warn { exp.warnings.push(w); }
+                }
+                return Ok(());
+            }
             let mut f: Box<dyn Write> = if inside {
                 // (GH #122) Windows with local_data_dir: create the log relative
                 // to the open work directory; a write below a subdirectory by

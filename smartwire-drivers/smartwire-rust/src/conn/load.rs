@@ -510,14 +510,19 @@ impl Connection {
                 None => None,
             };
             c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false,
-                                              warnings: Vec::new(), #[cfg(windows)] work: work_dir });
+                                              warnings: Vec::new(), #[cfg(windows)] work: work_dir,
+                                              memory_logs: Vec::new() });
             let r = c.query(&insert_sql);
             let expect = c.load_expect.take();
             let served = expect.as_ref().is_some_and(|e| e.served);
             // A log file that could not be written is a WARNING of the load.
-            if let Some(e) = expect { warns.extend(e.warnings.into_iter().map(|w| format!("{label}: {w}"))); }
+            let mut memory_logs = Vec::new();
+            if let Some(e) = expect {
+                warns.extend(e.warnings.into_iter().map(|w| format!("{label}: {w}")));
+                memory_logs = e.memory_logs;
+            }
             if let Err(mut e) = r {
-                let bad = logged_bad_rows(label, work, cols, src, warns);
+                let bad = logged_bad_rows(label, work, &memory_logs, cols, src, warns);
                 // MAXERRORS is max_errors + 1, so only more bad rows than
                 // max_errors identify the MAXERRORS failure. Any other
                 // server error (a cancel, a disk full) keeps its own text and
@@ -544,7 +549,7 @@ impl Connection {
             if inserted > sent {
                 return Err(fail(E_PROTOCOL, format!("{label}: the server inserted {inserted} rows, but {sent} were sent{kept}")));
             }
-            let bad = logged_bad_rows(label, work, cols, src, warns);
+            let bad = logged_bad_rows(label, work, &memory_logs, cols, src, warns);
             if sent - inserted > max_errors {
                 // MAXERRORS should have failed the statement; a load never
                 // drops a row in silence.
@@ -1562,32 +1567,39 @@ fn parse_bad_line(line: &str) -> Option<(u64, usize, String, String)> {
 /// The bad rows that the server logged in the work directory. A log that
 /// cannot be read gives a WARNING with the I/O error: it is never the same
 /// as "no bad row".
-fn logged_bad_rows(label: &str, work: &Path, cols: &[Col], src: &dyn Source, warns: &mut Vec<String>) -> Vec<BadRow> {
-    let (bad, errors) = bad_rows(work, cols, src);
+fn logged_bad_rows(label: &str, work: &Path, memory_logs: &[(String, Vec<u8>)], cols: &[Col], src: &dyn Source,
+                   warns: &mut Vec<String>) -> Vec<BadRow> {
+    let (bad, errors) = bad_rows(work, memory_logs, cols, src);
     warns.extend(errors.into_iter().map(|e| format!("{label}: cannot read the server log of the load: {e}")));
     bad
 }
 
-fn bad_rows(work: &Path, cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<String>) {
+fn bad_rows(work: &Path, memory_logs: &[(String, Vec<u8>)], cols: &[Col], src: &dyn Source) -> (Vec<BadRow>, Vec<String>) {
     let mut out = Vec::new();
     let mut errors = Vec::new();
-    let dir = match std::fs::read_dir(work) {
-        Ok(d) => d,
-        Err(e) => { errors.push(format!("{work:?}: {e}")); return (out, errors); }
-    };
-    let mut names: Vec<PathBuf> = dir.filter_map(|e| match e {
-            Ok(e) => Some(e.path()),
-            Err(e) => { errors.push(format!("{work:?}: {e}")); None }
-        })
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".nzlog") || n.contains(".nzlog.")))
-        .collect();
-    names.sort();
-    for p in names {
-        let bytes = match std::fs::read(&p) {
-            Ok(b) => b,
-            Err(e) => { errors.push(format!("{p:?}: {e}")); continue; }
-        };
-        for line in String::from_utf8_lossy(&bytes).lines() {
+    let is_log = |n: &str| n.ends_with(".nzlog") || n.contains(".nzlog.");
+    let mut logs: Vec<(String, std::borrow::Cow<'_, [u8]>)> = memory_logs.iter()
+        .filter(|(n, _)| is_log(n)).map(|(n, b)| (n.clone(), std::borrow::Cow::Borrowed(b.as_slice()))).collect();
+    match std::fs::read_dir(work) {
+        Ok(dir) => {
+            let mut names: Vec<PathBuf> = dir.filter_map(|e| match e {
+                    Ok(e) => Some(e.path()),
+                    Err(e) => { errors.push(format!("{work:?}: {e}")); None }
+                })
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(is_log))
+                .collect();
+            names.sort();
+            for p in names {
+                match std::fs::read(&p) {
+                    Ok(b) => logs.push((p.to_string_lossy().into_owned(), std::borrow::Cow::Owned(b))),
+                    Err(e) => errors.push(format!("{p:?}: {e}")),
+                }
+            }
+        }
+        Err(e) => errors.push(format!("{work:?}: {e}")),
+    }
+    for (_, bytes) in &logs {
+        for line in String::from_utf8_lossy(bytes).lines() {
             if let Some((row, colno, ty, reason)) = parse_bad_line(line) {
                 let column = cols.get(colno.wrapping_sub(1)).map_or(colno.to_string(), |c| c.name.clone());
                 out.push(BadRow { row, line: src.line_of(row), column, column_type: ty, reason });

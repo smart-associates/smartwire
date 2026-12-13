@@ -1284,3 +1284,57 @@ fn refused_value_stays_out_of_the_error() {
     }
     assert!(n.st().inserts.is_empty(), "a refused value must stop the load before the INSERT");
 }
+
+// ---- LOCAL_DATA_DIR LOGS OFF LINUX (review of jdbc #1117) ----
+
+/// With local_data_dir set and no safe descriptor walk (Linux without
+/// /proc/self/fd here; the same branch as a platform with no walk), the
+/// server's log of the load is still kept, so one bad row with max_errors 0
+/// gives the bad-rows error that names that row, and nothing is left.
+#[cfg(target_os = "linux")]
+#[test]
+fn load_log_without_a_secure_walk_still_names_the_bad_row() {
+    struct NoProc;
+    impl Drop for NoProc { fn drop(&mut self) { crate::extopen::test_hook::NO_PROC.with(|n| n.set(false)); } }
+    let root = tmpdir("nowalk");
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn_in(&root);
+    crate::extopen::test_hook::NO_PROC.with(|n| n.set(true));
+    let _reset = NoProc;
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    let e = c.load_rows("ICX_E", &rows, &opts()).unwrap_err();
+    assert_eq!(e.bad_rows().iter().map(|b| (b.row, b.column.as_str())).collect::<Vec<_>>(), [(2, "T")], "{e}");
+    assert!(e.message().contains("the server refused 1 of 2 rows") && e.message().contains("row 2"), "{e}");
+    assert!(!c.notices().iter().any(|x| x.contains("log file")), "{:?}", c.notices());
+    assert!(n.data("ICX_E").is_empty());
+    // max_errors 1: the row is counted and named.
+    let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1)).unwrap();
+    assert_eq!((res.inserted, res.rejected), (1, 1), "{res:?}");
+    assert_eq!(res.bad_rows.iter().map(|b| b.row).collect::<Vec<_>>(), [2], "{res:?}");
+    assert_eq!(entries(&root), Vec::<String>::new(), "a work directory or a log is left");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The memory log has a limit. Past it, a WARNING says that the later bad
+/// rows are not named; the counts still come from the INSERT tag.
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_log_limit_gives_a_warning() {
+    struct NoProc;
+    impl Drop for NoProc { fn drop(&mut self) { crate::extopen::test_hook::NO_PROC.with(|n| n.set(false)); } }
+    let root = tmpdir("nowalkcap");
+    let n = Nps::new();
+    n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+    let mut c = n.conn_in(&root);
+    crate::extopen::test_hook::NO_PROC.with(|n| n.set(true));
+    let _reset = NoProc;
+    let rows: Vec<Vec<Value>> = (1..=300).map(|k| vec![Value::Int(k), t("toolong")]).collect();
+    let res = c.load_rows("ICX_E", &rows, &opts().max_errors(1000)).unwrap();
+    assert_eq!((res.inserted, res.rejected), (0, 300));
+    assert!(!res.bad_rows.is_empty() && res.bad_rows.len() < 300, "{}", res.bad_rows.len());
+    assert!(c.notices().iter().any(|x| x.starts_with("WARNING:") && x.contains("bad rows after that are not named")),
+            "{:?}", c.notices());
+    assert_eq!(entries(&root), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&root);
+}
