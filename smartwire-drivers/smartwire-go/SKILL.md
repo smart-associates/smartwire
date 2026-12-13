@@ -140,9 +140,14 @@ More guards: a plain dotted name is refused before any statement; the
 bad-rows error comes only when the logged bad rows are more than
 MaxErrors; two relations of one name are refused; the work path has no
 `\\?\` prefix (`plainPath`). The driver's own time values load back
-(offset 0, TIME on 0000-01-01, DATE at midnight). `Transaction` marks the
-connection (`conn.txBlock`), and `startStatement` refuses COMMIT, END,
-ROLLBACK and ABORT in the SQL text (`txControlIn`). To run on Windows:
+(time.UTC or a fixed zone, `fixedZoneOffset`; TIME and TIMETZ on
+0000-01-01, the offset written into a TIMETZ column; DATE at midnight).
+`Transaction` marks the connection (`conn.txBlock`), and
+`refuseTxControl` refuses COMMIT, END, ROLLBACK and ABORT in the SQL text
+(`txControlIn`) at the caller entry points only (Exec, Query, Prepare,
+stmt Exec and Query). The driver's own COMMIT and ROLLBACK are never
+checked. On a `*sql.DB`, `Transaction` retries BeginTx once on
+`driver.ErrBadConn`. To run on Windows:
 `GOOS=windows go test -c`, upload, set the `SMARTWIRE_TEST_*` variables.
 A DSN value escapes `\` with `\`: quote a Windows `localdatadir`.
 

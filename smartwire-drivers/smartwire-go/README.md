@@ -348,6 +348,12 @@ end of `fn` commits or rolls back: a statement of `fn` with `COMMIT`,
 statement of `fn` failed and `fn` went on, NPS has rolled the transaction
 back: the commit at the end is an error
 (`errors.Is(err, smartwire.ErrInFailedTransaction)`), never a success.
+The check applies only to the SQL text of your statements. When `fn`
+calls `tx.Commit()` or `tx.Rollback()`, the driver sends it, and
+`Transaction` then returns `sql.ErrTxDone`. When `ctx` ends while `fn`
+runs, `database/sql` rolls back at once, and the connection stays usable.
+With a `*sql.DB`, a pooled connection that is bad before `BEGIN` is
+replaced once.
 
 ```go
 err := smartwire.Transaction(ctx, db, nil, func(tx *sql.Tx) error {
@@ -388,7 +394,11 @@ sends nothing.
   name in double quotes keeps its case. The load refuses a plain name with
   a dot, for example `sales.orders`, before it sends a statement. Give the
   schema in `Schema`, or put the name in double quotes when the dot is part
-  of it.
+  of it. The same rule applies to a column name, a CSV header and a key of
+  a map row, because a plain SQL name cannot hold a dot. For the column
+  `price.usd`, give `"\"price.usd\""` in Go. In a CSV file the header
+  field is `"""price.usd"""`, because CSV doubles a quote inside a quoted
+  field.
 - `MaxErrors` is the number of bad rows that the load may leave out. With
   0, one bad row fails the load. The error is a `*smartwire.BadRowsError`
   that lists each bad row with its row, CSV line, column and reason. The
@@ -405,12 +415,19 @@ sends nothing.
 - Go has no standard type for an exact decimal, a date or a time of day.
   Use `smartwire.Decimal("12.345")`, `smartwire.Date{Year: 2024, Month: 1,
   Day: 2}` and `smartwire.TimeOfDay{Hour: 3, Minute: 4, Second: 5}`.
-- A `time.Time` must have the UTC offset 0 at its instant, for example
-  `time.UTC` or the zone of the values that this driver returns. The load
-  refuses another offset. A `time.Time` loads as a timestamp, with three
-  exceptions, so that the rows of a `SELECT` load back as they are:
+- A `time.Time` must be in `time.UTC` or in a fixed zone, for example the
+  zone of the values that this driver returns. The load refuses
+  `time.Local` and a named zone such as `Europe/London` in every season,
+  also when the offset at the instant is 0: their offset changes with the
+  date. Use `t.UTC()`. A timestamp must have the offset 0. A `time.Time`
+  loads as a timestamp, with three exceptions, so that the rows of a
+  `SELECT` load back as they are:
   - A `time.Time` on 0000-01-01 is the form in which the driver returns a
-    `TIME` value. It loads as a time of day, and a new column gets `TIME`.
+    `TIME` or a `TIMETZ` value. It loads as a time of day. In a `TIMETZ`
+    column it keeps its offset (`03:04:05+00`, `03:04:05-05:30`). In any
+    other column the offset must be 0. A `TIME` value and a `TIMETZ`
+    value at `+00` look the same, so a new column gets `TIME`; give
+    `LoadColumn.Type: "TIMETZ"` to make a `TIMETZ` column.
   - In an existing `DATE` column, a `time.Time` at midnight loads as its
     date. The load refuses a `time.Time` with a time of day, because the
     time would be lost.
