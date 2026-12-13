@@ -7,7 +7,7 @@ import java.util.*;
 /**
  * Live proof of the automatic batch load (default batchLoad=true, from
  * batchLoadThreshold rows). Needs SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER,
- * SMARTWIRE_TEST_PASSWORD; optional SMARTWIRE_TEST_DB (SWTEST) and
+ * SMARTWIRE_TEST_PASSWORD; SMARTWIRE_TEST_DB (a database where the user may create tables) and optional
  * SMARTWIRE_BATCH_ROWS (5000; use 1200 on NPS 7.2). Tables SWBATCHAUTO_*,
  * dropped at the end. Per appliance: the same rows go in through the loop
  * (batchLoad=false) and through the automatic path, in a transaction and in
@@ -22,9 +22,9 @@ public class BatchLoadAutoE2E {
 
     public static void main(String[] a) throws Exception {
         String hosts = System.getenv("SMARTWIRE_TEST_HOSTS"), user = System.getenv("SMARTWIRE_TEST_USER"), pwd = System.getenv("SMARTWIRE_TEST_PASSWORD");
-        String db = Optional.ofNullable(System.getenv("SMARTWIRE_TEST_DB")).orElse("SWTEST");
+        String db = System.getenv("SMARTWIRE_TEST_DB");
         int rows = Integer.parseInt(Optional.ofNullable(System.getenv("SMARTWIRE_BATCH_ROWS")).orElse("5000"));
-        if (hosts == null || user == null || pwd == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD"); System.exit(2); }
+        if (hosts == null || user == null || pwd == null || db == null) { System.out.println("set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_USER, SMARTWIRE_TEST_PASSWORD, SMARTWIRE_TEST_DB"); System.exit(2); }
         Properties props = new Properties(); props.setProperty("password", pwd);
         int no = 0;
         for (String h : hosts.split(",")) {
