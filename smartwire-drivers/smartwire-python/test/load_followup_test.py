@@ -356,6 +356,81 @@ def test_log_failure_during_a_load_is_a_warning():
           "read goes on to 'Z', the server result stays")
 
 
+def test_dotted_name_is_refused_in_every_position():
+    srv, c = _conn()
+    sent, before = len(srv.sent), bl._leftovers()
+    # A column name, a mapping key, a CSV header name: refused before any
+    # statement and before the temporary file.
+    for kw in (dict(rows=[(1,)], columns=["price.usd"]),
+               dict(rows=[(1,)], columns=[("price.usd", "INTEGER")]),
+               dict(rows=[{"price.usd": 1}])):
+        exc = _raises(core.ProgrammingError, load.load_rows, c, "ICX_D", **kw)
+        assert "'price.usd'" in str(exc) and "'.'" in str(exc), exc
+    path = os.path.join(bl.tempfile.mkdtemp(), "d.csv")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("id,price.usd\n1,2\n")
+        exc = _raises(core.ProgrammingError, load.load_csv, c, "ICX_D", path)
+        assert "header" in str(exc) and "'.'" in str(exc), exc
+        assert len(srv.sent) == sent, srv.sent[sent:]
+        assert bl._leftovers() == before and not srv.created_sql
+        # The quoted form is one name: in the CSV header ("""price.usd"""
+        # is the field "price.usd") and in columns.
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('id,"""price.usd"""\n1,2\n')
+        res = load.load_csv(c, "ICX_D", path)
+        assert res.created and res.inserted == 1, res
+        assert [n for n, _t in srv.tables[("ADMIN", "ICX_D")]] == \
+            ["ID", "price.usd"], srv.tables[("ADMIN", "ICX_D")]
+        res = load.load_rows(c, "ICX_D", [(2, 3)],
+                             columns=["id", '"price.usd"'])
+        assert res.inserted == 1 and not res.created, res
+        res = load.load_rows(c, "ICX_D", [{"ID": 3, '"price.usd"': 4}])
+        assert res.inserted == 1, res
+    finally:
+        bl.shutil.rmtree(os.path.dirname(path))
+    assert sorted(srv.data[("ADMIN", "ICX_D")]) == [(1, 2), (2, 3), (3, 4)]
+    print("ok   a plain dotted column, key or CSV header: refused before any "
+          "statement; the quoted form loads")
+
+
+def test_warning_line_holds_no_row_value():
+    # LOG PRIVACY: the server reason quotes the field ("secretvalue"); the
+    # WARNING names the row, the column and the type only.
+    srv, c = _conn()
+    srv.add_table("ADMIN", "ICX_P", [("ID", "INTEGER")])
+    warn = _Warnings()
+    warn.setLevel(logging.INFO)
+    c.log = logging.getLogger("load-followup-privacy")
+    c.log.propagate = False
+    c.log.setLevel(logging.DEBUG)
+    c.log.addHandler(warn)
+    debug = []
+    dbg = logging.Handler(logging.DEBUG)
+    dbg.emit = lambda r: debug.append((r.levelno, r.getMessage()))
+    c.log.addHandler(dbg)
+    orig = bl.check_value
+
+    def quoting(sql_type, raw):
+        # As NPS does: the reason quotes the field ('contents of field').
+        v, why = orig(sql_type, raw)
+        return v, (why and "%s, \"%s\"" % (why, raw.decode()))
+    try:
+        with mock.patch.object(bl, "check_value", quoting):
+            res = load.load_rows(c, "ICX_P", [(1,), ("secretvalue",)],
+                                 max_errors=1)
+    finally:
+        c.log.removeHandler(warn)
+        c.log.removeHandler(dbg)
+    assert res.rejected == 1 and "secretvalue" in res.bad_rows[0]["reason"]
+    assert warn.texts and any("row 2 (column ID, INTEGER)" in t
+                              for t in warn.texts), warn.texts
+    assert not any("secretvalue" in t for t in warn.texts), warn.texts
+    assert any(lv == logging.DEBUG and "secretvalue" in t
+               for lv, t in debug), debug
+    print("ok   LOG PRIVACY: no row value in a WARNING or INFO line of the load")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -367,3 +442,5 @@ if __name__ == "__main__":
     test_local_data_dir_containment_compares_one_form_on_windows()
     test_cancel_keeps_the_work_dir_until_the_drain()
     test_log_failure_during_a_load_is_a_warning()
+    test_dotted_name_is_refused_in_every_position()
+    test_warning_line_holds_no_row_value()

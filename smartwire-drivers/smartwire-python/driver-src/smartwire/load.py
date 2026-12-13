@@ -250,6 +250,7 @@ def _resolve_name(what, name, fold):
     a name for each of the first two. The SQL then quotes the result with
     _ident()."""
     _check_name(what, name)
+    _check_dotted(what, name)
     if name.startswith('"'):
         inner = name[1:-1] if len(name) >= 2 and name.endswith('"') else None
         if inner is None or inner.replace('""', "").count('"'):
@@ -290,6 +291,7 @@ def _parse_columns(columns):
             raise core.ProgrammingError(
                 "columns: %r is not a name or a (name, type) pair" % (item,))
         _check_name("a column name", name)
+        _check_dotted("a column name", name)
         if sql_type is not None:
             sql_type = " ".join(sql_type.split())
             if not _SQL_TYPE_RE.match(sql_type):
@@ -661,17 +663,20 @@ def _csv_records(path, delimiter, quote, rules):
 
 def _check_dotted(what, name):
     """Review of the Rust port #1118 (the fourth load refusal of
-    CATALOG-AND-LOAD.md 7.2): SQL reads the plain name sales.orders as the
-    schema SALES and the table ORDERS, but the load quotes a name as ONE
-    name. It would look for, or create, the table "SALES.ORDERS" in the
-    current schema. So a plain name with '.' is a programming error, before
-    any file or statement. A quoted name ("a.b") is one name and stays
-    allowed."""
-    if not name.startswith('"') and "." in name:
+    CATALOG-AND-LOAD.md 7.2), in every name position: the table, the
+    schema, a column name, a mapping key and a CSV header name. SQL reads
+    the plain name sales.orders as the schema SALES and the table ORDERS,
+    but the load quotes a name as ONE name. It would look for, or create,
+    the table "SALES.ORDERS" in the current schema, or a column
+    "PRICE.USD". A plain SQL name cannot hold a dot, so a plain name with
+    '.' is a programming error, before any statement (and before the
+    temporary file). A quoted name ("price.usd") is one name and stays
+    allowed. A name that is not a str is left to _check_name."""
+    if isinstance(name, str) and not name.startswith('"') and "." in name:
         raise core.ProgrammingError(
-            "%s %r: a plain name must not hold '.'; pass the schema in "
-            "schema=, or write the name in double quotes if '.' is part of "
-            "it" % (what, name))
+            "%s %r: a plain name must not hold '.'; write the name in double "
+            "quotes if '.' is part of it (for a table, or pass the schema in "
+            "schema=)" % (what, name))
 
 
 def _check_common(table, schema, create, max_errors):
@@ -791,11 +796,17 @@ def _bad_rows(work, cols, line_of):
     return bad
 
 
-def _describe_bad(bad):
+def _describe_bad(bad, reasons=True):
+    """The first 10 bad rows as text. reasons=False leaves out the server
+    reason: it can quote the field content (contents of field, ""[x]), and
+    LOG PRIVACY (security review of jdbc #1117) keeps row values out of a
+    WARNING or INFO log line. The error text and bad_rows keep the reason;
+    they go to the caller, not to the log."""
     shown = "; ".join(
-        "row %d%s (column %s, %s): %s" % (
+        "row %d%s (column %s, %s)%s" % (
             b["row"], " line %d" % b["line"] if "line" in b else "",
-            b["column"], b["type"], b["reason"]) for b in bad[:10])
+            b["column"], b["type"],
+            ": " + b["reason"] if reasons else "") for b in bad[:10])
     return shown + ("; and %d more" % (len(bad) - 10) if len(bad) > 10 else "")
 
 
@@ -1036,9 +1047,15 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
     conn.log.info("%s: %s: %d rows sent, %d inserted, %d rejected", label,
                   qualified, sent, inserted, result.rejected)
     if result.rejected:
+        # Row number, column and type only at WARNING; the server reason
+        # can quote the field, so it goes to DEBUG (LOG PRIVACY).
         conn.log.warning("%s: %s: %d rows rejected (max_errors %d): %s",
                          label, qualified, result.rejected, max_errors,
-                         _describe_bad(bad) or "no bad row is logged")
+                         _describe_bad(bad, reasons=False)
+                         or "no bad row is logged")
+        if bad:
+            conn.log.debug("%s: %s: the server reasons: %s", label,
+                           qualified, _describe_bad(bad))
     return result
 
 
@@ -1083,6 +1100,8 @@ def load_rows(conn, table, rows, columns=None, schema=None,
     names = None
     if mapping and not given:
         names = list(rows[0].keys())
+        for n in names:
+            _check_dotted("a column name", n)
 
     def values_of(k, row, cols):
         if mapping:
@@ -1196,6 +1215,7 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
                     raise core.ProgrammingError("load_csv: the header on line "
                                                 "%d has an empty name"
                                                 % first[0])
+                _check_dotted("the CSV header name", n)
     line_of = array("q")
     text_rules = []
 
