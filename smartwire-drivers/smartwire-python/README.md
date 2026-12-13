@@ -573,6 +573,12 @@ it. A timezone-aware `datetime` parameter raises `InterfaceError`, so the
 offset is never lost without notice.
 
 
+Fetch speed: the row decoder asks once per row whether DEBUG logging is on,
+reads NUMERIC with Python integers, and builds DATE and TIMESTAMP values
+without a text round trip. A fetch of 1.5 million rows of nine types
+(median of three runs, real appliance) fell from 144 s to 40 s; a fetch of
+one INTEGER column fell from 17 s to 9 s. The values are unchanged.
+
 ## Catalog API and DDL reconstruction (#944)
 
 `smartwire.catalog` reads the NPS catalog and reconstructs DDL on an open

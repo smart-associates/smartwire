@@ -7004,16 +7004,23 @@ class Connection():
     def Res_read_dbos_tuple(self, cursor, tupdesc):
 
         numFields = tupdesc.numFields
+        # Speed: ask once per row whether DEBUG is on. Before, every field
+        # called log.debug (and built its value_info text) even when the
+        # level was off: about 2 million calls for 150000 rows.
+        dbg = self.log.isEnabledFor(logging.DEBUG)
 
         length = i_unpack(self._read(4))[0]
-        self.log.debug("Length of the message from backend:%s", length)
+        if dbg:
+            self.log.debug("Length of the message from backend:%s", length)
         length = i_unpack(self._read(4))[0]
-        self.log.debug("Length of the message from backend:%s", length)
+        if dbg:
+            self.log.debug("Length of the message from backend:%s", length)
         data = self._read(length)
         self._pos_known = True
         # #392: the record holds result values (personal data, secrets).
         # Log its size only.
-        self.log.debug("Actual message is: %d bytes", len(data))
+        if dbg:
+            self.log.debug("Actual message is: %d bytes", len(data))
 
         #  if length > tupdesc.maxRecordSize:
         #  maxRecordSize = length
@@ -7026,15 +7033,21 @@ class Connection():
             bitmaplen += 1
 
         bitmap = []
-        for i in range(bitmaplen):
-            # We ignore first 2 bytes as that denotes
-            # length of message. Now convert hex to dec
-            hex = data[2 + i:3 + i].hex()
-            dec = int(hex, 16)
+        if 2 + bitmaplen <= len(data):
+            # Speed: a table of the 8 bits (lowest first) of each byte value
+            # gives the list decimalToBinary(byte, 8) builds.
+            for i in range(bitmaplen):
+                bitmap.extend(_BYTE_BITS[data[2 + i]])
+        else:
+            for i in range(bitmaplen):
+                # We ignore first 2 bytes as that denotes
+                # length of message. Now convert hex to dec
+                hex = data[2 + i:3 + i].hex()
+                dec = int(hex, 16)
 
-            # convert dec to binary
-            temp = decimalToBinary(dec, 8)
-            bitmap.extend(temp)
+                # convert dec to binary
+                temp = decimalToBinary(dec, 8)
+                bitmap.extend(temp)
 
         field_lf = 0
         cur_field = 0
@@ -7048,47 +7061,30 @@ class Connection():
             if bitmap[tupdesc.field_physField[field_lf]] == 1 \
                     and tupdesc.nullsAllowed != 0:
                 row.append(None)
-                self.log.debug("field=%d, value= NULL", cur_field + 1)
+                if dbg:
+                    self.log.debug("field=%d, value= NULL", cur_field + 1)
                 cur_field += 1
                 field_lf += 1
                 continue
 
             #  Fldlen is byte-length of backend-datatype
-            #  memsize is byte-length of ODBC-datatype or
-            #  internal-datatype for (Numeric/Interval)
             fldlen = self.CTable_i_fieldSize(tupdesc, cur_field)
-            memsize = fldlen
             fldtype = self.CTable_i_fieldType(tupdesc, cur_field)
 
+            # An unknown type reads as VARCHAR. (The ODBC memory size that
+            # an older copy of this code worked out here was never used.)
             if fldtype == NzTypeUnknown:
                 fldtype = NzTypeVarChar
-                memsize += 1
-            if fldtype in [NzTypeChar, NzTypeVarChar, NzTypeVarFixedChar, NzTypeGeometry, NzTypeVarBinary]:
-                memsize += 1
-            if fldtype in [NzTypeNChar, NzTypeNVarChar, NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
-                memsize *= 4
-                memsize += 1
-            if fldtype == NzTypeDate:
-                memsize = 12
-            if fldtype == NzTypeTime:
-                memsize = 8
-            if fldtype == NzTypeInterval:
-                memsize = 12
-            if fldtype == NzTypeTimeTz:
-                memsize = 15
-            if fldtype == NzTypeTimestamp:
-                memsize = 8
-            if fldtype == NzTypeBool:
-                memsize = 1
 
             if fldtype == NzTypeChar:
                 value = self._decode_char(cursor, fieldDataP[:fldlen],
                                           cur_field)
                 row.append(value)
-                self.log.debug("field=%d, datatype=CHAR, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=CHAR, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype in [NzTypeNChar, NzTypeNVarChar]:
+            elif fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 try:
                     value = str(fieldDataP[2:cursize + 2],
@@ -7108,20 +7104,22 @@ class Connection():
                     # already comes padded from the server.
                     value = value.ljust(fldlen)
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, value_info=%s",
-                               cur_field + 1, dataType[fldtype], _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=%s, value_info=%s",
+                                   cur_field + 1, dataType[fldtype], _value_size(value))
 
-            if fldtype in [NzTypeGeometry, NzTypeVarBinary]:
+            elif fldtype in [NzTypeGeometry, NzTypeVarBinary]:
                 # #341: binary data is bytes. The old code decoded it with
                 # the CHAR/VARCHAR encoding (LATIN9), which maps 8 byte
                 # values to other code points, so the bytes were lost.
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = bytes(fieldDataP[2:cursize + 2])
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, length=%d",
-                               cur_field + 1, dataType[fldtype], len(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=%s, length=%d",
+                                   cur_field + 1, dataType[fldtype], len(value))
 
-            if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
+            elif fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 if fldtype in (NzTypeJson, NzTypeJsonb, NzTypeJsonpath):
@@ -7136,63 +7134,72 @@ class Connection():
                         _CHAR_VALUE_NAMES.get(fldtype,
                                               "a CHAR or VARCHAR value"))
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, "
-                               "value_info=%s", cur_field + 1,
-                               dataType[fldtype], _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=%s, "
+                                   "value_info=%s", cur_field + 1,
+                                   dataType[fldtype], _value_size(value))
 
-            if fldtype == NzTypeInt8:  # int64
+            elif fldtype == NzTypeInt8:  # int64
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt8, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt8, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInt:  # int32
+            elif fldtype == NzTypeInt:  # int32
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt4, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt4, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInt2:  # int16
+            elif fldtype == NzTypeInt2:  # int16
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt2, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt2, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInt1:  # int8
+            elif fldtype == NzTypeInt1:  # int8
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt1, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt1, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeDouble:
+            elif fldtype == NzTypeDouble:
                 value = struct.unpack('d', fieldDataP[:fldlen])[0]
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeDouble, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeDouble, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeFloat:
+            elif fldtype == NzTypeFloat:
                 value = struct.unpack('f', fieldDataP[:fldlen])[0]
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeFloat, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeFloat, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeDate:
+            elif fldtype == NzTypeDate:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
                 # #340: 4-digit year and the BC marker; see _iso_date_text.
-                value = _dbos_date_text(workspace)
-                if not self._text_values:
+                if self._text_values:
+                    value = _dbos_date_text(workspace)
+                else:
                     # #342: a date, as the text path gives. BC raises.
-                    value = _typed_date(value)
+                    value = _typed_date_of_days(workspace)
                 row.append(value)
-                self.log.debug("field=%d, datatype=DATE, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=DATE, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeTime:
+            elif fldtype == NzTypeTime:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
                 time_value = time2struct(workspace)
@@ -7208,10 +7215,11 @@ class Connection():
                     # #342: a time, as the text path gives.
                     value = time(*time_value[:4])
                 row.append(value)
-                self.log.debug("field=%d, datatype=TIME, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=TIME, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInterval:
+            elif fldtype == NzTypeInterval:
                 interval_time = int.from_bytes(fieldDataP[:fldlen - 4],
                                                byteorder='little', signed=True)
                 interval_month = int.from_bytes(fieldDataP[fldlen - 4:fldlen],
@@ -7219,23 +7227,30 @@ class Connection():
                                                 signed=True)
                 value = IntervalToText(interval_time, interval_month)
                 row.append(value)
-                self.log.debug("field=%d, datatype=INTERVAL, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=INTERVAL, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeTimeTz:
+            elif fldtype == NzTypeTimeTz:
                 timetz_time = int.from_bytes(fieldDataP[:fldlen - 4],
                                              byteorder='little', signed=True)
                 timetz_zone = int.from_bytes(fieldDataP[fldlen - 4:fldlen],
                                              byteorder='little', signed=True)
                 value = timetz_out_timetzadt(timetz_time, timetz_zone)
                 row.append(value)
-                self.log.debug("field=%d, datatype=TIMETZ,"
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=TIMETZ,"
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeTimestamp:
+            elif fldtype == NzTypeTimestamp:
                 if fldlen in [4, 8]:
                     workspace = int.from_bytes(fieldDataP[:fldlen], byteorder='little', signed=True)
-                if fldlen == 8:
+                value = None
+                if fldlen == 8 and not self._text_values:
+                    value = _typed_datetime_of_micros(workspace)
+                if value is not None:
+                    pass
+                elif fldlen == 8:
                     timestamp_value = timestamp2struct(workspace)
                 elif fldlen == 4:
                     # abstime (OID 702 — OBJCREATED/OBJMODIFIED and the
@@ -7250,16 +7265,19 @@ class Connection():
                                        _abs.hour, _abs.minute, _abs.second,
                                        _abs.microsecond)
 
-                # #340: 4-digit year and the BC marker; see _iso_date_text.
-                value = _dbos_timestamp_text(timestamp_value)
-                if not self._text_values:
-                    # #342: a datetime. BC raises DataError.
-                    value = _typed_timestamp(value)
+                if value is None:
+                    # #340: 4-digit year and the BC marker; see
+                    # _iso_date_text.
+                    value = _dbos_timestamp_text(timestamp_value)
+                    if not self._text_values:
+                        # #342: a datetime. BC raises DataError.
+                        value = _typed_timestamp(value)
                 row.append(value)
-                self.log.debug("field=%d, datatype=TIMESTAMP, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=TIMESTAMP, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeNumeric:
+            elif fldtype == NzTypeNumeric:
 
                 prec = self.CTable_i_fieldPrecision(tupdesc, cur_field)
                 scale = self.CTable_i_fieldScale(tupdesc, cur_field)
@@ -7273,9 +7291,13 @@ class Connection():
                 else:
                     num_parts = 4
 
+                value = numeric.fast_numeric_text(fieldDataP, num_parts,
+                                                  count, scale)
                 dataBuffer = []
 
-                if numeric.NDIGIT_INT64:
+                if value is not None:
+                    pass
+                elif numeric.NDIGIT_INT64:
                     for i in range(num_parts):
                         dataBuffer.append(int.from_bytes(fieldDataP[:8],
                                                          byteorder='little',
@@ -7288,22 +7310,26 @@ class Connection():
                                                          signed=False))
                         fieldDataP = fieldDataP[4:]
 
-                buffer = numeric.PYTHON_numeric_load_var(dataBuffer,
-                                                         prec, scale, count)
-                value = numeric.get_str_from_var(buffer, buffer.rscale)
+                if value is None:
+                    buffer = numeric.PYTHON_numeric_load_var(dataBuffer,
+                                                             prec, scale,
+                                                             count)
+                    value = numeric.get_str_from_var(buffer, buffer.rscale)
                 if not self._text_values:
                     # #342: a Decimal, as the text path gives. As str,
                     # max() and sorted() compared text ('10.00' < '9.00').
                     value = Decimal(value)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NUMERIC, value_info="
-                               "%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NUMERIC, value_info="
+                                   "%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeBool:
+            elif fldtype == NzTypeBool:
                 value = fieldDataP[:fldlen] == b'\x01'
                 row.append(value)
-                self.log.debug("field=%d, datatype=BOOL, value_info="
-                               "%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=BOOL, value_info="
+                                   "%s", cur_field + 1, _value_size(value))
 
             cur_field += 1
             field_lf += 1
@@ -8680,6 +8706,53 @@ def _iso_date_text(year, month, day):
     if year <= 0:
         return "%04d-%02d-%02d BC" % (1 - year, month, day)
     return "%04d-%02d-%02d" % (year, month, day)
+
+
+_BYTE_BITS = [[(b >> n) & 1 for n in range(8)] for b in range(256)]
+
+# Speed: typed DATE and TIMESTAMP values repeat a lot. The date of one day
+# number is immutable, so keep it. The cache stops growing at a fixed size.
+_DAY_CACHE = {}
+_DAY_CACHE_MAX = 65536
+
+
+def _typed_date_of_days(days_since_2000):
+    """The datetime.date of a dbos DATE for typed mode, equal to
+    _typed_date(_dbos_date_text(n)). A BC or a year past 9999 takes the text
+    path, so its error stays the same."""
+    d = _DAY_CACHE.get(days_since_2000)
+    if d is None:
+        y, m, dd = j2date(days_since_2000 + date2j(2000, 1, 1))
+        if 1 <= y <= 9999:
+            d = date(y, m, dd)
+            if len(_DAY_CACHE) < _DAY_CACHE_MAX:
+                _DAY_CACHE[days_since_2000] = d
+        else:
+            return _typed_date(_dbos_date_text(days_since_2000))
+    return d
+
+
+def _typed_datetime_of_micros(workspace):
+    """The datetime of a dbos 8-byte TIMESTAMP for typed mode, equal to
+    _typed_timestamp(_dbos_timestamp_text(timestamp2struct(n))). Returns
+    None when the text path must decide (BC, before 4713 BC, past 9999)."""
+    days, tod = divmod(workspace, 86400000000)
+    ymd = _TS_DAY_CACHE.get(days)
+    if ymd is None:
+        if days < -date2j(2000, 1, 1):
+            return None
+        ymd = tuple(j2date(days + date2j(2000, 1, 1)))
+        if len(_TS_DAY_CACHE) < _DAY_CACHE_MAX:
+            _TS_DAY_CACHE[days] = ymd
+    if not 1 <= ymd[0] <= 9999:
+        return None
+    secs, frac = divmod(tod, 1000000)
+    mins, sec = divmod(secs, 60)
+    hour, minute = divmod(mins, 60)
+    return Datetime(ymd[0], ymd[1], ymd[2], hour, minute, sec, frac)
+
+
+_TS_DAY_CACHE = {}
 
 
 def _dbos_date_text(days_since_2000):
