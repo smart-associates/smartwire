@@ -300,7 +300,13 @@ export function changesSession(sql: string): boolean {
   return false;
 }
 
-const SET_DATESTYLE = /SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/iy;
+// NPS also takes the parameter name in double quotes, in any case:
+// SET "DATESTYLE" TO 'SQL' and SET "datestyle" TO 'SQL' change the date
+// style too (review of #1126, live on 7.2 and 11.2). A quoted name is read
+// by its content; "DATESTYLE""x" is another name.
+const DATESTYLE_NAME = String.raw`(?:DATESTYLE\b|"DATESTYLE"(?!"))`;
+const SET_DATESTYLE = new RegExp(String.raw`SET\s+(?:(?:SESSION|LOCAL)\s+)?` + DATESTYLE_NAME, "iy");
+const SET_DATESTYLE_ANYWHERE = new RegExp(String.raw`SET\s+(?:(?:SESSION|LOCAL)\s+)?` + DATESTYLE_NAME, "i");
 
 /** The index of the first character at or after `i` that is no blank and in no comment. */
 function skipBlanks(sql: string, i: number): number {
@@ -324,7 +330,7 @@ function skipBlanks(sql: string, i: number): number {
  * refuse too much, never too little.
  */
 export function setsDatestyle(sql: string): boolean {
-  if (!/SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/i.test(sql)) return false;
+  if (!SET_DATESTYLE_ANYWHERE.test(sql)) return false;
   let starts: number[];
   try {
     starts = statementStarts(sql);

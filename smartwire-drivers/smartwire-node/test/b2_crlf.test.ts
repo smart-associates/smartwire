@@ -84,3 +84,32 @@ describe("B2: a '--' comment ends at CR", () => {
     assert.ok(changesSession("SELECT 1 --x\r; SET x = 1"));
   });
 });
+
+// QUOTED SET NAME (review of #1126, live on NPS 7.2 and 11.2): NPS takes the
+// parameter name in double quotes, in any case, and the date style changes.
+describe("B2: the SET DATESTYLE guard reads a quoted parameter name", () => {
+  it("SET \"DATESTYLE\" and SET \"datestyle\" are SET DATESTYLE; another quoted name is not", () => {
+    assert.ok(setsDatestyle(`SET "DATESTYLE" TO 'SQL'`));
+    assert.ok(setsDatestyle(`SET "datestyle" TO 'SQL'`));
+    assert.ok(setsDatestyle(`SELECT 1; SET SESSION "DateStyle" TO 'SQL'`));
+    assert.ok(setsDatestyle(`SET DATESTYLE TO 'SQL'`));
+    assert.equal(setsDatestyle(`SET "DATESTYLE""x" TO 'SQL'`), false);
+    assert.equal(setsDatestyle(`SET "DATESTYLEX" TO 'SQL'`), false);
+    assert.equal(setsDatestyle(`SELECT 'SET "DATESTYLE" TO 1'`), false);
+  });
+
+  for (const sql of [`SET "DATESTYLE" TO 'SQL'`, `SET "datestyle" TO 'SQL'`]) {
+    it(`query() refuses ${sql} and sends nothing`, async () => {
+      const f = await new FakeNps({ onQuery: (_q, s) => s.write(Buffer.concat([C("SELECT 0"), Z()])) }).start();
+      const c = await connect({ ...target(f), logger: { warn: (): void => undefined } });
+      try {
+        const before = f.sessions[0].queries.length;
+        await assert.rejects(c.query(sql), (e: SmartWireError) => /SET DATESTYLE is refused/.test(e.message));
+        assert.equal(f.sessions[0].queries.length, before);
+      } finally {
+        await c.close();
+        await f.stop();
+      }
+    });
+  }
+});

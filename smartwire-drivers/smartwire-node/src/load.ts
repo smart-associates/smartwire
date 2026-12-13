@@ -38,10 +38,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Catalog, CatalogNotFoundError, inRange, type Ranged } from "./catalog";
+import { Catalog, CatalogNotFoundError, inRange, trimName, type Ranged } from "./catalog";
 import { encodeLatin9 } from "./charenc";
 import { SmartWireError } from "./errors";
-import { sqlPath } from "./exttab";
+import { normalPath, sqlPath } from "./exttab";
 import type { Connection } from "./connection";
 import type { LoadBadRow, Logger, Result } from "./types";
 
@@ -141,7 +141,7 @@ interface LoadDoc {
   null_kind: string;
   type_rules: (Row & { kind: string; template: string; limits: { stat: string; min?: number | string; max?: number | string }[] })[];
   text_rules: { rule_order: number; is_active: boolean; kind: string; pattern: string }[];
-  csv_rules: { encoding: string; strip_bom: boolean; skip_empty_lines: boolean; conflict_kind: string };
+  csv_rules: { encoding: string; strip_bom: boolean; skip_empty_lines: boolean; conflict_kind: string; unquoted_empty: string; quoted_empty: string; record_ends: string[] };
   column_encodings: { rule_order: number; is_active: boolean; format_type_pattern: string; encoding: string }[];
   float_text_rules: { rule_order: number; is_active: boolean; format_type_pattern: string; form: string }[];
   value_refusals: (Row & { format_type_pattern: string; text_pattern: string; ignore_case: boolean; reason: string })[];
@@ -183,7 +183,59 @@ export function parseBulkLoad(text: string, label: string): LoadDoc {
   for (const k of ["escape_rules", "csv_rules"] as const) {
     if (typeof d[k] !== "object" || d[k] === null) throw new LoadRulesError(`${label}: '${k}' must be an object`);
   }
+  checkRuleKeys(d as LoadDoc, label);
   return d as LoadDoc;
+}
+
+/** Keys that only document a section. */
+const DOC_KEY = /^(_?about|proof|notes|.+_about)$/;
+
+/**
+ * RULE KEYS (review of jdbc #1117): every key of csv_rules and escape_rules,
+ * and every encoding, form and text kind, is one that this reader
+ * implements. A value that it does not know is an error, never a silent
+ * default (an unknown encoding must never read as ASCII).
+ */
+function checkRuleKeys(d: LoadDoc, label: string): void {
+  const refuse = (what: string): never => { throw new LoadRulesError(`${label}: ${what}; this driver does not implement it`); };
+  const keysOf = (section: string, o: object, known: string[]): void => {
+    for (const k of Object.keys(o)) if (!known.includes(k) && !DOC_KEY.test(k)) refuse(`${section} has the unknown key '${k}'`);
+  };
+  const csv = d.csv_rules as LoadDoc["csv_rules"] & Record<string, unknown>;
+  keysOf("csv_rules", csv, ["encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends", "skip_empty_lines", "conflict_kind"]);
+  try {
+    new TextDecoder(String(csv.encoding), { fatal: true });
+  } catch {
+    refuse(`csv_rules.encoding '${String(csv.encoding)}' is no text encoding`);
+  }
+  for (const k of ["strip_bom", "skip_empty_lines"]) if (typeof csv[k] !== "boolean") refuse(`csv_rules.${k} must be true or false`);
+  // The reader below implements exactly these: NULL for an unquoted empty
+  // field, '' for a quoted one, and CR LF, LF and CR as record ends.
+  if (csv.unquoted_empty !== "null") refuse(`csv_rules.unquoted_empty '${String(csv.unquoted_empty)}' is not 'null'`);
+  if (csv.quoted_empty !== "empty_string") refuse(`csv_rules.quoted_empty '${String(csv.quoted_empty)}' is not 'empty_string'`);
+  const ends = csv.record_ends;
+  if (!Array.isArray(ends) || ends.length !== 3 || !["\r\n", "\n", "\r"].every((e) => ends.includes(e))) {
+    refuse("csv_rules.record_ends is not CR LF, LF and CR");
+  }
+  const kinds = Array.isArray((d as unknown as { value_kinds?: unknown }).value_kinds)
+    ? ((d as unknown as { value_kinds: { kind: string }[] }).value_kinds).map((r) => r.kind) : Object.keys(TEXT_CHECKS);
+  if (!kinds.includes(csv.conflict_kind)) refuse(`csv_rules.conflict_kind '${String(csv.conflict_kind)}' is no value kind`);
+  const esc = d.escape_rules as LoadDoc["escape_rules"] & Record<string, unknown>;
+  keysOf("escape_rules", esc, ["delimiter", "escape", "null_marker", "record_end", "escaped_characters", "refused_characters"]);
+  for (const k of ["delimiter", "escape"] as const) if (typeof esc[k] !== "string" || esc[k].length !== 1) refuse(`escape_rules.${k} must be one character`);
+  for (const k of ["null_marker", "record_end"] as const) if (typeof esc[k] !== "string" || esc[k] === "") refuse(`escape_rules.${k} must be text`);
+  for (const k of ["escaped_characters", "refused_characters"] as const) {
+    if (!Array.isArray(esc[k]) || !esc[k].every((c) => typeof c === "string" && c.length === 1)) refuse(`escape_rules.${k} must be a list of characters`);
+  }
+  for (const r of d.column_encodings) {
+    if (!["ascii", "latin9", "utf-8", "binary"].includes(r.encoding)) refuse(`column_encodings: the encoding '${r.encoding}' is unknown`);
+  }
+  for (const r of d.float_text_rules) {
+    if (r.form !== "positional" && r.form !== "shortest") refuse(`float_text_rules: the form '${r.form}' is unknown`);
+  }
+  for (const r of d.text_rules) {
+    if (!Object.prototype.hasOwnProperty.call(TEXT_CHECKS, r.kind)) refuse(`text_rules: the kind '${r.kind}' cannot come from CSV text`);
+  }
 }
 
 let shipped: LoadDoc | undefined;
@@ -251,9 +303,11 @@ const quoteLiteral = (text: string): string => "'" + text.replace(/'/g, "''") + 
  * of the review of #1118), BEFORE any statement. The load has no name parser
  * of its own: Catalog.resolveName reads the name after this check.
  */
-function checkName(what: string, name: unknown): string {
+function checkName(what: string, raw: unknown): string {
+  // The same blanks rule as foldName: the checks see the name that SQL sees.
+  const name = typeof raw === "string" ? trimName(raw) : raw;
   if (typeof name !== "string" || name === "" || name.includes("\0")) {
-    throw new LoadError(`${what} must be a non-empty name with no NUL character (got ${JSON.stringify(name ?? null)})`);
+    throw new LoadError(`${what} must be a non-empty name with no NUL character (got ${JSON.stringify(raw ?? null)})`);
   }
   if (name.startsWith('"')) {
     const inner = name.length >= 2 && name.endsWith('"') ? name.slice(1, -1) : undefined;
@@ -369,7 +423,7 @@ function valueText(v: unknown, kind: ValueKind, floatForm: string): string | Buf
     default:
       if (typeof v === "string") return v;
       return JSON.stringify(v, (_k, x: unknown) => {
-        if (typeof x === "number" && !Number.isFinite(x)) throw new Error(`${String(x)} has no JSON form`);
+        if (typeof x === "number" && !Number.isFinite(x)) throw new Error("an infinite or NaN number has no JSON form");
         if (typeof x === "bigint") return x.toString();
         return x;
       });
@@ -412,7 +466,8 @@ class TextRules {
 
   kind(text: string): ValueKind {
     for (const [re, kind] of this.rules) if (re.test(text) && TEXT_CHECKS[kind](text)) return kind;
-    throw new LoadRulesError(`text_rules: no rule reads the value ${JSON.stringify(text)}`);
+    // EXCEPTION PRIVACY: an error text never holds a field value.
+    throw new LoadRulesError(`text_rules: no rule reads a value of ${text.length} characters`);
   }
 }
 
@@ -551,7 +606,8 @@ class Writer {
       if (value.includes(c)) throw new Error(`the character U+${c.codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0")} cannot load (the server refuses it)`);
     }
     for (const [re, reason] of col.refusals) {
-      if (re.test(value)) throw new Error(`${JSON.stringify(value)} cannot load into ${col.sqlType}: ${reason}`);
+      // EXCEPTION PRIVACY: the text names the rule, never the value.
+      if (re.test(value)) throw new Error(`the value cannot load into ${col.sqlType}: ${reason}`);
     }
     let text = "";
     for (const ch of value) text += this.escaped.has(ch) ? this.escape + ch : ch;
@@ -561,7 +617,9 @@ class Writer {
 
 /** The bytes of a text in an encoding of column_encodings. Never a replacement character. */
 function encode(encoding: string, text: string): Buffer {
-  const bad = (ch: string): Error => new Error(`${encoding.toUpperCase()} cannot hold the character ${ch} (U+${(ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0")})`);
+  // EXCEPTION PRIVACY (review of jdbc #1117): the text names the encoding
+  // and the class of the error, never the character of the value.
+  const bad = (_ch: string): Error => new Error(`${encoding.toUpperCase()} cannot hold a character of the value`);
   if (encoding === "latin9") {
     const b = encodeLatin9(text);
     if (!Buffer.isBuffer(b)) throw bad(b.bad);
@@ -574,7 +632,7 @@ function encode(encoding: string, text: string): Buffer {
   if (encoding === "utf-8") {
     // A lone surrogate has no UTF-8 form; Buffer.from would write U+FFFD in silence.
     const lone = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.exec(text);
-    if (lone !== null) throw new Error(`the text holds the lone surrogate U+${lone[0].charCodeAt(0).toString(16).toUpperCase()}, which has no UTF-8 form`);
+    if (lone !== null) throw new Error("the text holds a lone surrogate, which has no UTF-8 form");
     return Buffer.from(text, "utf8");
   }
   throw new LoadRulesError(`column_encodings: unknown encoding '${encoding}'`);
@@ -665,7 +723,7 @@ async function* csvRecords(file: string, delimiter: string, quote: string | null
           }
           continue;
         }
-        if (state === AFTER_QUOTE) throw new LoadError(`loadCsv: line ${atLine}: the character ${JSON.stringify(ch)} follows a closing quote`);
+        if (state === AFTER_QUOTE) throw new LoadError(`loadCsv: line ${atLine}: a character other than the delimiter or a line end follows a closing quote`);
         if (state === START && quote !== null && ch === quote) {
           state = QUOTED;
           wasQuoted = true;
@@ -705,7 +763,48 @@ function checkCommon(table: unknown, o: LoadOptions): { create: string; maxError
 
 /** The bad rows that the server logged in the .nzlog file of the load ("Found bad records"): row is the 1-based record of the file. */
 const BAD_RECORD = /^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$/;
-function badRowsOf(work: string, cols: Col[], lineOf: number[] | undefined, log: Logger): LoadBadRow[] {
+/**
+ * The CSV line of each loaded record, kept sparse (SPARSE CSV LINE MAP,
+ * review of jdbc #1117). Most records start on line record + header lines;
+ * only a record after a skipped empty line or after a quoted line break
+ * changes that offset. The map keeps one entry for each change, never one
+ * for each record: a load of 200 million rows keeps a few numbers.
+ */
+export class LineMap {
+  private readonly from: number[] = [];
+  private readonly offset: number[] = [];
+  count = 0;
+
+  /** Record `record` (1, 2, ... in order) starts on `line`. */
+  add(record: number, line: number): void {
+    const d = line - record;
+    if (this.offset.length === 0 || this.offset[this.offset.length - 1] !== d) {
+      this.from.push(record);
+      this.offset.push(d);
+    }
+    this.count = record;
+  }
+
+  /** The number of offset changes that the map holds. */
+  get entries(): number {
+    return this.from.length;
+  }
+
+  /** The line where record `record` starts, or undefined for a record that was not added. */
+  line(record: number): number | undefined {
+    if (record < 1 || record > this.count) return undefined;
+    let lo = 0;
+    let hi = this.from.length - 1;
+    while (lo < hi) { // the last change at or before the record
+      const mid = (lo + hi + 1) >> 1;
+      if (this.from[mid] <= record) lo = mid;
+      else hi = mid - 1;
+    }
+    return record + this.offset[lo];
+  }
+}
+
+function badRowsOf(work: string, cols: Col[], lineOf: LineMap | undefined, log: Logger): LoadBadRow[] {
   const bad: LoadBadRow[] = [];
   let names: string[];
   try {
@@ -729,15 +828,29 @@ function badRowsOf(work: string, cols: Col[], lineOf: number[] | undefined, log:
       const row = Number(hit[1]);
       const colno = Number(hit[2]);
       const item: LoadBadRow = { row, column: colno > 0 && colno <= cols.length ? cols[colno - 1].name : colno, type: hit[3].trim(), reason: hit[4].trim() };
-      if (lineOf !== undefined && row > 0 && row <= lineOf.length) item.line = lineOf[row - 1];
+      const csvLine = lineOf?.line(row);
+      if (csvLine !== undefined) item.line = csvLine;
       bad.push(item);
     }
   }
   return bad;
 }
 
-function describeBad(bad: LoadBadRow[]): string {
-  const shown = bad.slice(0, 10).map((b) => `row ${b.row}${b.line !== undefined ? ` line ${b.line}` : ""} (column ${b.column}, ${b.type}): ${b.reason}`).join("; ");
+/**
+ * The class of a server reason, without the field content that the server
+ * quotes after it: 'text field too long for column, "t"[o]' gives
+ * 'text field too long for column'. LOG PRIVACY rule: a log line at warning
+ * or info, and an error text, never hold a row value.
+ */
+function reasonClass(reason: string): string {
+  const cut = reason.search(/,?\s*["']/);
+  return (cut < 0 ? reason : reason.slice(0, cut)).trim() || "bad row";
+}
+
+/** The bad rows for a message: row, column, type and the class of the reason only. badRows holds the full reasons. */
+function describeBad(bad: LoadBadRow[], full = false): string {
+  const shown = bad.slice(0, 10).map((b) => `row ${b.row}${b.line !== undefined ? ` line ${b.line}` : ""} (column ${b.column}, ${b.type}): ` +
+    (full ? b.reason : reasonClass(b.reason))).join("; ");
   return shown + (bad.length > 10 ? `; and ${bad.length - 10} more` : "");
 }
 
@@ -761,7 +874,7 @@ interface Plan {
   /** Pass 2: write the records; returns the number of rows written. */
   pass2: (cols: Col[], w: Writer, out: (b: Buffer) => Promise<void>) => Promise<number>;
   conflictKind: string | undefined;
-  lineOf: number[] | undefined;
+  lineOf: LineMap | undefined;
   options: LoadOptions;
 }
 
@@ -776,7 +889,10 @@ async function load(conn: LoadHost, p: Plan): Promise<LoadResult> {
   }
   const doc = loadHooks.document();
   const env = conn.batchEnv();
-  const cat = new Catalog(conn);
+  // The metadata reads of the load (version, identifier_case, the current
+  // schema, the columns) stop with the timeout and the signal of the load.
+  const callOptions = { timeout: p.options.timeout, signal: p.options.signal };
+  const cat = new Catalog(conn, undefined, callOptions);
   const version = await cat.version();
   // Owner rule: names follow the SQL identifier rules, through the ONE name
   // function of the driver (contract section 5.1). Every name is read before
@@ -810,7 +926,7 @@ async function load(conn: LoadHost, p: Plan): Promise<LoadResult> {
   }
 
   if (schema === null) {
-    const r = await conn.query(statement(doc, "current_schema", version, {}), undefined, { rowMode: "array" });
+    const r = await conn.query(statement(doc, "current_schema", version, {}), undefined, { ...callOptions, rowMode: "array" });
     const v = (r.rows[0] as unknown as unknown[] | undefined)?.[0];
     if (typeof v !== "string" || v === "") throw new LoadError(`${label}: the server gave no current schema (${JSON.stringify(v ?? null)})`);
     schema = v;
@@ -870,7 +986,7 @@ async function load(conn: LoadHost, p: Plan): Promise<LoadResult> {
   // set, so the containment checks of the driver pass unchanged.
   let work: string;
   try {
-    const base = fs.realpathSync.native(env.localDataDir ?? os.tmpdir());
+    const base = sqlPath(fs.realpathSync.native(normalPath(env.localDataDir ?? os.tmpdir())));
     work = fs.mkdtempSync(path.join(base, "smartwire-load-"));
   } catch (e) {
     throw new LoadError(`${label}: cannot create the temporary directory: ${(e as Error).message}`, { cause: e });
@@ -1003,8 +1119,16 @@ async function execute(conn: LoadHost, doc: LoadDoc, version: number[], p: Plan,
     throw e;
   }
   const result: LoadResult = { table: qualified, sent, inserted, rejected: sent - inserted, created, badRows: bad };
-  log.debug?.(`smartwire: ${label}: ${qualified}: ${sent} rows sent, ${inserted} inserted, ${result.rejected} rejected`);
-  if (result.rejected) log.warn(`smartwire: ${label}: ${qualified}: ${result.rejected} rows rejected (maxErrors ${maxErrors}): ${describeBad(bad) || "no bad row is logged"}`);
+  // Contract 7.2 rule 6: the counts of every load. Counts only, never a value.
+  const counts = `smartwire: ${label}: ${qualified}: ${sent} rows sent, ${inserted} inserted, ${result.rejected} rejected`;
+  if (log.info !== undefined) log.info(counts);
+  else log.debug?.(counts);
+  if (result.rejected) {
+    log.warn(`smartwire: ${label}: ${qualified}: ${result.rejected} rows rejected (maxErrors ${maxErrors}): ${describeBad(bad) || "no bad row is logged"}; ` +
+      "the full reasons are in badRows");
+    // The full server reasons can quote the field: debug only.
+    if (bad.length) log.debug?.(`smartwire: ${label}: the server reasons: ${describeBad(bad, true)}`);
+  }
   return result;
 }
 
@@ -1146,7 +1270,7 @@ export async function loadCsv(conn: Connection, table: string, file: string, opt
       names = fields as string[];
     }
   }
-  const lineOf: number[] = [];
+  const lineOf = new LineMap();
   let textRules: TextRules | undefined;
   const checked = (line: number, fields: (string | null)[], cols: Col[]): (string | null)[] => {
     if (fields.length !== cols.length) throw new LoadError(`loadCsv: line ${line} has ${fields.length} fields, and ${cols.length} columns are loaded`);
@@ -1155,7 +1279,8 @@ export async function loadCsv(conn: Connection, table: string, file: string, opt
   return load(conn, {
     label, table, schema: options.schema ?? null, create, maxErrors, given, names, conflictKind: rules.conflict_kind, lineOf, options,
     pass1: async (cols) => {
-      textRules ??= new TextRules(doc, await new Catalog(conn).version());
+      // The version read stops with the timeout and the signal of the load too.
+      textRules ??= new TextRules(doc, await new Catalog(conn, undefined, { timeout: options.timeout, signal: options.signal }).version());
       let n = 0;
       for await (const [line, fields] of records()) {
         n++;
@@ -1179,8 +1304,8 @@ export async function loadCsv(conn: Connection, table: string, file: string, opt
           }
         });
         await out(Buffer.concat([...row.flatMap((f, j) => (j ? [w.delim, f] : [f])), w.end]));
-        lineOf.push(line);
         n++;
+        lineOf.add(n, line);
       }
       return n;
     },

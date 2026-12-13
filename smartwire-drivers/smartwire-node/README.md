@@ -74,7 +74,7 @@ await conn.close();
 | `drainTimeout` | `60000` | See "Cancel and close". |
 | `tcpKeepAlive` | `true` | TCP keepalive, first probe after 60 s. |
 | `onConnect` | | A function that gets the new connection after the login (see below). |
-| `logger` | `process.emitWarning` | An object with `warn(message)` and an optional `debug(message)`. |
+| `logger` | `process.emitWarning` | An object with `warn(message)`, an optional `info(message)` and an optional `debug(message)`. |
 
 Every option is checked before any network I/O. A wrong value throws; it
 never weakens a check.
@@ -235,15 +235,20 @@ escapes of a value.
   double quotes keeps its case (`'"Orders"'`). The load refuses `""`, a
   plain name with a double quote inside, a quote with no end and a plain
   name with a `.` (`sales.orders`): use the option `schema`, or write the
-  name in double quotes. Two names that are one column are an error.
+  name in double quotes. Two names that are one column are an error. SQL
+  ignores the blanks around a name, and so do the load and the catalog:
+  the CSV header `id, name` gives the columns ID and NAME. A quoted name
+  keeps the blanks inside its quotes.
 - `inserted` comes from the command tag of the INSERT. `maxErrors` (default
   0) is the number of bad rows that the load may leave out: with 0, one bad
   row fails the load and no row is inserted. A row is never dropped in
   silence: a refused row is in `result.badRows` or in `error.badRows`.
 - With no open transaction, the load runs CREATE TABLE and the INSERT in
   one transaction of its own. In your open transaction, the load never
-  commits; after a failure, call `rollback()`. A table that the load
-  created does not stay after a failed load.
+  commits. When the load fails after its INSERT, the driver marks your
+  transaction failed: `commit()` then rolls back and throws, so the rows
+  of a failed load are never committed. Call `rollback()`. A table that the
+  load created does not stay after a failed load.
 - A new table takes its types from `columns` pairs (`["amount",
   "NUMERIC(12,2)"]`) or from every value of the rows or the file: integer
   BIGINT (NUMERIC beyond it), other numbers DOUBLE PRECISION, booleans
@@ -263,11 +268,20 @@ escapes of a value.
   request for another file and an unload are refused, and the load fails.
 - Options of both functions: `columns`, `schema` (default: the current
   schema), `create` (`"if_missing"` or `"never"`), `maxErrors`, `timeout`
-  and `signal`. Errors: `LoadError` (a wrong call or value; nothing is
+  and `signal`. The timeout and the signal also stop the catalog reads of
+  the load. Errors: `LoadError` (a wrong call or value; nothing is
   loaded), `BadRowsError` (more bad rows than `maxErrors`), `LoadRulesError`
   (the rules file), `CatalogNotFoundError` (a missing table with
   `create: "never"`). Another server error keeps its own text and
   `sqlstate` (57014 after a cancel), with the bad rows in `error.badRows`.
+- The logger gets the counts of each load (rows sent, inserted, rejected)
+  through `info` (or `debug` when the logger has no `info`). A warning and
+  an error text name a bad row by its row number, its column and the class
+  of the reason, never by a value. The full reason of the server, which can
+  quote the field, is in `badRows` and in a `debug` line.
+- An unknown value in `bulk-load.json` (an encoding, a CSV rule, a float
+  form or a text kind) is a `LoadRulesError`; the driver never falls back to
+  a default.
 
 ### `Catalog`
 
@@ -464,7 +478,9 @@ or call `await stream.close()` in a `finally` block.
 After the login, the driver first sends
 `SET CLIENT_VERSION = 'Release 12.0.5.0'`. With an older client version,
 NPS 11.2 refuses JSON, JSONB and JSONPATH columns. Then it sets UTF-8 and
-the ISO DateStyle.
+the ISO DateStyle. The driver reads dates in that style, so it refuses SET
+DATESTYLE in your SQL, also with the name in double quotes (`SET
+"datestyle" TO 'SQL'`), and sends nothing.
 
 The driver applies the settings of the shared catalog `session-settings.json`
 after the login. The sources, from lowest to highest: the machine file
@@ -526,7 +542,7 @@ certificate check.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `localDataDir` | | The only directory for the files. A path outside it, a symlink at the last component and a file with more than one hard link are refused. A relative name is below it. |
+| `localDataDir` | | The only directory for the files. A path outside it, a symlink at the last component and a file with more than one hard link are refused. A relative name is below it. On Windows the driver removes a `\\?\` prefix before and after it resolves a path, so `..` cannot leave the directory. |
 | `unloadOverwrite` | `false` | An unload replaces a regular file that exists (never through a symlink, never a device). |
 | `unloadTimestamp` | `false` | When the unload file exists, write to `NAME.YYYYMMDD-HHMMSS` (local time), then `.2`, `.3`, and so on. |
 

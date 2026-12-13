@@ -581,8 +581,19 @@ function foldRow(doc: CatalogDoc, identifierCase: unknown): IdentifierFolds["row
  * quote. A name that starts with a double quote must end with one, with
  * every quote inside doubled. A quoted name needs no identifierCase.
  */
-export function foldName(doc: CatalogDoc, identifierCase: string | undefined, text: unknown): string {
-  if (typeof text !== "string") throw err(`a name must be text, not ${text === null ? "null" : typeof text}`);
+/**
+ * A name without the SQL blanks (space, tab, CR, LF, form feed) around it.
+ * SQL ignores them around a plain name and around a quoted name ("id, name"
+ * in a CSV header is ID and NAME); a quoted name keeps the blanks inside its
+ * quotes. Unicode spaces such as U+00A0 are no SQL blanks and stay.
+ */
+export function trimName(text: string): string {
+  return text.replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, "");
+}
+
+export function foldName(doc: CatalogDoc, identifierCase: string | undefined, raw: unknown): string {
+  if (typeof raw !== "string") throw err(`a name must be text, not ${raw === null ? "null" : typeof raw}`);
+  const text = trimName(raw);
   if (text.startsWith('"')) {
     const body = text.length >= 2 && text.endsWith('"') ? text.slice(1, -1) : undefined;
     if (body === undefined || body.replace(/""/g, "").includes('"')) {
@@ -627,8 +638,13 @@ export class Catalog {
   private readonly doc: CatalogDoc;
   private versionP: Promise<number[]> | undefined;
 
-  /** `doc` replaces the shipped catalog-queries.json (tests, or a newer copy of the file). */
-  constructor(private readonly conn: CatalogHost, doc?: unknown) {
+  /**
+   * `doc` replaces the shipped catalog-queries.json (tests, or a newer copy
+   * of the file). `options` gives every catalog statement a timeout and an
+   * AbortSignal (the bulk load passes its own, so that its metadata reads
+   * stop with the load).
+   */
+  constructor(private readonly conn: CatalogHost, doc?: unknown, private readonly options: Pick<QueryOptions, "timeout" | "signal"> = {}) {
     this.doc = doc === undefined ? shippedDoc() : checkCatalogDoc(doc, "the given catalog document");
   }
 
@@ -706,7 +722,7 @@ export class Catalog {
 
   private async fetch(row: QueryRow, params: CatalogParams, allDatabases: boolean): Promise<CatalogRow[]> {
     const { sql, values } = buildQuery(row, params, allDatabases);
-    const r = await this.conn.query(sql, values, { rowMode: "array" });
+    const r = await this.conn.query(sql, values, { timeout: this.options.timeout, signal: this.options.signal, rowMode: "array" });
     const names = r.columns.map((c) => c.name.toLowerCase());
     return (r.rows as Value[][]).map((cells) => {
       const o: CatalogRow = {};

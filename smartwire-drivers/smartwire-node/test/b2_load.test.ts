@@ -13,9 +13,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { after, afterEach, describe, it } from "node:test";
 import { BadRowsError, Catalog, CatalogError, CatalogNotFoundError, connect, LoadError, loadCsv, loadRows, SmartWireError, TransactionRolledBackError, type Connection } from "../src/index";
-import { loadHooks, parseBulkLoad, shippedBulkLoadPath, valueKind } from "../src/load";
-import { guardPath, sqlPath } from "../src/exttab";
-import { C, E, FakeNps, T, target, Z } from "./fakenps";
+import { LineMap, loadHooks, parseBulkLoad, shippedBulkLoadPath, valueKind } from "../src/load";
+import { extHooks, guardPath, inside, normalPath, sqlPath } from "../src/exttab";
+import { C, catalogReads, E, FakeNps, T, target, Z, type FakeSession } from "./fakenps";
 import { e, i32, l, LoadNps, readLoad, x } from "./loadnps";
 import { timing } from "../src/connection";
 
@@ -56,6 +56,13 @@ function tmp(): string {
   return d;
 }
 
+/** A CSV file with this text in a new temporary directory. */
+function csvFile(text: string): string {
+  const f = path.join(tmp(), "in.csv");
+  fs.writeFileSync(f, text);
+  return f;
+}
+
 const leftovers = (): Set<string> => new Set(fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith("smartwire-load-")));
 const words = (srv: LoadNps): string[] => srv.sent.map((q) => q.split(/\s+/)[0].toUpperCase());
 const changes = (srv: LoadNps, from = 0): string[] => srv.sent.slice(from).filter((q) => /^(CREATE|INSERT|BEGIN|DROP)/i.test(q));
@@ -87,6 +94,38 @@ describe("B2: bulk-load.json", () => {
     const big = doc.type_rules.find((r) => r.template === "BIGINT");
     assert.deepEqual(big?.limits.map((x) => String(x.min ?? x.max)), ["-9223372036854775808", "9223372036854775807"]);
     assert.throws(() => parseBulkLoad('{"version": 2}', "x"), /version 2 is not supported/);
+  });
+
+  // RULE KEYS (review of jdbc #1117): a key or a value that the reader does
+  // not implement is an error, never a silent default.
+  it("refuses every csv_rules, escape_rules, encoding, form and kind value that the reader does not implement", () => {
+    const text = fs.readFileSync(shippedBulkLoadPath(), "utf8");
+    assert.ok(parseBulkLoad(text, "shipped"));
+    // One edit: the path of a value in the document, and its new value.
+    const changed = (where: (string | number)[], value: unknown): string => {
+      const d = JSON.parse(text) as Record<string, unknown>;
+      let o = d as Record<string | number, unknown>;
+      for (const k of where.slice(0, -1)) o = o[k] as Record<string | number, unknown>;
+      o[where[where.length - 1]] = value;
+      return JSON.stringify(d);
+    };
+    const cases: [string, (string | number)[], unknown, RegExp][] = [
+      ["unknown csv key", ["csv_rules", "trim_fields"], true, /csv_rules has the unknown key 'trim_fields'/],
+      ["csv encoding", ["csv_rules", "encoding"], "klingon", /csv_rules.encoding 'klingon'/],
+      ["unquoted_empty", ["csv_rules", "unquoted_empty"], "empty_string", /unquoted_empty 'empty_string' is not 'null'/],
+      ["quoted_empty", ["csv_rules", "quoted_empty"], "null", /quoted_empty 'null' is not 'empty_string'/],
+      ["record_ends", ["csv_rules", "record_ends"], ["\n"], /record_ends is not CR LF, LF and CR/],
+      ["skip_empty_lines", ["csv_rules", "skip_empty_lines"], "yes", /skip_empty_lines must be true or false/],
+      ["conflict_kind", ["csv_rules", "conflict_kind"], "blob", /conflict_kind 'blob' is no value kind/],
+      ["unknown escape key", ["escape_rules", "quote"], "'", /escape_rules has the unknown key 'quote'/],
+      ["escape length", ["escape_rules", "delimiter"], "||", /escape_rules.delimiter must be one character/],
+      ["column encoding", ["column_encodings", 0, "encoding"], "ebcdic", /the encoding 'ebcdic' is unknown/],
+      ["float form", ["float_text_rules", 0, "form"], "scientific", /the form 'scientific' is unknown/],
+      ["text kind", ["text_rules", 0, "kind"], "money", /the kind 'money' cannot come from CSV text/],
+    ];
+    for (const [what, where, value, re] of cases) {
+      assert.throws(() => parseBulkLoad(changed(where, value), "x"), (e: Error) => e.name === "LoadRulesError" && re.test(e.message), what);
+    }
   });
 });
 
@@ -135,7 +174,13 @@ describe("B2: loadRows", () => {
       s.addTable("ADMIN", "ICX_TXT", [["ID", "INTEGER"], ["V", "VARCHAR(20)"]]);
       s.addTable("ADMIN", "ICX_R", [["R", "REAL"], ["N", "NVARCHAR(5)"]]);
     });
-    await rejects(loadRows(c, "ICX_TXT", [[1, "ok"], [2, "你"]]), LoadError, /row 2, column V: LATIN9 cannot hold the character 你/);
+    // EXCEPTION PRIVACY: the error names the row, the column and the class, never the value.
+    const latin = await rejects(loadRows(c, "ICX_TXT", [[1, "ok"], [2, "secret你"]]), LoadError, /row 2, column V: LATIN9 cannot hold a character of the value/);
+    assert.doesNotMatch(latin.message, /secret|你|4F60/i);
+    // The ascii encoding of column_encodings (an INTEGER column): a full-width
+    // digit is not ASCII and must never reach the file as a replaced byte.
+    const ascii = await rejects(loadCsv(c, "ICX_TXT", csvFile("ID,V\n\uFF11,x\n")), LoadError, /row 1 \(line 2\), column ID: ASCII cannot hold a character of the value/);
+    assert.doesNotMatch(ascii.message, /\uFF11|FF11/);
     await rejects(loadRows(c, "ICX_R", [[Infinity, "x"]]), LoadError, /row 1, column R: .*0\.0/);
     await rejects(loadRows(c, "ICX_R", [[1.5, "a\0b"]]), LoadError, /column N: the character U\+0000/);
     await rejects(loadRows(c, "ICX_R", [[1.5, "a\uD800b"]]), LoadError, /column N: .*lone surrogate/);
@@ -406,6 +451,22 @@ describe("B2: loadRows", () => {
 // ---- names (contract 5.1 and 7.2) ------------------------------------------------------------
 
 describe("B2: load names", () => {
+  // Review of #1114 (N2): SQL ignores the blanks around a name, so the
+  // catalog and the load drop them before the fold; a quoted name keeps the
+  // blanks inside its quotes.
+  it("the blanks around a name are dropped before the fold: a CSV header \"id, name\" gives ID and NAME", async () => {
+    const { srv, c } = await conn((s) => s.addTable("ADMIN", "ICX_Q", [["a b", "INTEGER"]]));
+    const cat = new Catalog(c);
+    assert.equal(await cat.resolveName(" id "), "ID");
+    assert.equal(await cat.resolveName('\t"a b" \r\n'), "a b");
+    assert.equal(await cat.resolveName("\u00a0x"), "\u00a0X", "U+00A0 is no SQL blank");
+    const res = await loadCsv(c, "icx_blank", csvFile("id, name\n1,a\n"));
+    assert.ok(res.created && res.inserted === 1);
+    assert.match(srv.createdSql.at(-1) as string, /^CREATE TABLE "ADMIN"."ICX_BLANK" \("ID" BIGINT, "NAME" NVARCHAR\(1\)\)/);
+    assert.equal((await loadRows(c, ' "ICX_Q" ', [[1]], { columns: [' "a b"'] })).inserted, 1, "a quoted name with blanks around it is a quoted name");
+    await rejects(loadRows(c, "  ", [[1]]), LoadError, /must be a non-empty name/);
+  });
+
   it("a plain name folds to identifier_case, a quoted name keeps its case, \"\" is a quote; identifier_case is read once", async () => {
     const { srv, c } = await conn((s) => s.addTable("ADMIN", "ICX_T", [["ID", "INTEGER"], ["NAME", "VARCHAR(10)"]]));
     let res = await loadRows(c, "icx_t", [[1, "a"]], { columns: ["id", "name"], schema: "admin" });
@@ -599,6 +660,46 @@ describe("B2: the load guard", () => {
     }
   });
 
+  // WINDOWS CONTAINMENT (review of #1126): path.win32.resolve reads "\\?\C:"
+  // as a server and share, so ".." climbs over the drive. The prefix goes
+  // before the resolve and again after it.
+  it("normalPath strips the \\\\?\\ prefix before and after the resolve, so '..' cannot leave the root", () => {
+    const w = path.win32;
+    assert.equal(normalPath("\\\\?\\C:\\data\\..\\..\\Windows\\x", w), "C:\\Windows\\x");
+    assert.equal(inside("C:\\data", normalPath("\\\\?\\C:\\data\\..\\..\\Windows\\x", w)), false);
+    assert.equal(normalPath("\\\\?\\C:\\data\\sub\\..\\x", w), "C:\\data\\x");
+    assert.equal(normalPath("\\\\?\\UNC\\srv\\share\\d\\..\\x", w), "\\\\srv\\share\\x");
+    assert.equal(normalPath("/tmp/a/../b"), "/tmp/b");
+  });
+
+  it("a localDataDir with a \\\\?\\ prefix is normalised: the load runs inside it, and the SQL has no prefix", async () => {
+    const root = tmp();
+    const { srv, c } = await conn((s) => s.addTable("ADMIN", "ICX_G", [["T", "NVARCHAR(30)"]]), { localDataDir: "\\\\?\\" + root });
+    assert.equal((await loadRows(c, "ICX_G", [["y"]])).inserted, 1);
+    assert.match(srv.inserts[0], new RegExp(`EXTERNAL '${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/smartwire-load-`));
+    assert.equal(srv.inserts[0].includes("\\\\?\\"), false);
+  });
+
+  // LOCAL_DATA_DIR LOGS OFF LINUX (review of jdbc #1117): Windows and macOS
+  // have no /proc path of a descriptor, and Windows has no O_NOFOLLOW. The
+  // .nzlog of a load inside localDataDir must still be written there.
+  it("with localDataDir and no Linux open helpers, the bad-rows error still names the bad row", async () => {
+    const saved = { noFollow: extHooks.noFollow, fdPath: extHooks.fdPath };
+    let opened = 0;
+    extHooks.noFollow = (): number => 0;
+    extHooks.fdPath = (): string | undefined => { opened++; return undefined; };
+    try {
+      const root = tmp();
+      const { c } = await conn((s) => s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"], ["T", "VARCHAR(1)"]]), { localDataDir: root });
+      const err = await rejects(loadRows(c, "ICX_E", [[1, "a"], [2, "toolong"]]), BadRowsError, /row 2 \(column T, VARCHAR\(1\)\)/);
+      assert.equal(err.badRows?.length, 1);
+      assert.ok(opened > 0, "the test did not run the non-Linux branch");
+      assert.deepEqual(fs.readdirSync(root), []);
+    } finally {
+      Object.assign(extHooks, saved);
+    }
+  });
+
   it("sqlPath drops the Windows verbatim prefix; guardPath gives it no prefix", () => {
     assert.equal(sqlPath("\\\\?\\C:\\Users\\a\\smartwire-load-x"), "C:\\Users\\a\\smartwire-load-x");
     assert.equal(sqlPath("\\\\?\\UNC\\srv\\share\\d"), "\\\\srv\\share\\d");
@@ -609,7 +710,94 @@ describe("B2: the load guard", () => {
 
 // ---- the end of a failed load -----------------------------------------------------------------------
 
+describe("B2: the metadata reads of the load", () => {
+  // Review of #1114 (N5): the version, identifier_case, current schema and
+  // columns reads stop with the timeout and the signal of the load.
+  async function slowRead(slow: string): Promise<{ f: FakeNps; c: Connection; sent: string[] }> {
+    let waiting: FakeSession | undefined;
+    const sent: string[] = [];
+    const f = new FakeNps({
+      onQuery: (sql, s) => {
+        sent.push(sql);
+        if (sql.startsWith(slow)) { waiting = s; return; }
+        const r = catalogReads(sql);
+        if (r !== undefined) return s.write(r);
+        s.write(Buffer.concat([E(`ERROR:  fake: unknown statement ${sql}`), Z()]));
+      },
+    });
+    f.onCancel = () => {
+      const s = waiting;
+      waiting = undefined;
+      if (s !== undefined) setTimeout(() => s.write(Buffer.concat([E("ERROR:  Query was cancelled."), Z()])), 20);
+    };
+    await f.start();
+    const c = await connect({ ...target(f), logger: log });
+    return { f, c, sent };
+  }
+
+  for (const slow of ["SELECT version()", "SELECT identifier_case"]) {
+    it(`a timeout stops the read "${slow}"; nothing more is sent and the connection stays usable`, async () => {
+      const { f, c, sent } = await slowRead(slow);
+      try {
+        const t0 = Date.now();
+        const err = await rejects(loadRows(c, "ICX_T", [[1]], { columns: ["I"], timeout: 100 }), SmartWireError);
+        assert.equal(err.sqlstate, "57014");
+        assert.ok(Date.now() - t0 < 5000);
+        assert.equal(f.cancels.length, 1, "no cancel request: the read ignored the timeout");
+        assert.equal(sent.some((q) => /^(CREATE|INSERT|BEGIN)/.test(q)), false);
+        assert.equal(c.isClosed, false);
+      } finally {
+        await c.close();
+        await f.stop();
+      }
+    });
+  }
+
+  it("an AbortSignal stops the current schema read", async () => {
+    const { f, c, sent } = await slowRead("SELECT CURRENT_SCHEMA");
+    try {
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 50);
+      const err = await rejects(loadRows(c, "ICX_T", [[1]], { columns: ["I"], signal: ac.signal }), SmartWireError);
+      assert.equal(err.sqlstate, "57014");
+      assert.equal(f.cancels.length, 1);
+      assert.equal(sent.some((q) => /^(CREATE|INSERT|BEGIN)/.test(q)), false);
+    } finally {
+      await c.close();
+      await f.stop();
+    }
+  });
+});
+
 describe("B2: the end of a failed load", () => {
+  // LOG PRIVACY rule and contract 7.2 rule 6 (review of #1114, N3): the
+  // counts go to info; a warning names the row, the column and the class of
+  // the reason only; the full reason (it quotes the field) goes to debug and
+  // to badRows.
+  it("the counts go to info, and no warning, info line or error text holds a field value", async () => {
+    const lines: Record<"warn" | "info" | "debug", string[]> = { warn: [], info: [], debug: [] };
+    const logger = { warn: (m: string): void => { lines.warn.push(m); }, info: (m: string): void => { lines.info.push(m); }, debug: (m: string): void => { lines.debug.push(m); } };
+    const { c } = await conn((s) => s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"], ["T", "VARCHAR(1)"]]), { logger });
+    const res = await loadRows(c, "ICX_E", [[1, "a"], [2, "toolong"]], { maxErrors: 1 });
+    assert.equal(res.rejected, 1);
+    assert.match(res.badRows[0].reason, /"x"\[\|\]$/, "badRows keeps the full reason of the server");
+    assert.ok(lines.info.some((m) => /"ADMIN"."ICX_E": 2 rows sent, 1 inserted, 1 rejected$/.test(m)), JSON.stringify(lines.info));
+    const warn = lines.warn.find((m) => /rows rejected/.test(m)) as string;
+    assert.match(warn, /row 2 \(column T, VARCHAR\(1\)\): value too long; the full reasons are in badRows$/);
+    for (const m of [...lines.warn, ...lines.info]) assert.doesNotMatch(m, /"x"|\[\|\]|toolong/, `a value in a log line: ${m}`);
+    assert.ok(lines.debug.some((m) => /"x"\[\|\]/.test(m)), "the full reason goes to debug");
+    const err = await rejects(loadRows(c, "ICX_E", [[1, "toolong"]]), BadRowsError);
+    assert.doesNotMatch(err.message, /"x"|\[\|\]/);
+    assert.match(err.badRows?.[0].reason ?? "", /"x"\[\|\]$/);
+  });
+
+  it("without info in the logger the counts go to debug", async () => {
+    const debug: string[] = [];
+    const { c } = await conn((s) => s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"]]), { logger: { warn: (): void => undefined, debug: (m: string): void => { debug.push(m); } } });
+    await loadRows(c, "ICX_E", [[1]]);
+    assert.ok(debug.some((m) => /1 rows sent, 1 inserted, 0 rejected$/.test(m)));
+  });
+
   it("parser abort: 'x', 'e', 'E', 'Z' is read to the end; the error is the bad-rows error; the connection stays usable", async () => {
     const { srv, c } = await conn((s) => {
       s.parserAbort = true;
@@ -738,6 +926,23 @@ describe("B2: the end of a failed load", () => {
 // ---- loadCsv --------------------------------------------------------------------------------------------
 
 describe("B2: loadCsv", () => {
+  // SPARSE CSV LINE MAP (review of jdbc #1117): one entry for each change of
+  // the line offset, never one for each record.
+  it("the line map keeps one entry for each offset change, not one for each record", () => {
+    const m = new LineMap();
+    let line = 2; // line 1 is the header
+    for (let r = 1; r <= 100000; r++) {
+      if (r === 50001) line += 1; // an empty line before record 50001
+      m.add(r, line);
+      line += r === 70000 ? 3 : 1; // record 70000 holds two quoted line breaks
+    }
+    assert.equal(m.entries, 3, "the map grows with the records");
+    assert.deepEqual([m.line(1), m.line(50000), m.line(50001), m.line(70000), m.line(70001), m.line(100000)],
+      [2, 50001, 50003, 70002, 70005, 100004]);
+    assert.equal(m.line(0), undefined);
+    assert.equal(m.line(100001), undefined);
+  });
+
   it("header, quotes, NULL and '', CR LF, BOM, an empty line; every row decides the type", async () => {
     const d = tmp();
     const file = path.join(d, "in.csv");
@@ -774,7 +979,7 @@ describe("B2: loadCsv", () => {
     await rejects(loadCsv(c, "ICX_C", w("b.csv", "I,T\n1\n")), LoadError, /line 2 has 1 fields/);
     await rejects(loadCsv(c, "ICX_C", w("c.csv", 'I,T\n1,"open\n')), LoadError, /starts on line 2 has no closing quote/);
     await rejects(loadCsv(c, "ICX_C", w("d.csv", Buffer.from("I,T\n1,\xff\n", "latin1"))), LoadError, /is not utf-8/);
-    await rejects(loadCsv(c, "ICX_C", w("e.csv", 'I,T\n1,"a"b\n')), LoadError, /line 2: the character "b" follows a closing quote/);
+    await rejects(loadCsv(c, "ICX_C", w("e.csv", 'I,T\n1,"a"b\n')), LoadError, /line 2: a character other than the delimiter or a line end follows a closing quote$/);
     await rejects(loadCsv(c, "ICX_C", w("f.csv", "")), LoadError, /no header line/);
     await rejects(loadCsv(c, "ICX_C", path.join(d, "missing.csv")), LoadError, /cannot open/);
     await rejects(loadCsv(c, "ICX_C", file, { delimiter: '"' }), LoadError, /must differ/);

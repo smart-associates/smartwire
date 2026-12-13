@@ -54,6 +54,13 @@ export const extHooks = {
   beforeOpen: (_target: string): void => undefined,
   /** Runs before the blocking open of a load FIFO (a test swaps the FIFO here). */
   beforeFifoOpen: (_target: string): void => undefined,
+  /**
+   * The O_NOFOLLOW flag and the kernel path of a descriptor. Windows and
+   * macOS have no /proc path, and Windows has no O_NOFOLLOW; a test sets
+   * both to their non-Linux values to run that branch on Linux.
+   */
+  noFollow: (): number => O_NOFOLLOW,
+  fdPath: (fd: number): string | undefined => fdRealPath(fd),
 };
 
 /**
@@ -205,13 +212,24 @@ export function sqlPath(p: string): string {
   return p;
 }
 
+/**
+ * The absolute, normalised form of a path, with no \\?\ prefix.
+ * WINDOWS CONTAINMENT (review of #1126): the prefix goes BEFORE the resolve
+ * and again after it. path.win32.resolve reads "\\?\C:" as a server and
+ * share, so a ".." in "\\?\C:\data\..\..\x" climbs over the drive and
+ * no inside-root check can see that. `mod` is for tests (path.win32).
+ */
+export function normalPath(p: string, mod: typeof path = path): string {
+  return sqlPath(mod.resolve(sqlPath(p)));
+}
+
 /** The canonical form of a path for the load guard; a path that does not exist keeps its absolute form. */
 export function guardPath(p: string): string {
-  const abs = path.resolve(p);
+  const abs = normalPath(p);
   try {
     return sqlPath(realpath(abs));
   } catch {
-    return sqlPath(abs);
+    return abs;
   }
 }
 
@@ -253,7 +271,7 @@ export class ExtStatement {
 
   private root(): string | undefined {
     if (this.o.localDataDir === undefined) return undefined;
-    return realpath(this.o.localDataDir);
+    return sqlPath(realpath(normalPath(this.o.localDataDir)));
   }
 
   /**
@@ -280,8 +298,10 @@ export class ExtStatement {
    * The file often does not exist yet, so the PARENT is resolved and the
    * last component added back. A relative name is below localDataDir.
    */
-  checkedPath(candidate: string): string | undefined {
-    if (this.o.localDataDir === undefined) return candidate;
+  checkedPath(asked: string): string | undefined {
+    if (this.o.localDataDir === undefined) return asked;
+    // A server-sent path is checked only in its normalised form (no \\?\ prefix).
+    const candidate = sqlPath(asked);
     let root: string;
     try {
       root = this.root() as string;
@@ -294,10 +314,10 @@ export class ExtStatement {
       this.refuse(`external-table path refused: the server asked for ${JSON.stringify(candidate)}, whose last component is not a file name`);
       return undefined;
     }
-    const full = path.isAbsolute(candidate) ? candidate : path.join(root, candidate);
+    const full = normalPath(path.isAbsolute(candidate) ? candidate : path.join(root, candidate));
     let resolved: string;
     try {
-      resolved = path.join(realpath(path.dirname(full)), base);
+      resolved = path.join(sqlPath(realpath(path.dirname(full))), base);
     } catch (e) {
       this.refuse(`external-table path refused: the server asked for ${JSON.stringify(candidate)}, whose directory cannot be resolved: ${(e as Error).message}`);
       return undefined;
@@ -319,8 +339,9 @@ export class ExtStatement {
    */
   private openContained(target: string, flags: number, fifo = false): number {
     const root = this.root() as string;
+    const noFollow = extHooks.noFollow();
     let before: fs.BigIntStats | undefined;
-    if (O_NOFOLLOW === 0) {
+    if (noFollow === 0) {
       // Windows: no O_NOFOLLOW. Check the name first, compare after the open.
       try {
         before = fs.lstatSync(target, { bigint: true });
@@ -335,7 +356,7 @@ export class ExtStatement {
     let fd: number;
     try {
       extHooks.beforeOpen(target);
-      fd = fs.openSync(target, flags | O_NOFOLLOW, 0o666);
+      fd = fs.openSync(target, flags | noFollow, 0o666);
     } catch (e) {
       if (errno(e) === "ELOOP" || errno(e) === "EMLINK") {
         this.refuse(`external-table path refused: ${JSON.stringify(target)} is a symlink; localDataDir refuses a symlink at the last component`);
@@ -348,10 +369,10 @@ export class ExtStatement {
     let real: string | undefined;
     try {
       st = fs.fstatSync(fd, { bigint: true });
-      real = fdRealPath(fd);
+      real = extHooks.fdPath(fd);
       if (real === undefined) {
         // No kernel path: resolve the name again; it must be the same file.
-        real = realpath(target);
+        real = sqlPath(realpath(target));
         const now = fs.statSync(real, { bigint: true });
         if (now.dev !== st.dev || now.ino !== st.ino) why = "the file changed between the check and the open";
       }
@@ -591,7 +612,7 @@ export class ExtStatement {
       // A load reads a file that exists: resolve the whole path too, so a
       // link inside the root that points out is refused.
       try {
-        const real = realpath(target);
+        const real = sqlPath(realpath(target));
         if (!inside(this.root() as string, real)) {
           this.refuse(`external-table path refused: the server asked for ${JSON.stringify(target)}, a symlink that resolves to ` +
             `${JSON.stringify(real)}, outside localDataDir`);
@@ -655,12 +676,15 @@ export class ExtStatement {
 
 /** Check the external-table options of connect(), before any network I/O. */
 export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: unknown; unloadTimestamp?: unknown }): ExtOptions {
-  const dir = o.localDataDir;
+  let dir: string | undefined;
   let rootId: ExtOptions["rootId"];
-  if (dir !== undefined) {
-    if (typeof dir !== "string" || dir === "") {
+  if (o.localDataDir !== undefined) {
+    if (typeof o.localDataDir !== "string" || o.localDataDir === "") {
       throw new SmartWireError("localDataDir must be a non-empty directory path; no connection was opened");
     }
+    // The root of every containment check is the normalised path, with no
+    // Windows \\?\ prefix (WINDOWS CONTAINMENT, review of #1126).
+    dir = normalPath(o.localDataDir);
     let st: fs.Stats;
     try {
       st = fs.statSync(dir);
@@ -675,7 +699,7 @@ export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: u
     if (o[k] !== undefined && typeof o[k] !== "boolean") throw new SmartWireError(`${k} must be true or false; no connection was opened`);
   }
   return {
-    localDataDir: dir as string | undefined,
+    localDataDir: dir,
     unloadOverwrite: (o.unloadOverwrite as boolean | undefined) ?? false,
     unloadTimestamp: (o.unloadTimestamp as boolean | undefined) ?? false,
     rootId,

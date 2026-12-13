@@ -51,7 +51,6 @@ export type JsonEncoding = "auto" | "utf8" | "latin9";
 /** Certificate check of a TLS session. */
 export type SslVerify = "full" | "ca" | "none";
 
-/** Something that can log the warnings and debug lines of the driver. */
 /** A row that the server refused in a bulk load (loadRows, loadCsv), from the .nzlog file of the load. */
 export interface LoadBadRow {
   /** The record of the load file, from 1 (the row of loadRows, the data record of loadCsv). */
@@ -66,8 +65,11 @@ export interface LoadBadRow {
   reason: string;
 }
 
+/** Something that can log the warnings, info and debug lines of the driver. */
 export interface Logger {
   warn(message: string): void;
+  /** Counts of the bulk load (rows sent, inserted, rejected); never a row value. Without it, the line goes to debug. */
+  info?(message: string): void;
   debug?(message: string): void;
 }
 

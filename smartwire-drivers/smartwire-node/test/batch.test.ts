@@ -255,6 +255,14 @@ describe("executeBatch: the external-table path", () => {
     assert.deepEqual(fs.readdirSync(dir), []);
   });
 
+  it("a localDataDir with a Windows \\\\?\\ prefix is normalised: the load runs, and no path in the SQL has the prefix", async () => {
+    const seen: Seen = {};
+    const { c, sql } = await open(loader(seen), { localDataDir: "\\\\?\\" + fs.realpathSync(dir) });
+    assert.equal((await c.executeBatch("INSERT INTO T VALUES (?, ?, ?)", rows(20))).bulk, 20);
+    assert.equal(path.dirname(seen.work as string), fs.realpathSync(dir));
+    assert.equal(sql.some((q) => q.includes("\\\\?\\")), false);
+  });
+
   it("a value that the file cannot carry exactly ends the load there; that set and the rest run as statements", async () => {
     const seen: Seen = {};
     const { c, sql } = await open(loader(seen));

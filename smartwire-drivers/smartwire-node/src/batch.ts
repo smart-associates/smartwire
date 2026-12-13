@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CatalogError } from "./catalog";
+import { normalPath, sqlPath } from "./exttab";
 import { SmartWireError } from "./errors";
 import { firstKeyword, renderParams, txEndStatements } from "./sql";
 import type { BatchOptions, BatchResult, Column, Logger, QueryOptions } from "./types";
@@ -303,7 +304,7 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
   // it is set, so the load passes the containment check of the driver.
   let work: string;
   try {
-    work = await fs.promises.mkdtemp(path.join(env.localDataDir !== undefined ? fs.realpathSync.native(env.localDataDir) : os.tmpdir(),
+    work = await fs.promises.mkdtemp(path.join(sqlPath(fs.realpathSync.native(normalPath(env.localDataDir ?? os.tmpdir()))),
       "smartwire-batch-"));
   } catch (e) {
     env.log.warn(`smartwire: executeBatch: the external-table path cannot create its temporary directory (${(e as Error).message}); ` +
@@ -340,7 +341,9 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
       return 0;
     }
     batchHooks.beforeLoad(work, data);
-    const lit = (p: string): string => p.replace(/'/g, "''");
+    // The paths go into SQL without a Windows \\?\ prefix (review of #1114, N6),
+    // as in the load: the server and the guard see the same path.
+    const lit = (p: string): string => sqlPath(p).replace(/'/g, "''");
     const load = `INSERT INTO ${table} SELECT * FROM EXTERNAL '${lit(data)}' SAMEAS ${table} ` +
       "USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\' NULLVALUE '\\N' ENCODING 'internal' " +
       `DATESTYLE 'YMD' DATEDELIM '-' CTRLCHARS TRUE CRINSTRING TRUE MAXERRORS ${n} LOGDIR '${lit(work)}')`;
