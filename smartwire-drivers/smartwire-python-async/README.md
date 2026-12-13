@@ -432,6 +432,14 @@ NCHAR(n) is padded to n characters. A BC DATE or TIMESTAMP raises
 connection stays usable. `connect(..., text_values=True)` gives every value
 as `str`, the form of 0.3.8 and older. This is a breaking change.
 
+## Row decode speed (0.3.30, #1112)
+
+A table row is now decoded straight to its Python values. Before, each
+value went through text (a number was printed and parsed again, a date went
+through the calendar code and a regular expression), and each row cost four
+socket reads. The values, the types and the errors do not change.
+GAIN_LINE
+
 ## Text encoding of CHAR and VARCHAR (#945)
 
 NPS stores CHAR, VARCHAR and VARFIXEDCHAR as LATIN9 (ISO-8859-15). The

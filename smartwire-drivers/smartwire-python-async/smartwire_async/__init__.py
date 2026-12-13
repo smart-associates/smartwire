@@ -53,6 +53,7 @@ import ssl as _ssl
 import sys as _sys
 import struct
 import datetime as _dt
+import decimal as _decimal
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -133,7 +134,7 @@ def _is_cancel_answer(text: str) -> bool:
     return any(t in text for t in _CANCEL_ANSWERS)
 
 
-__version__ = "0.3.29"
+__version__ = "0.3.30"
 __all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
@@ -417,6 +418,77 @@ class Result:
     column_info: List[Column] = field(default_factory=list)
 
 
+_MISS = object()      # #1112: a fast reader leaves this value to the text path
+_DATE_ORD_2000 = _dt.date(2000, 1, 1).toordinal()
+_TS_EPOCH = _dt.datetime(2000, 1, 1)
+# #1112: a context that never rounds a NUMERIC: 4 words hold 39 digits.
+_EXACT = _decimal.Context(prec=100)
+
+
+def _fast_reader(t: int, fsize: int, off: int):
+    """#1112: a function rec -> typed value for one fixed-offset column, or
+    None when the column has no fast reader. See _Dbos._build_plan."""
+    if t in (_T_INT1, _T_INT2, _T_INT, _T_INT8, _T_DOUBLE):
+        u = struct.Struct({_T_INT1: "<b", _T_INT2: "<h", _T_INT: "<i",
+                           _T_INT8: "<q", _T_DOUBLE: "<d"}[t]).unpack_from
+        return lambda rec: u(rec, off)[0]
+    if t == _T_BOOL:
+        return lambda rec: rec[off] != 0
+    if t == _T_DATE:
+        u = struct.Struct("<i").unpack_from
+        fromordinal = _dt.date.fromordinal
+
+        def date_reader(rec):
+            try:
+                return fromordinal(_DATE_ORD_2000 + u(rec, off)[0])
+            except (ValueError, OverflowError):
+                return _MISS              # BC or after 9999: the text path decides
+        return date_reader
+    if t == _T_TIMESTAMP:
+        u = struct.Struct("<q").unpack_from
+        td = _dt.timedelta
+
+        def timestamp_reader(rec):
+            try:
+                return _TS_EPOCH + td(microseconds=u(rec, off)[0])
+            except OverflowError:
+                return _MISS
+        return timestamp_reader
+    if t == _T_TIME:
+        u = struct.Struct("<q").unpack_from
+        time = _dt.time
+
+        def time_reader(rec):
+            us = u(rec, off)[0]
+            if not 0 <= us < 86_400_000_000:
+                return _MISS
+            s, frac = divmod(us, 1_000_000)
+            return time(s // 3600, s % 3600 // 60, s % 60, frac)
+        return time_reader
+    if t == _T_NUMERIC:
+        prec = (fsize >> 8) & 0x7F
+        scale = fsize & 0xFF
+        words = 1 if prec <= 9 else 2 if prec <= 18 else 4
+        # The value is 1, 2 or 4 LE 32-bit words, most significant first,
+        # two's complement (see _Dbos._value).
+        u = struct.Struct("<" + "I" * words).unpack_from
+        bits = 32 * words
+        half, full = 1 << (bits - 1), 1 << bits
+        scaleb = _EXACT.scaleb
+        dec = Decimal
+
+        def numeric_reader(rec):
+            acc = 0
+            for word in u(rec, off):
+                acc = (acc << 32) | word
+            if acc >= half:
+                acc -= full
+            # The coefficient and the exponent are those of Decimal(text).
+            return scaleb(dec(acc), -scale) if scale else dec(acc)
+        return numeric_reader
+    return None
+
+
 class _Dbos:
     """Per-statement dbos tuple descriptor ('X' message) + row decoder.
 
@@ -473,6 +545,23 @@ class _Dbos:
             self.ffixed.append(f[7] != 0)
         # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
 
+    def _vpos(self, rec: bytes, idx: int, found: list) -> int:
+        """#1112: the record offset of varying field `idx`. `found` holds the
+        offsets that earlier fields of the same row found, so a row walks
+        its length words once, not once for each field. The checks are
+        those of _pos."""
+        if not 0 <= idx <= self.num_fields:
+            raise SmartWireError(f"malformed row descriptor: varying index {idx}")
+        while len(found) <= idx:
+            p = found[-1]
+            if p < 0 or p + 2 > len(rec):
+                raise SmartWireError("malformed dbos tuple: varying field past record end")
+            ln = rec[p] | (rec[p + 1] << 8)
+            if ln < 2:
+                raise SmartWireError(f"malformed dbos tuple: varying length {ln}")
+            found.append(p + (ln if ln % 2 == 0 else ln + 1))
+        return found[idx]
+
     def _pos(self, rec: bytes, i: int) -> int:
         if self.ffixed[i]:
             return self.foffset[i]
@@ -493,16 +582,69 @@ class _Dbos:
             p += ln if ln % 2 == 0 else ln + 1   # records pad to even
         return p
 
+    # #1112: the typed fast path. Row decoding took 40 microseconds for each
+    # row of 9 columns, because every value went through text: a number was
+    # printed, then parsed again; a date went through the Julian-day
+    # arithmetic and a regular expression. The plan holds, for each column,
+    # the null-bitmap byte and mask, and a function that reads a typed value
+    # straight from the record. A function gives _MISS for a value that it
+    # must not decide (a BC date, a year after 9999, a time of 24 hours or
+    # more); the old text path then decides, so no value and no error
+    # changes. The plan is built at the first row, from the attributes.
+    _plan: Optional[list] = None
+
+    def _build_plan(self) -> list:
+        plan = []
+        fast = not self.text_values
+        for i in range(self.num_fields):
+            ph = self.fphys[i]
+            fn = None
+            vkind = 0
+            if fast and self.ffixed[i]:
+                fn = _fast_reader(self.ftype[i], self.fsize[i], self.foffset[i])
+            elif not self.ffixed[i]:
+                # A VARCHAR or NVARCHAR value is a slice of the record that
+                # the codec decodes. Both modes use this: the value is text.
+                vkind = {_T_VARCHAR: 1, _T_NVARCHAR: 2}.get(self.ftype[i], 0)
+            plan.append((2 + ph // 8, 1 << (ph % 8), fn, vkind, self.foffset[i]))
+        self._plan = plan
+        return plan
+
     def decode(self, body: bytes, cols: int) -> List[Optional[str]]:
         rec_len = struct.unpack(">i", body[:4])[0]
         rec = body[4:4 + rec_len]
         row: List[Optional[str]] = [None] * cols
+        plan = self._plan
+        if plan is None or len(plan) != self.num_fields:
+            plan = self._build_plan()
+        nulls_allowed = self.nulls_allowed
+        text_values = self.text_values
+        varying = [self.fixed_fields_size]   # the record offset of each varying field found so far
         for i in range(min(cols, self.num_fields)):
-            ph = self.fphys[i]
-            if self.nulls_allowed and (rec[2 + ph // 8] >> (ph % 8)) & 1:
+            byte_index, mask, fn, vkind, vidx = plan[i]
+            if nulls_allowed and rec[byte_index] & mask:
                 continue                      # stays None = SQL NULL
+            if fn is not None:
+                v = fn(rec)
+                if v is not _MISS:
+                    row[i] = v
+                    continue
+            elif vkind:
+                p = self._vpos(rec, vidx, varying)
+                raw = rec[p + 2:p + (rec[p] | (rec[p + 1] << 8))]   # the length includes its own 2 bytes
+                if vkind == 1:
+                    try:
+                        row[i] = str(raw, self.encoding)
+                    except UnicodeDecodeError:
+                        row[i] = self._char(raw, i)   # records char_error
+                else:
+                    try:
+                        row[i] = str(raw, "utf-8")
+                    except UnicodeDecodeError:
+                        row[i] = self._utf8(raw, i)   # records utf8_error
+                continue
             v = self._field(rec, i)
-            if not self.text_values and isinstance(v, str):
+            if not text_values and isinstance(v, str):
                 conv = _TYPED_DBOS.get(self.ftype[i])
                 if conv is not None:
                     try:
@@ -552,7 +694,9 @@ class _Dbos:
         return rec[p + 2:p + 2 + ln]
 
     def _field(self, rec: bytes, i: int):
-        p = self._pos(rec, i)
+        return self._value(rec, i, self._pos(rec, i))
+
+    def _value(self, rec: bytes, i: int, p: int):
         flen = self.fsize[i]
         t = self.ftype[i]
         if t == _T_INT1:
@@ -2670,10 +2814,12 @@ class Connection:
         unload = None
         try:
             while True:
-                r = await self._read_byte()
+                # #1112: one read for the control byte and the 4-byte marker
+                # that follows it (two reads for each row before).
+                head = await self._read_n(5)
                 if stream is not None:
                     stream._progress += 1   # #816: any message keeps a drain alive
-                await self._read_n(4)  # 4-byte marker follows every control byte
+                r = head[0]
                 ch = chr(r)
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
                     await self._read_body()

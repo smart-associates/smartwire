@@ -147,6 +147,7 @@ jobs:
           python test/json_encoding_1063_test.py
           python test/catalog_1011_test.py
           python test/pool_session_dirty_test.py
+          python test/decode_speed_1112_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
