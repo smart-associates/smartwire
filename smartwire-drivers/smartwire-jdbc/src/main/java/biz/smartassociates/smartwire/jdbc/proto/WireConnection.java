@@ -90,7 +90,7 @@ public final class WireConnection {
     static byte[] i32(int n){ return new byte[]{(byte)(n>>>24),(byte)(n>>>16),(byte)(n>>>8),(byte)n}; }
     static byte[] str(String s){ byte[] b=s.getBytes(StandardCharsets.UTF_8); byte[] r=new byte[b.length+1]; System.arraycopy(b,0,r,0,b.length); return r; }
     static byte[] cat(byte[]... parts){ int n=0; for(byte[] p:parts)n+=p.length; byte[] r=new byte[n]; int i=0; for(byte[] p:parts){System.arraycopy(p,0,r,i,p.length); i+=p.length;} return r; }
-    int readByte() throws IOException { int b=in.read(); if(b<0) throw new EOFException("closed"); return b; }
+    int readByte() throws IOException { armDrain(); int b=in.read(); if(b<0) throw new EOFException("closed"); return b; }
     /** #67: upper bounds on server-chosen lengths (the .NET driver uses the
      *  same 1 GiB message cap; external-table blocks and names are smaller). */
     static final int MAX_MESSAGE_BYTES=1<<30, MAX_EXT_BLOCK=64<<20, MAX_LOAD_BLOCK=16<<20, MAX_EXT_NAME=65536;
@@ -110,6 +110,7 @@ public final class WireConnection {
             if(hook!=null) hook.accept(n);
             byte[] b=new byte[Math.min(n, 1<<20)];
             while(off<n){
+                armDrain();
                 if(off==b.length) b=java.util.Arrays.copyOf(b, (int)Math.min((long)n, (long)b.length*2));
                 int r=in.read(b,off,b.length-off); if(r<0) throw new EOFException(); off+=r;
             }
@@ -2775,16 +2776,20 @@ public final class WireConnection {
     /** Deadline (System.nanoTime) of a drain that has one; 0 when none. */
     private long drainUntil=0;
 
+    /** In a drain with a deadline: the socket timeout is the time left, or the drain fails. */
+    private void armDrain() throws IOException {
+        long until=drainUntil;
+        if(until==0) return;
+        long left=(until-System.nanoTime())/1_000_000L;
+        if(left<=0) throw new IOException("the drain deadline passed");
+        sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
+    }
+
     /** Reads and drops n bytes with a small buffer (no allocation of n). */
     private void skipN(long n) throws IOException {
         byte[] buf=new byte[8192];
         while(n>0){
-            long until=drainUntil;
-            if(until!=0){
-                long left=(until-System.nanoTime())/1_000_000L;
-                if(left<=0) throw new IOException("the drain deadline passed");
-                sock.setSoTimeout((int)Math.min(Integer.MAX_VALUE, left));
-            }
+            armDrain();
             int r=in.read(buf,0,(int)Math.min(buf.length,n));
             if(r<0) throw new EOFException();
             n-=r;
