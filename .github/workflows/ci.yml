@@ -70,6 +70,24 @@ jobs:
       # run downloads from Maven Central and gets HTTP 429 (#1021).
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: {distribution: temurin, java-version: "17", cache: maven}
+      # Warm ~/.m2 with the exact plugins the jar build needs, before the test.
+      # The setup-java cache saves only after a green job, so a run that meets
+      # HTTP 429 never fills it (#1126). The build runs in a copy, so the
+      # committed jar stays untouched. After 5 failed tries the step fails, and
+      # the test then reports its own CAPACITY message as before.
+      - name: warm the Maven cache (retry with back-off)
+        run: |
+          rm -rf "$RUNNER_TEMP/jdbc-warm"
+          cp -r smartwire-drivers/smartwire-jdbc "$RUNNER_TEMP/jdbc-warm"
+          for delay in 0 20 40 80 160; do
+            sleep "$delay"
+            if (cd "$RUNNER_TEMP/jdbc-warm" && mvn -B -DskipTests package); then
+              exit 0
+            fi
+            echo "warm-up try failed after waiting ${delay}s"
+          done
+          echo "::error::Maven warm-up failed 5 times (HTTP 429 from Maven Central?)"
+          exit 1
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
