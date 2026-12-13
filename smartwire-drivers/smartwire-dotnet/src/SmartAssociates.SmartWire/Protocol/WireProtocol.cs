@@ -2649,7 +2649,8 @@ public sealed class WireProtocol : IDisposable
                         unloadFile = null; // closed by the handler
                         break;
                     case 'l':
-                        ExtLoadFile();
+                        // Rule 19: after a cancel the driver serves no file.
+                        if (_cancelSent) DrainFileRequest(); else ExtLoadFile();
                         break;
                     case 'x':
                         await ReadNA(4, async).ConfigureAwait(false);
@@ -2864,11 +2865,49 @@ public sealed class WireProtocol : IDisposable
             byte r = await ReadByteA(async).ConfigureAwait(false);
             IdleRestart();
             await ReadNA(4, async).ConfigureAwait(false);
+            // DRAIN TYPES (contract 7.5 rules 14 and 16): 'x', 'e' and 'l' have
+            // their own layouts, not a length body. Read as a length body,
+            // the 4-byte field of 'x' or the directory length of 'e' would
+            // put the drain out of step, and a close then can restart NPS 7.2 (#188).
+            if (r == 'x') { await ReadNA(4, async).ConfigureAwait(false); continue; }
+            if (r == 'e') { DrainLogFrame(); continue; }
+            if (r == 'l') { DrainFileRequest(); continue; }
             // Every message here has a length, 'I' too (#155, measured).
             var body = await ReadNA(await ReadI32A(async).ConfigureAwait(false), async).ConfigureAwait(false);
             if (r == 'N') AddNotice(body); // #155: keep a notice after the error
             if (r == 'Z') { lock (_runLock) { _inStep = true; ClearHeld(); } return; } // #1016, 9.10.1: no cancel after 'Z'
         }
+    }
+
+    /// <summary>An 'e' frame in a drain: read the whole log exchange and
+    /// write it nowhere. The statement already failed or was cancelled.</summary>
+    private void DrainLogFrame()
+    {
+        ReadN(ReadI32());
+        ReadCString("external table log");
+        ReadI32();
+        while (true)
+        {
+            int n = ReadI32();
+            if (n == 0) break;
+            ReadN(n);
+        }
+    }
+
+    /// <summary>LATE FILE REQUEST (contract 7.5 rule 19): the server asks for
+    /// a file after the statement failed or was cancelled. Answer with the
+    /// error frame, never with data, and read on to 'Z'.</summary>
+    private void DrainFileRequest()
+    {
+        ReadN(4); // fixed pad
+        ReadCString("external table load");
+        ReadN(4); // host version
+        _s.Write(I32(1)); // client version = 1
+        _s.Flush();
+        ReadN(4); // format
+        ReadI32(); // block size
+        _s.Write(ExtErrorFrame);
+        _s.Flush();
     }
 
     private void ParseCommandTag(string tag)

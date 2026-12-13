@@ -78,6 +78,7 @@ LineEndB2.Run();
 ParserAbortB2.Run();
 // Batch B2: the bulk load (LoadRows, LoadCsv)
 LoadB2.Run();
+LoadFollowup.Run();
 // Batch B2: the transaction guard rule and the held cancel gap
 CancelTxB2.Run();
 
