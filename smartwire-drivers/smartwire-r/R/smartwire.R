@@ -862,24 +862,51 @@ sw_close <- function(con) {
   nio <- con$nio; ms <- ceiling(max(0, timeout) * 1000)
   allowInterrupts(.Call("sw_r_io_wait", nio, ms, PACKAGE = "smartwire"))
 }
+# The seconds left to con$deadline (a POSIXct). The reads and the wait run it
+# for each message: plain numbers cost about 2 us a call, a difftime with
+# units = "secs" about 34 us (PR #1105, measured with R 4.6.2).
+.sw_left <- function(con) unclass(con$deadline) - unclass(Sys.time())
+
+# (PR #1105 review, LOW-5) The socket timeout of the base R socket. A call of
+# socketTimeout() on each read made a fetch with a query_timeout 3 to 4
+# times slower (262,144 rows on NPS 11.2: 22 s, then 59 s to 96 s). So the
+# driver sets it only when the deadline is nearer than smartwire.io_seconds,
+# and again at most each .SW_BASE_TIMEOUT_STEP s: a read can stop that much
+# after the deadline. With no deadline, and before each write, the timeout
+# goes back to smartwire.io_seconds (a short timeout must not cut a write).
+.SW_BASE_TIMEOUT_STEP <- 0.25
+.sw_base_timeout <- function(con, write = FALSE) {
+  if (!write && !is.null(con$deadline)) {
+    now <- unclass(Sys.time())
+    left <- unclass(con$deadline) - now
+    if (left < .sw_io_secs()) {
+      if (is.null(con$sock_to_at) || now - con$sock_to_at >= .SW_BASE_TIMEOUT_STEP) {
+        socketTimeout(con$s, max(0.01, left))
+        con$sock_to_at <- now
+      }
+      return(invisible())
+    }
+  }
+  if (!is.null(con$sock_to_at)) {
+    socketTimeout(con$s, .sw_io_secs())
+    con$sock_to_at <- NULL
+  }
+  invisible()
+}
 .sw_rd <- function(con, n) {
   # The base R socket: readBin() waits for all n bytes, up to the socket
-  # timeout (smartwire.io_seconds). (PR #1105 review, LOW-5) With a
-  # deadline (query_timeout, drain, cancel gate) the socket timeout is the
-  # time left to it for this read, so a pause inside a message ends at the
-  # deadline as on the compiled transport. Then readBin() gives the bytes
-  # it has, and .sw_read_stalled() raises the timeout.
+  # timeout (smartwire.io_seconds). (PR #1105 review, LOW-5) A deadline
+  # (query_timeout, drain, cancel gate) nearer than that sets the socket
+  # timeout to the time left, so a pause inside a message ends at the
+  # deadline as on the compiled transport. Then readBin() gives the bytes it
+  # has, and .sw_read_stalled() raises the timeout.
   if (is.null(con$nio)) {
-    if (is.null(con$deadline)) return(readBin(con$s, "raw", n))
-    left <- as.numeric(con$deadline - Sys.time(), units = "secs")
-    old <- socketTimeout(con$s, max(0.01, min(.sw_io_secs(), left)))
-    on.exit(socketTimeout(con$s, old))
+    .sw_base_timeout(con)
     return(readBin(con$s, "raw", n))
   }
   first <- 1000L
   if (!is.null(con$deadline))
-    first <- as.integer(max(0, min(1000, ceiling(as.numeric(con$deadline - Sys.time(),
-                                                               units = "secs") * 1000))))
+    first <- as.integer(max(0, min(1000, ceiling(.sw_left(con) * 1000))))
   b <- .Call("sw_r_io_read", con$nio, n, first, PACKAGE = "smartwire")
   if (length(b) == n) return(b)
   end <- Sys.time() + .sw_io_secs()
@@ -897,7 +924,10 @@ sw_close <- function(con) {
   b
 }
 .sw_wr <- function(con, bytes) {
-  if (is.null(con$nio)) return(writeBin(bytes, con$s))
+  if (is.null(con$nio)) {
+    .sw_base_timeout(con, write = TRUE)
+    return(writeBin(bytes, con$s))
+  }
   .Call("sw_r_io_write", con$nio, bytes, .sw_io_secs() * 1000L, PACKAGE = "smartwire")
   invisible()
 }
@@ -2680,7 +2710,7 @@ sw_query_params <- function(con, sql, params) {
     }
     step <- 1
     if (!is.null(con$deadline)) {
-      left <- as.numeric(con$deadline - Sys.time(), units = "secs")
+      left <- .sw_left(con)
       if (left <= 0)
         stop(structure(class = c("smartwire_timeout", "error", "condition"),
                        list(message = "smartwire: no answer before the deadline",
