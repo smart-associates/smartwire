@@ -165,6 +165,20 @@ def run_load(label, host):
               isinstance(exc, smartwire.ProgrammingError), exc)
         check(label, "plain dotted name: no statement sent", rec.sql == [],
               rec.sql)
+        # 2a. A plain dotted column name: refused, no statement sent; the
+        #     quoted column loads.
+        with _Recorder() as rec:
+            exc = _raises(smartwire.ProgrammingError, load.load_rows, conn,
+                          "ICX_PYFU_Q", [(1, 2)], columns=["id", "price.usd"])
+        check(label, "plain dotted column: refused, no statement sent",
+              isinstance(exc, smartwire.ProgrammingError) and rec.sql == [],
+              (exc, rec.sql))
+        res = load.load_rows(conn, "ICX_PYFU_Q", [(1, 2)],
+                             columns=["id", '"price.usd"'])
+        cur.execute('SELECT ID, "price.usd" FROM ICX_PYFU_Q')
+        got = [tuple(r) for r in cur.fetchall()]
+        check(label, 'quoted column "price.usd" loads', got == [(1, 2)],
+              got)
         # 2b. A quoted dotted name is one name and loads.
         with _Recorder() as rec:
             res = load.load_rows(conn, '"ICX_PYFU_A.B"', [(1, "a"), (2, "b")],
