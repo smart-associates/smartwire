@@ -2442,6 +2442,9 @@ MAX_NOTICES = 100
 MAX_NOTICE_BYTES = 1 << 20
 # Rule F2: the longest time to drain an interrupted answer to ReadyForQuery.
 DRAIN_SECONDS = 10
+# After a server error: the idle limit is drain_timeout (60 s by default);
+# all frames together must end within this many times it.
+_DRAIN_TOTAL_FACTOR = 5
 
 # A context manager that does nothing (a connection with no cancel lock).
 _NO_LOCK = contextlib.nullcontext()
@@ -3519,7 +3522,14 @@ class Connection():
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
             tcp_keepalive_count=4, text_values=False,
             unload_overwrite=False, unload_timestamp=False,
-            executemany_bulk_rows=20, json_encoding="auto"):
+            executemany_bulk_rows=20, json_encoding="auto",
+            drain_timeout=60.0):
+        if (isinstance(drain_timeout, bool)
+                or not isinstance(drain_timeout, (int, float))
+                or not drain_timeout > 0):
+            raise InterfaceError("drain_timeout must be a number of seconds "
+                                 "above 0: %r" % (drain_timeout,))
+        self._drain_timeout = float(drain_timeout)
         # #1063: checked before any network I/O, as char_varchar_encoding.
         self._json_encoding = _check_json_encoding(json_encoding)
         # #656: the server names the unload file. Without local_data_dir it
@@ -4399,6 +4409,9 @@ class Connection():
     _late_cancel_sent = False
     _ext_loading = False
     _drain_saw_error = False
+    _drain_timeout = 60.0
+    _err_watchdog = None
+    _err_deadline = 0.0
     # Review M2: a Ctrl-C that came just after a probe read got data. The
     # reader raises it at the next message boundary.
     _read_interrupt = None
@@ -5889,9 +5902,9 @@ class Connection():
         already failed or cancelled; the log must not make the drain stop
         before 'Z'. Returns None to go on, or False for a malformed frame."""
         length = i_unpack(self._read(4))[0]
-        if not 1 <= length <= _MAX_EXT_NAME:
+        if not 0 <= length <= _MAX_EXT_NAME:
             return False
-        self._read(length)        # the log directory and its NUL
+        self._read(length)        # the log directory and its NUL (0: none)
         self._read_ext_cname()    # the file name
         self._read(4)             # the log type
         while True:
@@ -6387,6 +6400,59 @@ class Connection():
             return stop.value
 
     def _answer_reader(self, cursor, pause):
+        """Read the answer to 'Z', with a time limit after a server error.
+        After an 'E' frame the server must send a frame at least every
+        drain_timeout seconds (an idle limit that starts again at each
+        frame, 60 s by default, as in the async driver), and 'Z' within
+        _DRAIN_TOTAL_FACTOR times drain_timeout in all. Else the watchdog
+        shuts the socket down, the driver closes the connection, and
+        raises ConnectionClosedError. Before, a server that sent 'E' and
+        then nothing held the call without end."""
+        self._err_watchdog = None
+        try:
+            return (yield from self._answer_reader_body(cursor, pause))
+        except BaseException as exc:
+            wd = self._err_watchdog
+            self._err_watchdog = None
+            if wd is not None and self._stop_watchdog(*wd):
+                self._err_timeout_close(
+                    "sent no message for %g s (drain_timeout)"
+                    % self._drain_timeout, exc)
+            raise
+        finally:
+            wd = self._err_watchdog
+            self._err_watchdog = None
+            if wd is not None:
+                self._stop_watchdog(*wd)
+
+    def _err_timeout_close(self, what, cause=None):
+        """After a server error the server %s and no ReadyForQuery came:
+        close the connection and raise (never a hang, never a success)."""
+        self.log.warning("the server sent an error, then %s, and no "
+                         "ReadyForQuery: the connection is closed", what)
+        self._close_quietly()
+        raise ConnectionClosedError(
+            "the server sent an error, then %s, and no ReadyForQuery; the "
+            "connection is closed" % what) from cause
+
+    def _err_rearm(self):
+        """A frame came after the 'E': the idle limit starts again, within
+        the total cap."""
+        wd, deadline = self._err_watchdog, self._err_deadline
+        if self._stop_watchdog(*wd):
+            self._err_watchdog = None
+            self._err_timeout_close("sent no message for %g s "
+                                    "(drain_timeout)" % self._drain_timeout)
+        left = deadline - _monotonic()
+        if left <= 0:
+            self._err_watchdog = None
+            self._err_timeout_close(
+                "kept sending messages for more than %g s (%d times "
+                "drain_timeout)" % (self._drain_timeout * _DRAIN_TOTAL_FACTOR,
+                                    _DRAIN_TOTAL_FACTOR))
+        self._err_watchdog = self._start_watchdog(self._drain_timeout)
+
+    def _answer_reader_body(self, cursor, pause):
         """Read the answer to 'Z'. A generator (#408): with pause > 0 it
         yields when the current result set holds pause rows. It pauses only
         in the first result set, so that the rows of the later sets of a
@@ -6403,6 +6469,8 @@ class Connection():
                 self._raise_read_interrupt()    # review M2
             response = self._read(1)
             self._pos_known = False
+            if self._err_watchdog is not None:
+                self._err_rearm()
             self.log.debug("Backend response: %s", response)
             if response not in _ANSWER_CODES:
                 # #739: an unknown type has a body of unknown length. Before,
@@ -6430,6 +6498,9 @@ class Connection():
                                "backend: %s", str(data, self._client_encoding))
                 continue
             if response == READY_FOR_QUERY or response == b"L":
+                wd, self._err_watchdog = self._err_watchdog, None
+                if wd is not None:
+                    self._stop_watchdog(*wd)
                 self._at_z = True
                 self._pos_known = True
                 # #1025: from here a cancel would reach an idle session.
@@ -6451,6 +6522,12 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.error = str(data, self._client_encoding)
+                if self._err_watchdog is None:
+                    self._err_deadline = (
+                        _monotonic() + self._drain_timeout
+                        * _DRAIN_TOTAL_FACTOR)
+                    self._err_watchdog = self._start_watchdog(
+                        self._drain_timeout)
                 # #495: error text can carry row and bound values (RAISE
                 # EXCEPTION, conversion errors), as #343 and #392. The log
                 # gets the length and the SQLSTATE; the exception the text.
@@ -6646,14 +6723,17 @@ class Connection():
             if response == b"e":
 
                 length = i_unpack(self._read(4))[0]
-                if not 1 <= length <= _MAX_EXT_NAME:
+                if not 0 <= length <= _MAX_EXT_NAME:
                     self._malformed_dbos("external table log directory length "
-                                         "%d outside 1..%d" % (length, _MAX_EXT_NAME))
-                logDir = str(self._read(length - 1), self._client_encoding)
-
-                self._read(1)
-                #  ignore one byte as it is null character at
-                #  the end of the string
+                                         "%d outside 0..%d" % (length, _MAX_EXT_NAME))
+                # Length 0: the server names no folder (no bytes follow).
+                # Length n >= 1: n - 1 characters and one NUL.
+                if length == 0:
+                    logDir = ""
+                else:
+                    logDir = str(self._read(length - 1),
+                                 self._client_encoding)
+                    self._read(1)   # the NUL at the end of the string
                 filename = str(self._read_ext_cname(), self._client_encoding)
                 logType = i_unpack(self._read(4))[0]
                 if not self.getFileFromBE(logDir, filename, logType,

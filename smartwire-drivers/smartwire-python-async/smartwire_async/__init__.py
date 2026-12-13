@@ -3636,6 +3636,22 @@ class Connection:
     # After a server error: consume the stream up to ReadyForQuery so the
     # connection stays usable for the next statement.
     async def _drain_to_ready(self, res: Optional[Result] = None) -> None:
+        """Read to 'Z' after a server error, for at most drain_timeout
+        seconds (the limit of every other drain of this driver). A server
+        that sends no 'Z' must not hold the call without end: the driver
+        closes the connection and raises."""
+        limit = self._drain_timeout
+        try:
+            await asyncio.wait_for(self._drain_to_ready_body(res), limit)
+        except asyncio.TimeoutError:
+            _log.warning("smartwire_async: the server sent an error and no ReadyForQuery within"
+                         " %g s (drain_timeout); closing the connection", limit)
+            self._abandon()    # out of step: no later call reads the rest of the answer
+            raise SmartWireError(
+                f"the server sent an error and no ReadyForQuery within {limit:g} s"
+                " (drain_timeout): the connection is closed", sqlstate="08006") from None
+
+    async def _drain_to_ready_body(self, res: Optional[Result] = None) -> None:
         while True:
             r = await self._read_byte()
             await self._read_n(4)
@@ -3670,9 +3686,10 @@ class Connection:
         already failed or was cancelled; the log must not make the drain
         stop before 'Z' (7.5 rule 16)."""
         n = await self._read_i32()
-        if not 1 <= n <= _MAX_EXT_NAME:
-            await self._malformed(f"external table log directory length {n} outside 1..{_MAX_EXT_NAME}")
-        await self._read_n(n)             # the log directory and its NUL
+        if not 0 <= n <= _MAX_EXT_NAME:
+            await self._malformed(f"external table log directory length {n} outside 0..{_MAX_EXT_NAME}")
+        if n:
+            await self._read_n(n)         # the log directory and its NUL (0: none)
         await self._read_ext_cname()      # the file name
         await self._read_n(4)             # the log type
         while True:
