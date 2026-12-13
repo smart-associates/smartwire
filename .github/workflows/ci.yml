@@ -1198,6 +1198,9 @@ jobs:
       # (#1018) catalog reader and DDL reconstruction
       - run: Rscript test/catalog_1018_test.R
         working-directory: smartwire-drivers/smartwire-r
+      # (CATALOG-AND-LOAD 5.1) a plain name folds, a quoted name keeps its case
+      - run: Rscript test/catalog_folds_test.R
+        working-directory: smartwire-drivers/smartwire-r
       # (#988) TLS: levels 0..3, ssl_verify none / ca / full, the wrong CA and
       # the wrong host name are refused, the TLS 1.2 floor, forward secrecy,
       # timeout and late cancel over TLS. The test builds the package and
