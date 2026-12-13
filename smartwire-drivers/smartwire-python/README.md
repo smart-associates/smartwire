@@ -442,7 +442,9 @@ the statement raises, and a COMMIT in flight raises
 ## Dates and `connect()` options
 
 - `SET DATESTYLE` raises `NotSupportedError` before the driver sends it. The
-  driver reads only ISO date text (#488).
+  driver reads only ISO date text (#488). The check also reads a comment
+  between the words and a quoted name: `SET "datestyle" TO 'SQL'` is
+  refused too.
 - `datestyle` is a `connect()` key. The default `'ISO'` is the only value the
   driver reads. `'MDY'` and `'DMY'` make the connect send `set DateStyle` to
   `US` or `EUROPEAN`, which the driver does not support. Do not use them.
@@ -758,9 +760,14 @@ The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
   Its `bad_rows` lists the rows that the server logged. Any other server
   error of the INSERT keeps its own class and SQLSTATE, with the logged
   bad rows in its `bad_rows` attribute.
-- The WARNING of a left-out row names the row, the column and the type,
-  never the value. The server reason (it can quote the field) is in
-  `bad_rows` and in the DEBUG log.
+- The WARNING of a left-out row and the message of `BadRowsError` name the
+  row, the column, the type and the error class, never the value. The full
+  server reason (it can quote the field) is in `bad_rows` and in the DEBUG
+  log. A value that the driver refuses is named by its row, its column and
+  the code point of the character, never by its text.
+- Blanks around a plain name are not part of it, as in SQL: the CSV header
+  `id, name` loads the columns `ID` and `NAME`. A quoted name keeps the
+  blanks inside its quotes.
 - A plain SQL name cannot hold a dot. `sales.orders` is refused: pass the
   schema in `schema=`, or quote the name if the dot is part of it. A
   column such as `price.usd` must be quoted too:
@@ -783,6 +790,8 @@ The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
   `DISTRIBUTE ON RANDOM`.
 - `load_csv()` reads an unquoted empty field as NULL and a quoted empty
   field (`""`) as the empty string. A bad row names its CSV line.
+- A key or a value of `bulk-load.json` that the driver does not implement
+  raises `LoadRulesError` when the file loads.
 - A value that the target column cannot hold raises before the load
   starts and names the row and the column. Examples: a character that
   LATIN9 cannot hold in a `VARCHAR` column, a NUL character, a

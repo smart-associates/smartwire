@@ -242,7 +242,8 @@ pool.stats()                      # size, idle, in_use, min/max_size, waits, tim
 - One external-table INSERT from a private temp file (0600 in a 0700 dir, inside `local_data_dir` when set). The driver serves only that file during the load.
 - `inserted` is the INSERT command tag. `max_errors=0` (default): one bad row fails the load, nothing inserted. More bad rows than `max_errors` raise `BadRowsError`.
 - Runs in the caller's transaction and never commits it; under autocommit the helper owns one transaction. A table it created does not stay after a failure.
-- Names follow SQL identifier rules: a plain name folds to identifier_case (upper on NPS), so "orders" loads ORDERS; '"orders"' keeps its case ("" = one quote). The SQL quotes the resolved name.
+- Names follow SQL identifier rules: a plain name folds to identifier_case (upper on NPS), so "orders" loads ORDERS; '"orders"' keeps its case ("" = one quote). The SQL quotes the resolved name. Blanks around a plain name go (CSV header "id, name" gives ID, NAME).
+- Error messages and WARNING lines name row, column, type and error class, never a field value; the full server reason is in `bad_rows` and DEBUG.
 - Every rule (SQL, USING options, type rules, CSV text rules, escape rule) is data in `bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`.
 - Escape rule (live on 7.2 and 11.2): delimiter `|`, escape `\`, NULL is `\N`; `\`, `|`, CR and LF get a `\` before them. NUL is refused.
 - `transaction()` refuses nesting (no savepoints), an open transaction, and commit/rollback/autocommit changes or COMMIT/ROLLBACK text inside the block.
