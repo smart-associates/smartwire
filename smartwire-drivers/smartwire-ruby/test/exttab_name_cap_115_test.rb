@@ -8,6 +8,8 @@ require 'smartwire'
 require 'stringio'
 
 cap = SmartWire::Client::MAX_EXT_NAME
+# The reader takes up to READ_AHEAD bytes past the cap in one read (decode speed
+# pass); the payload is 8 caps long, so a missing cap still reads far more.
 fail_count = 0
 { ext_load_file: ("\0" * 4), ext_receive_log_file: [2].pack('N') + "/\0" }.each do |meth, head|
   payload = head + ('A' * (cap * 8))
@@ -19,7 +21,7 @@ fail_count = 0
     warn "FAILED: #{meth} returned"; fail_count += 1
   rescue SmartWire::Error => e
     used = io.pos
-    if e.message.include?('longer than') && used <= head.bytesize + cap && c.instance_variable_get(:@s).nil?
+    if e.message.include?('longer than') && used <= head.bytesize + cap + SmartWire::Client::READ_AHEAD && c.instance_variable_get(:@s).nil?
       puts "ok #{meth}: refused after #{used} bytes, connection closed"
     else
       warn "FAILED: #{meth}: #{e.message} after #{used} bytes"; fail_count += 1
