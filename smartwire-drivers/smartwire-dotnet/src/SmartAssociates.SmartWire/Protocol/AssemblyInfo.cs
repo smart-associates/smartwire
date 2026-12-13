@@ -9,3 +9,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("LiveFixes982")]
 [assembly: InternalsVisibleTo("LiveFixes1036")]
 [assembly: InternalsVisibleTo("LiveFixes1015")]
+[assembly: InternalsVisibleTo("LiveB1")]
