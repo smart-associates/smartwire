@@ -14,7 +14,7 @@
 # such as "+smart.69", and the owner chose our own numbers over ".postN". The
 # IBM base (nzpy 1.17.6) is named in the package description instead.
 # setup.py reads this line, so this file is the one place to change it.
-version = "0.2.14"
+version = "0.2.15"
 
 
 def get_versions():
