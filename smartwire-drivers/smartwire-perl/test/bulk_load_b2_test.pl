@@ -247,6 +247,10 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
 
 # ---- 11. CANCEL CLEANUP and TRANSACTION GUARD: a cancel mid-INSERT -------------------------
 {
+    # Windows Perl delivers an alarm only after a blocking socket read
+    # returns, so a cancel from an alarm handler cannot reach a running
+    # statement there. The case runs on Linux and macOS.
+    if ($^O eq 'MSWin32') { print "skip - cancel: no alarm during a blocking read on Windows\n"; last }
     my $work_seen;
     my $on_insert = sub {
         my ($io, $sql, $file) = @_;

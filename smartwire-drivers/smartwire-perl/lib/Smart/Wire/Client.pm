@@ -204,7 +204,13 @@ sub _keepalive_options {
 sub _socket_const {
     my ($name, $sockmod) = @_;
     my $f = $sockmod->can($name) or return undef;
-    return eval { $f->() };
+    # Socket on Windows has the name, and the call dies ("Your vendor has not
+    # defined Socket macro"). A failed eval gives an empty list in list
+    # context, and the caller builds its option list in list context: the
+    # values then moved one place, and connect failed with "setsockopt
+    # tcp_keepalive_interval: Invalid argument". The scalar keeps one value.
+    my $v = eval { $f->() };
+    return $v;
 }
 
 # Turn keepalive on and set idle (s), interval (s) and probe count on a TCP
