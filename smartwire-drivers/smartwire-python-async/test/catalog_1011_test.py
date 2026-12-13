@@ -517,18 +517,19 @@ async def t_extension_export_ddl(conn, nps):
 
     def listing(order):
         put(nps, "schemas", {"schema_pattern": esc, "min_schemaid": 0}, [row_of("schemas", schema=S)])
-        put(nps, "views", {"schema_pattern": esc},
-            [row_of("views", database=DB, schema=S, viewname=n, objid=o) for n, o in order])
+        put(nps, "plain_views", {"schema_pattern": esc},
+            [row_of("plain_views", objtype="VIEW", database=DB, schema=S, viewname=n, objid=o) for n, o in order])
         for n, src in (("VA", "VB"), ("VB", "T")):
             put(nps, "view", {"database": DB, "schema": S, "view": n},
-                [row_of("view", database=DB, schema=S, viewname=n, definition="SELECT ID FROM %s;" % src)])
+                [row_of("view", objtype="VIEW", database=DB, schema=S, viewname=n, definition="SELECT ID FROM %s;" % src)])
     listing((("VA", 12), ("VB", 11)))
     got = await catalog.export_ddl(conn, S, objects=["View"])      # case folds
     check(got == ['CREATE OR REPLACE VIEW "MY_S"."VB" AS\nSELECT ID FROM T;',
                   'CREATE OR REPLACE VIEW "MY_S"."VA" AS\nSELECT ID FROM VB;'], f"views in OBJID order: {got!r}")
     rows = {("view", "VA"): nps.answers[sql_of("view", {"database": DB, "schema": S, "view": "VA"})][1],
             ("view", "VB"): nps.answers[sql_of("view", {"database": DB, "schema": S, "view": "VB"})][1],
-            ("views", None): nps.answers[sql_of("views", {"schema_pattern": esc})][1]}
+            ("plain_views", None): nps.answers[sql_of("plain_views", {"schema_pattern": esc})][1],
+            ("schemas", None): nps.answers[sql_of("schemas", {"schema_pattern": esc, "min_schemaid": 0})][1]}
     ref = cq.export_ddl(DOC, VERSION, S, lambda k, p: rows[(k, p.get("view"))], objects=["view"])
     check(got == ref, "export_ddl equals the gate reader")
     # Input errors
