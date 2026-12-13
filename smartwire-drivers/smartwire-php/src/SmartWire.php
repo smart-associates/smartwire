@@ -1004,8 +1004,8 @@ final class SmartWire
     {
         $ffi = self::$ffi;
         return $this->streamRows($sql, $params,
-            fn($arr, int $n) => $n === 0 ? $ffi->smartwire_stream_open($this->conn, $sql)
-                                         : $ffi->smartwire_stream_open_params($this->conn, $sql, $n, $arr));
+            fn($arr, int $n, string $wire) => $n === 0 ? $ffi->smartwire_stream_open($this->conn, $wire)
+                                         : $ffi->smartwire_stream_open_params($this->conn, $wire, $n, $arr));
     }
 
     /**
@@ -1025,12 +1025,12 @@ final class SmartWire
         $this->notices = [];
         $this->lastTag = null;
         $this->requireOpen();
-        $this->guardSql($sql);
+        $wire = $this->guardSql($sql, $params !== []);
         $ffi = self::$ffi;
         $owned = [];
         try {
             [$arr, $n] = $this->cParams($params, $owned);
-            $s = $open($arr, $n);
+            $s = $open($arr, $n, $wire);
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);
         }
@@ -1153,13 +1153,13 @@ final class SmartWire
         $this->notices = [];
         $this->lastTag = null;
         $this->requireOpen();
-        $this->guardSql($sql);
-        return $this->afterCall(function () use ($sql): array {
+        $wire = $this->guardSql($sql);
+        return $this->afterCall(function () use ($sql, $wire): array {
             $ffi = self::$ffi;
             $results = [];
             // Read to the NULL, then check the error: smartwire hands out
             // the results of statements 1..k-1 before the error of statement k.
-            $r = $ffi->smartwire_query_multi($this->conn, $sql);
+            $r = $ffi->smartwire_query_multi($this->conn, $wire);
             while (!self::isNullPtr($r)) {
                 $results[] = $this->toResult($r);
                 $r = $ffi->smartwire_next_result($this->conn);
@@ -1494,7 +1494,7 @@ final class SmartWire
         $this->notices = [];
         $this->lastTag = null;
         $this->requireOpen();
-        $this->guardSql($sql);
+        $wire = $this->guardSql($sql, $params !== []);
         $owned = [];
         try {
             // (#235) The try covers the parameter loop: a refused parameter
@@ -1503,8 +1503,8 @@ final class SmartWire
             // Zero parameters means there is nothing to bind (FFI cannot make
             // a zero-size array): same statement, same result, plain query.
             return $this->afterCall(fn() => $this->collect($n === 0
-                ? $ffi->smartwire_query($this->conn, $sql)
-                : $ffi->smartwire_query_params($this->conn, $sql, $n, $arr), $sql));
+                ? $ffi->smartwire_query($this->conn, $wire)
+                : $ffi->smartwire_query_params($this->conn, $wire, $n, $arr), $sql));
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);  // free the manual bufs
         }
@@ -1585,9 +1585,9 @@ final class SmartWire
     public function prepare(string $sql): SmartWireStatement
     {
         $this->requireOpen();
-        $this->guardSql($sql);
+        $wire = $this->guardSql($sql, true);
         $ffi = self::$ffi;
-        $st = $ffi->smartwire_prepare($this->conn, $sql);
+        $st = $ffi->smartwire_prepare($this->conn, $wire);
         if (self::isNullPtr($st)) {
             throw self::failure((string) self::cstr($ffi->smartwire_error($this->conn)), $sql, [],
                                 $this->libSqlState());
@@ -1650,7 +1650,7 @@ final class SmartWire
     {
         $ffi = self::$ffi;
         return $this->streamRows($sql, $params,
-            fn($arr, int $n) => $ffi->smartwire_stmt_stream($this->conn, $st, $n, $arr), $byName, $valueMode, $onEnd);
+            fn($arr, int $n, string $wire) => $ffi->smartwire_stmt_stream($this->conn, $st, $n, $arr), $byName, $valueMode, $onEnd);
     }
 
     /** @internal (#985) SmartWireStatement::executeBatch() */
@@ -2346,7 +2346,7 @@ final class SmartWire
      * for; an exception after it could no longer undo the part that was
      * committed.
      */
-    private function guardSql(string $sql): void
+    private function guardSql(string $sql, bool $binds = false): string
     {
         self::refuseNulInSql($sql);
         if ($this->txBlock && self::endsTransaction($sql)) {
@@ -2354,6 +2354,33 @@ final class SmartWire
                 'COMMIT or ROLLBACK in the SQL text inside transaction(): the block commits or rolls back '
                 . 'at its end; nothing was sent', '25000');
         }
+        // (B2) The SET DATESTYLE guard of libsmartwire ends a "--" comment
+        // only at LF, does not count nested block comments and reads only a
+        // plain word. NPS accepts SET "DATESTYLE" and SET "datestyle" too
+        // (live 7.2 and 11.2), and the date reads then break. So this layer
+        // makes the decision with the server's rules.
+        if (SmartWireCatalog::setsDatestyle($sql)) {
+            throw new SmartWireException(
+                'SET DATESTYLE is refused: the library reads DATE and TIMESTAMP text in the ISO style only, '
+                . 'and another DateStyle makes it decode dates wrongly (#488); format a date in SQL with '
+                . 'TO_CHAR; nothing was sent');
+        }
+        if ($binds) {
+            // (B2) libsmartwire puts each bound value into the text as a
+            // literal. The server must read the text as this layer does, so
+            // a literal, quoted name or comment that does not end is refused
+            // here with the server's rules ("--" ends at CR or LF). Example:
+            // in "SELECT 1 --'<CR>, '<LF> ?" the server sees a literal that
+            // starts after the CR and does not end, so the "?" is no
+            // placeholder, and a value put there would run as SQL.
+            try {
+                SmartWireCatalog::codePositions($sql);
+            } catch (SmartWireException $e) {
+                throw new SmartWireException('the SQL text with placeholders has an ' . $e->getMessage()
+                    . ' (a "--" comment ends at CR or LF); no value was bound and nothing was sent', '42601');
+            }
+        }
+        return SmartWireCatalog::lineEndsForC($sql);
     }
 
     /**
@@ -4284,6 +4311,170 @@ final class SmartWireCatalog
             }
         }
         return $out;
+    }
+
+    /**
+     * (B2) The SQL text for libsmartwire. The C scanners of libsmartwire
+     * (the placeholder scan that puts a bound value into the text, the
+     * one-statement check of a batch and the first-keyword check) end a "--"
+     * comment only at LF. NPS ends it at the first CR or LF (live on NPS
+     * 7.2 and 11.2). So the text after a bare CR is SQL for the server and
+     * comment for C: a "?" there would not be bound, and a quote there
+     * would move every later literal. This function puts an LF after each
+     * bare CR that ends a "--" comment. The server reads CR LF as one line
+     * end, so the statement does not change, and C now ends the comment at
+     * the same place as the server. A text with a literal, a quoted name or
+     * a block comment that does not end is given back as it is from that
+     * point: C and the server refuse it.
+     */
+    public static function lineEndsForC(string $text): string
+    {
+        if (strpos($text, "\r") === false) {
+            return $text;
+        }
+        $n = strlen($text);
+        $out = '';
+        $from = 0;
+        for ($i = 0; $i < $n;) {
+            $ch = $text[$i];
+            if ($ch === "'" || $ch === '"') {
+                $j = $i + 1;
+                while (true) {
+                    $k = strpos($text, $ch, $j);
+                    if ($k === false) {
+                        return $out . substr($text, $from);
+                    }
+                    if ($k + 1 < $n && $text[$k + 1] === $ch) {
+                        $j = $k + 2;
+                        continue;
+                    }
+                    break;
+                }
+                $i = $k + 1;
+            } elseif ($ch === '-' && ($text[$i + 1] ?? '') === '-') {
+                $j = self::lineCommentEnd($text, $i);
+                if ($j < $n && $text[$j] === "\r" && ($text[$j + 1] ?? '') !== "\n") {
+                    $out .= substr($text, $from, $j + 1 - $from) . "\n";
+                    $from = $j + 1;
+                }
+                $i = $j;
+            } elseif ($ch === '/' && ($text[$i + 1] ?? '') === '*') {
+                $end = self::skipBlockComment($text, $i);
+                if ($end === null) {
+                    return $out . substr($text, $from);
+                }
+                $i = $end;
+            } else {
+                $i++;
+            }
+        }
+        return $out . substr($text, $from);
+    }
+
+    /**
+     * (B2) True when a statement of the SQL text is SET [SESSION | LOCAL]
+     * DATESTYLE. The parameter name may be a plain word or a quoted name:
+     * NPS accepts SET "DATESTYLE" and SET "datestyle" (live on 7.2 and
+     * 11.2), so a quoted name counts by its content ("" is one quote),
+     * without regard to case. Statements split at a ';' outside literals,
+     * quoted names and comments; a "--" comment ends at CR or LF and block
+     * comments nest, as the server reads them. The check stops at a
+     * literal, quoted name or block comment that does not end: the server
+     * refuses such a text, so nothing after that point runs.
+     */
+    public static function setsDatestyle(string $text): bool
+    {
+        if (stripos($text, 'datestyle') === false) {
+            return false;
+        }
+        $n = strlen($text);
+        $i = 0;
+        $start = true;
+        $words = [];
+        while (true) {
+            $tok = self::sqlToken($text, $i, $n);
+            if ($tok === null) {
+                return false;
+            }
+            [$type, $value] = $tok;
+            if ($type === ';') {
+                $start = true;
+                $words = [];
+                continue;
+            }
+            if (!$start) {
+                continue;
+            }
+            $words[] = ($type === 'word' || $type === 'name') ? strtoupper($value) : "\0";
+            if ($words[0] !== 'SET') {
+                $start = false;
+                continue;
+            }
+            $k = count($words);
+            if ($k === 2 && ($words[1] === 'SESSION' || $words[1] === 'LOCAL')) {
+                continue;
+            }
+            if ($k >= 2) {
+                if ($words[$k - 1] === 'DATESTYLE') {
+                    return true;
+                }
+                $start = false;
+            }
+        }
+    }
+
+    /**
+     * (B2) The next token of an SQL text from $i, after blanks and comments:
+     * ['word', text], ['name', content of a quoted name], ["'", ''] for a
+     * literal, [';', ';'], or ['char', c]. Null at the end of the text, and
+     * for a literal, quoted name or block comment that does not end.
+     * @return array{0: string, 1: string}|null
+     */
+    private static function sqlToken(string $text, int &$i, int $n): ?array
+    {
+        while ($i < $n) {
+            $ch = $text[$i];
+            if (ctype_space($ch)) {
+                $i++;
+            } elseif ($ch === '-' && ($text[$i + 1] ?? '') === '-') {
+                $i = self::lineCommentEnd($text, $i);
+            } elseif ($ch === '/' && ($text[$i + 1] ?? '') === '*') {
+                $end = self::skipBlockComment($text, $i);
+                if ($end === null) {
+                    return null;
+                }
+                $i = $end;
+            } else {
+                break;
+            }
+        }
+        if ($i >= $n) {
+            return null;
+        }
+        $ch = $text[$i];
+        if ($ch === "'" || $ch === '"') {
+            $j = $i + 1;
+            while (true) {
+                $k = strpos($text, $ch, $j);
+                if ($k === false) {
+                    return null;
+                }
+                if ($k + 1 < $n && $text[$k + 1] === $ch) {
+                    $j = $k + 2;
+                    continue;
+                }
+                break;
+            }
+            $inner = substr($text, $i + 1, $k - $i - 1);
+            $i = $k + 1;
+            return $ch === '"' ? ['name', str_replace('""', '"', $inner)] : ["'", ''];
+        }
+        if (preg_match('/\G[A-Za-z_\x80-\xff][A-Za-z0-9_$\x80-\xff]*/', $text, $m, 0, $i)) {
+            $i += strlen($m[0]);
+            return ['word', $m[0]];
+        }
+        $i++;
+        return $ch === ';' ? [';', ';'] : ['char', $ch];
     }
 
     /**
