@@ -885,6 +885,40 @@ def _is_statement_list(query):
         if semis else False
 
 
+def _block_comment_end(text, i):
+    """The index after the end of the block comment that starts at text[i]
+    ('/*'), or -1 when it does not end. NPS nests block comments, as
+    PostgreSQL does (live on NPS 7.2 and 11.2, review of PR #1110, N6):
+    'SELECT 1 /* a /* b */ c */' gives one row, and 'SELECT 2 /* a /* b */'
+    gives "Unterminated /* comment"."""
+    depth, j, n = 1, i + 2, len(text)
+    while j < n:
+        if text.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif text.startswith("*/", j):
+            depth -= 1
+            j += 2
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
+def _line_comment_end(text, start):
+    """The index of the character that ends a '--' comment that starts at
+    start: the first CR or LF, or -1 when the comment runs to the end of the
+    text. NPS ends the comment at a bare CR as well as at LF (proven live on
+    NPS 7.2 and 11.2: 'SELECT 1 AS a --x\\r, 2 AS b' gives two columns). A
+    scanner that waits for LF alone reads code as comment, and a ';' after a
+    bare CR would pass the check for a fragment of one statement."""
+    cr, lf = text.find("\r", start), text.find("\n", start)
+    if cr < 0 or (0 <= lf < cr):
+        return lf
+    return cr
+
+
 def _code_positions(query):
     """Return the indexes of the code characters of the SQL text: every
     non-blank character outside comments. A literal or quoted identifier
@@ -911,18 +945,16 @@ def _code_positions(query):
                 i = k + 1
                 break
         elif c == '-' and query.startswith('--', i):
-            k = query.find('\n', i)
+            k = _line_comment_end(query, i)
             i = n if k < 0 else k + 1
         elif c == '/' and query.startswith('/*', i):
-            k = query.find('*/', i + 2)
+            # Block comments nest, as on the server (N6 of the PR #1110
+            # review). Before, a nested comment was refused here.
+            k = _block_comment_end(query, i)
             if k < 0:
                 raise ProgrammingError(
                     "unterminated /* comment at offset %d in statement" % i)
-            if query.find('/*', i + 2, k) >= 0:
-                # Nesting rules differ between lexers; refuse, never guess.
-                raise ProgrammingError(
-                    "nested /* comment at offset %d in statement" % i)
-            i = k + 2
+            i = k
         else:
             if not c.isspace():
                 positions.append(i)
@@ -1053,7 +1085,9 @@ def convert_paramstyle(style, query):
 
         elif state == INSIDE_CO:
             output_query.append(c)
-            if c == '\n':
+            # NPS ends a -- comment at CR as well as at LF (proven live on
+            # 7.2 and 11.2); the driver must end it at the same place.
+            if c == '\n' or c == '\r':
                 state = OUTSIDE
 
         prev_c = c
@@ -1277,6 +1311,12 @@ _REMOTESOURCE_RE = re.compile(
 #  inside an ordinary string value, a comment or an alias stays as it is.
 _EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
+# CATALOG-AND-LOAD.md section 6: the procedure name of callproc(), NAME or
+# SCHEMA.NAME. A part is an unquoted identifier or a quoted one with each
+# " doubled. Nothing else may reach the SQL text.
+_PROC_NAME_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00]|"")+")'
+_PROC_NAME_RE = re.compile(
+    r"\A" + _PROC_NAME_PART + r"(?:\." + _PROC_NAME_PART + r")?\Z")
 
 
 def _external_in_code(sql):
@@ -1362,6 +1402,60 @@ class Cursor():
         # #661: set by the reader when a statement failed after at least
         # one complete set of the same execute().
         self._sets_before_error = False
+        # CATALOG-AND-LOAD.md section 6: the rows that the caller has
+        # fetched from the current result set, and the last command tag.
+        self._rownumber = 0
+        self._status_message = None
+
+    @property
+    def rownumber(self):
+        """The 0-based index of the next row of the current result set, or
+        None when the last statement gave no result set (PEP 249
+        extension). nextset() starts the count again at 0."""
+        if self.ps is None or len(self.ps.get("row_desc") or ()) == 0:
+            return None
+        return self._rownumber
+
+    @property
+    def statusmessage(self):
+        """The command tag of the last statement of the last execute()
+        that completed, for example 'INSERT 0 5', or None. NPS sends the
+        tag of a query after its rows, and the tag is 'SELECT' with no
+        count. When the whole result came in execute() (no more rows than
+        cursor.fetch_size), the tag is there at once. A result that
+        streams gives its tag when the caller has read the last row; until
+        then the value is None. When a later statement of a SQL text
+        fails, the value keeps the tag of the last statement that
+        completed before it. When the first statement fails, it is None
+        (review of PR #1110, N4; checked live on NPS 7.2 and 11.2)."""
+        return self._status_message
+
+    def callproc(self, procname, parameters=None):
+        """Run the stored procedure procname with CALL procname(?, ...) and
+        the parameters as bound values (PEP 249). procname is an identifier
+        with an optional schema: NAME, SCHEMA.NAME, or a quoted part such
+        as "My Proc". NPS has no OUT parameters, so the return value is a
+        copy of the parameters. The value that the procedure returns is
+        the result set of the cursor."""
+        # The name goes into the SQL text, so it must be a name and
+        # nothing more: a check here stops "p(); DROP TABLE t" before the
+        # send. The values never go into the text by this code: they are
+        # bound as for execute().
+        if not isinstance(procname, str) or not _PROC_NAME_RE.match(procname):
+            raise ProgrammingError(
+                "callproc: %r is not a procedure name (NAME or SCHEMA.NAME; "
+                "a quoted part may hold any character except NUL)"
+                % (procname,))
+        if parameters is None:
+            parameters = ()
+        if not isinstance(parameters, (list, tuple)):
+            raise ProgrammingError(
+                "callproc: the parameters must be a list or a tuple, not %s"
+                % type(parameters).__name__)
+        params = tuple(parameters)
+        sql = "CALL %s(%s)" % (procname, ", ".join("?" * len(params)))
+        self.execute(sql, params if params else None)
+        return params
 
     @property
     def fetch_size(self):
@@ -1483,6 +1577,19 @@ class Cursor():
             if _sets_datestyle(operation):
                 raise NotSupportedError(_DATESTYLE_REFUSED)
 
+            # CATALOG-AND-LOAD.md section 6: inside conn.transaction() the
+            # block ends the transaction. A COMMIT or ROLLBACK in the SQL
+            # text would end it in the middle, and the rest of the block
+            # would run in a new transaction that the caller did not ask
+            # for.
+            if (getattr(self._c, "_tx_block", False)
+                    and _tx_end_statements(
+                        operation, rollback_fast_path=True) != (0, 0)):
+                raise ProgrammingError(
+                    "COMMIT or ROLLBACK in the SQL text inside "
+                    "conn.transaction(): the block commits or rolls back "
+                    "at its end")
+
             # #154: the server ignores every statement of a failed
             # transaction except ROLLBACK. Refuse them here, before the
             # REMOTESOURCE version probe can run. COMMIT as SQL text acts
@@ -1515,6 +1622,9 @@ class Cursor():
                         "BEGIN did not open a transaction (last transaction "
                         "tag %r); the statement was not sent"
                         % self._c._last_tx_tag)
+                # statusmessage belongs to the caller's statement, not to
+                # the BEGIN that the driver sent before it.
+                self._status_message = None
             ends = _tx_end_statements(operation)
             if ends[0]:
                 self._execute_text_commit(operation, args, ends)
@@ -1906,8 +2016,15 @@ class Cursor():
                    "CRINSTRING TRUE MAXERRORS %d LOGDIR '%s')"
                    % (table, _sql_literal_path(data), table, n,
                       _sql_literal_path(work)))
+            # Review of PR #1110 (N2): the guard of the load helper. The
+            # server may read only this data file and write its log files
+            # only into the work directory; any other file is refused.
+            c._ext_expect(data)
             try:
-                self.execute(sql)
+                try:
+                    self.execute(sql)
+                finally:
+                    c._ext_expect_end()
             except Error as exc:
                 # A statement error (for example a NUMERIC overflow in the
                 # INSERT) names no set. Roll back and run the sets one by
@@ -2160,6 +2277,7 @@ class Cursor():
         self.ps, self._cached_rows, self._row_count = \
             self._pending_sets.popleft()
         self._deferred_armed = False
+        self._rownumber = 0
         return True
 
     def close(self):
@@ -2206,9 +2324,12 @@ class Cursor():
             raise InterfaceError("Cursor closed")
         while True:
             try:
-                return self._cached_rows.popleft()
+                row = self._cached_rows.popleft()
             except IndexError:
                 pass
+            else:
+                self._rownumber += 1
+                return row
             if self._stream_error is not None:
                 exc, self._stream_error = self._stream_error, None
                 raise exc
@@ -2260,6 +2381,8 @@ class Cursor():
         self._deferred_armed = False
         self._sets_before_error = False
         self.notices.clear()
+        self._rownumber = 0
+        self._status_message = None
 
 
 # Message codes
@@ -2333,13 +2456,13 @@ def _first_keyword(sql):
         if sql[i].isspace():
             i += 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
+            e = _line_comment_end(sql, i)
             i = n if e < 0 else e + 1
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
+            e = _block_comment_end(sql, i)
             if e < 0:
                 return ""
-            i = e + 2
+            i = e
         else:
             break
     j = i
@@ -2364,7 +2487,7 @@ def _statement_words(sql):
     """#977: the words (upper case) of each statement of the SQL text,
     outside literals and comments. A literal or quoted identifier is the
     word "'" or '"'. Raises ProgrammingError when the text cannot be split
-    (an unterminated literal, a nested comment)."""
+    (an unterminated literal or block comment)."""
     statements, words, word, last = [], [], [], -2
     for i in _code_positions(sql):
         c = sql[i]
@@ -2605,29 +2728,34 @@ def _sql_literal_path(p):
     return p.replace("'", "''")
 
 
-def _tx_end_statements(sql):
+def _tx_end_statements(sql, rollback_fast_path=False):
     """#243: (number of COMMIT statements, number of ROLLBACK statements)
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
     and ABORT as ROLLBACK. Statements are split at the ';' outside
     literals, quoted identifiers and comments. When the text cannot be
-    split (an unterminated literal, a nested comment), the COMMIT count is
+    split (an unterminated literal or comment), the COMMIT count is
     the first keyword and the ROLLBACK count is every ROLLBACK or ABORT
-    word, so that the check can only miss a case."""
+    word, so that the check can only miss a case.
+
+    rollback_fast_path=True (CATALOG-AND-LOAD.md section 6): the fast path
+    also looks for a ROLLBACK or ABORT word, so that a text with only a
+    ROLLBACK is counted too. The #243 callers need only the COMMIT count."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
     if not isinstance(sql, str):
         return (0, 0)
     # Fast path: most SQL has no COMMIT or END word, and a full scan of a
     # large statement (a long INSERT ... VALUES) costs time on every call.
-    if not _TX_END_WORD_RE.search(sql):
+    if not _TX_END_WORD_RE.search(sql) and not (
+            rollback_fast_path and _TX_ROLLBACK_WORD_RE.search(sql)):
         return (0, 0)
     try:
         code = _code_positions(sql)
     except ProgrammingError:
         code = None
     if code is None:
-        # The text cannot be split (for example a nested comment, which
-        # NPS accepts and the splitter refuses). Review SHOULD1: the count
+        # The text cannot be split (for example an unterminated literal;
+        # nested comments split as on NPS since PR #1110). Review SHOULD1: the count
         # may only miss a case, never invent a 40000. So the COMMIT count
         # is the first keyword only, and the ROLLBACK count is every
         # ROLLBACK or ABORT word, also in comments and literals.
@@ -3123,6 +3251,60 @@ dataType = {
 arr_trans = dict(zip(map(ord, "[] 'u"), list('{}') + [None] * 3))
 
 
+class _TransactionBlock(object):
+    """The context manager of Connection.transaction()."""
+
+    def __init__(self, conn, handle=None):
+        self._c = conn
+        # What `with ... as x` gives: the connection, or the pooled lease
+        # that wraps it (review of PR #1110, N3), so that the cursors of the
+        # block are tracked by the lease and end with it.
+        self._handle = conn if handle is None else handle
+        self._autocommit = None
+
+    def __enter__(self):
+        c = self._c
+        c._check_open()
+        if c._tx_block:
+            raise ProgrammingError(
+                "nested conn.transaction(): NPS has no savepoints, so a "
+                "block cannot hold another block")
+        if c.in_transaction or c._tx_failed:
+            # With autocommit off, a statement before the block opened a
+            # transaction. The commit at the end of the block would commit
+            # that work too.
+            raise ProgrammingError(
+                "conn.transaction(): a transaction is already open; call "
+                "commit() or rollback() before the block")
+        self._autocommit = c._autocommit
+        # The block owns the transaction: the next statement sends BEGIN.
+        c._autocommit = False
+        c._tx_block = True
+        return self._handle
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        c = self._c
+        c._tx_block = False
+        try:
+            if exc_type is None:
+                # commit() rolls back a failed transaction and raises
+                # TransactionRolledBackError: never a false success.
+                c.commit()
+            elif c._sock is not None and (c.in_transaction or c._tx_failed):
+                try:
+                    c.rollback()
+                except Exception as rb_exc:
+                    # The error of the block is the one the caller needs.
+                    # A failed ROLLBACK closes or breaks the connection;
+                    # the server rolls back the transaction of a closed
+                    # session.
+                    c.log.warning("conn.transaction(): the ROLLBACK after "
+                                  "%s failed: %s", exc_type.__name__, rb_exc)
+        finally:
+            c._autocommit = self._autocommit
+        return False
+
+
 class Connection():
     # Class defaults for the #37 containment state, so that a Connection
     # built without __init__ (offline tests) has the unrestricted behaviour.
@@ -3131,6 +3313,14 @@ class Connection():
     # #739: the server sent an external-table parser abort ('x').
     _extab_parser_abort = False
     _extab_file_error = None
+    # CATALOG-AND-LOAD.md section 7: during a load statement of
+    # smartwire.load (or of the executemany bulk path), the canonical path
+    # of its own temporary file and of the private directory that holds
+    # it. The server may then read that file and no other, and write only
+    # its log files into that directory (review of PR #1110, N1).
+    _ext_expected_load = None
+    _ext_expected_dir = None
+    _ext_expected_served = False
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
     # #656: False (the default) refuses an unload to a file that exists;
@@ -3162,6 +3352,8 @@ class Connection():
     in_transaction = False
     _tx_failed = False
     _autocommit = True
+    # CATALOG-AND-LOAD.md section 6: True inside conn.transaction().
+    _tx_block = False
     _last_tx_tag = None
     _interrupt_rolled_back = False
     _commit_ignored = ()
@@ -3780,6 +3972,15 @@ class Connection():
                 results = self._cursor.fetchall()
                 for c1, c2, c3 in results:
                     self.log.debug("c1 = %s, c2 = %s, c3 = %s" % (c1, c2, c3))
+                    # CATALOG-AND-LOAD.md 5.1: the login already asks the
+                    # server for identifier_case. Keep the value as the
+                    # catalog keeps its own read (catalog._CASE_ATTR), so
+                    # that neither a catalog function nor the bulk load
+                    # sends the same query again. A value that no
+                    # identifier_folds row knows still fails in
+                    # catalog.fold_name when a plain name needs it.
+                    if isinstance(c1, str) and c1.strip():
+                        self._catalog_identifier_case = c1.strip()
 
             return True
 
@@ -4491,6 +4692,7 @@ class Connection():
 
     @autocommit.setter
     def autocommit(self, value):
+        self._refuse_in_tx_block("setting autocommit")
         value = bool(value)
         if value and not self._autocommit and self.in_transaction:
             self.commit()
@@ -4499,6 +4701,56 @@ class Connection():
     def _check_open(self):
         if self._sock is None:
             raise ConnectionClosedError()
+
+    def _ext_expect(self, path):
+        """Before a load statement of the driver's own temporary file: the
+        server may read only this file, and write its log files only into
+        the directory of the file (CATALOG-AND-LOAD.md section 7; review
+        of PR #1110, N1 and N2). _ext_expect_end() ends it."""
+        real = os.path.realpath(path)
+        self._ext_expected_load = real
+        self._ext_expected_dir = os.path.dirname(real)
+        self._ext_expected_served = False
+
+    def _ext_expect_end(self):
+        """End _ext_expect(). True when the server read the file to its
+        end (the driver sent DONE)."""
+        served = bool(self._ext_expected_served)
+        self._ext_expected_load = None
+        self._ext_expected_dir = None
+        self._ext_expected_served = False
+        return served
+
+    def _refuse_in_tx_block(self, what):
+        # Inside conn.transaction() only the end of the block commits or
+        # rolls back. An early commit() would make the rest of the block a
+        # second transaction, and an exception after it could no longer
+        # undo the committed part.
+        if self._tx_block:
+            raise ProgrammingError(
+                "%s inside conn.transaction(): the block commits or rolls "
+                "back at its end" % what)
+
+    def transaction(self):
+        """A context manager for one transaction (CATALOG-AND-LOAD.md
+        section 6)::
+
+            with conn.transaction():
+                cur.execute(...)
+                cur.execute(...)
+
+        The block commits when it ends normally. An exception in the block
+        rolls the transaction back and raises again. If a statement of the
+        block failed and the caller caught the error, the end of the block
+        raises TransactionRolledBackError: NPS rolled the transaction back.
+
+        Under autocommit the block turns autocommit off and back on at its
+        end. The block must start with no open transaction: NPS has no
+        savepoints, so a nested call or a call while a transaction is open
+        raises ProgrammingError and sends nothing. Inside the block,
+        commit(), rollback(), setting autocommit and COMMIT or ROLLBACK in
+        SQL text raise ProgrammingError."""
+        return _TransactionBlock(self)
 
     def commit(self):
         """Commits the current database transaction.
@@ -4510,6 +4762,7 @@ class Connection():
         unknown: CommitOutcomeUnknownError (sqlstate 08007) is raised (#242).
         """
         self._check_open()
+        self._refuse_in_tx_block("commit()")
         # #408: an open result can still change the transaction state (an
         # error after its rows fails the transaction). Read it first.
         self._end_stream(any_thread=True)
@@ -4613,6 +4866,7 @@ class Connection():
         transaction.
         """
         self._check_open()
+        self._refuse_in_tx_block("rollback()")
         self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
@@ -6114,8 +6368,18 @@ class Connection():
                 fname = str(fnameBuf, self._client_encoding)
                 # Refused (#37): keep the protocol, but write the data to
                 # os.devnull. execute raises the refusal after 'Z'.
-                checked = self._checked_ext_path(fname)
-                fname = checked if checked is not None else os.devnull
+                if self._ext_expected_load is not None:
+                    # Review of PR #1110 (N1): a load of the driver's own
+                    # file writes no client file. A server that asks for
+                    # an unload in that statement gets nothing written.
+                    self._ext_refuse(
+                        "unload refused: the server asked to write %r during "
+                        "a load from the driver's own temporary file; that "
+                        "statement writes no client file" % (fname,))
+                    fname = os.devnull
+                else:
+                    checked = self._checked_ext_path(fname)
+                    fname = checked if checked is not None else os.devnull
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
@@ -7366,6 +7630,18 @@ class Connection():
                       "Host version=%d ", format,
                       blockSize, hostversion)
 
+        expected = self._ext_expected_load
+        if expected is not None and os.path.realpath(filename) != expected:
+            # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly
+            # one file for this statement. Any other file that the server
+            # names is refused, also when local_data_dir is not set: a
+            # server must not read other client files through the helper.
+            self._ext_refuse(
+                "external-table path refused: the load helper sent the file "
+                "%r, and the server asked for %r" % (expected, filename))
+            self._send_load_error()
+            return
+
         load_from = self._checked_ext_path(filename)
         if load_from is not None and self._local_data_dir:
             # The parent check above does not follow a symlink at the final
@@ -7466,6 +7742,9 @@ class Connection():
         self._write(val)
         self._flush()
         self.log.info("sent EXTAB_SOCK_DONE to reader")
+        if expected is not None:
+            # The load helper checks that the server read its file.
+            self._ext_expected_served = True
 
     def _load_failed(self, e, filename, filehandle):
         """#29, #292: a client file that does not open, or a read error
@@ -7631,6 +7910,18 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
+    def _in_expected_dir(self, path):
+        """True when the file `path` is directly in the work directory of
+        _ext_expect(), after the directory part is resolved."""
+        base = os.path.basename(path)
+        if not base or base in (".", ".."):
+            return False
+        try:
+            parent = os.path.realpath(os.path.dirname(path) or ".")
+        except OSError:
+            return False
+        return parent == self._ext_expected_dir
+
     def getFileFromBE(self, logDir, filename, logType, cursor=None):
 
         status = True
@@ -7661,7 +7952,21 @@ class Connection():
                     if getattr(self, "autocommit", False) else
                     " (commit or roll back the open transaction)"), exc)
 
-        if self._local_data_dir:
+        expected_dir = self._ext_expected_dir
+        if expected_dir is not None and not self._in_expected_dir(fullpath):
+            # Review of PR #1110 (N1): during a load from the driver's own
+            # temporary file, the server writes its log files only into the
+            # private directory of that file (the LOGDIR of the statement).
+            # Another path is refused: the stream is read to nowhere and
+            # execute raises after 'Z', so the load fails and its
+            # transaction rolls back.
+            self._ext_refuse(
+                "external table: the server asked to write the log file %r "
+                "outside the work directory %r of the load; the driver "
+                "refuses it" % (fullpath, expected_dir))
+            fh = _DiscardFile()
+            status = False
+        elif self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
             try:
@@ -7770,6 +8075,10 @@ class Connection():
         values = data[:-1].split(b' ')
         command = values[0]
         self._record_tag(data)
+        if cursor is not None:
+            # CATALOG-AND-LOAD.md section 6: Cursor.statusmessage. The
+            # load helper reads the inserted row count from this tag.
+            cursor._status_message = data[:-1].decode("ascii", "replace")
         if command in self._commands_with_count:
             row_count = int(values[-1])
             if cursor._row_count == -1:
