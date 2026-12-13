@@ -1,19 +1,8 @@
 {
   "_about": "The rules of the bulk-load helper (load_rows, load_csv) that the SmartWire drivers share (CATALOG-AND-LOAD.md section 7.3). Rows are data: add or change a row, not code. A driver ships a byte-equal copy; the gate packaging/bulk_load.py validates the file and compares every copy. Row selection: rows with is_active=true whose min_nps..max_nps range holds the server version (a bound compares on as many numbers as it has; null means no limit), in rule_order; 'first match wins' where a section says so. The Python driver (smartwire/load.py) is the reference reader.",
   "version": 1,
-  "identifier_folds": [
-    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "identifier_case": "UPPERCASE", "fold": "upper", "source": "live run 2026-12-13 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-13", "last_confirmed": "2026-12-13", "reason_excluded": null, "notes": "Both lab appliances answer UPPERCASE. CREATE TABLE icx_load_idc_x stores ICX_LOAD_IDC_X, and a non-ASCII letter folds too (icx_load_idc_é stores ICX_LOAD_IDC_É)."},
-    {"rule_order": 20, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "identifier_case": "LOWERCASE", "fold": "lower", "source": "NPS documentation: a database can be created with lower-case identifiers", "first_seen": "2026-12-13", "last_confirmed": "2026-12-13", "reason_excluded": null, "notes": "Not seen on the lab appliances; an offline test proves the rule."}
-  ],
-  "identifier_folds_about": "Owner rule (review of PR #1110): names follow the SQL identifier rules. A plain table, schema or column name folds to the identifier_case of the session (the driver reads it at the login; else the statement identifier_case): the first active row whose identifier_case equals the value gives the fold, upper or lower. A name that the caller writes in double quotes keeps its exact case; two double quotes inside are one double quote. A plain name with a double quote in it is an error. The SQL quotes every resolved name. An identifier_case with no row is an error, never a guess.",
+  "identifier_folds_about": "No rows here. The load takes the identifier fold from the section identifier_folds of catalog-queries.json and the function smartwire.catalog.fold_name, the same one that the catalog uses, and reads identifier_case once for each connection through the query identifier_case of that file (CATALOG-AND-LOAD.md section 5.1: one source for the rule). A name in double quotes keeps its case, with a doubled quote for a quote inside; the gate packaging/bulk_load.py refuses a second copy of the rows in this file.",
   "statements": [
-    {
-      "key": "identifier_case", "rule_order": 5, "is_active": true, "status": "enabled",
-      "min_nps": "7.2", "max_nps": null,
-      "sql": "SELECT IDENTIFIER_CASE",
-      "source": "live run 2026-12-13 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-13", "last_confirmed": "2026-12-13", "reason_excluded": null,
-      "notes": "Gives UPPERCASE on both appliances. The driver reads the same value at the login; the helper runs this statement only when the connection does not know the value."
-    },
     {
       "key": "current_schema", "rule_order": 10, "is_active": true, "status": "enabled",
       "min_nps": "7.2", "max_nps": null,

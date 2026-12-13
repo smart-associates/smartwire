@@ -90,16 +90,16 @@ def _breaks(doc, change, expect):
     assert any(expect in e for e in errors), errors
 
 
-def test_validator_fires_on_identifier_folds(doc):
-    # Owner rule (review of PR #1110): the fold of a plain name is data.
-    _breaks(doc, lambda d: _row(d, "identifier_folds",
-                                identifier_case="UPPERCASE").update(fold="title"),
-            "fold must be 'upper' or 'lower'")
-    _breaks(doc, lambda d: d.pop("identifier_folds"),
-            "identifier_folds must be a non-empty list")
-    _breaks(doc, lambda d: _row(d, "identifier_folds",
-                                identifier_case="LOWERCASE").pop("source"),
-            "source must be text")
+def test_validator_refuses_a_second_copy_of_the_fold_rules(doc):
+    # CATALOG-AND-LOAD.md section 5.1: the load takes the fold rules from
+    # catalog-queries.json. A copy in bulk-load.json must fail the gate.
+    _breaks(doc, lambda d: d.update(identifier_folds=[]),
+            "identifier_folds must not be in this file")
+    # The statement that read identifier_case is gone: the catalog reads it.
+    _breaks(doc, lambda d: d["statements"].append(
+        dict(_row(d, "statements", key="current_schema"),
+             key="identifier_case", rule_order=5, sql="SELECT IDENTIFIER_CASE")),
+        "unknown statement key 'identifier_case'")
 
 
 def test_validator_fires(doc):

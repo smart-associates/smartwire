@@ -222,39 +222,22 @@ def _check_name(what, name):
 
 
 _QUOTED_NAME_RE = re.compile(r'\A"((?:[^"]|"")+)"\Z', re.S)
-_FOLDS = {"upper": str.upper, "lower": str.lower}
 
 
-def _identifier_fold(conn, doc, version):
-    """The fold of a plain name (owner rule, review of PR #1110): the
-    identifier_folds row of the identifier_case of the session. The
-    driver reads identifier_case at the login; else the helper reads it
-    once with the statement identifier_case and keeps it."""
-    case = getattr(conn, "_identifier_case", None)
-    if not isinstance(case, str) or not case.strip():
-        cur = conn.cursor()
-        try:
-            cur.execute(_statement(doc, "identifier_case", version, {}))
-            row = cur.fetchone()
-        finally:
-            cur.close()
-        if not row or not isinstance(row[0], str) or not row[0].strip():
-            raise core.OperationalError("load: the server gave no "
-                                        "identifier_case (%r)" % (row,))
-        case = row[0].strip()
-        conn._identifier_case = case
-    wanted = case.strip().upper()
-    for row in _active(doc["identifier_folds"], version):
-        if row["identifier_case"].strip().upper() == wanted:
-            fold = _FOLDS.get(row["fold"])
-            if fold is None:
-                raise LoadRulesError("bulk-load.json: identifier_folds has "
-                                     "the unknown fold %r" % (row["fold"],))
-            return fold
-    raise LoadRulesError(
-        "bulk-load.json has no identifier_folds row for the identifier_case "
-        "%r of the server; the helper does not guess the case of a name"
-        % case)
+def _identifier_fold(conn):
+    """The fold of a plain name. Contract section 5.1: ONE source for the
+    rule. The load takes the section identifier_folds of
+    catalog-queries.json and the function smartwire.catalog.fold_name, the
+    same ones the catalog uses, and reads identifier_case once for each
+    connection through catalog.identifier_case (so a connection that the
+    catalog already asked costs no second query). A second copy of the rule
+    would let the catalog and the load fold one name to two tables."""
+    case = catalog.identifier_case(conn)
+    catalog_doc = catalog.document()
+
+    def fold(name):
+        return catalog.fold_name(catalog_doc, case, name)
+    return fold
 
 
 def _resolve_name(what, name, fold):
@@ -824,7 +807,7 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
     version = catalog.server_version(conn)
     # Owner rule (review of PR #1110): names follow the SQL identifier
     # rules. Every name is resolved before any statement of the load.
-    fold = _identifier_fold(conn, doc, version)
+    fold = _identifier_fold(conn)
     table = _resolve_name("table", table, fold)
     if schema is not None:
         schema = _resolve_name("schema", schema, fold)

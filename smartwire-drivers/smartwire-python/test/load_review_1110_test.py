@@ -14,6 +14,7 @@ sys.path.insert(0, HERE)
 import bulk_load_test as bl  # noqa: E402
 from bulk_load_test import core, load, _conn, _raises  # noqa: E402
 import local_data_dir_test as ldd  # noqa: E402
+from smartwire import catalog  # noqa: E402
 
 
 # B1 (owner rule): names follow the SQL identifier rules. A plain name
@@ -56,9 +57,13 @@ def test_names_follow_identifier_rules():
     _raises(core.ProgrammingError, load.load_rows, c, "ICX_T", [(1, 2)],
             columns=["id", "ID"])
     assert len(srv.sent) == sent, srv.sent[sent:]
-    # The connection keeps the identifier_case it read once.
+    # The connection reads identifier_case ONCE, through the catalog path
+    # (section 5.1): the catalog function reuses it, the load reuses it.
     assert [s for s in srv.sent if s.lower() == "select identifier_case"] == \
-        ["SELECT IDENTIFIER_CASE"], srv.sent
+        ["SELECT identifier_case"], srv.sent
+    assert catalog.identifier_case(c) == "UPPERCASE"
+    assert len([s for s in srv.sent if s.lower() == "select identifier_case"]) \
+        == 1, srv.sent
     # A lower-case server folds to lower case.
     srv2, c2 = _conn()
     srv2.identifier_case = "LOWERCASE"
@@ -68,9 +73,49 @@ def test_names_follow_identifier_rules():
     # An identifier_case that no rule of the file knows is an error.
     srv3, c3 = _conn()
     srv3.identifier_case = "MIXEDCASE"
-    _raises(load.LoadRulesError, load.load_rows, c3, "t", [(1,)], columns=["A"])
+    sent3 = len(srv3.sent)
+    _raises(catalog.CatalogError, load.load_rows, c3, "t", [(1,)], columns=["A"])
+    assert not [x for x in srv3.sent[sent3:] if x.lower().startswith(
+        ("create", "insert", "begin")) ], srv3.sent[sent3:]
     print("ok   B1: a plain name folds to identifier_case, a quoted name "
           "keeps its case, \"\" is a quote; bad names are refused")
+
+
+# Contract section 5.1: the load and the catalog fold a name with ONE
+# function, smartwire.catalog.fold_name, which folds each character on its
+# own and keeps a character with no single-character form (ss in Strasse).
+# NPS stores icx_load_straße as ICX_LOAD_STRAßE, not ICX_LOAD_STRASSE.
+
+def test_load_folds_with_the_catalog_function():
+    srv, c = _conn()
+    srv.add_table("ADMIN", "ICX_LOAD_STRA\u00dfE", [("ID", "INTEGER")])
+    res = load.load_rows(c, "icx_load_stra\u00dfe", [(1,)], columns=["id"])
+    assert not res.created and res.inserted == 1, res
+    assert res.table == '"ADMIN"."ICX_LOAD_STRA\u00dfE"', res.table
+    assert srv.data[("ADMIN", "ICX_LOAD_STRA\u00dfE")] == [(1,)]
+    assert ("ADMIN", "ICX_LOAD_STRASSE") not in srv.tables, srv.tables.keys()
+    # A new table gets the same name the catalog would look for.
+    res = load.load_rows(c, "icx_load_ma\u00dfe", [(1,)], columns=["a"])
+    assert res.created and ("ADMIN", "ICX_LOAD_MA\u00dfE") in srv.tables, \
+        srv.tables.keys()
+    doc = catalog.document()
+    assert catalog.fold_name(doc, "UPPERCASE", "icx_load_ma\u00dfe") == \
+        "ICX_LOAD_MA\u00dfE"
+    # One source: the load has no fold rows of its own.
+    assert "identifier_folds" not in load.document()
+    # Mutation proof (the load must call catalog.fold_name): when the
+    # catalog fold is broken, the load result changes.
+    real = catalog.fold_name
+    try:
+        catalog.fold_name = lambda d, case, text: text + "_BROKEN"
+        srv2, c2 = _conn()
+        res = load.load_rows(c2, "icx_one", [(1,)], columns=["a"])
+        assert res.created and ("ADMIN", "icx_one_BROKEN") in srv2.tables, \
+            srv2.tables.keys()
+    finally:
+        catalog.fold_name = real
+    print("ok   5.1: the load folds with catalog.fold_name (sharp s stays, "
+          "one source, the mutation shows)")
 
 
 # S1: JSON, JSONB and JSONPATH take UTF-8 (a data row of bulk-load.json).

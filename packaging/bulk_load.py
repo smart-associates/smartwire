@@ -35,7 +35,6 @@ FLOAT_FORMS = {"positional", "shortest"}
 # The placeholders of each statement: every one is required, no other one
 # is allowed.
 STATEMENT_PLACEHOLDERS = {
-    "identifier_case": set(),
     "current_schema": set(),
     "create_table": {"table", "columns"},
     "insert": {"table", "target_columns", "file", "external_columns",
@@ -144,17 +143,12 @@ def validate(doc):
         return ["the file must hold a JSON object"]
     if doc.get("version") != SUPPORTED_VERSION:
         errors.append("version must be %d" % SUPPORTED_VERSION)
-    # identifier_folds (owner rule, review of PR #1110): the fold of a
-    # plain name for each identifier_case value of the server.
-    folds = _rows(doc, "identifier_folds", errors)
-    _unique_orders(folds, None, errors, "identifier_folds")
-    for where, row in folds:
-        _check_provenance(where, row, errors)
-        if not isinstance(row.get("identifier_case"), str) or \
-                not row["identifier_case"].strip():
-            errors.append("%s: identifier_case must be text" % where)
-        if row.get("fold") not in ("upper", "lower"):
-            errors.append("%s: fold must be 'upper' or 'lower'" % where)
+    # CATALOG-AND-LOAD.md section 5.1: ONE source for the fold rules. The
+    # load reads identifier_folds from catalog-queries.json. A second copy
+    # here would let the catalog and the load fold one name two ways.
+    if "identifier_folds" in doc:
+        errors.append("identifier_folds must not be in this file: the load "
+                      "uses the section of catalog-queries.json")
 
     # statements
     stmts = _rows(doc, "statements", errors)
