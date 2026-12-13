@@ -1098,7 +1098,7 @@ sub _execute {
                 $ierr->{bad_rows} = $bad;
                 die $ierr;
             }
-            die Smart::Wire::Load::Error->new(Smart::Wire::Client::_strip_at("$ierr"), kind => 'operational',
+            die Smart::Wire::Load::Error->new(Smart::Wire::Client::_strip_at("$ierr") . _kept($own_tx), kind => 'operational',
                                               bad_rows => $bad, sent => $sent);
         }
         # A count from a file that the driver did not send is no proof of a load.

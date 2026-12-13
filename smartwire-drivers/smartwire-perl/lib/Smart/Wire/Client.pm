@@ -1671,6 +1671,12 @@ sub _step {
         if (defined $self->{ext_refused}) {
             my $why = $self->{ext_refused};
             $self->{ext_refused} = undef;
+            # Review of PR #1120: a refusal of the load guard (a log outside
+            # the work directory, an unload) fails the load, but the INSERT
+            # ran on the server. In the caller's transaction its rows must
+            # not reach a COMMIT, so the transaction is failed: only ROLLBACK
+            # may follow, as after a failed load (#292).
+            $self->{tx_failed} = 1 if $self->{in_tx} && $self->{load_expect};
             $self->_body;          # consume the (empty) ReadyForQuery body
             Carp::croak($why);
         }

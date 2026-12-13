@@ -236,6 +236,33 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     check($err && "$err" =~ /log file outside the work directory/ && !glob("$dir/load*"), "guard: a log outside the work directory is refused, nothing written ($err)");
 }
 
+# ---- 9a. a guard refusal in the caller's transaction fails the transaction --------------
+for my $case (['unload', sub {
+                   my ($io) = @_;
+                   $io->send(FakeNPS::unload_request('/tmp/icx-perl-b2-never'));
+                   $io->read(4);
+                   $io->send(FakeNPS::unload_data("x\n") . FakeNPS::tag('INSERT 0 1'));
+                   return 1;
+               }, {}],
+              ['log outside', undef, { log_dir => '/tmp' }]) {
+    my ($what, $on_insert, $extra) = @$case;
+    my ($rep, $err, $res) = run({ %$extra, ($on_insert ? (on_insert => $on_insert) : ()) }, sub {
+        my $c = shift;
+        $c->query('BEGIN');
+        my $ok = eval { $L->can('load_rows')->($c, 'ICX_GT', [['BAD']], columns => [['v', 'BIGINT']], max_errors => 1); 1 };
+        my $e = $@;
+        my $st = $c->transaction_status;
+        my $commit = eval { $c->query('COMMIT'); 1 } ? 'committed' : "$@";
+        return [$ok, "$e", $st, $commit];
+    });
+    my @s = @{ sqls($rep) };
+    check($res && !$res->[0] && $res->[1] =~ /refuse/ && $res->[1] =~ /call rollback\(\)/,
+          "caller tx, $what: the load fails, and the text says to call rollback() (" . ($res ? $res->[1] : $err) . ')');
+    check($res && $res->[2] eq 'failed', "caller tx, $what: the transaction is failed (" . ($res ? $res->[2] : '') . ')');
+    check($res && $res->[3] ne 'committed' && !grep({ $_ eq 'COMMIT' } @s),
+          "caller tx, $what: a COMMIT does not commit the rows (sql: @s[-2 .. -1])");
+}
+
 # ---- 9b. the guard checks the opened file: a file swapped after the write is refused ----
 {
     my $orig = \&Smart::Wire::Client::_load_expect;
