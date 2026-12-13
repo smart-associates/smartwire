@@ -8,6 +8,8 @@
   `src/bulk-load.json`. The result `LoadResult` gives `sent`, `inserted`,
   `rejected`, `created` and `bad_rows`. A failed load raises a
   `SmartWireError` with the new fields `bad_rows` and `rows_sent`.
+- A load in your open transaction that fails after its INSERT went to the
+  server marks the transaction failed: COMMIT throws and only ROLLBACK runs.
 - The external-table file guard: during a load the server may read only the
   load's own file and write its log only into the load's work directory.
 - A failed write of a server log file is a WARNING and the driver goes on

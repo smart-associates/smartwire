@@ -617,7 +617,7 @@ driver writes a private temporary file and the server reads that file.
 ```julia
 r = SmartWire.load_rows(conn, "orders", [(1, "first", 9.5), (2, "second", nothing)];
                         columns=["id", "name", "amount"])
-r.inserted                                      # 2 (from the INSERT tag of the server)
+r.inserted                                      # 2 (the row count of the server's INSERT)
 
 r = SmartWire.load_csv(conn, "sales", "/data/sales.csv"; header=true, max_errors=5)
 r.rejected, r.bad_rows                          # rows the server refused, by row and CSV line
@@ -638,8 +638,11 @@ r.rejected, r.bad_rows                          # rows the server refused, by ro
   bad rows in `e.bad_rows`. `max_errors=n` leaves out up to n bad rows; the
   result counts them.
 - With no transaction open, the load runs in its own transaction. Inside
-  `SmartWire.transaction(conn) do ... end` the load never commits; a table
-  that the load created is dropped when the load fails.
+  `SmartWire.transaction(conn) do ... end` or after your own BEGIN, the load
+  never commits. When the load fails after its INSERT went to the server,
+  the driver marks your transaction failed: COMMIT then throws and only
+  ROLLBACK runs. The ROLLBACK removes the rows and a table that the load
+  created.
 - `load_csv` reads UTF-8. An unquoted empty field is NULL; `""` is the empty
   string. `quotechar` is the quote character (`quote` is a reserved word in
   Julia); `quotechar=nothing` turns quoting off.
