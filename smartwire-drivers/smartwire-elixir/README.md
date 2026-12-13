@@ -703,6 +703,57 @@ Catalog.export_ddl(conn, "ADMIN", database: "SALES", objects: [:table, :view])
   options. A fixed-length, compressed or cloud external table raises, because
   the file does not rebuild it.
 
+## Bulk load (section 7)
+
+`SmartWire.load_rows/4` loads rows from memory, and `SmartWire.load_csv/4`
+loads a CSV file. Both send ONE external-table statement. The rules (types,
+escapes, encodings, USING options) are data in `priv/bulk-load.json`, a
+copy of the file that all SmartWire drivers share.
+
+```elixir
+{:ok, r} = SmartWire.load_rows(conn, "orders", [[1, "a"], [2, nil]], columns: ["id", "name"])
+r.inserted   # 2, from the command tag of the server
+
+{:ok, r} = SmartWire.load_csv(conn, "orders", "/data/orders.csv", max_errors: 10)
+r.rejected   # the rows that the server left out
+r.bad_rows   # [%{row: 7, line: 8, column: "AMOUNT", type: "NUMERIC(10,2)", reason: "..."}]
+```
+
+- The result is `%SmartWire.LoadResult{table, sent, inserted, rejected,
+  created, bad_rows}`. `load_rows!/4` and `load_csv!/4` return the result
+  and raise `SmartWire.LoadError`.
+- `max_errors:` is 0 by default: one bad row fails the whole load, and
+  nothing stays. The error message names each bad row (row, column,
+  error class) and never holds a field value. Its `sqlstate` is "22000".
+  The `bad_rows` field holds the full server reason, which can quote the
+  field. The driver logs no field value.
+- A new table gets the types from the `type_rules` of the file. The load
+  reads EVERY value before it decides, never a sample. `columns:` with
+  `{name, type}` pairs gives the types yourself.
+- An existing table keeps its types. VARCHAR gets LATIN9 and NVARCHAR gets
+  UTF-8. A value that the column encoding cannot hold fails before the
+  load starts.
+- Elixir has one type for text and bytes. A binary that is valid UTF-8 is
+  text; a binary that is not is bytes. A new column that gets both raises:
+  give its type in `columns:`, for example `{"raw", "VARBINARY(100)"}`.
+- NULL, the empty string, a backslash, the delimiter, CR, LF and the text of
+  the NULL marker load back exactly.
+- Names follow the SQL rules: `orders` loads `ORDERS`, `~s("orders")` loads
+  `orders`, and `straße` loads `STRAßE`. A plain name with a `.` is refused:
+  give `schema:` or quote the name.
+- Under autocommit the load runs CREATE TABLE and INSERT in one transaction
+  of its own. In an open transaction it never commits, and a table that it
+  created does not stay after a failure.
+- The data file is in a new private directory (mode 0700, file mode 0600)
+  in the temporary directory or in `local_data_dir`. The driver always
+  deletes the directory. During the load statement the driver serves only
+  that file to the server and accepts logs only for that directory. A
+  request for another file fails the load.
+- `load_csv/4`: the file is UTF-8 (a BOM is removed); `header:` (default
+  true), `delimiter:` (default `,`), `quote:` (default `"`). An unquoted
+  empty field is NULL; a quoted empty field is the empty string.
+- The DBConnection layer has no load call. Use a `SmartWire` connection.
+
 ## Transactions, on_connect and the command tag (section 6)
 
 ```elixir

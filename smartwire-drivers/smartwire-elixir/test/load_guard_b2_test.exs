@@ -224,6 +224,7 @@ defmodule LoadGuardB2Test do
     SmartWire.close(c3)
 
     # ---- WINDOWS PATHS and CONTAINMENT (the OS is set by the test)
+    Process.put({SmartWire, :ext_test_os}, {:unix, :linux})
     check("WIN on Unix a \\\\?\\ path stays as it is", SmartWire.strip_verbatim("\\\\?\\C:\\x") == "\\\\?\\C:\\x")
     Process.put({SmartWire, :ext_test_os}, {:win32, :nt})
     check("WIN \\\\?\\C:\\x is C:\\x", SmartWire.strip_verbatim("\\\\?\\C:\\x") == "C:\\x")

@@ -279,6 +279,11 @@ defmodule BulkLoadB2Test do
     check("9 map rows take the keys of row 1", r.inserted == 2)
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_map2", [%{"id" => 1}, %{"id" => 2, "extra" => 3}]) end)
     check("9 an extra key in a later row is refused (it would be dropped)", match?(%LoadError{kind: :programming}, e) and e.message =~ "row 2 has the keys")
+    # The string key "id" and the atom key :id name one column: one of the
+    # two values would be dropped in silence.
+    e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_map3", [%{"id" => 1}, %{"id" => 2, id: 3}]) end)
+    check("9 a later row with the key \"id\" and the key :id is refused", match?(%LoadError{kind: :programming}, e) and e.message =~ "row 2 has the keys",
+          inspect(e))
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_len", [[1, 2], [3]], columns: ["a", "b"]) end)
     check("9 a row with the wrong length is refused", e.message =~ "row 2 has 1 values")
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_nul", [["a\0b"]], columns: ["a"]) end)

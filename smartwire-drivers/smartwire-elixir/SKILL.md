@@ -69,6 +69,12 @@ All verified on BOTH the NPS 7.2 lab appliance (NPS 7.2, MD5) and the NPS 11.2 l
 - Section 6: `SmartWire.transaction/2`, `connect(on_connect: fun)`,
   `Result.command_tag`, `SmartWire.callproc/3`. No cursor, no own pool.
 - External tables both directions + .nzlog/.nzbad; NUL-in-path handled.
+- Bulk load (section 7): `load_rows/4` and `load_csv/4`, one external-table
+  INSERT from a private file (0700 directory, 0600 file, always deleted);
+  rules from `priv/bulk-load.json`; `max_errors` 0 by default, every bad row
+  named, never a field value; the load guard serves only the load file and
+  takes logs only for its directory (also on Windows: `\\?\` prefix
+  stripped before the check); a parser abort fails the statement.
 - TLS security_level 2/3 via `:ssl`. TWO OTP gotchas solved: (1)
   `Application.ensure_all_started(:ssl)` needed in plain-script runs
   (:ssl_not_started); (2) NPS 7 answers OTP 26's default ClientHello with
