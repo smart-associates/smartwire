@@ -1958,7 +1958,7 @@ class Cursor():
             # it is set; the data file is created with O_EXCL (#656).
             work = tempfile.mkdtemp(
                 prefix="smartwire-bulk-",
-                dir=os.path.realpath(root) if root else None)
+                dir=_realpath(root) if root else None)
         except OSError as exc:
             c.log.warning("executemany: the bulk path cannot create its "
                           "temporary directory (%s); the sets run one by "
@@ -2075,8 +2075,15 @@ class Cursor():
                                     hit.group(4).strip()))
         missing = n - (loaded if loaded >= 0 else 0)
         if bad and len(bad) == missing:
-            shown = "; ".join("set %d (column %d, %s): %s" % b
-                              for b in bad[:10])
+            # EXCEPTION PRIVACY (review of jdbc #1117): the server reason
+            # can quote the field content; the message holds its error
+            # class only. The full reason is in exc.bad_rows.
+            shown = "; ".join(
+                "set %d (column %d, %s)%s" % (
+                    b[0], b[1], b[2],
+                    ": " + _bad_row_error_class(b[3])
+                    if _bad_row_error_class(b[3]) else "")
+                for b in bad[:10])
             more = "" if len(bad) <= 10 else "; and %d more" % (len(bad) - 10)
             text = ("executemany: %d of %d parameter sets failed: %s%s"
                     % (len(bad), n, shown, more))
@@ -2087,6 +2094,8 @@ class Cursor():
                     "(the load log lists %d)" % (loaded, n, len(bad)))
             sets = [b[0] for b in bad] or [0]
         exc = DataError(text)
+        exc.bad_rows = [{"row": b[0], "column": b[1], "type": b[2],
+                         "reason": b[3]} for b in bad]
         exc.executemany_failed_sets = sets
         exc.executemany_failed_set = sets[0]
         exc.executemany_rowcount = 0
@@ -2483,11 +2492,31 @@ _SESSION_CLEAN_KEYWORDS = frozenset((
 _TEMP_WORDS = frozenset(("TEMP", "TEMPORARY", "GLOBAL", "LOCAL"))
 
 
-def _statement_words(sql):
+def _quoted_name_at(sql, i):
+    """The content of the double-quoted identifier that starts at index i,
+    with "" read as one quote. _code_positions has already checked that it
+    is terminated."""
+    out, j = [], i + 1
+    while True:
+        k = sql.find('"', j)
+        out.append(sql[j:k])
+        if k + 1 < len(sql) and sql[k + 1] == '"':
+            out.append('"')
+            j = k + 2
+            continue
+        return "".join(out)
+
+
+def _statement_words(sql, quoted_names=False):
     """#977: the words (upper case) of each statement of the SQL text,
     outside literals and comments. A literal or quoted identifier is the
     word "'" or '"'. Raises ProgrammingError when the text cannot be split
-    (an unterminated literal or block comment)."""
+    (an unterminated literal or block comment).
+
+    quoted_names=True: a quoted identifier is the word of its content in
+    upper case ("" is one quote), so that "DATESTYLE" and "datestyle" read
+    as DATESTYLE. NPS reads a quoted parameter name of SET that way (review
+    S2 of #1126)."""
     statements, words, word, last = [], [], [], -2
     for i in _code_positions(sql):
         c = sql[i]
@@ -2505,6 +2534,8 @@ def _statement_words(sql):
             if words:
                 statements.append(words)
             words = []
+        elif c == '"' and quoted_names:
+            words.append(_quoted_name_at(sql, i).upper())
         elif c in "'\"":
             words.append(c)
     if word:
@@ -2602,6 +2633,17 @@ _BULK_RERUN_MAX = 50000
 #   1: 6(16) [3, DATE] month greater than 12, "2024-13-45"[|]
 _BULK_BAD_RE = re.compile(
     r"^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$")
+
+
+def _bad_row_error_class(reason):
+    """The error class of an NPS bad-row reason: the text before the quoted
+    field content ('month greater than 12, "2024-13-45"[|]' gives 'month
+    greater than 12'). LOG PRIVACY and EXCEPTION PRIVACY (security review
+    of jdbc #1117): a WARNING or INFO line and an exception message name
+    the row, the column and this class, never the field content."""
+    cut = min([i for i in (reason.find('"'), reason.find("'"),
+                           reason.find("[")) if i >= 0] or [len(reason)])
+    return reason[:cut].rstrip(" ,:")
 
 
 class _NotBulk(Exception):
@@ -2723,9 +2765,45 @@ def _bulk_text(v, col=None):
     raise _NotBulk(type(v).__name__)
 
 
+def _no_verbatim_prefix(p):
+    """A Windows path without the verbatim prefix \\\\?\\ (or \\\\?\\UNC\\).
+    On Windows os.path.realpath can give a path with this prefix, for
+    example a long path or a path under a prefixed local_data_dir. The
+    driver puts the path into SQL, NPS sends it back in its file request,
+    and the driver compares the two. The prefix is for the Win32 API only:
+    it must not go into SQL, and both sides of a compare must have the
+    same form (review of the Rust port #1118). A POSIX path never starts
+    with a backslash, so this is the same on every platform."""
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _realpath(p):
+    """os.path.realpath without the Windows verbatim prefix. The driver
+    compares a path that it resolves with the path in the SQL and with
+    the path that NPS sends back, and those never have the prefix. Every
+    containment and file check resolves its paths here, so both sides of
+    each compare have one form. Found live on Windows: with local_data_dir
+    \\\\?\\D:\\data the load's own file D:\\data\\...\\rows.txt was "outside
+    local_data_dir".
+
+    The prefix goes BEFORE the resolve too (review S1 of #1126). On Python
+    3.9 and 3.10, ntpath.normpath leaves a \\\\?\\ path as it is, '..'
+    included. So the server path \\\\?\\D:\\data\\..\\..\\x resolved to
+    itself, and the strip after it gave D:\\data\\..\\..\\x: it starts with
+    the root D:\\data\\ and passed the inside-root check. Without the prefix
+    realpath removes the '..' first. The strip after the resolve stays,
+    because realpath can add the prefix (a long path)."""
+    return _no_verbatim_prefix(os.path.realpath(_no_verbatim_prefix(p)))
+
+
 def _sql_literal_path(p):
-    """#842: a client path as an SQL string literal body."""
-    return p.replace("'", "''")
+    """#842: a client path as an SQL string literal body, without the
+    Windows verbatim prefix (_no_verbatim_prefix)."""
+    return _no_verbatim_prefix(p).replace("'", "''")
 
 
 def _tx_end_statements(sql, rollback_fast_path=False):
@@ -2775,37 +2853,44 @@ def _tx_end_statements(sql, rollback_fast_path=False):
     return (commits, rollbacks)
 
 
-_SET_DATESTYLE_RE = re.compile(
-    r"SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b", re.IGNORECASE)
 _DATESTYLE_REFUSED = (
     "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
     "the ISO style only, and another DateStyle makes it decode dates wrongly "
     "or return them as text (#488). Format a date in SQL with TO_CHAR.")
+_DATESTYLE_QUALIFIERS = frozenset(("SESSION", "LOCAL"))
 
 
 def _sets_datestyle(sql):
     """#488: True when a statement of the SQL text is SET DATESTYLE. After
     it the server sends dates in another text form, and the driver would
-    return a str or a wrong value. A statement start is a position after a
-    ';' outside literals, quoted identifiers and comments. When the text
-    cannot be split, any SET DATESTYLE text counts, so the check can only
-    refuse too much, never too little."""
+    return a str or a wrong value.
+
+    The words come from _statement_words, the comment-aware scanner of the
+    other checks. NPS reads a comment as a blank, so 'SET /* c */
+    DATESTYLE', 'SET --c<CR>DATESTYLE' and 'SET --c<LF>DATESTYLE' all set
+    the DateStyle. Before, a regular expression wanted blanks only between
+    the words, and these texts reached the server. Block comments nest and
+    a '--' comment ends at CR or LF, as on the server. When the text cannot
+    be split, a text with the words SET and DATESTYLE counts, so the check
+    can only refuse too much, never too little."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
-    if not isinstance(sql, str) or not _SET_DATESTYLE_RE.search(sql):
+    if not isinstance(sql, str) or "DATESTYLE" not in sql.upper():
         return False
     try:
-        code = _code_positions(sql)
+        # Review S2 of #1126: NPS accepts SET "DATESTYLE" TO 'SQL' and SET
+        # "datestyle" TO 'SQL' (proven live on 7.2 and 11.2); the dates then
+        # came back as text. A quoted name is read by its content, case-
+        # insensitive, as the server reads it.
+        statements = _statement_words(sql, quoted_names=True)
     except ProgrammingError:
-        return True
-    start = True
-    for i in code:
-        if sql[i] == ";":
-            start = True
-        elif start:
-            start = False
-            if _SET_DATESTYLE_RE.match(sql, i):
-                return True
+        return re.search(r"\bSET\b", sql, re.IGNORECASE) is not None
+    for words in statements:
+        if words[0] != "SET":
+            continue
+        k = 2 if len(words) > 2 and words[1] in _DATESTYLE_QUALIFIERS else 1
+        if len(words) > k and words[k] == "DATESTYLE":
+            return True
     return False
 
 
@@ -4707,7 +4792,9 @@ class Connection():
         server may read only this file, and write its log files only into
         the directory of the file (CATALOG-AND-LOAD.md section 7; review
         of PR #1110, N1 and N2). _ext_expect_end() ends it."""
-        real = os.path.realpath(path)
+        # The same form as the path in the SQL and as the compare of the
+        # file request (_is_expected_load): no Windows verbatim prefix.
+        real = _realpath(path)
         self._ext_expected_load = real
         self._ext_expected_dir = os.path.dirname(real)
         self._ext_expected_served = False
@@ -7321,7 +7408,7 @@ class Connection():
                                       else None)
 
     def _inside_root(self, resolved):
-        root = os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(
             root.rstrip(os.sep) + os.sep)
 
@@ -7409,7 +7496,7 @@ class Connection():
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
-        root = os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         before = None
         walk = nofollow and os.open in os.supports_dir_fd
         if walk:
@@ -7442,7 +7529,7 @@ class Connection():
         why = None
         real = self._fd_real_path(fd)
         if real is None and not walk:
-            real = os.path.realpath(target)
+            real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = "the opened file is %r, outside local_data_dir" % (real,)
         elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
@@ -7490,7 +7577,7 @@ class Connection():
             target = self._checked_ext_path(asked)
             if target is None:
                 self._extab_refused = before
-                root = os.path.realpath(self._local_data_dir)
+                root = _realpath(self._local_data_dir)
                 target = self._checked_ext_path(
                     os.path.join(root, os.path.basename(asked)))
                 if target is not None:
@@ -7579,7 +7666,7 @@ class Connection():
         if not root_cfg:
             return candidate
         try:
-            root = os.path.realpath(root_cfg)
+            root = _realpath(root_cfg)
         except OSError as e:
             self._ext_refuse("external-table containment: local_data_dir "
                              "%r cannot be resolved: %s" % (root_cfg, e))
@@ -7596,7 +7683,7 @@ class Connection():
             candidate = os.path.join(root, candidate)
         parent = os.path.dirname(candidate) or "."
         try:
-            resolved = os.path.join(os.path.realpath(parent), base)
+            resolved = os.path.join(_realpath(parent), base)
         except OSError as e:
             self._ext_refuse("external-table path refused: the server asked "
                              "for %r, whose directory cannot be resolved: %s"
@@ -7631,7 +7718,7 @@ class Connection():
                       blockSize, hostversion)
 
         expected = self._ext_expected_load
-        if expected is not None and os.path.realpath(filename) != expected:
+        if expected is not None and not self._is_expected_load(filename):
             # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly
             # one file for this statement. Any other file that the server
             # names is refused, also when local_data_dir is not set: a
@@ -7648,7 +7735,7 @@ class Connection():
             # component. A load only reads an existing file, so resolve the
             # full path too: a link inside the root that points out of it is
             # refused (#37).
-            real = os.path.realpath(load_from)
+            real = _realpath(load_from)
             if not self._inside_root(real):
                 self._ext_refuse(
                     "external-table path refused: the server asked for %r, "
@@ -7910,6 +7997,11 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
+    def _is_expected_load(self, filename):
+        """True when the file that the server asks for is the file of
+        _ext_expect(). Both sides have no Windows verbatim prefix."""
+        return _realpath(filename) == self._ext_expected_load
+
     def _in_expected_dir(self, path):
         """True when the file `path` is directly in the work directory of
         _ext_expect(), after the directory part is resolved."""
@@ -7917,7 +8009,7 @@ class Connection():
         if not base or base in (".", ".."):
             return False
         try:
-            parent = os.path.realpath(os.path.dirname(path) or ".")
+            parent = _realpath(os.path.dirname(path) or ".")
         except OSError:
             return False
         return parent == self._ext_expected_dir
@@ -7943,6 +8035,23 @@ class Connection():
         # end, and execute raises after 'Z' with a text that says what the
         # server did.
         def _failed(what, exc):
+            if self._ext_expected_dir is not None:
+                # CANCEL CLEANUP RULE (review of python-async #1112): during
+                # a load from the driver's own temporary file (the load
+                # helper, the executemany bulk path) a log file that cannot
+                # be opened or written (directory gone, permission, disk
+                # full) is never an error (#513). The rest of the log goes
+                # to nowhere, the read goes on to 'Z', and a WARNING and a
+                # cursor notice say so. The load then reports the server's
+                # own result: a count from the command tag, or the server
+                # error. Before, the log problem failed a good load.
+                note = ("external table: the driver cannot %s the log file "
+                        "%r: %s; the rest of the log is discarded"
+                        % (what, fullpath, exc))
+                self.log.warning("%s", note)
+                if cursor is not None:
+                    _add_notice(cursor, note)
+                return
             self._ext_refuse(
                 "external table: the driver cannot %s the log file %r: %s; "
                 "the server finished the load statement%s, so do not run "
