@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -63,6 +64,24 @@ type loadFakeNPS struct {
 	// columns answer of a table, as NPS does for a temporary table that
 	// has the name of a permanent table of another session.
 	shadow map[fakeKey][]fakeDef
+	// holdInsert: when the load file is complete, the fake keeps its
+	// answer back and calls onHold with the log directory of the INSERT.
+	// release sends the answer. Until then a read waits (a server that
+	// still runs the statement).
+	holdInsert   bool
+	onHold       func(logDir string)
+	held         []byte
+	cond         *sync.Cond
+	readDeadline time.Time
+}
+
+// release sends the answer of a held INSERT and wakes the reader.
+func (f *loadFakeNPS) release() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.extDone(f.held)
+	f.held = nil
+	f.cond.Broadcast()
 }
 
 type fakeExt struct {
@@ -75,11 +94,13 @@ type fakeExt struct {
 }
 
 func newLoadFake() *loadFakeNPS {
-	return &loadFakeNPS{
+	f := &loadFakeNPS{
 		version: "Release 11.2.1.10 [Build 300]", identifierCase: "UPPERCASE",
 		tables: map[fakeKey][]fakeDef{}, kinds: map[fakeKey]string{}, data: map[fakeKey][][]any{},
 		honourMaxErrors: true, readFile: true,
 	}
+	f.cond = sync.NewCond(&f.mu)
+	return f
 }
 
 func (f *loadFakeNPS) addTable(schema, table, kind string, defs ...fakeDef) {
@@ -92,8 +113,27 @@ func (f *loadFakeNPS) addTable(schema, table, kind string, defs ...fakeDef) {
 func (f *loadFakeNPS) Read(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.out.Len() == 0 {
-		return 0, io.ErrUnexpectedEOF // a test bug: the client waits for nothing
+	for f.out.Len() == 0 {
+		if !f.holdInsert {
+			return 0, io.ErrUnexpectedEOF // a test bug: the client waits for nothing
+		}
+		// A held answer: wait as a socket read waits, up to the read
+		// deadline (the late-cancel probe of the driver sets one).
+		if !f.readDeadline.IsZero() {
+			d := time.Until(f.readDeadline)
+			if d <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+			timer := time.AfterFunc(d, func() {
+				f.mu.Lock()
+				f.cond.Broadcast()
+				f.mu.Unlock()
+			})
+			f.cond.Wait()
+			timer.Stop()
+			continue
+		}
+		f.cond.Wait()
 	}
 	return f.out.Read(p)
 }
@@ -106,9 +146,15 @@ func (f *loadFakeNPS) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (f *loadFakeNPS) Close() error                     { return nil }
-func (f *loadFakeNPS) SetDeadline(time.Time) error      { return nil }
-func (f *loadFakeNPS) SetReadDeadline(time.Time) error  { return nil }
+func (f *loadFakeNPS) Close() error                  { return nil }
+func (f *loadFakeNPS) SetDeadline(t time.Time) error { return f.SetReadDeadline(t) }
+func (f *loadFakeNPS) SetReadDeadline(t time.Time) error {
+	f.mu.Lock()
+	f.readDeadline = t
+	f.cond.Broadcast()
+	f.mu.Unlock()
+	return nil
+}
 func (f *loadFakeNPS) SetWriteDeadline(time.Time) error { return nil }
 func (f *loadFakeNPS) LocalAddr() net.Addr              { return &net.TCPAddr{} }
 func (f *loadFakeNPS) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
@@ -356,6 +402,13 @@ func (f *loadFakeNPS) extProgress() bool {
 			i += 8 + n
 		case EXTAB_SOCK_DONE:
 			f.in.Next(i + 4)
+			if f.holdInsert && f.held == nil {
+				f.held = data
+				if f.onHold != nil {
+					f.onHold(f.ext.logDir)
+				}
+				return false
+			}
 			f.extDone(data)
 			return true
 		case EXTAB_SOCK_ERROR:
