@@ -1720,13 +1720,44 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         return new SmartWireResultSet(null, out);
     }
 
+    /** CATALOG-AND-LOAD.md 5.1: the identifier_case of the server, read once for each connection. */
+    private volatile String identifierCase;
+
+    @Override public String getIdentifierCase() throws SQLException {
+        checkOpen();
+        String known = identifierCase;
+        if (known != null) return known;
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        int[] version = catalogVersion();
+        synchronized (queryLock) {
+            if (identifierCase != null) return identifierCase;
+            java.util.Map<String, Object> row = CatalogQueries.query(doc, String.valueOf(CatalogQueries.folds(doc).get("query")), version);
+            java.util.List<java.util.Map<String, String>> rows = catalogRows(row, CatalogQueries.build(row, java.util.Collections.<String, Object>emptyMap()));
+            if (rows.size() != 1)
+                throw new SQLException("the server gave " + rows.size() + " identifier_case rows, not 1", "XX000");
+            String value = rows.get(0).get("identifier_case");
+            // An unknown case is an error now, and it is not kept: a guess
+            // would fold every later name the wrong way.
+            CatalogQueries.foldOf(doc, value);
+            identifierCase = value;
+            return value;
+        }
+    }
+
+    /** A name of the caller as SQL reads it (5.1); the identifier_case query runs only for a plain name. */
+    private String fold(String name) throws SQLException {
+        return CatalogQueries.foldName(CatalogQueries.shipped(), this::getIdentifierCase, name);
+    }
+
     @Override public java.util.List<String> exportDdl(String schema, String database, java.util.List<String> objects) throws SQLException {
         checkOpen();
         java.util.Map<String, Object> doc = CatalogQueries.shipped();
         int[] version = catalogVersion();
+        // 5.1: "admin" exports ADMIN on an UPPERCASE server; "\"admin\"" finds no schema there.
+        String s = fold(schema), d = fold(database);
         // One lock for all the queries of the export, as getDdl does.
         synchronized (queryLock) {
-            return CatalogQueries.exportDdl(doc, version, schema, database, objects, this::catalogRows);
+            return CatalogQueries.exportDdl(doc, version, s, d, objects, this::catalogRows);
         }
     }
 
@@ -1749,8 +1780,10 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         if (!CatalogQueries.ddlKinds(doc, version).contains(k))
             throw new SQLException("getDdl: no DDL rule for the object kind '" + k + "' on this server; the kinds are "
                 + CatalogQueries.ddlKinds(doc, version), "HY024");
+        // 5.1: the names of the caller fold; the current database is a name as
+        // NPS stores it and does not fold. The arguments of a procedure are type text.
         java.util.Map<String, Object> params = CatalogQueries.ddlParams(CatalogQueries.ddlObject(doc, k, version),
-            database, getCatalog(), schema, name, arguments);
+            fold(database), getCatalog(), fold(schema), fold(name), arguments);
         // One lock for all the queries of the object: no other statement of
         // this connection runs between them.
         synchronized (queryLock) {

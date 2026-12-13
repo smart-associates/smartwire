@@ -241,7 +241,11 @@ final class CatalogQueries {
     /** 'if_set': a value is there. DEFAULT 0 is set although '0' is not true. */
     static boolean isSet(Object v) { return v != null && !v.toString().isEmpty(); }
 
-    private interface Lookup { Object get(String name) throws SQLException; }
+    private interface Lookup {
+        Object get(String name) throws SQLException;
+        /** The fields that this class built from checked pieces (a part, a list): they are not raw catalog text. */
+        default java.util.Set<String> composed() { return java.util.Collections.emptySet(); }
+    }
 
     private static boolean passes(Map<String, Object> spec, Lookup get) throws SQLException {
         Object f = spec.get("if");
@@ -252,19 +256,129 @@ final class CatalogQueries {
 
     private static final Pattern PLACEHOLDER = Pattern.compile("\\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\\}");
 
-    private static String fmt(String template, Lookup lookup) throws SQLException {
+    /**
+     * Fills the placeholders of a DDL template. endsStatement is true only
+     * for the template of a clause whose text is the end of its statement:
+     * a raw fragment at the end of such a template may end with one ';' (a
+     * view definition does).
+     */
+    private static String fmt(String template, Lookup lookup, boolean endsStatement) throws SQLException {
         Matcher m = PLACEHOLDER.matcher(template);
         StringBuilder out = new StringBuilder();
         int last = 0;
         while (m.find()) {
             out.append(template, last, m.start());
-            Object v = lookup.get(m.group(1));
+            String name = m.group(1);
+            Object v = lookup.get(name);
+            if (v == null && m.group(2) != null)
+                // A NULL must never become the quoted name "null" or an empty
+                // literal in DDL. A rule that can meet a NULL uses if_set and
+                // leaves the clause out.
+                throw new SQLException("DDL field '" + name + "' is NULL and cannot be "
+                    + ("ident".equals(m.group(2)) ? "an identifier" : "a literal"), "XX000");
             if ("ident".equals(m.group(2))) out.append(quoteIdent(v));
             else if ("literal".equals(m.group(2))) out.append(quoteLiteral(v));
-            else out.append(v == null ? "" : v.toString());
+            else {
+                String text = v == null ? "" : v.toString();
+                if (lookup.composed().contains(name)) out.append(text);
+                else if (template.substring(0, m.start()).replaceAll("\\s+$", "").toUpperCase(Locale.ROOT).endsWith(BODY_OPEN))
+                    out.append(checkBody(name, text));
+                else out.append(checkFragment(name, text, endsStatement && template.substring(m.end()).trim().isEmpty()));
+            }
             last = m.end();
         }
         return out.append(template, last, template.length()).toString();
+    }
+
+    // ---- #944: raw catalog text in DDL -----------------------------------------------
+
+    /** The words that open and close a procedure body. The server reads the body as raw text up to the closing word. */
+    static final String BODY_OPEN = "BEGIN_PROC", BODY_CLOSE = "END_PROC";
+
+    /**
+     * #944: a procedure body (a raw field right after BEGIN_PROC). The owner
+     * of the procedure wrote it, and that can be another user. The closing
+     * word inside the body would end the body early, and the rest would run
+     * as SQL of the person who runs the DDL. So the word is refused in any
+     * letter case and in any place, also in a literal or a comment: the
+     * server does not lex the body.
+     */
+    static String checkBody(String name, String text) throws SQLException {
+        if (text.indexOf('\0') >= 0) throw new SQLException("the DDL field '" + name + "' holds a NUL character", "0A000");
+        if (text.toUpperCase(Locale.ROOT).contains(BODY_CLOSE))
+            throw new SQLException("the DDL field '" + name + "' holds the word " + BODY_CLOSE
+                + ", which would close the procedure body early: the driver does not render this DDL", "0A000");
+        return text;
+    }
+
+    /**
+     * #944: a raw SQL fragment of the catalog (a placeholder with no ':ident'
+     * and no ':literal'): a column default, a view definition, a type text.
+     * Another user can own the object, so the text is not trusted. It must
+     * stay ONE piece of ONE statement: no ';' outside a literal, a quoted
+     * name or a comment; no literal, name or block comment that does not
+     * end; and no '--' comment that runs to the end of the text (it would
+     * take the rest of the DDL line with it). last is true for a fragment
+     * that ends its statement (a view definition): it may end with one ';'.
+     */
+    static String checkFragment(String name, String text, boolean last) throws SQLException {
+        if (text.indexOf('\0') >= 0) throw new SQLException("the DDL field '" + name + "' holds a NUL character", "0A000");
+        // The mark is a code character after the text. When it is not the
+        // last code position, a comment swallowed it.
+        String probe = text + " \u0001";
+        List<Integer> code;
+        try { code = codePositions(probe); }
+        catch (SQLException e) {
+            throw new SQLException("the DDL field '" + name + "' is not complete SQL text (" + e.getMessage()
+                + "): the driver does not render this DDL", "0A000");
+        }
+        if (code.isEmpty() || code.get(code.size() - 1) != probe.length() - 1)
+            throw new SQLException("the DDL field '" + name + "' ends inside a '--' comment: the driver does not render this DDL", "0A000");
+        int n = code.size() - 1;   // without the mark
+        if (last && n > 0 && probe.charAt(code.get(n - 1)) == ';') n--;
+        for (int i = 0; i < n; i++)
+            if (probe.charAt(code.get(i)) == ';')
+                throw new SQLException("the DDL field '" + name + "' holds a ';' outside a literal: it would start a second"
+                    + " statement, so the driver does not render this DDL", "0A000");
+        return text;
+    }
+
+    /**
+     * The indexes of the code characters of an SQL text: each character
+     * that is not blank and not in a comment. A literal or a quoted name
+     * counts once, at its opening quote. A literal, a quoted name or a block
+     * comment that does not end is an error. Block comments nest, as on the
+     * server (SqlLexer, #185).
+     */
+    static List<Integer> codePositions(String sql) throws SQLException {
+        List<Integer> out = new ArrayList<>();
+        int i = 0, n = sql.length();
+        while (i < n) {
+            char c = sql.charAt(i);
+            if (c == '\'' || c == '"') {
+                int j = i + 1;
+                while (true) {
+                    int k = sql.indexOf(c, j);
+                    if (k < 0) throw new SQLException("unterminated " + (c == '\'' ? "string literal" : "quoted identifier")
+                        + " at offset " + i, "42601");
+                    if (k + 1 < n && sql.charAt(k + 1) == c) { j = k + 2; continue; }
+                    out.add(i);
+                    i = k + 1;
+                    break;
+                }
+            } else if (c == '-' && sql.startsWith("--", i)) {
+                int k = sql.indexOf('\n', i);
+                i = k < 0 ? n : k + 1;
+            } else if (c == '/' && sql.startsWith("/*", i)) {
+                int k = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);
+                if (k < 0) throw new SQLException("unterminated /* comment at offset " + i, "42601");
+                i = k;
+            } else {
+                if (!Character.isWhitespace(c)) out.add(i);
+                i++;
+            }
+        }
+        return out;
     }
 
     /** A field comes from the lists of the group, a part, the current row, the object row, then the parameters. */
@@ -272,13 +386,17 @@ final class CatalogQueries {
     private static Lookup lookup(Map<String, Object> clause, Map<String, String> row, Map<String, String> objRow,
                                  Map<String, ?> params, Map<String, String> extra) {
         Map<String, Object> parts = clause.get("parts") instanceof Map ? (Map<String, Object>) clause.get("parts") : new LinkedHashMap<>();
+        java.util.Set<String> composed = new java.util.HashSet<>(extra.keySet());
+        composed.addAll(parts.keySet());
         return new Lookup() {
+            @Override public java.util.Set<String> composed() { return composed; }
             @Override public Object get(String name) throws SQLException {
                 if (extra.containsKey(name)) return extra.get(name);
                 if (parts.containsKey(name)) {
                     Map<String, Object> p = (Map<String, Object>) parts.get(name);
                     Object t = passes(p, this) ? p.get("then") : p.get("else");
-                    return fmt(t == null ? "" : t.toString(), this);
+                    // The raw fields of a part are checked here, so the part itself is composed text.
+                    return fmt(t == null ? "" : t.toString(), this, false);
                 }
                 if (row != null && row.containsKey(name)) return row.get(name);
                 if (objRow != null && objRow.containsKey(name)) return objRow.get(name);
@@ -315,7 +433,7 @@ final class CatalogQueries {
             if (got == null) throw new SQLException("the catalog query '" + q.get("key") + "' gave no result", "XX000");
             if (got.isEmpty() && "not_found".equals(q.get("empty_means")))
                 throw new SQLException("no " + what + ": the catalog query '" + q.get("key") + "' found no row (no such object;"
-                    + " a name is the name as NPS stores it, so an unquoted name is upper case)", "42704");
+                    + " a plain name folds to the identifier case of the server, a name in double quotes keeps its case)", "42704");
             rows.put(src.getKey(), got);
         }
         List<Map<String, String>> found = rows.get(String.valueOf(obj.get("object_source")));
@@ -343,6 +461,9 @@ final class CatalogQueries {
             for (Map<String, String> r : all) if (passes(clause, r::get)) srcRows.add(r);
             List<String> items = new ArrayList<>();
             String template = text(clause, "template");
+            // #944: only the text of a clause that starts a statement, with
+            // nothing put after it, can be the end of that statement.
+            boolean ends = Boolean.TRUE.equals(clause.get("new_statement")) && !isSet(clause.get("suffix")) && !isSet(clause.get("separator"));
             Object gb = clause.get("group_by");
             if (isSet(gb)) {
                 Map<String, List<Map<String, String>>> groups = new LinkedHashMap<>();
@@ -360,10 +481,10 @@ final class CatalogQueries {
                             }
                             extra.put(l.getKey(), b.toString());
                         }
-                    items.add(fmt(template, lookup(clause, grp.get(0), objRow, params, extra)));
+                    items.add(fmt(template, lookup(clause, grp.get(0), objRow, params, extra), ends));
                 }
             } else {
-                for (Map<String, String> r : srcRows) items.add(fmt(template, lookup(clause, r, objRow, params, java.util.Collections.emptyMap())));
+                for (Map<String, String> r : srcRows) items.add(fmt(template, lookup(clause, r, objRow, params, java.util.Collections.emptyMap()), ends));
             }
             boolean newStatement = Boolean.TRUE.equals(clause.get("new_statement"));
             String textOut;
@@ -378,7 +499,13 @@ final class CatalogQueries {
                 textOut = text(clause, "if_empty");
             } else continue;
             if (newStatement || current < 0) { statements.add(textOut); current = statements.size() - 1; }
-            else statements.set(current, statements.get(current) + textOut);
+            else {
+                if (statements.get(current).replaceAll("\\s+$", "").endsWith(term))
+                    // #944: a fragment with a final ';' ended the statement (a view
+                    // definition). Text after it would be a second statement.
+                    throw new SQLException(what + ": the clause '" + cn + "' adds text after the end of a statement", "0A000");
+                statements.set(current, statements.get(current) + textOut);
+            }
         }
         if (statements.isEmpty()) throw new SQLException(what + ": the DDL rule gave no statement", "XX000");
         List<String> out = new ArrayList<>();
@@ -397,6 +524,99 @@ final class CatalogQueries {
                 b.append(quoteIdent(e.getValue()));
         if (params.get("arguments") != null) b.append(params.get("arguments"));
         return b.toString();
+    }
+
+    // ---- names (CATALOG-AND-LOAD.md section 5.1) ------------------------------------
+
+    /** Gives the identifier_case of the server; called only when a plain name must fold. */
+    interface CaseSource { String get() throws SQLException; }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> folds(Map<String, Object> doc) throws SQLException {
+        Object spec = doc.get("identifier_folds");
+        if (!(spec instanceof Map) || !(((Map<String, Object>) spec).get("rows") instanceof List)
+                || !(((Map<String, Object>) spec).get("query") instanceof String))
+            throw new SQLException("catalog-queries.json has no identifier_folds section", "XX000");
+        return (Map<String, Object>) spec;
+    }
+
+    /**
+     * The fold of the first active identifier_folds row in rule_order for
+     * the identifier_case of the server: "upper" or "lower". An unknown case
+     * is an error, never a guess: a wrong fold would look up another name.
+     */
+    @SuppressWarnings("unchecked")
+    static String foldOf(Map<String, Object> doc, String identifierCase) throws SQLException {
+        Map<String, Object> best = null;
+        for (Object o : (List<?>) folds(doc).get("rows")) {
+            Map<String, Object> r = (Map<String, Object>) o;
+            if (identifierCase == null || !identifierCase.equals(r.get("identifier_case")) || !Boolean.TRUE.equals(r.get("is_active"))) continue;
+            if (best == null || order(r) < order(best)) best = r;
+        }
+        if (best == null)
+            throw new SQLException("no active identifier_folds row for identifier_case "
+                + (identifierCase == null ? "NULL" : "'" + identifierCase + "'"), "XX000");
+        Object fold = best.get("fold");
+        if (!"upper".equals(fold) && !"lower".equals(fold))
+            throw new SQLException("the identifier_folds row '" + identifierCase + "' has the unknown fold '" + fold + "'", "XX000");
+        return fold.toString();
+    }
+
+    /**
+     * A name as an SQL statement reads it. A plain name folds the way the
+     * server folds an unquoted name. A name in double quotes keeps its case:
+     * the quotes go and a doubled quote is one quote ('"O'Brien"' is
+     * O'Brien). A name that starts with a double quote must end with one,
+     * with every quote inside doubled. identifierCase is read only for a
+     * plain name, so a fully quoted call sends no identifier_case query.
+     */
+    static String foldName(Map<String, Object> doc, CaseSource identifierCase, String text) throws SQLException {
+        if (text == null) return null;
+        if (text.startsWith("\"")) {
+            String body = text.length() >= 2 && text.endsWith("\"") ? text.substring(1, text.length() - 1) : null;
+            if (body == null || body.replace("\"\"", "").indexOf('"') >= 0)
+                throw new SQLException("the quoted name " + text + " is not complete: a quote inside must be doubled", "HY024");
+            return body.replace("\"\"", "\"");
+        }
+        boolean upper = "upper".equals(foldOf(doc, identifierCase.get()));
+        // NPS folds each character on its own and keeps a character that has
+        // no single-character form: it stores icx_straße as ICX_STRAßE. A fold
+        // of the whole text (String.toUpperCase) gives ICX_STRASSE, another name.
+        StringBuilder b = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            String one = new String(Character.toChars(cp));
+            String f = upper ? one.toUpperCase(Locale.ROOT) : one.toLowerCase(Locale.ROOT);
+            b.append(f.codePointCount(0, f.length()) == 1 ? f : one);
+            i += Character.charCount(cp);
+        }
+        return b.toString();
+    }
+
+    /**
+     * The parameters of a named catalog function with each name and LIKE
+     * pattern read by foldName (identifier_folds.name_params and
+     * pattern_params). Any other value (a number, an object type, the
+     * arguments of a procedure, null) stays as it is.
+     */
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> foldParams(Map<String, Object> doc, Map<String, ?> params, CaseSource identifierCase) throws SQLException {
+        Map<String, Object> spec = folds(doc);
+        java.util.Set<String> names = new java.util.HashSet<>();
+        for (String list : new String[]{"name_params", "pattern_params"}) {
+            if (!(spec.get(list) instanceof List)) throw new SQLException("catalog-queries.json: identifier_folds has no " + list, "XX000");
+            for (Object o : (List<?>) spec.get(list)) names.add(String.valueOf(o));
+        }
+        // The case is read once, and only when a plain name needs it.
+        String[] cached = new String[1];
+        CaseSource once = () -> cached[0] != null ? cached[0] : (cached[0] = identifierCase.get());
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (Map.Entry<String, ?> e : params.entrySet()) {
+            Object v = e.getValue();
+            if (v instanceof String && names.contains(e.getKey())) v = foldName(doc, once, (String) v);
+            out.put(e.getKey(), v);
+        }
+        return out;
     }
 
     // ---- DDL export (CATALOG-AND-LOAD.md section 5) -------------------------------
@@ -533,7 +753,7 @@ final class CatalogQueries {
         for (Map<String, String> r : found) exists |= schema.equals(r.get(matchField));
         if (!exists)
             throw new SQLException("exportDdl: no schema " + quoteIdent(schema) + (database == null ? "" : " in the database " + quoteIdent(database))
-                + " (no such object; a name is the name as NPS stores it, so an unquoted name is upper case)", "42704");
+                + " (no such object; a plain name folds to the identifier case of the server, a name in double quotes keeps its case)", "42704");
         List<String> statements = new ArrayList<>();
         for (Map<String, Object> row : rows) {
             Map<String, Object> listQuery = query(doc, String.valueOf(row.get("list_query")), version);

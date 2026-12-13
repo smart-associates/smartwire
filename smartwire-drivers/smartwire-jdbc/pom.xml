@@ -354,6 +354,9 @@
                 <!-- CATALOG-AND-LOAD.md sections 3 to 5: catalog lists, external-table DDL, exportDdl -->
                 <java classname="biz.smartassociates.smartwire.jdbc.CatalogExtTest"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md batch B1: #944 raw catalog text, NULL placeholders, the name fold (5.1) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.CatalogB1Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <!-- #1063: JSON, JSONB and JSONPATH read as UTF-8, else LATIN9 (9.11) -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Json1063Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>

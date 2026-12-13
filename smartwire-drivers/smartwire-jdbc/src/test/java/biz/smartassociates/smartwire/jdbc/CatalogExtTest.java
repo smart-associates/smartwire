@@ -345,7 +345,10 @@ public class CatalogExtTest {
     interface ListCall { ResultSet run(SmartWireCatalog c) throws SQLException; }
 
     /** One list call on a scripted wire: the version query, then one row with the columns of the file. */
-    static String listCall(String key, ListCall call, String what) throws Exception {
+    static String listCall(String key, ListCall call, String what) throws Exception { return listCall(key, call, what, true); }
+
+    /** folds: the call has a plain name, so it reads the identifier case first (CATALOG-AND-LOAD.md 5.1). */
+    static String listCall(String key, ListCall call, String what, boolean folds) throws Exception {
         @SuppressWarnings("unchecked")
         List<Object> cols = (List<Object>) CatalogQueries.query(CatalogQueries.shipped(), key, V112).get("columns");
         String[] names = new String[cols.size()];
@@ -358,6 +361,7 @@ public class CatalogExtTest {
         }
         FakeWire f = new FakeWire();
         f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+        if (folds) f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();
         f.P().T(names, oids).D(vals).C("SELECT").Z();
         SmartWireConnection c = f.connection();
         try (ResultSet rs = call.run(c.unwrap(SmartWireCatalog.class))) {
@@ -370,7 +374,7 @@ public class CatalogExtTest {
             check(!rs.next(), key + ": one row");
         }
         check(!c.inTransaction(), key + ": a catalog list opens no transaction");
-        String sql = f.queries().get(1);
+        String sql = f.queries().get(folds ? 2 : 1);
         check(sql.contains(what), key + ": the SQL has '" + what + "': " + sql);
         return sql;
     }
@@ -383,18 +387,18 @@ public class CatalogExtTest {
         check(s.contains("schema LIKE '%'") && s.contains("objid >  0"), "table_sizes: null patterns match every name; includeSystem gives min_objid 0: " + s);
         s = listCall("sessions", c -> c.getSessions("AD%", null), "_v_session");
         check(s.contains("LIKE 'AD%'"), "sessions: the user pattern: " + s);
-        listCall("running_queries", SmartWireCatalog::getRunningQueries, "_v_qrystat");
+        listCall("running_queries", SmartWireCatalog::getRunningQueries, "_v_qrystat", false);
         s = listCall("query_history", c -> c.getQueryHistory(null, "SW%"), "_v_qryhist");
         check(s.contains("LIKE 'SW%'") && s.contains("ORDER BY qh_tsubmit DESC"), "query_history: the database pattern, newest first: " + s);
         s = listCall("users", c -> c.getUsers("it's"), "_v_user");
-        check(s.contains("username LIKE 'it''s'"), "users: a quote in a pattern is doubled: " + s);
+        check(s.contains("username LIKE 'IT''S'"), "users: a plain pattern folds (5.1), and a quote in it is doubled: " + s);
         s = listCall("groups", c -> c.getGroups("PUB%"), "_v_group");
         check(s.contains("LIKE 'PUB%'"), "groups: the pattern: " + s);
         s = listCall("group_members", c -> c.getGroupMembers("G%", "U%"), "_v_groupusers");
         check(s.contains("LIKE 'G%'") && s.contains("LIKE 'U%'"), "group_members: both patterns: " + s);
         s = listCall("functions", c -> c.getFunctions(null, null, "F%", false), "_v_function");
         check(s.contains("LIKE 'F%'") && s.contains("objid >  200000"), "functions: the pattern, user functions only: " + s);
-        s = listCall("aggregates", c -> c.getAggregates(null, null, null, true), "_v_aggregate");
+        s = listCall("aggregates", c -> c.getAggregates(null, null, null, true), "_v_aggregate", false);
         check(s.contains("objid >  0"), "aggregates: includeSystem: " + s);
         s = listCall("objects", c -> c.getObjects(null, "S", "O%", "EXTERNAL TABLE", false), "_v_objects");
         check(s.contains("LIKE 'O%'") && s.contains("LIKE 'EXTERNAL TABLE'"), "objects: the object and objtype patterns: " + s);
@@ -403,7 +407,7 @@ public class CatalogExtTest {
         s = listCall("external_table", c -> c.getExternalTable(null, "ADMIN", "E1"), "_v_external");
         check(s.contains("'ADMIN'") && s.contains("'E1'"), "external_table: the exact names: " + s);
         // The generic entry point: a key of the file and its named parameters.
-        s = listCall("users", c -> c.catalogQuery("users", params("user_pattern", "X%")), "_v_user");
+        s = listCall("users", c -> c.catalogQuery("users", params("user_pattern", "X%")), "_v_user", false);
         check(s.contains("LIKE 'X%'"), "catalogQuery: the named parameter: " + s);
     }
 
@@ -413,6 +417,7 @@ public class CatalogExtTest {
         {   // An empty list is a valid answer ('empty'), not an error.
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 7.2.1.11-P2 [Build 7]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();
             f.P().T(ucols).C("SELECT").Z();
             try (ResultSet rs = f.connection().getUsers("NOBODY")) { check(!rs.next(), "users: no row is an empty result set"); }
         }
@@ -423,6 +428,7 @@ public class CatalogExtTest {
             for (int i = 0; i < ecols.length; i++) ecols[i] = "C" + i;
             @SuppressWarnings("unchecked") List<Object> fc = (List<Object>) CatalogQueries.query(CatalogQueries.shipped(), "external_table", V112).get("columns");
             for (int i = 0; i < ecols.length; i++) ecols[i] = fc.get(i).toString().toUpperCase(java.util.Locale.ROOT);
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();
             f.P().T(ecols).C("SELECT").Z();
             SmartWireCatalog c = f.connection();
             refused("no such external table", "42704", "no such object", () -> c.getExternalTable(null, "ADMIN", "NONE"));
@@ -446,6 +452,7 @@ public class CatalogExtTest {
         {
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();   // read by the plain name "ADMIN" below
             SmartWireCatalog c = f.connection();
             refused("an unknown key", "0A000", "no active row", () -> c.catalogQuery("no_such_key", null));
             refused("an unknown parameter", "HY024", "has no parameter 'nope'", () -> c.catalogQuery("users", params("nope", "x")));
@@ -455,10 +462,11 @@ public class CatalogExtTest {
         {   // exportDdl through the connection: the schema check reads the server first.
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
+            f.P().T("IDENTIFIER_CASE").D("UPPERCASE").C("SELECT").Z();
             f.P().T("DATABASE", "SCHEMA", "OWNER", "SCHEMAID").C("SELECT").Z();
             SmartWireConnection c = f.connection();
             refused("exportDdl of a schema that does not exist", "42704", "no schema \"NOPE\"", () -> c.exportDdl("NOPE", null, null));
-            check(f.queries().get(1).contains("FROM _v_schema") && f.queries().get(1).contains("schemaid >  0"), "the schema check: " + f.queries().get(1));
+            check(f.queries().get(2).contains("FROM _v_schema") && f.queries().get(2).contains("schemaid >  0"), "the schema check: " + f.queries().get(2));
             check(!c.inTransaction(), "exportDdl opens no transaction");
         }
     }
