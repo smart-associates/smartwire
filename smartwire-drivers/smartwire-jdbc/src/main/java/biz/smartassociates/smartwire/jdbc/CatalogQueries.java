@@ -367,8 +367,9 @@ final class CatalogQueries {
                     break;
                 }
             } else if (c == '-' && sql.startsWith("--", i)) {
-                int k = sql.indexOf('\n', i);
-                i = k < 0 ? n : k + 1;
+                // A CR ends the comment too, as on the server (5.1 rule 9):
+                // else "x --c" CR "; DROP TABLE t" hides a second statement.
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(sql, i);
             } else if (c == '/' && sql.startsWith("/*", i)) {
                 int k = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);
                 if (k < 0) throw new SQLException("unterminated /* comment at offset " + i, "42601");

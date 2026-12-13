@@ -80,7 +80,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      * The placeholder lexer (GH #80). It must agree with the server lexer
      * about what is outside SQL text, or a bound value can become SQL. It
      * skips {@code '...'} literals and {@code "..."} identifiers (a doubled
-     * quote is an escape), {@code --} comments to end of line and
+     * quote is an escape), {@code --} comments to the first CR or LF and
      * block comments, which nest as on the server (#185). An unterminated literal, identifier or block comment
      * throws, because a guess there is unsafe.
      */
@@ -103,7 +103,10 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
                     i++;
                 }
             } else if (ch == '-' && i + 1 < n && s.charAt(i + 1) == '-') {
-                while (i < n && s.charAt(i) != '\n') i++;
+                // NPS ends the comment at a CR too (5.1 rule 9). With LF alone,
+                // "SELECT 1 --'" CR ", '" LF "?" read the literal as comment and
+                // put the bound value into SQL code; now the open literal throws.
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(s, i);
             } else if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
                 // #185: NPS nests block comments; the shared lexer follows it.
                 i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(s, i);

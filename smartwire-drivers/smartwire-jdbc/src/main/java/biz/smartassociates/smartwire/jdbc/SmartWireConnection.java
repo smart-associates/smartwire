@@ -1473,7 +1473,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWi
         while (i < n) {
             char ch = sql.charAt(i);
             if (Character.isWhitespace(ch)) i++;
-            else if (sql.startsWith("--", i)) { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (sql.startsWith("--", i)) i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(sql, i);   // CR or LF ends it
             else if (sql.startsWith("/*", i)) {   // #185: block comments nest
                 i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);
                 if (i < 0) return false;
