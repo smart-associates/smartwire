@@ -300,6 +300,47 @@ def render_ddl(doc, name, version, params, fetch):
     return [s if s.rstrip().endswith(term) else s.rstrip("\n") + term for s in statements]
 
 
+# ---------------------------------------------------------------- identifier_folds
+
+FOLDS = {"upper": str.upper, "lower": str.lower}
+
+
+def fold_row(doc, identifier_case):
+    """The first active row of identifier_folds.rows in rule_order for the identifier_case of the
+    server. None, an unknown value or no active row is an error, never a guess."""
+    rows = [r for r in doc["identifier_folds"]["rows"] if r["is_active"] and r["identifier_case"] == identifier_case]
+    if not isinstance(identifier_case, str) or not rows:
+        raise CatalogError("no active identifier_folds row for identifier_case %r" % (identifier_case,))
+    row = sorted(rows, key=lambda r: r["rule_order"])[0]
+    if row["fold"] not in FOLDS:
+        raise CatalogError("identifier_folds row %r has the unknown fold %r" % (identifier_case, row["fold"]))
+    return row
+
+
+def fold_name(doc, identifier_case, text):
+    """A plain name folds with the row of identifier_case. A name in double quotes keeps its case: the
+    quotes go and a doubled quote is one quote. A name that starts with '"' must end with one and hold
+    no single quote inside."""
+    if not isinstance(text, str):
+        raise CatalogError("a name must be text, not %s" % type(text).__name__)
+    if text.startswith('"'):
+        # A quoted name keeps its case: it needs no identifier_case.
+        body = text[1:-1] if len(text) >= 2 and text.endswith('"') else None
+        if body is None or body.replace('""', "").count('"'):
+            raise CatalogError("the quoted name %r is not complete: a quote inside must be doubled" % text)
+        return body.replace('""', '"')
+    return FOLDS[fold_row(doc, identifier_case)["fold"]](text)
+
+
+def fold_params(doc, identifier_case, params):
+    """The parameters of a named catalog function with each name and each LIKE pattern read by fold_name.
+    Any other parameter, and a value that is None, stays as it is."""
+    spec = doc["identifier_folds"]
+    names = set(spec["name_params"]) | set(spec["pattern_params"])
+    return {k: (fold_name(doc, identifier_case, v) if k in names and v is not None else v)
+            for k, v in params.items()}
+
+
 # ---------------------------------------------------------------- DDL export (ddl.export)
 
 EXPORT_ARGS = {"schema", "database"}
@@ -351,7 +392,7 @@ def _list_params(doc, version, row, args):
     return params
 
 
-def export_ddl(doc, version, schema, fetch, database=None, objects=None):
+def export_ddl(doc, version, schema, fetch, database=None, objects=None, identifier_case=None):
     """The DDL of the objects of one schema, as statements in the order of ddl.export.
 
     The export holds six kinds: sequence, table, external_table, view,
@@ -360,9 +401,14 @@ def export_ddl(doc, version, schema, fetch, database=None, objects=None):
     error. fetch(key, params) runs a catalog query (as for render_ddl). A
     schema that does not exist (or a name in the wrong case) is an error. A
     guard that refuses a listed object, or a listed object that is not found,
-    is an error that names the object: the export never skips one."""
+    is an error that names the object: the export never skips one. With identifier_case (the value that
+    the server gives), a plain schema or database name folds first (identifier_folds); None takes both
+    names as NPS stores them."""
     if not isinstance(schema, str) or not schema:
         raise CatalogError("the DDL export needs a schema")
+    if identifier_case is not None:
+        schema = fold_name(doc, identifier_case, schema)
+        database = None if database is None else fold_name(doc, identifier_case, database)
     args = {"schema": schema, "database": database}
     rows = export_rows(doc, version, objects)
     check = doc["ddl"]["export"]["schema_check"]
@@ -429,6 +475,43 @@ def _check_params(where, params, errors):
     return defs
 
 
+def _validate_folds(doc, errors):
+    """The section identifier_folds: the query that reads the case, the names that fold, one row for each case."""
+    sec = doc.get("identifier_folds")
+    if not isinstance(sec, dict):
+        errors.append("identifier_folds is required")
+        return
+    keys = {q.get("key") for q in doc["queries"] if isinstance(q, dict)}
+    if sec.get("query") not in keys:
+        errors.append("identifier_folds.query must name a query")
+    for field in ("name_params", "pattern_params"):
+        names = sec.get(field)
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            errors.append("identifier_folds.%s must be a non-empty list of parameter names" % field)
+    rows = sec.get("rows")
+    if not isinstance(rows, list) or not rows:
+        errors.append("identifier_folds.rows must be a non-empty list")
+        return
+    seen = set()
+    for i, row in enumerate(rows):
+        where = "identifier_folds.rows[%d]" % i
+        if not isinstance(row, dict):
+            errors.append("%s must be an object" % where)
+            continue
+        if not isinstance(row.get("rule_order"), int) or not isinstance(row.get("is_active"), bool):
+            errors.append("%s needs rule_order and is_active" % where)
+        if not isinstance(row.get("identifier_case"), str) or not row["identifier_case"]:
+            errors.append("%s needs an identifier_case" % where)
+        if row.get("fold") not in FOLDS:
+            errors.append("%s: fold must be one of %s" % (where, sorted(FOLDS)))
+        if (row.get("identifier_case"), row.get("rule_order")) in seen:
+            errors.append("%s: identifier_case and rule_order are not unique" % where)
+        seen.add((row.get("identifier_case"), row.get("rule_order")))
+        for field in ("source", "first_seen"):
+            if not row.get(field):
+                errors.append("%s needs %s" % (where, field))
+
+
 def validate(doc):
     """Return a list of errors; an empty list means the file is valid."""
     errors = []
@@ -445,6 +528,7 @@ def validate(doc):
     queries = doc.get("queries")
     if not isinstance(queries, list) or not queries:
         return errors + ["queries must be a non-empty list"]
+    _validate_folds(doc, errors)
     seen, keys = set(), set()
     for i, row in enumerate(queries):
         key = row.get("key") if isinstance(row, dict) else None

@@ -741,3 +741,77 @@ def test_validate_export_fires(doc, change, text):
     change(bad)
     errors = cq.validate(bad)
     assert any(text in e for e in errors), errors
+
+
+# ---------------------------------------------------------------- identifier_folds
+
+@pytest.mark.parametrize("case, name, want", [
+    ("UPPERCASE", "admin", "ADMIN"),
+    ("UPPERCASE", "My_Table", "MY_TABLE"),
+    ("LOWERCASE", "ADMIN", "admin"),
+    ("UPPERCASE", '"MixedCase"', "MixedCase"),
+    ("LOWERCASE", '"MixedCase"', "MixedCase"),
+    ("UPPERCASE", '"a""b c-d"', 'a"b c-d'),
+    ("UPPERCASE", '"lower"', "lower"),
+    ("UPPERCASE", "I944\\_%", "I944\\_%"),
+])
+def test_fold_name(doc, case, name, want):
+    assert cq.fold_name(doc, case, name) == want
+
+
+@pytest.mark.parametrize("bad", ['"abc', '"a"b"', '"', '"a""'])
+def test_fold_name_refuses_a_quoted_name_that_is_not_complete(doc, bad):
+    with pytest.raises(cq.CatalogError, match="not complete"):
+        cq.fold_name(doc, "UPPERCASE", bad)
+
+
+@pytest.mark.parametrize("case", ["MIXEDCASE", "", None, "uppercase"])
+def test_fold_name_refuses_an_unknown_identifier_case(doc, case):
+    with pytest.raises(cq.CatalogError, match="no active identifier_folds row"):
+        cq.fold_name(doc, case, "admin")
+
+
+def test_fold_params_reads_names_and_patterns_and_leaves_the_rest(doc):
+    got = cq.fold_params(doc, "UPPERCASE", {"schema": "my_s", "view_pattern": "v%", "database": '"Db"',
+                                            "min_objid": 5, "objtype_pattern": "view",
+                                            "arguments": "(integer)", "table_pattern": None})
+    assert got == {"schema": "MY_S", "view_pattern": "V%", "database": "Db", "min_objid": 5,
+                   "objtype_pattern": "view", "arguments": "(integer)", "table_pattern": None}
+
+
+def test_a_new_fold_row_changes_the_behaviour_with_no_code(doc):
+    # The fold is data: a row for another case works with no new code.
+    doc["identifier_folds"]["rows"].append({"rule_order": 30, "is_active": True, "identifier_case": "SHOUT",
+                                            "fold": "upper", "source": "test", "first_seen": "2026-12-13"})
+    assert cq.fold_name(doc, "SHOUT", "x") == "X"
+    for row in doc["identifier_folds"]["rows"]:
+        row["is_active"] = False
+    with pytest.raises(cq.CatalogError, match="no active identifier_folds row"):
+        cq.fold_name(doc, "UPPERCASE", "x")
+
+
+def test_export_folds_a_plain_schema_and_a_quoted_one_keeps_its_case(doc):
+    plain = cq.export_ddl(doc, V112, "my_s", _export_catalog(), objects=["view"], identifier_case="UPPERCASE")
+    assert plain == cq.export_ddl(doc, V112, "MY_S", _export_catalog(), objects=["view"])
+    # No fold, no identifier_case: the name is as NPS stores it, so 'my_s' is not a schema.
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, "my_s", _export_catalog(), objects=["view"])
+    # A quoted name keeps its case, so it is not found either.
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, '"my_s"', _export_catalog(), objects=["view"], identifier_case="UPPERCASE")
+    # A LOWERCASE server folds to lower case: MY_S is then not found.
+    with pytest.raises(cq.CatalogError, match="no such schema"):
+        cq.export_ddl(doc, V112, "MY_S", _export_catalog(), objects=["view"], identifier_case="LOWERCASE")
+
+
+@pytest.mark.parametrize("change, text", [
+    (lambda d: d.pop("identifier_folds"), "identifier_folds is required"),
+    (lambda d: d["identifier_folds"].update(query="nothing"), "must name a query"),
+    (lambda d: d["identifier_folds"]["rows"][0].update(fold="title"), "fold must be one of"),
+    (lambda d: d["identifier_folds"]["rows"].append(dict(d["identifier_folds"]["rows"][0])), "not unique"),
+    (lambda d: d["identifier_folds"].update(name_params=[]), "name_params"),
+    (lambda d: d["identifier_folds"].update(rows=[]), "rows must be a non-empty list"),
+])
+def test_validate_checks_identifier_folds(doc, change, text):
+    change(doc)
+    assert any(text in e for e in cq.validate(doc)), cq.validate(doc)
