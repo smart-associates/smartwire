@@ -62,7 +62,7 @@ func TestLive292FailedLoadKeepsTheSession(t *testing.T) {
 			// A missing file inside the allowed directory.
 			missing := filepath.Join(dir, "missing.dat")
 			err = load(missing)
-			if err == nil || !strings.Contains(err.Error(), "no such file") || !strings.Contains(err.Error(), "server:") {
+			if err == nil || !strings.Contains(err.Error(), noFileText(t)) || !strings.Contains(err.Error(), "server:") {
 				t.Fatalf("missing file: error %v", err)
 			}
 			t.Logf("missing file: %v", err)
