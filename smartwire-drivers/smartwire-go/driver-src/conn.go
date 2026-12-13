@@ -1630,6 +1630,13 @@ func (cn *conn) xferTable() error {
 		// server's spelling of it: the check and the open use one path.
 		asked = cn.loadFile
 	}
+	// Late file request (contract 7.5 rule 19): after a cancel went out, a
+	// file request is late. Sending the file would only feed a statement that
+	// is ending. The driver answers with the error frame and reads on to 'Z'.
+	if cn.cancelWentOut() {
+		cn.failLoad("the statement was cancelled before the file was sent")
+		return nil
+	}
 	loadFrom := cn.checkedExtTabPath(asked)
 	if loadFrom == "" {
 		// The version exchange has happened and the server waits for data
