@@ -811,6 +811,13 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
       # (#952) char_varchar_encoding: each value, unknown value, invalid UTF-8 (22021)
       - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
+      # (CATALOG-AND-LOAD 5.1, 6) names fold like SQL, DDL fragment checks, CR line end; transaction(), onConnect, statusMessage
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_names_b1_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/api_b1_test.php
+      # (CATALOG-AND-LOAD 5.1 rule 9) the libsmartwire scanners: CR line end, injection case, quoted SET DATESTYLE
+      - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
+      # (CATALOG-AND-LOAD 7) loadRows() and loadCsv() against a fake appliance: rules, refusals, bad rows, transactions, cancel cleanup
+      - run: php -d ffi.enable=1 smartwire-php/test/bulk_load_b2_test.php
 
   other-runtimes:
     needs: changes
