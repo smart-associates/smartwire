@@ -119,6 +119,10 @@ OFFLINE_TESTS=(
   biz.smartassociates.smartwire.jdbc.DataSource989Test
   biz.smartassociates.smartwire.jdbc.CliHelpTest
   biz.smartassociates.smartwire.jdbc.Json1044Test
+  # Decode-speed pass of the row path: the same values and texts as before (RowDecodeBench is the speed check, not run here).
+  biz.smartassociates.smartwire.jdbc.RowDecodePerfTest
+  biz.smartassociates.smartwire.jdbc.RowDecodeOracleTest
+  biz.smartassociates.smartwire.jdbc.proto.RowDecodeFmtTest
 )
 
 # Checks that need a real appliance. Each names the env var it requires so a

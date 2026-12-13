@@ -1992,6 +1992,8 @@ public final class WireConnection {
                 // pad of the decoded text added one space too many for each
                 // extra byte of a UTF-8 character.
                 int w=(d.type[i]==NZ_VARFIXEDCHAR && n<flen) ? flen : n;
+                // Speed: with no pad and the default decode, read the value in place (no copy of its bytes).
+                if(w==n && charVarcharEncoding==CharEncoding.LATIN9){ row[i]=Latin9.decode(rec,p+2,n); break; }
                 byte[] v=new byte[w]; System.arraycopy(rec,p+2,v,0,n);
                 for(int k=n;k<w;k++) v[k]=' ';
                 row[i]=decodeChar(v,i);
@@ -2007,11 +2009,11 @@ public final class WireConnection {
             }
             case NZ_NCHAR: case NZ_NVARCHAR: {
                 int n=varLen(rec,p);                  // UTF-8 on the wire
-                byte[] v=new byte[n]; System.arraycopy(rec,p+2,v,0,n);
                 // #996: strict. A lossy decode gave U+FFFD for a damaged
                 // value with no error; the 'Y' handler reports the failure at 'Z'.
+                // Speed: the value is decoded in place (no copy of its bytes).
                 String s;
-                try { s=Latin9.utf8(v); }
+                try { s=Latin9.utf8(rec,p+2,n); }
                 catch(java.nio.charset.CharacterCodingException e){ throw new CharDecodeFailure(i, utf8TypeName(d.type[i])); }
                 if(d.type[i]==NZ_NCHAR) s=padNchar(s,flen);
                 row[i]=s;
@@ -2047,14 +2049,7 @@ public final class WireConnection {
             case NZ_NUMERIC: {
                 // size packs precision/scale; value is 1/2/4 little-endian
                 // 32-bit words, most-significant word first, two's complement.
-                int prec=(d.size[i]>>8)&0x7F, scale=d.size[i]&0xFF;
-                int words = prec<=9 ? 1 : prec<=18 ? 2 : 4;
-                byte[] be=new byte[words*4];
-                for(int w=0;w<words;w++){
-                    int v=leI32(rec,p+w*4);
-                    be[w*4]=(byte)(v>>>24); be[w*4+1]=(byte)(v>>>16); be[w*4+2]=(byte)(v>>>8); be[w*4+3]=(byte)v;
-                }
-                row[i]=new java.math.BigDecimal(new java.math.BigInteger(be),scale).toPlainString();
+                row[i]=numericText(rec,p,d.size[i]);
                 break;
             }
             case NZ_UNKNOWN: default: {  // untyped literal / unhandled: try varying-text decode
@@ -2065,6 +2060,25 @@ public final class WireConnection {
             }
         }
         return row;
+    }
+
+    /** The text of a NUMERIC field at rec[p]: size packs precision and scale; the value is 1, 2 or 4
+     *  little-endian 32-bit words, most significant word first, two's complement.
+     *  Speed: up to 18 digits (one or two words) the value fits a long, so no BigInteger is built. */
+    static String numericText(byte[] rec,int p,int size){
+        int prec=(size>>8)&0x7F, scale=size&0xFF;
+        int words = prec<=9 ? 1 : prec<=18 ? 2 : 4;
+        if(words<=2){
+            long u = words==1 ? (long)leI32(rec,p)
+                              : (((long)leI32(rec,p))<<32) | (leI32(rec,p+4)&0xFFFFFFFFL);
+            return java.math.BigDecimal.valueOf(u,scale).toPlainString();
+        }
+        byte[] be=new byte[words*4];
+        for(int w=0;w<words;w++){
+            int v=leI32(rec,p+w*4);
+            be[w*4]=(byte)(v>>>24); be[w*4+1]=(byte)(v>>>16); be[w*4+2]=(byte)(v>>>8); be[w*4+3]=(byte)v;
+        }
+        return new java.math.BigDecimal(new java.math.BigInteger(be),scale).toPlainString();
     }
 
     /** #996: the SQL name of a UTF-8 DBOS type, for the decode error text. */
@@ -2111,19 +2125,45 @@ public final class WireConnection {
      *  the " BC" guards of getDate and getTimestamp fire. */
     static String fmtDate(long daysSince2000){
         int[] ymd=j2date(daysSince2000+date2j(2000,1,1));
-        return ymd[0]>0 ? String.format(java.util.Locale.ROOT, "%04d-%02d-%02d",ymd[0],ymd[1],ymd[2])
-                        : String.format(java.util.Locale.ROOT, "%04d-%02d-%02d BC",1-ymd[0],ymd[1],ymd[2]);
+        StringBuilder sb=new StringBuilder(16);
+        appendDate(sb, ymd);
+        return sb.toString();
+    }
+
+    /** The date text of {year, month, day}: "yyyy-mm-dd", or "yyyy-mm-dd BC" for a year at or below 0.
+     *  Speed (the SELECT * decode): String.format cost more than the rest of the row. The text is
+     *  the same as "%04d-%02d-%02d"; RowDecodeFmtTest compares both over a wide range. */
+    private static void appendDate(StringBuilder sb, int[] ymd){
+        int y=ymd[0];
+        appendPadded(sb, y>0 ? y : 1-(long)y, 4);
+        sb.append('-'); appendPadded(sb, ymd[1], 2);
+        sb.append('-'); appendPadded(sb, ymd[2], 2);
+        if(y<=0) sb.append(" BC");
+    }
+
+    /** v (not negative) in decimal with at least width digits, zero padded: the text of "%0{width}d". */
+    private static void appendPadded(StringBuilder sb, long v, int width){
+        if(v<0){ sb.append(String.format(java.util.Locale.ROOT, "%0"+width+"d", v)); return; }   // never for a valid value
+        int len=1; for(long t=v; t>=10; t/=10) len++;
+        for(int i=len; i<width; i++) sb.append('0');
+        sb.append(v);
     }
 
     /** #357: a timestamp; the era goes after the time ("... 10:00:00 BC"). */
     static String fmtTimestamp(long us){
         long days=us/86_400_000_000L, rem=us%86_400_000_000L;
         if(rem<0){ rem+=86_400_000_000L; days--; }
-        String d=fmtDate(days);
-        boolean bc=d.endsWith(" BC");
-        if(bc) d=d.substring(0,d.length()-3);
-        // fmtTime already renders the fractional seconds
-        return d+" "+fmtTime(rem)+(bc?" BC":"");
+        int[] ymd=j2date(days+date2j(2000,1,1));
+        boolean bc=ymd[0]<=0;
+        StringBuilder sb=new StringBuilder(32);
+        // The date without its " BC": the era goes after the time.
+        appendPadded(sb, bc ? 1-(long)ymd[0] : ymd[0], 4);
+        sb.append('-'); appendPadded(sb, ymd[1], 2);
+        sb.append('-'); appendPadded(sb, ymd[2], 2);
+        sb.append(' ');
+        appendTime(sb, rem);
+        if(bc) sb.append(" BC");
+        return sb.toString();
     }
 
     /** #357: an interval as NPS prints it ("-1 day -02:00:00", "-04:05:06").
@@ -2142,10 +2182,32 @@ public final class WireConnection {
         return sb.toString().trim();
     }
 
-    private static String fmtTime(long micros){
+    static String fmtTime(long micros){
+        StringBuilder sb=new StringBuilder(16);
+        appendTime(sb, micros);
+        return sb.toString();
+    }
+
+    /** hh:mm:ss, then the fraction with no trailing zeros (the text of "%02d:%02d:%02d" and ".%06d" less "0+$"). */
+    private static void appendTime(StringBuilder sb, long micros){
+        if(micros<0){   // never for a valid time; keeps the old text for any input
+            long s=micros/1_000_000L, frac=micros%1_000_000L;
+            sb.append(String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",s/3600,(s%3600)/60,s%60));
+            if(frac!=0) sb.append(String.format(java.util.Locale.ROOT, ".%06d",frac).replaceAll("0+$",""));
+            return;
+        }
         long s=micros/1_000_000L, frac=micros%1_000_000L;
-        String t=String.format(java.util.Locale.ROOT, "%02d:%02d:%02d",s/3600,(s%3600)/60,s%60);
-        return frac!=0 ? t+String.format(java.util.Locale.ROOT, ".%06d",frac).replaceAll("0+$","") : t;
+        appendPadded(sb, s/3600, 2); sb.append(':');
+        appendPadded(sb, (s%3600)/60, 2); sb.append(':');
+        appendPadded(sb, s%60, 2);
+        if(frac!=0){
+            sb.append('.');
+            int start=sb.length();
+            appendPadded(sb, frac, 6);
+            int end=sb.length();
+            while(sb.charAt(end-1)=='0') end--;
+            sb.setLength(end);
+        }
     }
 
     /** Gregorian calendar → Julian day number (PostgreSQL's date2j). */

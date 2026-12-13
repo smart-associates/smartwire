@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Faster: SELECT * over many column types is 2.0 times faster.** On a real
+  appliance (1,500,160 rows of int, bigint, numeric, double, varchar,
+  nvarchar, date, timestamp and boolean) the read took 6.0 s, not 12.2 s, and
+  used 5.3 s of CPU, not 15.3 s. The cost was per-value work: `String.format`
+  for each date, time and timestamp, a regex and two new calendars for each
+  `getDate` and `getTimestamp`, and a `BigInteger` for each NUMERIC. A
+  narrow `SELECT id` was already at 3.1 s (the appliance rate) and does not
+  change. No returned value, type or error changed.
 - **Added: catalog lists, external-table DDL and the DDL export
   (CATALOG-AND-LOAD.md sections 3 to 5).** `SmartWireCatalog` (from
   `conn.unwrap(SmartWireCatalog.class)`) has new methods. Each list is an
