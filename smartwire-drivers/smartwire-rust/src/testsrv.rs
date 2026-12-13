@@ -22,6 +22,10 @@ pub(crate) enum Reply {
     /// One VARCHAR column and `n` rows of `size` bytes each, each row
     /// written as the socket takes it; then the tag and 'Z'.
     Rows { n: usize, size: usize },
+    /// Talk on the socket: an exchange that depends on what the client
+    /// sends (the external-table file of the bulk load). False ends the
+    /// session.
+    Script(Box<dyn FnOnce(&mut TcpStream) -> bool + Send>),
 }
 
 pub(crate) struct FakeNps {
@@ -69,6 +73,35 @@ fn varchar_column() -> Vec<u8> {
     b.extend_from_slice(&(-1i32).to_be_bytes());
     b.push(0);
     frame(b'T', &b)
+}
+/// The answer of a SELECT with VARCHAR columns `names`; `None` is NULL.
+pub(crate) fn table(names: &[&str], rows: &[Vec<Option<String>>]) -> Vec<u8> {
+    let mut t = (names.len() as i16).to_be_bytes().to_vec();
+    for n in names {
+        t.extend_from_slice(n.as_bytes());
+        t.push(0);
+        t.extend_from_slice(&1043i32.to_be_bytes());
+        t.extend_from_slice(&(-1i16).to_be_bytes());
+        t.extend_from_slice(&(-1i32).to_be_bytes());
+        t.push(0);
+    }
+    let mut f = frame(b'T', &t);
+    for r in rows {
+        let mut bm = vec![0u8; names.len().div_ceil(8)];
+        let mut vals = Vec::new();
+        for (i, v) in r.iter().enumerate() {
+            if let Some(v) = v {
+                bm[i / 8] |= 1 << (7 - (i % 8));
+                vals.extend_from_slice(&((v.len() + 4) as i32).to_be_bytes());
+                vals.extend_from_slice(v.as_bytes());
+            }
+        }
+        bm.extend(vals);
+        f.extend(frame(b'D', &bm));
+    }
+    f.extend(tag("SELECT"));
+    f.extend(ready());
+    f
 }
 fn row(v: &[u8]) -> Vec<u8> {
     let mut body = vec![0x80];
@@ -171,6 +204,7 @@ pub(crate) fn fake_nps(handler: impl Fn(&str) -> Reply + Send + Sync + 'static) 
                             drop(g);
                             s.write_all(&failed("ERROR:  Query was cancelled.")).is_ok()
                         }
+                        Reply::Script(f) => f(&mut s),
                         Reply::Rows { n, size } => {
                             let mut ok = s.write_all(&varchar_column()).is_ok();
                             let r = row(&vec![b'x'; size]);
