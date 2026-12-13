@@ -247,18 +247,31 @@ func loadValueKind(v any) (string, any, error) {
 		}
 		return kindDecimal, text, nil
 	case time.Time:
+		// Review 2 of PR #1113 (NOTE 1): the location decides, never the
+		// offset at the instant. A named zone such as Europe/London has
+		// offset 0 in January and 3600 in July, so the same code would
+		// load in winter and fail in summer. Only time.UTC and a fixed
+		// zone load; time.Local and a named zone are refused in every
+		// season.
+		off, fixed := fixedZoneOffset(x.Location())
+		if !fixed {
+			return "", nil, fmt.Errorf("a time.Time in the location %q: its UTC offset changes with the date (time.Local or a named zone), so the load refuses it in every season; give t.UTC()", x.Location())
+		}
 		// The driver gives a TIME value as a time.Time on 0000-01-01 (GH
-		// #428). That date is outside the TIMESTAMP range 1 to 9999, so the
+		// #428), and a TIMETZ value on the same date in FixedZone("",
+		// -zone). That date is outside the TIMESTAMP range 1 to 9999, so the
 		// shape is never a timestamp: it loads as a time of day, and a
-		// SELECT of a TIME column copies back with LoadRows. Only a zone
-		// with offset 0 counts: a TIMETZ value keeps its zone and is refused
-		// below. A DATE of 1 January 1 BC has the same shape; NPS refuses
-		// its time text in a DATE or TIMESTAMP column (a bad row).
-		if _, off := x.Zone(); off == 0 && x.Year() == 0 && x.Month() == time.January && x.Day() == 1 {
+		// SELECT of a TIME or TIMETZ column copies back with LoadRows. The
+		// offset goes with it; loadText writes it into a TIMETZ column and
+		// refuses an offset that is not 0 elsewhere. A TIMETZ value at +00
+		// and a TIME value look the same, so a new table gets TIME. A DATE
+		// of 1 January 1 BC has the same shape; NPS refuses its time text
+		// in a DATE or TIMESTAMP column (a bad row).
+		if x.Year() == 0 && x.Month() == time.January && x.Day() == 1 {
 			if x.Nanosecond()%1000 != 0 {
 				return "", nil, errors.New("a time with nanoseconds: NPS keeps microseconds")
 			}
-			return kindTime, TimeOfDay{x.Hour(), x.Minute(), x.Second(), x.Nanosecond() / 1000}, nil
+			return kindTime, zonedTimeOfDay{TimeOfDay{x.Hour(), x.Minute(), x.Second(), x.Nanosecond() / 1000}, off}, nil
 		}
 		return kindTimestamp, x, nil
 	case Date:
@@ -282,7 +295,64 @@ func loadValueKind(v any) (string, any, error) {
 		}
 		return loadValueKind(dv)
 	}
-	return "", nil, fmt.Errorf("a %T value cannot load; give an integer, a float, Decimal, bool, time.Time (UTC offset 0), Date, TimeOfDay, string, []byte or a driver.Valuer", v)
+	return "", nil, fmt.Errorf("a %T value cannot load; give an integer, a float, Decimal, bool, time.Time (time.UTC or a fixed zone), Date, TimeOfDay, string, []byte or a driver.Valuer", v)
+}
+
+// zonedTimeOfDay is the time of day of a time.Time on 0000-01-01 (a TIME
+// or TIMETZ value of the driver) with its UTC offset in seconds.
+type zonedTimeOfDay struct {
+	tod TimeOfDay
+	off int
+}
+
+// zoneProbes are instants over the whole range of NPS dates, in winter and
+// in summer of both hemispheres. A location with the same offset at each
+// of them is a fixed zone for the load.
+var zoneProbes = func() []time.Time {
+	var out []time.Time
+	for _, y := range []int{1, 1800, 1900, 1950, 1970, 2000, 2024, 2100, 9999} {
+		out = append(out, time.Date(y, time.January, 15, 12, 0, 0, 0, time.UTC), time.Date(y, time.July, 15, 12, 0, 0, 0, time.UTC))
+	}
+	return out
+}()
+
+// fixedZoneOffset returns the UTC offset of loc and true when loc is
+// time.UTC or has one offset at every probe (time.FixedZone, Etc/UTC).
+// time.Local is never fixed: its offset depends on the client host.
+func fixedZoneOffset(loc *time.Location) (int, bool) {
+	if loc == time.UTC {
+		return 0, true
+	}
+	if loc == time.Local {
+		return 0, false
+	}
+	_, off := zoneProbes[0].In(loc).Zone()
+	for _, p := range zoneProbes[1:] {
+		if _, o := p.In(loc).Zone(); o != off {
+			return 0, false
+		}
+	}
+	return off, true
+}
+
+// timeTZTypeRe matches the SQL type of a TIMETZ column: TIMETZ as the
+// caller writes it, TIME WITH TIME ZONE as the catalog gives it.
+var timeTZTypeRe = regexp.MustCompile(`(?i)^\s*TIME(TZ|\s+WITH\s+TIME\s+ZONE)\s*$`)
+
+// offsetText is the NPS text of a UTC offset: +HH, or +HH:MM.
+func offsetText(off int) (string, error) {
+	sign := "+"
+	if off < 0 {
+		sign, off = "-", -off
+	}
+	if off%60 != 0 {
+		return "", fmt.Errorf("the UTC offset has seconds (%ds); NPS TIMETZ text takes hours and minutes", off)
+	}
+	h, m := off/3600, off%3600/60
+	if m == 0 {
+		return fmt.Sprintf("%s%02d", sign, h), nil
+	}
+	return fmt.Sprintf("%s%02d:%02d", sign, h, m), nil
 }
 
 // loadText returns the text form of a value of a kind (bulk-load.json
@@ -319,11 +389,11 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 		return strconv.FormatFloat(f, 'g', -1, 64), nil
 	case kindTimestamp:
 		t := v.(time.Time)
-		// The offset at that instant decides, not the *time.Location: the
+		// loadValueKind let only time.UTC and a fixed zone through. The
 		// driver gives DATE and TIMESTAMP values in time.FixedZone("", 0)
-		// (dbosTime428, ParseTimestamp), and they must copy back. A time
-		// with another offset is refused: NPS TIMESTAMP has no time zone,
-		// and the load must not shift the value in silence.
+		// (dbosTime428, ParseTimestamp), and they must copy back. A fixed
+		// zone with another offset is refused: NPS TIMESTAMP has no time
+		// zone, and the load must not shift the value in silence.
 		if _, off := t.Zone(); off != 0 {
 			return nil, fmt.Errorf("a time.Time with the UTC offset %ds (location %q): NPS TIMESTAMP has no time zone; give the time in UTC", off, t.Location())
 		}
@@ -356,13 +426,37 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 		}
 		return fmt.Sprintf("%04d-%02d-%02d", d.Year, int(d.Month), d.Day), nil
 	case kindTime:
-		x := v.(TimeOfDay)
+		var x TimeOfDay
+		off, zoned := 0, false
+		switch tv := v.(type) {
+		case TimeOfDay:
+			x = tv
+		case zonedTimeOfDay:
+			x, off, zoned = tv.tod, tv.off, true
+		}
 		if x.Hour < 0 || x.Hour > 23 || x.Minute < 0 || x.Minute > 59 || x.Second < 0 || x.Second > 59 || x.Microsecond < 0 || x.Microsecond > 999999 {
 			return nil, fmt.Errorf("%+v is not a valid time of day", x)
 		}
 		s := fmt.Sprintf("%02d:%02d:%02d", x.Hour, x.Minute, x.Second)
 		if x.Microsecond != 0 {
 			s += fmt.Sprintf(".%06d", x.Microsecond)
+		}
+		if timeTZTypeRe.MatchString(col.sqlType) {
+			// Review 2 of PR #1113 (S1): a TIMETZ value at +00 has the
+			// shape of a TIME. Without its offset a TIMETZ column would
+			// take the zone of the session, so the offset is written. A
+			// TimeOfDay has no zone and loads as it is.
+			if zoned {
+				ot, err := offsetText(off)
+				if err != nil {
+					return nil, err
+				}
+				s += ot
+			}
+			return s, nil
+		}
+		if off != 0 {
+			return nil, fmt.Errorf("a time of day with the UTC offset %ds (a TIMETZ value) cannot load into a %s column: the zone would be lost; load it into a TIMETZ column", off, col.sqlType)
 		}
 		return s, nil
 	case kindBytes:
