@@ -67,6 +67,7 @@ pub mod pool;
 pub mod aio;
 mod session;
 mod sqllex;
+mod minire;
 // (#1054) The verdict is tested on every system; only Windows calls it.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winsec;
@@ -90,5 +91,7 @@ macro_rules! params {
     ($($v:expr),+ $(,)?) => { &[$($crate::Value::from($v)),+] as &[$crate::Value] };
 }
 pub use conn::{Column, CLIENT_VERSION, ConnectOpts, Connection, Error, QueryIter, Result, Rows, StatementResult, TlsInfo, Transaction, Value, MAX_NOTICES, MAX_NOTICE_BYTES, OnConnect};
+/// (CATALOG-AND-LOAD.md 7) The types of the bulk load; see [`Connection::load_rows`].
+pub use conn::load::{BadRow, Create, CsvFormat, LoadColumn, LoadOptions, LoadResult};
 #[cfg(feature = "tokio")]
 pub use aio::{AsyncConnection, RowStream, STREAM_BUFFER_ROWS};

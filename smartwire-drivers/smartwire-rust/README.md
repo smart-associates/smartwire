@@ -357,6 +357,54 @@ The files are INI files with a `[default]` section and an optional `[host:port/d
 
 On Windows the driver cannot check the file security without a dependency, so it refuses a machine file, user file or site catalog that exists. Use the environment variables or `ConnectOpts::session` there.
 
+## Bulk load: `load_rows`, `load_maps` and `load_csv`
+
+`load_rows`, `load_maps` and `load_csv` load many rows through ONE external-table statement: `INSERT INTO t SELECT * FROM EXTERNAL '<file>' (...) USING (REMOTESOURCE 'odbc' ...)`. The driver writes the rows to a private temporary file and serves it to NPS. The same call works on NPS 7.2 and NPS 11.2.
+
+```rust
+use smartwire_rs::{CsvFormat, LoadOptions, Value};
+
+let rows = vec![
+    vec![Value::Int(1), Value::Text("Café".into()), Value::Float(9.5)],
+    vec![Value::Int(2), Value::Null, Value::Float(12.25)],
+];
+let res = conn.load_rows("orders", &rows, &LoadOptions::new().columns(["ID", "NAME", "PRICE"]))?;
+println!("{} {} {} {}", res.sent, res.inserted, res.rejected, res.created);   // 2 2 0 true
+
+let res = conn.load_csv("orders", "/data/orders.csv", &CsvFormat::default(),
+                        &LoadOptions::new().max_errors(10))?;
+for bad in &res.bad_rows {      // the rows that the server left out
+    println!("{bad:?}");
+}
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `table`, `LoadOptions::schema` | the current schema | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case with `catalog::fold_name` (upper case on default NPS), so `"orders"` loads `ORDERS`. A name in double quotes, for example `"\"orders\""`, keeps its case; `""` inside it is one double quote. Column names, map keys and CSV header names follow the same rule. Before any statement, the load refuses an empty quoted name (`"\"\""`), a plain name with a double quote inside, a quoted name that is not complete, and two names that are one column (`a,a`, or `a` and `A`). |
+| `rows` (`load_rows`) | required | A slice of rows. Each row is a `Vec<Value>` or a `[Value; N]`. |
+| `rows` (`load_maps`) | required | A slice of `(name, Value)` lists. Every row must have exactly the keys of the first row. |
+| `path` (`load_csv`) | required | A UTF-8 CSV file. `CsvFormat { header: true, delimiter: ',', quote: Some('"') }` is the default. With `header`, the first record gives the column names. |
+| `LoadOptions::columns` | none | Names, or `(name, type)` pairs. A pair gives the type of a new column. |
+| `LoadOptions::create` | `Create::IfMissing` | `Create::IfMissing` creates a missing table. `Create::Never` fails (`42P01`) when the table does not exist. |
+| `LoadOptions::max_errors` | `0` | The number of bad rows that the load may leave out. `0`: one bad row fails the whole load and nothing is inserted. |
+
+The result is a `LoadResult` with `table` (the quoted `"SCHEMA"."TABLE"`), `sent`, `inserted`, `rejected` (`sent - inserted`), `created` and `bad_rows`.
+
+- `inserted` comes from the command tag of the INSERT, never from the count of rows sent. A row is never dropped in silence: each left-out row is in `rejected`, and the driver writes a WARNING (stderr, the `log` crate and `notices()`).
+- More bad rows than `max_errors` fail the call with SQLSTATE `22000`. `Error::bad_rows()` lists the rows that the server logged, with the row number, the CSV line, the column, its type and the reason.
+- The load runs in your transaction. In a transaction that you opened with `begin()` or `transaction()`, the load never commits. With no open transaction, the load runs CREATE TABLE and the INSERT in one transaction of its own. A table that the load created does not stay after a failed load. In your transaction, after a server error, `rollback()` removes it.
+- An existing table decides the types. For a new table the type of each column comes from the type rules in `bulk-load.json`: integers are `BIGINT` (or `NUMERIC(p,0)` above the `BIGINT` limit), `Numeric` values are `NUMERIC(p,s)`, floats are `DOUBLE PRECISION`, text is `NVARCHAR(n)`, bytes are `VARBINARY(n)`. The load reads every value before it decides. The table is `DISTRIBUTE ON RANDOM`.
+- `load_csv` reads an unquoted empty field as NULL and a quoted empty field (`""`) as the empty string. It removes a UTF-8 BOM and skips empty lines. A bad row names its CSV line.
+- A value that the target column cannot hold fails the call before the load starts, and the error names the row and the column. Examples: a character that LATIN9 cannot hold in a `VARCHAR` column, a NUL character, and infinity for a `REAL` column (NPS stores 0.0 in silence). `TimeTz` and `Interval` values are refused.
+- The temporary directory (mode 0700) and file (mode 0600) are deleted in every case; a failed delete writes a WARNING. With `ConnectOpts::local_data_dir` set, they are inside that directory. During the load statement the driver serves exactly that file and refuses every other file that the server names. The server may write its log files only into that directory, and an unload request in the statement is refused.
+- `VARCHAR` and `CHAR` values go as LATIN9; `NVARCHAR`, `NCHAR`, `JSON`, `JSONB` and `JSONPATH` values go as UTF-8.
+- A load with no row into a new table needs the type of each column in `columns`: no value can choose it.
+- `AsyncConnection` (feature `tokio`) has the same three calls. Like every other async call, each one runs the sync call on the thread of the connection.
+
+Every rule is data: the file `src/bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`, built into the crate. It holds the SQL text, the USING options, the type rules, the CSV text rules and the escape rule. A changed row changes the behaviour with no code change.
+
+The escape rule, proven live on NPS 7.2 and NPS 11.2: the delimiter is `|`, the escape character is `\`, and NULL is the bare marker `\N`. The writer puts `\` before `\`, `|`, CR and LF. So the empty string, the text `\N`, the text `NULL`, a backslash, the delimiter, CR and LF all load as the same text.
+
 ## API reference
 
 The package is `smartwire`. The library you import is `smartwire_rs`. Everything below is exported from the crate root: `Connection`, `ConnectOpts`, `Value`, `Rows`, `Row`, `FromSql`, `ColumnIndex`, `Numeric`, `Date`, `Time`, `Timestamp`, `TimeTz`, `Interval`, the `params!` macro, `CLIENT_VERSION`, `Column`, `StatementResult`, `QueryIter`, `Transaction`, `TlsInfo`, `CancelHandle`, `Error`, `Result`, `MAX_NOTICES`, `MAX_NOTICE_BYTES` and `DEFAULT_DRAIN_TIMEOUT`. The source is `src/conn.rs` and `src/cancel.rs`. For the behaviour of each area, see the linked sections of this README.
@@ -577,6 +625,7 @@ A drop without either call rolls back. When that rollback fails, the connection 
 | `Error::new(message: impl Into<String>)` | `Error` | A message that starts with `[CODE] ` gets that code as its SQLSTATE. |
 | `message(&self)` | `&str` | The error text. `Display` prints the same. |
 | `sqlstate(&self)` | `Option<&str>` | SQLSTATE, for example `25P02`, `40000` or `42P01`. NPS sends none, so the driver maps the server text. `None` when no rule matches. See [SQLSTATE of an error](#sqlstate-of-an-error-817). |
+| `bad_rows(&self)` | `&[BadRow]` | The rows that the server left out of a failed bulk load. Empty for every other error. See [Bulk load](#bulk-load-load_rows-load_maps-and-load_csv). |
 
 `Error` implements `std::error::Error` and `Clone`. `Result<T>` is `std::result::Result<T, Error>`.
 

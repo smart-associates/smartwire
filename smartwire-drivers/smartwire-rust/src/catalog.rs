@@ -84,7 +84,7 @@ pub fn parse_version(text: &str) -> Result<Vec<u32>> {
 }
 
 /// A bound compares on as many numbers as it has: max_nps "7.2" holds 7.2.1.11.
-fn in_range(row: &Json, version: &[u32]) -> Result<bool> {
+pub(crate) fn in_range(row: &Json, version: &[u32]) -> Result<bool> {
     for (field, is_min) in [("min_nps", true), ("max_nps", false)] {
         let Some(b) = jstr(row, field) else { continue; };
         let b = parse_version(b)?;
@@ -94,7 +94,7 @@ fn in_range(row: &Json, version: &[u32]) -> Result<bool> {
     Ok(true)
 }
 
-fn rule_order(r: &Json) -> f64 {
+pub(crate) fn rule_order(r: &Json) -> f64 {
     match r.get("rule_order") { Some(Json::Num(n)) => *n, _ => f64::MAX }
 }
 
@@ -732,6 +732,16 @@ impl Catalog<'_> {
 
     fn run_row(&mut self, row: &Json, params: &[(&str, &str)]) -> Result<CatalogRows> {
         let key = jstr(row, "key").unwrap_or("?");
+        self.run_row_found(row, params)?
+            .ok_or_else(|| err(format!("query {key:?} found no row: no such object")))
+    }
+
+    /// `run_row`, with `None` for an empty answer of a query whose
+    /// `empty_means` is `not_found`. (CATALOG-AND-LOAD.md 7.2) The bulk load
+    /// tells "no such table" from a failed read with it, not from the text
+    /// of an error.
+    pub(crate) fn run_row_found(&mut self, row: &Json, params: &[(&str, &str)]) -> Result<Option<CatalogRows>> {
+        let key = jstr(row, "key").unwrap_or("?");
         let (sql, values) = build(row, params)?;
         let got = self.conn.query_params(&sql, &values)
             .map_err(|e| Error::with_sqlstate(format!("catalog query {key:?} failed: {}", e.message()), e.sqlstate()))?
@@ -742,9 +752,17 @@ impl Catalog<'_> {
             return Err(err(format!("query {key:?} gave {} columns, and its row lists {}", got.columns.len(), columns.len())));
         }
         if got.rows.is_empty() && jstr(row, "empty_means") == Some("not_found") {
-            return Err(err(format!("query {key:?} found no row: no such object")));
+            return Ok(None);
         }
-        Ok(CatalogRows { columns, rows: got.rows })
+        Ok(Some(CatalogRows { columns, rows: got.rows }))
+    }
+
+    /// (CATALOG-AND-LOAD.md 7.2) The generic query `key` with names as NPS
+    /// stores them (no fold), or `None` when the query found no object.
+    pub(crate) fn query_found(&mut self, key: &str, params: &[(&str, &str)]) -> Result<Option<CatalogRows>> {
+        let version = self.nps_version()?;
+        let row = query_row(doc()?, key, &version)?;
+        self.run_row_found(row, params)
     }
 
     /// Run the catalog query `key` of the embedded file with these

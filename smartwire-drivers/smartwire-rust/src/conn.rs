@@ -18,6 +18,9 @@ use crate::keepalive;
 use crate::latin9;
 use crate::session;
 use crate::sqllex;
+
+/// (CATALOG-AND-LOAD.md 7) The bulk load: load_rows, load_maps, load_csv.
+pub mod load;
 use crate::types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
@@ -121,6 +124,16 @@ struct UnlCreated {
     ino: u64,
 }
 
+/// (CATALOG-AND-LOAD.md 7) The guard of one bulk-load statement: the
+/// canonical path of the helper's own data file, its canonical directory,
+/// and whether the server read the file to its end.
+#[derive(Debug)]
+pub(crate) struct LoadExpect {
+    pub(crate) file: std::path::PathBuf,
+    pub(crate) dir: std::path::PathBuf,
+    pub(crate) served: bool,
+}
+
 /// Driver error: the message and, when known, the SQLSTATE.
 ///
 /// (#817) The message is the text as before: the server text unchanged, or
@@ -131,6 +144,9 @@ struct UnlCreated {
 pub struct Error {
     message: String,
     sqlstate: Option<String>,
+    /// (CATALOG-AND-LOAD.md 7) The rows that the server refused in a failed
+    /// bulk load; empty for every other error.
+    bad_rows: Vec<load::BadRow>,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.message) }
@@ -142,7 +158,7 @@ impl Error {
     pub fn new(message: impl Into<String>) -> Error {
         let message = message.into();
         let sqlstate = bracket_code(&message).map(str::to_string);
-        Error { message, sqlstate }
+        Error { message, sqlstate, bad_rows: Vec::new() }
     }
     /// (#817) An error with a SQLSTATE that is not in the text.
     pub(crate) fn with_sqlstate(message: impl Into<String>, sqlstate: Option<&str>) -> Error {
@@ -159,6 +175,10 @@ impl Error {
     /// the rows of `src/error-rules.json` (the table of the sync Python
     /// driver). `None` when no code is known.
     pub fn sqlstate(&self) -> Option<&str> { self.sqlstate.as_deref() }
+    /// (CATALOG-AND-LOAD.md 7) The rows that the server refused when a bulk
+    /// load ([`Connection::load_rows`], [`Connection::load_csv`]) failed
+    /// because of bad rows; empty for every other error.
+    pub fn bad_rows(&self) -> &[load::BadRow] { &self.bad_rows }
 }
 fn bracket_code(m: &str) -> Option<&str> {
     let s = m.strip_prefix('[')?;
@@ -875,6 +895,10 @@ pub struct Connection {
     /// stays in step. A return at 'x' closed the socket mid-answer, and a
     /// close mid-query restarts NPS 7.2 (#188).
     ext_parser_abort: bool,
+    /// (CATALOG-AND-LOAD.md 7) While the bulk load runs its INSERT: the
+    /// one file that the server may read, and the one directory that it
+    /// may write its log files into. `None` outside a load.
+    load_expect: Option<LoadExpect>,
     /// (#947) ConnectOpts::char_varchar_encoding.
     char_enc: latin9::CharEncoding,
     /// (#1063) ConnectOpts::json_encoding.
@@ -1318,7 +1342,7 @@ impl Connection {
             None => Err(e),
             Some(n) => {
                 eprintln!("WARNING: smartwire: {n}");
-                Err(Error { message: format!("{} ({n})", e.message), sqlstate: e.sqlstate })
+                Err(Error { message: format!("{} ({n})", e.message), sqlstate: e.sqlstate, bad_rows: e.bad_rows })
             }
         }
     }
@@ -1782,7 +1806,7 @@ impl Connection {
         let mut c = Connection {
             s: Box::new(tcp), fd, last_update_count: -1, dbos: None,
             local_data_dir: opts.local_data_dir.clone(), unload_overwrite: opts.unload_overwrite, unload_timestamp: opts.unload_timestamp, unl_created: None, ext_refused: None,
-            ext_load_error: None, ext_parser_abort: false, char_enc, json_enc, nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, ext_parser_abort: false, load_expect: None, char_enc, json_enc, nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -3406,6 +3430,19 @@ impl Connection {
         // or the OS rejects the path.
         let path = String::from_utf8_lossy(&raw);
         let path = path.trim_end_matches('\0').trim();
+        // (CATALOG-AND-LOAD.md 7, review of PR #1110 N1) The INSERT of the
+        // bulk load reads one client file and writes none. A server that asks
+        // for an unload in that statement gets nothing written: the bytes go
+        // to the null device, and the statement fails after 'Z'.
+        if self.load_expect.is_some() {
+            self.ext_refuse(format!(
+                "unload refused: the server asked to write {path:?} during a load from the driver's own \
+                 temporary file; that statement writes no client file"));
+            let f = Self::open_null_device("unload")?;
+            self.s.write_all(&[0, 0, 0, 0])?;
+            self.s.flush()?;
+            return Ok(f);
+        }
         // Refused: keep speaking the protocol — ack and stream as usual — but send
         // the bytes to the null device so nothing lands outside the allowlist and
         // no temp litter is left. The statement fails at 'Z'.
@@ -3493,6 +3530,21 @@ impl Connection {
             return self.ext_load_failed(why);
         }
         let block_size = block_size as usize;
+        // (CATALOG-AND-LOAD.md 7) During the bulk load the server may read
+        // only the helper's own file. Any other name is refused with the
+        // EXTAB error frame, also when local_data_dir is not set: a server
+        // must not read other client files through the helper.
+        if let Some(exp) = &self.load_expect {
+            let asked = match &self.local_data_dir {
+                Some(root) => std::path::Path::new(root).join(&path),
+                None => std::path::PathBuf::from(&path),
+            };
+            if std::fs::canonicalize(&asked).ok().as_deref() != Some(exp.file.as_path()) {
+                let why = format!("external-table path refused: the load helper sent the file {:?}, and the \
+                                   server asked for {path:?}", exp.file);
+                return self.ext_load_failed(why);
+            }
+        }
         let load_from = match self.checked_ext_path(&path) {
             Some(p) => p,
             None => {
@@ -3537,6 +3589,8 @@ impl Connection {
         self.s.write_all(&EXTAB_SOCK_DONE.to_be_bytes())?;
         self.s.flush()?;
         self.run_state.set_load_sending(false);
+        // The load helper checks that the server read its file to the end.
+        if let Some(exp) = &mut self.load_expect { exp.served = true; }
         Ok(())
     }
 
@@ -3566,6 +3620,42 @@ impl Connection {
         let log_type = self.read_i32()?;
         let suffix = match log_type { 1 => ".nzlog", 2 => ".nzbad", 3 => ".nzstats", _ => ".log" };
         let mut path = format!("{}/{}{}", dir, String::from_utf8_lossy(&name), suffix);
+        // (CATALOG-AND-LOAD.md 7, review of PR #1110 N1) During the bulk load
+        // the server writes its log files only into the private work
+        // directory of the load (the LOGDIR of the statement). Another path is
+        // refused: the stream is read to nowhere and the statement fails after
+        // 'Z', so the load rolls back. Inside the work directory the log is
+        // written there, not moved by the #514 rule below: the helper reads
+        // the bad rows from it.
+        if let Some(exp) = &self.load_expect {
+            let p = std::path::Path::new(&path);
+            let named = p.file_name().is_some_and(|b| b != "." && b != "..");
+            let parent = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+            let inside = named && std::fs::canonicalize(parent).ok().as_deref() == Some(exp.dir.as_path());
+            let mut f = if inside {
+                match self.open_log_unique(&path) {
+                    Ok((f, _)) => f,
+                    Err(e) => {
+                        let why = match e { OpenFail::Violation(w) => w, OpenFail::Io(e) => e.to_string() };
+                        self.ext_refuse(format!("external table: the driver cannot write the log file {path:?} \
+                                                 of the load: {why}"));
+                        Self::open_null_device("log file")?
+                    }
+                }
+            } else {
+                self.ext_refuse(format!(
+                    "external table: the server asked to write the log file {path:?} outside the work directory \
+                     {:?} of the load; the driver refuses it", exp.dir));
+                Self::open_null_device("log file")?
+            };
+            loop {
+                let n = self.read_i32()?;
+                if n == 0 { break; }
+                let block = self.read_n(n as usize)?;
+                f.write_all(&block)?;
+            }
+            return Ok(());
+        }
         // (#514) With local_data_dir set, the server's log directory (/tmp by
         // default) lies outside it. Containment refused that path after the
         // load had committed, so a good load raised an error and a retry
@@ -4457,7 +4547,7 @@ mod tests {
         Connection {
             s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
-            ext_load_error: None, ext_parser_abort: false, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
+            ext_load_error: None, ext_parser_abort: false, load_expect: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
             server_error: false, reached_ready: false, tls_info: None,
             cancel_target: None, timer: None, query_timeout: None,
@@ -8935,6 +9025,8 @@ END_PROC;";
     mod small_api_b1;
     /// The LINE END rule: a `--` comment ends at the first CR or LF.
     mod line_end_b2;
+    /// The bulk load (CATALOG-AND-LOAD.md section 7).
+    mod bulk_load_b2;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
