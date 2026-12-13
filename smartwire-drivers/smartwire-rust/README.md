@@ -242,26 +242,75 @@ for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
 | `keys(database, schema, relation)` | `Keys`: the primary key, the unique keys, the foreign keys, and the foreign keys that refer to the table. |
 | `ddl_table`, `ddl_view`, `ddl_procedure`, `ddl_synonym`, `ddl_sequence` | The CREATE statements of one object, and its COMMENT statements, each with its terminator. |
 | `ddl(kind, params)` | The same for a rule of the file, by name. |
+| `ddl_external_table(database, schema, table)` | The CREATE EXTERNAL TABLE statement and the table comment. It refuses a fixed-length or compressed table, and one with an option that the rule does not render. |
+| `table_sizes(database, schema_pattern, table_pattern, include_system)` | `allocated_bytes`, `used_bytes` and `skew` of each table. NULL means "no storage". |
+| `sessions(user_pattern, database_pattern)` | The sessions. Without the ADMIN privilege the list is short: that is valid. |
+| `running_queries()` | The queries that run now. An empty list is valid. |
+| `query_history(user_pattern, database_pattern)` | The recent queries, newest first. |
+| `users(pattern)`, `groups(pattern)`, `group_members(group_pattern, user_pattern)` | The users, the groups and their members. |
+| `functions(database, schema_pattern, function_pattern, include_system)`, `aggregates(...)` | The user-defined functions and aggregates, one row for each signature. |
+| `objects(database, schema_pattern, object_pattern, objtype_pattern, include_system)` | A search across all object types. |
+| `plain_views(database, schema_pattern, view_pattern)` | The plain views only (no materialized, system or management view). |
+| `external_table(database, schema, relation)` | The options of one external table. No such table is an error. |
+| `export_ddl(schema, database, objects)` | The DDL of one schema, in the order of the file. See below. |
 | `query(key, params)` | Any query of the file, by key, for example `distribution_columns`. |
 | `query_all_databases(key, params)` | A list query for all databases. When NPS refuses the cross-database view, the driver reads each database in turn. |
 
 - `database: None` reads the current database. A pattern is a LIKE pattern; `None` matches every name. `_` and `%` are wildcards: use `catalog::escape_like(name)` to match a name as such.
-- Give each name as NPS stores it: an unquoted name is upper case.
+- A plain name folds like an unquoted name in SQL. The driver reads the `identifier_case` of the server once for each connection and folds each plain name and each plain LIKE pattern: `admin` finds `ADMIN` on a default NPS system. A name in double quotes keeps its case, and `""` inside is one quote: `"\"admin\""` is the lower-case schema `admin`. A name with an incomplete quote is an error, and so is an unknown `identifier_case`. The fold works on each character alone and keeps a character that has no one-character form: `icx_straße` finds `ICX_STRAßE`. `query(key, params)` does not fold: it takes the name as NPS stores it. `catalog::fold_name(case, name)` is the one fold function of the crate; `Catalog::fold(name)` calls it with the case of the connection.
 - A value is a bound parameter. A database, schema or sequence name that becomes an identifier is quoted, with `"` doubled. An empty identifier and a NUL byte are refused before anything is sent.
 - The rows are `CatalogRows`. The column names are those of the `columns` list of the query in the file. `row.get("name")` gives `None` for SQL NULL.
+- `keys` of a table that does not exist is an error (`no such object`); a table with no key gives empty lists.
 - A failed read is an error, never an empty list. A lookup of one object that finds no row is an error (`no such object`). A list with no match is an empty list.
 - `ddl_table` renders a permanent table: columns, types, NOT NULL, DEFAULT, constraints, `DISTRIBUTE ON` and `ORGANIZE ON`. It refuses an external table and a temporary table.
 - NPS keeps the text of a procedure signature as the CREATE statement wrote it. The rendered DDL quotes the name, so the `proceduresignature` column of a recreated procedure holds the quotes.
+
+### Catalog lists and DDL export
+
+```rust
+let mut cat = conn.catalog();
+let big = cat.table_sizes(None, Some("ADMIN"), None, false)?;   // allocated_bytes, used_bytes, skew
+let who = cat.sessions(None, None)?;                           // a user without ADMIN sees few rows
+let ext = cat.ddl_external_table(None, "ADMIN", "SALES_EXT")?;
+let all = cat.export_ddl("ADMIN", None, None)?;                // every kind, in order
+let some = cat.export_ddl("ADMIN", None, Some(&["table", "view"]))?;
+```
+
+- `export_ddl` exports six kinds: sequence, table, external_table, view, procedure and synonym. The order is the `ddl.export` order of the shared file. It does not export functions, aggregates, libraries or materialized views, and a schema that holds them is not an error.
+- A plain schema name folds (`export_ddl("admin", ...)` exports `ADMIN`). The quoted form `"\"admin\""` names the lower-case schema: when it does not exist, the call returns an error, not an empty list. An existing schema with no object of the six kinds gives an empty list.
+- `objects` limits the kinds. Case does not matter. An empty list and an unknown kind are errors.
+- A rule that refuses a listed object, or a listed object that is gone, is an error that names the object. The call never returns a partial export.
+- `include_system: true` also lists the system objects.
 
 **Review the DDL of objects that another user owns.** A column default, a
 view definition, a type text and a procedure body come from the catalog as
 text that the owner of the object wrote. The driver refuses an object when
 such a value could end its place in the DDL text: a `;` outside literals, a
-literal, quoted name or comment with no end, or the text `END_PROC` inside a
-procedure body. The error message contains `catalog::UNSAFE_DDL`. These
+literal, quoted name or comment with no end, a `--` comment that runs to the
+end of the value, a NUL byte, or the text `END_PROC` inside a procedure body.
+Block comments nest on NPS, so the driver counts the depth in every SQL
+scanner (the catalog check, `?` binding, the guards for COMMIT and SET
+DATESTYLE, and the pool). The error message contains `catalog::UNSAFE_DDL`. These
 checks do not make the DDL safe to run. A default expression, a view query
 and a procedure body still run with your rights when you run the DDL or use
 the object. Read the DDL of an object that you do not own before you run it.
+
+### Small API: status message, on_connect, transaction
+
+```rust
+// The command tag of the last statement.
+conn.execute("INSERT INTO t VALUES (1)")?;
+assert_eq!(conn.status_message(), Some("INSERT 0 1"));
+
+// Run a function on each new connection, after the login.
+let opts = ConnectOpts::new("host", "db", "user", "pw")
+    .with_on_connect(|c| { c.execute("SET TIME ZONE 'UTC'")?; Ok(()) });
+```
+
+- `status_message()` is the tag of the last completed statement. It is `None` before the first statement and after a failed one.
+- `with_on_connect` runs the function after the login and the session settings, before `connect` returns. A pool runs it for each connection that it opens. When the function fails, the driver closes the connection and `connect` returns the error. When it leaves a transaction open, the driver rolls it back, closes the connection and returns `25001`. Its statements are the base session: they do not make the connection "changed" for a pool.
+- `transaction()` returns a guard. A nested call fails (`25001`), and so does a call in a failed transaction (`25P02`). While the guard lives, SQL text with COMMIT, ROLLBACK, END or ABORT is refused and nothing is sent: use `Transaction::commit` and `Transaction::rollback`. A commit of a failed transaction rolls back and returns `40000`. A dropped guard rolls back.
+- Not added, because the language or the crate has them: `callproc` (run `CALL name(?)` with `execute_params`), `rownumber` (use the iterator, `enumerate()`), and `pool.stats()` (the pools of `r2d2`, `bb8` and `deadpool` have `state()` or `status()`).
 
 ## Connection pool (#1014)
 
@@ -307,6 +356,54 @@ The files are INI files with a `[default]` section and an optional `[host:port/d
 `connect()` checks every name and value of every source before it opens the socket. An unknown name, a value out of range, an offset as a time zone, or a bad file is an error, and no connection opens. After the login, the driver runs one `SET` statement for each setting, in the `rule_order` of the catalog. If a statement fails, `connect()` closes the connection and the error names the setting, the server text and the source. `query_timeout` (seconds, 0 = no limit) becomes the default of `set_query_timeout()`. A query timeout with no cancel key from the server fails each statement before the driver sends it.
 
 On Windows the driver cannot check the file security without a dependency, so it refuses a machine file, user file or site catalog that exists. Use the environment variables or `ConnectOpts::session` there.
+
+## Bulk load: `load_rows`, `load_maps` and `load_csv`
+
+`load_rows`, `load_maps` and `load_csv` load many rows through ONE external-table statement: `INSERT INTO t SELECT * FROM EXTERNAL '<file>' (...) USING (REMOTESOURCE 'odbc' ...)`. The driver writes the rows to a private temporary file and serves it to NPS. The same call works on NPS 7.2 and NPS 11.2.
+
+```rust
+use smartwire_rs::{CsvFormat, LoadOptions, Value};
+
+let rows = vec![
+    vec![Value::Int(1), Value::Text("Café".into()), Value::Float(9.5)],
+    vec![Value::Int(2), Value::Null, Value::Float(12.25)],
+];
+let res = conn.load_rows("orders", &rows, &LoadOptions::new().columns(["ID", "NAME", "PRICE"]))?;
+println!("{} {} {} {}", res.sent, res.inserted, res.rejected, res.created);   // 2 2 0 true
+
+let res = conn.load_csv("orders", "/data/orders.csv", &CsvFormat::default(),
+                        &LoadOptions::new().max_errors(10))?;
+for bad in &res.bad_rows {      // the rows that the server left out
+    println!("{bad:?}");
+}
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `table`, `LoadOptions::schema` | the current schema | The target. Names follow the SQL identifier rules: a plain name folds to the server's identifier case with `catalog::fold_name` (upper case on default NPS), so `"orders"` loads `ORDERS`. A name in double quotes, for example `"\"orders\""`, keeps its case; `""` inside it is one double quote. Column names, map keys and CSV header names follow the same rule. Before any statement, the load refuses an empty quoted name (`"\"\""`), a plain name with a double quote inside, a quoted name that is not complete, a plain name with a `.` (`"sales.orders"`: give the schema in `LoadOptions::schema`, or write `"\"a.b\""` when the `.` is part of the name), and two names that are one column (`a,a`, or `a` and `A`). |
+| `rows` (`load_rows`) | required | A slice of rows. Each row is a `Vec<Value>` or a `[Value; N]`. |
+| `rows` (`load_maps`) | required | A slice of `(name, Value)` lists. Every row must have exactly the keys of the first row. |
+| `path` (`load_csv`) | required | A UTF-8 CSV file. `CsvFormat { header: true, delimiter: ',', quote: Some('"') }` is the default. With `header`, the first record gives the column names. |
+| `LoadOptions::columns` | none | Names, or `(name, type)` pairs. A pair gives the type of a new column. |
+| `LoadOptions::create` | `Create::IfMissing` | `Create::IfMissing` creates a missing table. `Create::Never` fails (`42P01`) when the table does not exist. |
+| `LoadOptions::max_errors` | `0` | The number of bad rows that the load may leave out. `0`: one bad row fails the whole load and nothing is inserted. |
+
+The result is a `LoadResult` with `table` (the quoted `"SCHEMA"."TABLE"`), `sent`, `inserted`, `rejected` (`sent - inserted`), `created` and `bad_rows`.
+
+- `inserted` comes from the command tag of the INSERT, never from the count of rows sent. A row is never dropped in silence: each left-out row is in `rejected`, and the driver writes a WARNING (stderr, the `log` crate and `notices()`).
+- More bad rows than `max_errors` fail the call with SQLSTATE `22000`. `Error::bad_rows()` lists the rows that the server logged, with the row number, the CSV line, the column, its type and the reason. Another server error (for example a cancel, `57014`) keeps its own text and SQLSTATE, and `bad_rows()` gives the rows that the server logged before it. A server log that the driver cannot read gives a WARNING with the I/O error.
+- The load runs in your transaction. In a transaction that you opened with `begin()` or `transaction()`, the load never commits. With no open transaction, the load runs CREATE TABLE and the INSERT in one transaction of its own. A table that the load created does not stay after a failed load. In your transaction, after a server error, `rollback()` removes it.
+- An existing table decides the types. For a new table the type of each column comes from the type rules in `bulk-load.json`: integers are `BIGINT` (or `NUMERIC(p,0)` above the `BIGINT` limit), `Numeric` values are `NUMERIC(p,s)`, floats are `DOUBLE PRECISION`, text is `NVARCHAR(n)`, bytes are `VARBINARY(n)`. The load reads every value before it decides. The table is `DISTRIBUTE ON RANDOM`.
+- `load_csv` reads an unquoted empty field as NULL and a quoted empty field (`""`) as the empty string. It removes a UTF-8 BOM and skips empty lines. A bad row names its CSV line.
+- A value that the target column cannot hold fails the call before the load starts, and the error names the row and the column. Examples: a character that LATIN9 cannot hold in a `VARCHAR` column, a NUL character, and infinity for a `REAL` column (NPS stores 0.0 in silence). `TimeTz` and `Interval` values are refused.
+- The temporary directory (mode 0700) and file (mode 0600) are deleted in every case; a failed delete writes a WARNING. With `ConnectOpts::local_data_dir` set, they are inside that directory. On Windows the SQL text names the plain path (`C:\...`), never the `\\?\` form. During the load statement the driver serves exactly that file and refuses every other file that the server names. The server may write its log files only into that directory, and an unload request in the statement is refused.
+- `VARCHAR` and `CHAR` values go as LATIN9; `NVARCHAR`, `NCHAR`, `JSON`, `JSONB` and `JSONPATH` values go as UTF-8.
+- A load with no row into a new table needs the type of each column in `columns`: no value can choose it.
+- `AsyncConnection` (feature `tokio`) has the same three calls. Like every other async call, each one runs the sync call on the thread of the connection.
+
+Every rule is data: the file `src/bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`, built into the crate. It holds the SQL text, the USING options, the type rules, the CSV text rules and the escape rule. A changed row changes the behaviour with no code change.
+
+The escape rule, proven live on NPS 7.2 and NPS 11.2: the delimiter is `|`, the escape character is `\`, and NULL is the bare marker `\N`. The writer puts `\` before `\`, `|`, CR and LF. So the empty string, the text `\N`, the text `NULL`, a backslash, the delimiter, CR and LF all load as the same text.
 
 ## API reference
 
@@ -528,6 +625,7 @@ A drop without either call rolls back. When that rollback fails, the connection 
 | `Error::new(message: impl Into<String>)` | `Error` | A message that starts with `[CODE] ` gets that code as its SQLSTATE. |
 | `message(&self)` | `&str` | The error text. `Display` prints the same. |
 | `sqlstate(&self)` | `Option<&str>` | SQLSTATE, for example `25P02`, `40000` or `42P01`. NPS sends none, so the driver maps the server text. `None` when no rule matches. See [SQLSTATE of an error](#sqlstate-of-an-error-817). |
+| `bad_rows(&self)` | `&[BadRow]` | The rows that the server left out of a failed bulk load. Empty for every other error. See [Bulk load](#bulk-load-load_rows-load_maps-and-load_csv). |
 
 `Error` implements `std::error::Error` and `Clone`. `Result<T>` is `std::result::Result<T, Error>`.
 
