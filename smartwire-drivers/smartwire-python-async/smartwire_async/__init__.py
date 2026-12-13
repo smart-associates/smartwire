@@ -2289,8 +2289,11 @@ class Connection:
             timeout = self._query_timeout
         return RowStream(self, sql, fetch_size, timeout)
 
-    async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
-        """The transaction gate and one simple query. The caller holds _busy."""
+    async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None,
+                    own_tx_end: bool = False) -> List[Result]:
+        """The transaction gate and one simple query. The caller holds _busy.
+        own_tx_end=True: the driver's own ROLLBACK (after a cancel), never
+        a statement of the caller."""
         # #1051: a cancel of the last statement can have reached the idle
         # session after its 'Z'. Read that late answer first: it aborted an
         # open transaction, so the gate below must see the failed state
@@ -2299,7 +2302,12 @@ class Connection:
             # Before the send: the statement can change the session also
             # when the call is cancelled or its answer fails.
             self._session_dirty = True
-        if self._tx_block and _ends_transaction(sql):
+        if self._tx_block and not own_tx_end and _ends_transaction(sql):
+            # TRANSACTION GUARD RULE (review of go #1113): the guard is for
+            # the caller's SQL only. The driver's own COMMIT and ROLLBACK
+            # (block end, commit(), rollback(), the ROLLBACK after a cancel
+            # or a timeout) never pass through it; a refused own ROLLBACK
+            # left the transaction open and the connection was lost.
             # Only the end of conn.transaction() ends its transaction. A
             # COMMIT or ROLLBACK in the text would end it in the middle, and
             # the rest of the block would run in a transaction that the
@@ -2749,7 +2757,7 @@ class Connection:
                 # The transaction() block was cancelled. A ROLLBACK that does
                 # not end in time closes the connection (the server rolls back).
                 try:
-                    await asyncio.wait_for(self._exec("ROLLBACK"), _DRAIN_SECONDS)
+                    await asyncio.wait_for(self._exec("ROLLBACK", own_tx_end=True), _DRAIN_SECONDS)
                 except asyncio.TimeoutError:
                     _log.warning("smartwire_async: ROLLBACK after the cancel did not end within"
                                  " %.0f s; closing the connection", _DRAIN_SECONDS)
