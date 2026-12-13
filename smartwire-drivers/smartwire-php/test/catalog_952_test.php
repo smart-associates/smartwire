@@ -154,7 +154,7 @@ $FIX = [
     'distribution_columns' => [['distseqno' => 1, 'attname' => 'Cust "x"'], ['distseqno' => 2, 'attname' => 'ID']],
     'organize_columns' => [['orgseqno' => 1, 'attname' => 'AMT']],
     'view' => [['database' => 'DB', 'schema' => 'ADMIN', 'viewname' => 'I952_V', 'owner' => 'ADAM', 'description' => 'a view',
-                'definition' => "SELECT T.ID FROM ADMIN.I952_T T WHERE (T.AMT > '0'::NUMERIC);"]],
+                'definition' => "SELECT T.ID FROM ADMIN.I952_T T WHERE (T.AMT > '0'::NUMERIC);", 'objtype' => 'VIEW']],
     'procedure_definition' => [['database' => 'DB', 'schema' => 'ADMIN', 'procedure' => 'I952_P', 'proceduresignature' => 'I952_P(INTEGER)',
         'arguments' => '(INTEGER)', 'returns' => 'INTEGER', 'varargs' => false, 'executedasowner' => false, 'owner' => 'ADAM',
         'description' => null, 'proceduresource' => "\nBEGIN\n  RETURN \$1 + 1;\nEND;\n"]],
@@ -196,6 +196,13 @@ check(str_ends_with($r[0], "\n)\nDISTRIBUTE ON RANDOM;") && !str_contains($r[0],
 check($cat->renderDdl('view', V112, $P['view'], $fetch($FIX)) === [
     "CREATE OR REPLACE VIEW \"ADMIN\".\"I952_V\" AS\nSELECT T.ID FROM ADMIN.I952_T T WHERE (T.AMT > '0'::NUMERIC);",
     "COMMENT ON VIEW \"ADMIN\".\"I952_V\" IS 'a view';"], 'view DDL: the definition keeps its one terminator');
+// _v_view also lists a materialized, system and management view for an ADMIN user: no CREATE VIEW for them.
+foreach (['MATERIALIZED VIEW', 'SYSTEM VIEW', 'MANAGEMENT VIEW'] as $objtype) {
+    $mat = $FIX;
+    $mat['view'][0]['objtype'] = $objtype;
+    $e = thrown(fn() => $cat->renderDdl('view', V112, $P['view'], $fetch($mat)));
+    check($e !== null && str_contains($e, 'not rendered as CREATE VIEW'), "view DDL: a $objtype is refused");
+}
 check($cat->renderDdl('procedure', V112, $P['procedure'], $fetch($FIX)) === [
     "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I952_P\"(INTEGER)\nRETURNS INTEGER\nEXECUTE AS CALLER\nLANGUAGE NZPLSQL AS\n"
     . "BEGIN_PROC\nBEGIN\n  RETURN \$1 + 1;\nEND;\nEND_PROC;"], 'procedure DDL: a $1 in the source stays as it is');

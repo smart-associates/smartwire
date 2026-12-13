@@ -4821,7 +4821,7 @@ final class SmartWireCatalog
       "view": "_v_view",
       "xdb_view": null,
       "empty_means": "not_found",
-      "sql": "SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view",
+      "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM {FROM} WHERE schema = :schema AND viewname = :view",
       "params": [
         {
           "name": "database",
@@ -4848,16 +4848,17 @@ final class SmartWireCatalog
         "viewname",
         "owner",
         "description",
-        "definition"
+        "definition",
+        "objtype"
       ],
       "used_by": [
         "sqlalchemy get_view_definition"
       ],
       "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
       "first_seen": "2026-12-11",
-      "last_confirmed": "2026-12-11",
+      "last_confirmed": "2026-12-13",
       "reason_excluded": null,
-      "notes": "DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2."
+      "notes": "DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2. OBJTYPE is VIEW for a plain view; _v_view also lists MATERIALIZED VIEW, SYSTEM VIEW and MANAGEMENT VIEW rows for an ADMIN user (live 2026-12-13, NPS 11), so the DDL rule guards on it."
     },
     {
       "key": "columns",
@@ -6445,7 +6446,15 @@ final class SmartWireCatalog
           "view": "view"
         },
         "object_source": "view",
-        "guards": [],
+        "guards": [
+          {
+            "field": "objtype",
+            "in": [
+              "VIEW"
+            ],
+            "reason": "a materialized view, system view or management view is not rendered as CREATE VIEW"
+          }
+        ],
         "clause_order": [
           "create",
           "comment"
@@ -6463,9 +6472,9 @@ final class SmartWireCatalog
         },
         "source": "live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)",
         "first_seen": "2026-12-11",
-        "last_confirmed": "2026-12-11",
+        "last_confirmed": "2026-12-13",
         "reason_excluded": null,
-        "notes": "DEFINITION already ends with ';', so the renderer adds no second terminator."
+        "notes": "DEFINITION already ends with ';', so the renderer adds no second terminator. The guard on OBJTYPE refuses a materialized, system or management view (live 2026-12-13)."
       },
       {
         "object": "procedure",
