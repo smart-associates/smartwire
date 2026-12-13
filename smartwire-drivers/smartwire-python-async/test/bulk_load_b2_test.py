@@ -566,6 +566,99 @@ async def test_only_the_helper_file_is_served(env):
           "(local_data_dir set or not)")
 
 
+class CancelAskNps(LoadNps):
+    """A server that holds the INSERT until the driver sends its cancel
+    request, then asks for another client file in the same answer."""
+
+    def __init__(self, other):
+        LoadNps.__init__(self)
+        self.other = other
+        self.cancel_seen = asyncio.Event()
+        self.refused = None
+
+    async def serve(self, reader, writer):
+        first = await reader.readexactly(1)
+        if first == b"\0":                  # the 16-byte cancel request
+            await reader.readexactly(15)
+            self.cancel_seen.set()
+            writer.close()
+            return
+        # A normal session: give the byte back to the stream.
+        reader._buffer[0:0] = first
+        await LoadNps.serve(self, reader, writer)
+
+    async def _insert(self, m, reader, writer):
+        await self.cancel_seen.wait()
+        p = self.other.encode() + b"\0"
+        writer.write(b"l" + MARK + MARK + p + i32(1) + i32(0) + i32(self.block))
+        await writer.drain()
+        await reader.readexactly(4)                         # client version
+        data = bytearray()
+        while True:
+            status = struct.unpack(">i", await reader.readexactly(4))[0]
+            if status == 1:
+                n = struct.unpack(">i", await reader.readexactly(4))[0]
+                data += await reader.readexactly(n)
+            elif status == 3:
+                break
+            else:
+                await reader.readexactly(8)                 # the ERROR frame
+                self.refused = True
+                break
+        self.files.append(bytes(data))
+        return self._fail("Query was cancelled.")
+
+
+async def test_cancel_keeps_the_file_guard_until_the_drain_ends(env):
+    # Review S4 of PR #1112: a cancel of the load while the INSERT still runs
+    # hands the statement to the cancel-and-drain task. The answer is still
+    # read after the caller got CancelledError, and in that answer the
+    # server can ask for a file. The rule "only the helper's own file" must
+    # hold until the drain ends.
+    tmp = tempfile.mkdtemp()
+    try:
+        root = os.path.join(tmp, "root")
+        os.mkdir(root)
+        other = os.path.join(root, "other.txt")
+        with open(other, "wb") as f:
+            f.write(b"DUMMY-SECRET-456\n")
+        for local_root in (root, None):
+            nps = CancelAskNps(other)
+            nps.add_table("ADMIN", "ICX_C", [("T", "NVARCHAR(30)")])
+            nps, c = await env.conn(nps, root=local_root)
+            task = asyncio.ensure_future(load.load_rows(c, "ICX_C", [("x",)]))
+            while not nps.inserts:
+                await asyncio.sleep(0.001)
+            await asyncio.sleep(0.01)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("the load must end with CancelledError")
+            await asyncio.wait_for(c._wait_recovery(), 30)
+            assert nps.cancel_seen.is_set(), "no cancel request was sent"
+            assert nps.files, "the fake server did not ask for the file"
+            assert b"DUMMY-SECRET" not in b"".join(nps.files), nps.files
+            assert nps.refused, "the driver must refuse the file request"
+            assert c._ext_expected_load is None and c._ext_expected_dir is None, \
+                "the rule must end when the drain ends"
+            assert not c._closed and not c.in_transaction, "the session stays usable"
+            assert nps.data[("ADMIN", "ICX_C")] == []
+        # The late end of an earlier load never ends the rule of a later one.
+        old_token = c._ext_expect(os.path.join(root, "a"))
+        new_token = c._ext_expect(os.path.join(root, "b"))
+        assert c._ext_expect_end(old_token) is False
+        assert c._ext_expected_load == os.path.realpath(os.path.join(root, "b"))
+        c._ext_expect_end(new_token)
+        assert c._ext_expected_load is None
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   a cancel during the INSERT keeps the file rule until the drain "
+          "ends: a file request in the drained answer is refused")
+
+
 async def test_load_writes_only_into_its_work_directory(env):
     # A log file outside the work directory: refused, nothing written, the
     # own transaction rolls back.

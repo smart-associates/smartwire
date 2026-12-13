@@ -1012,7 +1012,11 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
             if sent == 0:
                 inserted = 0
             else:
-                conn._ext_expect(data)
+                # An earlier cancelled statement may still drain its answer.
+                # Wait for it, so that its file rule ends before this one
+                # starts (conn.query() waits for it too).
+                await conn._wait_recovery()
+                token = conn._ext_expect(data)
                 try:
                     res = await conn.query(insert_sql)
                 except _sa.SmartWireError as exc:
@@ -1025,7 +1029,20 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
                                _describe_bad(bad)), bad, sent) from exc
                     raise
                 finally:
-                    served = conn._ext_expect_end()
+                    rec = conn._recovery
+                    if rec is not None and not rec.done():
+                        # Review S4 of PR #1112: the task was cancelled while
+                        # the INSERT ran, and query() handed the statement to
+                        # the cancel-and-drain task. The server answer is
+                        # still read, and in it the server can ask for a
+                        # file. The rule "only the helper's own file" must
+                        # hold until that drain ends, so it ends with the
+                        # drain, not here.
+                        rec.add_done_callback(
+                            lambda _f: conn._ext_expect_end(token))
+                        served = False
+                    else:
+                        served = conn._ext_expect_end(token)
                 if not served:
                     # A count from a file that the driver did not send is
                     # no proof of a load.

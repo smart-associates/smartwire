@@ -1786,6 +1786,7 @@ class Connection:
     _ext_expected_load: Optional[str] = None
     _ext_expected_dir: Optional[str] = None
     _ext_expected_served = False
+    _ext_expected_token: Optional[object] = None
     # _late_unread: a cancel request went out and nothing has waited for its
     #   late answer yet (see _absorb_late_cancel).
     _late_unread = False
@@ -3692,21 +3693,30 @@ class Connection:
             return None
         return resolved
 
-    def _ext_expect(self, path: str) -> None:
+    def _ext_expect(self, path: str) -> object:
         """Before the INSERT of the load helper: the server may read only
         the file `path` and write its log files only into the directory of
         that file. Any other file request and any unload is refused, and
-        the statement fails after 'Z'. _ext_expect_end() ends the rule."""
+        the statement fails after 'Z'. Returns a token for
+        _ext_expect_end(), which ends the rule."""
         real = _os.path.realpath(path)
+        token = object()
+        self._ext_expected_token = token
         self._ext_expected_load = real
         self._ext_expected_dir = _os.path.dirname(real)
         self._ext_expected_served = False
+        return token
 
-    def _ext_expect_end(self) -> bool:
+    def _ext_expect_end(self, token: object = None) -> bool:
         """End _ext_expect(). True when the server read the file to its end
         (the driver sent DONE). A count from a file that the driver did not
-        send is no proof of a load."""
+        send is no proof of a load. With a token, only the rule of that
+        token ends: a late end of an earlier load (after its cancel and
+        drain) never ends the rule of a later load."""
+        if token is not None and token is not self._ext_expected_token:
+            return False
         served = bool(self._ext_expected_served)
+        self._ext_expected_token = None
         self._ext_expected_load = None
         self._ext_expected_dir = None
         self._ext_expected_served = False
