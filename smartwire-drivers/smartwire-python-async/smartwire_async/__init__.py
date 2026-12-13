@@ -4471,22 +4471,103 @@ _PROC_NAME_RE = re.compile(r"\A" + _PROC_NAME_PART + r"(?:\." + _PROC_NAME_PART 
 _TX_ANY_END_WORD_RE = re.compile(r"\b(commit|end|rollback|abort)\b", re.IGNORECASE)
 
 
+# The statement heads after which "AS BEGIN_PROC" opens a procedure body.
+_PROC_HEADS = (("CREATE", "PROCEDURE"), ("CREATE", "OR", "REPLACE", "PROCEDURE"),
+               ("ALTER", "PROCEDURE"))
+_PROC_BODY_END_RE = re.compile(r"end_proc", re.IGNORECASE)
+
+
+def _mask_proc_bodies(sql: str) -> str:
+    """The SQL text with each procedure body (BEGIN_PROC ... END_PROC,
+    both words included) replaced by blanks of the same length. The rest of
+    the text stays as it is, so that every statement before and after a
+    body is still checked.
+
+    A body opens only at the word BEGIN_PROC outside literals, quoted
+    identifiers and comments, right after the word AS, in a statement that
+    starts CREATE [OR REPLACE] PROCEDURE or ALTER PROCEDURE. The body ends
+    at the first END_PROC text in any letter case, also inside a literal or
+    a comment of the body: the server does not lex the body (see
+    catalog._check_body). The earliest end masks the least text, so the
+    mask can hide too little, never too much. A body with no END_PROC
+    raises SmartWireError, as other unterminated text does."""
+    out, i, n = None, 0, len(sql)
+    head, prev = [], ""
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    kind = "string literal" if c == "'" else "quoted identifier"
+                    raise SmartWireError(f"unterminated {kind} at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                break
+            # A literal or a quoted name is no keyword: "AS" "BEGIN_PROC"
+            # opens no body.
+            if len(head) < 4:
+                head.append("")
+            prev, i = "", k + 1
+        elif sql.startswith("--", i):
+            i = _line_comment_end(sql, i)
+        elif sql.startswith("/*", i):
+            k = _block_comment_end(sql, i)
+            if k < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
+            i = k
+        elif c == ";":
+            head, prev, i = [], "", i + 1
+        elif c.isalnum() or c == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+                j += 1
+            word = sql[i:j].upper()
+            if (word == "BEGIN_PROC" and prev == "AS"
+                    and any(tuple(head[:len(h)]) == h for h in _PROC_HEADS)):
+                m = _PROC_BODY_END_RE.search(sql, j)
+                if m is None:
+                    raise SmartWireError(f"procedure body without END_PROC at offset {i}")
+                if out is None:
+                    out = list(sql)
+                out[i:m.end()] = " " * (m.end() - i)
+                if len(head) < 4:
+                    head.append("")
+                prev, i = "", m.end()
+                continue
+            if len(head) < 4:
+                head.append(word)
+            prev, i = word, j
+        else:
+            if not c.isspace():
+                if len(head) < 4:
+                    head.append(c)
+                prev = ""
+            i += 1
+    return sql if out is None else "".join(out)
+
+
 def _ends_transaction(sql: str) -> bool:
     """True when a statement of the SQL text starts with COMMIT, END,
     ROLLBACK or ABORT, or when the text cannot be split and holds one of the
     words. Used inside conn.transaction(): the check may refuse too much,
-    never too little. The body of a procedure (BEGIN_PROC ... END_PROC) is
-    raw text with its own END; a CREATE statement with a body is not a
-    transaction end."""
+    never too little.
+
+    The body of a procedure (CREATE PROCEDURE ... AS BEGIN_PROC ...
+    END_PROC) is raw text with its own END: only that body region is
+    exempt. Review B1 of PR #1112: an exemption of the whole text let
+    "CREATE TABLE begin_proc_log(a int); COMMIT" end the block in the
+    middle. Every statement around a body is still checked."""
     if not _TX_ANY_END_WORD_RE.search(sql):
         return False
     try:
-        starts = [0] + [k + 1 for k in _code_positions(sql, ";")]
+        code = _mask_proc_bodies(sql)
+        starts = [0] + [k + 1 for k in _code_positions(code, ";")]
     except SmartWireError:
         return True
-    if _first_keyword(sql) == "CREATE" and "begin_proc" in sql.lower():
-        return False
-    return any(_first_keyword(sql[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT") for k in starts)
+    return any(_first_keyword(code[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT") for k in starts)
 
 
 _LOG_NAME_TRIES = 1000

@@ -168,6 +168,13 @@ async def t_transaction_refuses_nested_and_open():
         await c.close()
 
 
+# A real NZPLSQL procedure: its body has END; and the words COMMIT and
+# ROLLBACK in a comment and in a literal.
+PROC = ("CREATE OR REPLACE PROCEDURE p(INTEGER) RETURNS INTEGER EXECUTE AS CALLER"
+        " LANGUAGE NZPLSQL AS\nBEGIN_PROC\nDECLARE\n  n ALIAS FOR $1;\nBEGIN\n"
+        "  -- COMMIT; ROLLBACK\n  RAISE NOTICE 'commit; end';\n  RETURN n + 1;\nEND;\nEND_PROC")
+
+
 def _enter(c):
     async def go():
         async with c.transaction():
@@ -185,16 +192,38 @@ async def t_transaction_refuses_an_early_end():
             for text in ("COMMIT", "rollback", "END", "ABORT", "COMMIT WORK", "SELECT 1; COMMIT",
                          "SELECT 1; /* x */ ROLLBACK", "SELECT 'a'; END"):
                 await raises(SmartWireError, c.query_all(text), "COMMIT or ROLLBACK in the SQL text", repr(text))
+            # Review B1 of PR #1112: only a procedure body is exempt, never the
+            # whole text. A BEGIN_PROC word in a name, in a comment, in an
+            # alias, or a COMMIT after the body still ends the block.
+            for text in ("CREATE TABLE begin_proc_log(a int); COMMIT",
+                         "CREATE TABLE t(a int); COMMIT -- begin_proc",
+                         PROC + "; COMMIT",
+                         PROC + ";\nROLLBACK",
+                         "CREATE TABLE x AS SELECT 1 AS begin_proc; COMMIT; SELECT 1 AS end_proc",
+                         "COMMIT; " + PROC,
+                         PROC + "; COMMIT; SELECT 1 AS end_proc",
+                         "CREATE PROCEDURE begin_proc(); COMMIT; SELECT 1 AS end_proc",
+                         "CREATE PROCEDURE p() RETURNS INTEGER LANGUAGE NZPLSQL AS BEGIN_PROC"
+                         " BEGIN RETURN 1; END; COMMIT"):
+                await raises(SmartWireError, c.query_all(text), "COMMIT or ROLLBACK in the SQL text", repr(text))
             await raises(SmartWireError, c.execute("COMMIT"), "COMMIT or ROLLBACK in the SQL text", "execute")
             await raises(SmartWireError, c.query_params("COMMIT -- ?", []), "COMMIT or ROLLBACK", "query_params")
             check(len(env.nps.sql) == sent, f"a refused call sends nothing: {env.nps.sql[sent:]}")
             check(c.in_transaction, "the block's transaction is still open")
             # Text that only holds the words runs: a literal, a comment, a name, a nested comment.
-            for text in ("SELECT 'commit'", "SELECT 1 /* rollback */", 'SELECT "end" FROM t',
-                         "SELECT 1 /* a /* nested */ abort */", "SELECT 1 -- commit",
-                         "CREATE PROCEDURE p() RETURNS INTEGER LANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\nRETURN 1;\nEND;\nEND_PROC"):
+            # A real procedure runs inside a block: its body has its own END
+            # (and here COMMIT, ROLLBACK and an open quote in a comment),
+            # and the server reads the body as raw text.
+            ok_texts = ("SELECT 'commit'", "SELECT 1 /* rollback */", 'SELECT "end" FROM t',
+                        "SELECT 1 /* a /* nested */ abort */", "SELECT 1 -- commit",
+                        "CREATE PROCEDURE p() RETURNS INTEGER LANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\nRETURN 1;\nEND;\nEND_PROC",
+                        PROC, PROC + ";", PROC + "; SELECT 1",
+                        "ALTER PROCEDURE p() RETURNS INTEGER AS begin_proc\nBEGIN\n  -- don't COMMIT here\n"
+                        "  ROLLBACK;\nEND;\nend_proc")
+            for text in ok_texts:
                 await c.query_all(text)
-            check(len(env.nps.sql) == sent + 6, "text with the words in a literal or comment runs")
+            check(len(env.nps.sql) == sent + len(ok_texts),
+                  "text with the words in a literal, a comment or a procedure body runs")
         check(env.nps.sql[-1] == "COMMIT", "the block still commits at its end")
         # Outside a block the same SQL text is the caller's own business.
         await c.query_all("COMMIT")
