@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import sys
 from contextlib import redirect_stdout
 
@@ -14,10 +15,10 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
 import smartwire_async  # noqa: E402
 sys.path.insert(0, HERE)
-from _fake_load import read_rows  # noqa: E402  (#991: the target loads a file)
+import _fake_bulk  # noqa: E402  (the target loads through smartwire_async.load.load_rows)
+from _fake_bulk import LOADS  # noqa: E402
 
 LOG = []
-LOADS = []
 EXISTING = set()
 
 
@@ -34,11 +35,8 @@ class _Conn:
 
     async def query(self, sql):
         LOG.append(sql)
-        if " FROM EXTERNAL " in sql:
-            # #991: the rows of the load file, as NPS reads them.
-            LOADS.append((sql.split()[2], read_rows(sql)))
-            return _Res([], len(LOADS[-1][1]))
         if sql.startswith("INSERT INTO") and "SW_SINGER_STAGE" in sql:
+            # The rows that the stage table gives to the target table.
             rows = LOADS[-1][1]
             LOADS.append((sql.split()[2], rows))
             return _Res([], len(rows))
@@ -59,12 +57,13 @@ async def _connect(**kw):
 
 
 smartwire_async.connect = _connect
+_fake_bulk.install()
 from smartwire_singer import target  # noqa: E402
 
 
 def run(lines):
     LOG.clear()
-    LOADS.clear()
+    _fake_bulk.reset()
     buf = io.StringIO()
     err = None
     with redirect_stdout(buf):
@@ -86,14 +85,12 @@ def rec(r, stream="s1"):
 
 
 def creates():
-    # #991: the temp stage table of a keyed load is not a target table.
-    return [x for x in LOG if isinstance(x, str) and x.startswith("CREATE")
-            and not x.startswith("CREATE TEMP")]
+    return [x for x in LOG if isinstance(x, str) and x.startswith("CREATE")]
 
 
 def inserts():
     # #991: the rows that reached the target table through the load file.
-    return [r for table, rows in LOADS if table != "SW_SINGER_STAGE" for r in rows]
+    return [r for table, rows in LOADS if not table.startswith("SW_SINGER_STAGE") for r in rows]
 
 
 S = {"type": ["string", "null"]}
@@ -130,8 +127,9 @@ assert not creates(), LOG
 assert 'SELECT "ID", "A" FROM s1 LIMIT 0' in LOG, LOG
 # #991: one load; the last record of a key wins, as with DELETE + INSERT.
 dels = [x for x in LOG if isinstance(x, str) and x.startswith("DELETE")]
-assert dels == ['DELETE FROM s1 WHERE EXISTS (SELECT 1 FROM SW_SINGER_STAGE WHERE '
-                'SW_SINGER_STAGE.X1 = s1."ID")'], dels
+assert len(dels) == 1 and re.fullmatch(
+    r'DELETE FROM s1 WHERE EXISTS \(SELECT 1 FROM (SW_SINGER_STAGE_\w+) WHERE \1\."ID" = s1\."ID"\)',
+    dels[0]), dels
 assert inserts() == [["1", "y"]], inserts()
 assert LOG[-1] == "COMMIT"
 EXISTING.clear()
