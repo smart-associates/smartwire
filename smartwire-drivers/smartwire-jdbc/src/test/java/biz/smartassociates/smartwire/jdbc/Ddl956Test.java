@@ -56,7 +56,7 @@ public class Ddl956Test {
 
     static void shippedFile() throws Exception {
         Map<String, Object> doc = CatalogQueries.shipped();
-        check(CatalogQueries.ddlKinds(doc, V112).equals(List.of("table", "view", "procedure", "synonym", "sequence")),
+        check(CatalogQueries.ddlKinds(doc, V112).equals(List.of("table", "view", "procedure", "synonym", "sequence", "external_table")),
             "the DDL kinds of the shipped file: " + CatalogQueries.ddlKinds(doc, V112));
         check(CatalogQueries.ddlKinds(doc, V72).contains("table"), "NPS 7.2 has the table rule");
         check(Arrays.equals(CatalogQueries.parseVersion("Release 7.2.1.11-P2 [Build 7]"), new int[]{7, 2, 1, 11}), "the version of NPS 7.2");
@@ -107,7 +107,7 @@ public class Ddl956Test {
         }
         {
             Map<String, List<Map<String, String>>> data = new LinkedHashMap<>();
-            data.put("view", list(row("database", "DB", "schema", "S", "viewname", "I956_V", "owner", "ADMIN", "description", "a view", "definition", "SELECT ID FROM S.I956_T;")));
+            data.put("view", list(row("database", "DB", "schema", "S", "viewname", "I956_V", "owner", "ADMIN", "description", "a view", "definition", "SELECT ID FROM S.I956_T;", "objtype", "VIEW")));
             List<String> got = CatalogQueries.renderDdl(doc, "view", V112, params("schema", "S", "view", "I956_V"), (q, sql) -> data.get(q.get("key").toString()));
             check(got.equals(List.of("CREATE OR REPLACE VIEW \"S\".\"I956_V\" AS\nSELECT ID FROM S.I956_T;",
                 "COMMENT ON VIEW \"S\".\"I956_V\" IS 'a view';")), "reference DDL of case view: " + got);
@@ -160,7 +160,12 @@ public class Ddl956Test {
             (q, sql) -> q.get("key").equals("table") ? list(ext) : q.get("key").equals("columns") ? list(row("attname", "A")) : list()));
         refused("no such table", "42704", "found no row", () -> CatalogQueries.renderDdl(doc, "table", V112, params("schema", "S", "relation", "NOPE"), (q, sql) -> list()));
         refused("two object rows", "42704", "2 object rows", () -> CatalogQueries.renderDdl(doc, "view", V112, params("schema", "S", "view", "V"),
-            (q, sql) -> list(row("viewname", "V", "schema", "S", "description", null, "definition", "SELECT 1;"), row("viewname", "V", "schema", "S", "description", null, "definition", "SELECT 2;"))));
+            (q, sql) -> list(row("viewname", "V", "schema", "S", "description", null, "definition", "SELECT 1;", "objtype", "VIEW"), row("viewname", "V", "schema", "S", "description", null, "definition", "SELECT 2;", "objtype", "VIEW"))));
+        // _v_view also lists a materialized, system and management view for an ADMIN user: no CREATE VIEW for them.
+        for (String kind : new String[] {"MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW"}) {
+            refused("a " + kind, "0A000", "not rendered as CREATE VIEW", () -> CatalogQueries.renderDdl(doc, "view", V112, params("schema", "S", "view", "V"),
+                (q, sql) -> list(row("viewname", "V", "schema", "S", "description", null, "definition", "SELECT 1;", "objtype", kind))));
+        }
         refused("a fetch that gives nothing", "XX000", "gave no result", () -> CatalogQueries.renderDdl(doc, "view", V112, params("schema", "S", "view", "V"), (q, sql) -> null));
         // A failed catalog read reaches the caller; it never becomes empty DDL.
         refused("a failed catalog read", "42501", "Permission denied", () -> CatalogQueries.renderDdl(doc, "view", V112, params("schema", "S", "view", "V"),
@@ -174,12 +179,12 @@ public class Ddl956Test {
 
     /** getDdl through a connection on a scripted wire: the version query, then the queries of the object. */
     static void throughTheConnection() throws Exception {
-        String[] vcols = {"DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION"};
+        String[] vcols = {"DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE"};
         {
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
-            f.P().T(vcols).D("DB", "S", "I956_V", "ADMIN", "it's", "SELECT 1;").C("SELECT").Z();
-            f.P().T(vcols).D("DB", "S", "I956_V", "ADMIN", "it's", "SELECT 1;").C("SELECT").Z();
+            f.P().T(vcols).D("DB", "S", "I956_V", "ADMIN", "it's", "SELECT 1;", "VIEW").C("SELECT").Z();
+            f.P().T(vcols).D("DB", "S", "I956_V", "ADMIN", "it's", "SELECT 1;", "VIEW").C("SELECT").Z();
             SmartWireConnection c = f.connection();
             SmartWireCatalog cat = c.unwrap(SmartWireCatalog.class);
             String ddl = cat.getDdl("VIEW", "S", "I956_V");
@@ -218,7 +223,7 @@ public class Ddl956Test {
         {   // A pooled handle gives the interface too, and never the physical connection.
             FakeWire f = new FakeWire();
             f.P().T("VERSION").D("Release 11.2.1.10 [Build 300]").C("SELECT").Z();
-            f.P().T(vcols).D("DB", "S", "V", "ADMIN", null, "SELECT 1;").C("SELECT").Z();
+            f.P().T(vcols).D("DB", "S", "V", "ADMIN", null, "SELECT 1;", "VIEW").C("SELECT").Z();
             SmartWirePooledConnection pc = new SmartWirePooledConnection(f.connection());
             java.sql.Connection h = pc.getConnection();
             check(h.isWrapperFor(SmartWireCatalog.class), "the pooled handle is a wrapper for SmartWireCatalog");

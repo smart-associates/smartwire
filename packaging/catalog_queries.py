@@ -204,6 +204,11 @@ def _passes(spec, get):
 def _fmt(template, lookup):
     def sub(m):
         v = lookup(m.group(1))
+        if v is None and m.group(2) is not None:
+            # A NULL must never become the text 'None' (or an empty text) in DDL: a rule that can meet a NULL
+            # uses if_set, so the clause is left out.
+            raise CatalogError("DDL field %r is NULL and cannot be %s" % (
+                m.group(1), "an identifier" if m.group(2) == "ident" else "a literal"))
         if m.group(2) == "ident":
             return quote_ident(v)
         if m.group(2) == "literal":
@@ -295,6 +300,149 @@ def render_ddl(doc, name, version, params, fetch):
     return [s if s.rstrip().endswith(term) else s.rstrip("\n") + term for s in statements]
 
 
+# ---------------------------------------------------------------- identifier_folds
+
+def _fold_each(fold):
+    """A fold that works on one character at a time. NPS folds each character on its own and keeps a
+    character that has no single-character form: it stores icx_straße as ICX_STRAßE, while Python's
+    str.upper() gives ICX_STRASSE (the same for the lower case of a dotted capital I)."""
+    def apply(text):
+        return "".join(c if len(fold(c)) != 1 else fold(c) for c in text)
+    return apply
+
+
+FOLDS = {"upper": _fold_each(str.upper), "lower": _fold_each(str.lower)}
+
+
+def fold_row(doc, identifier_case):
+    """The first active row of identifier_folds.rows in rule_order for the identifier_case of the
+    server. None, an unknown value or no active row is an error, never a guess."""
+    rows = [r for r in doc["identifier_folds"]["rows"] if r["is_active"] and r["identifier_case"] == identifier_case]
+    if not isinstance(identifier_case, str) or not rows:
+        raise CatalogError("no active identifier_folds row for identifier_case %r" % (identifier_case,))
+    row = sorted(rows, key=lambda r: r["rule_order"])[0]
+    if row["fold"] not in FOLDS:
+        raise CatalogError("identifier_folds row %r has the unknown fold %r" % (identifier_case, row["fold"]))
+    return row
+
+
+def fold_name(doc, identifier_case, text):
+    """A plain name folds with the row of identifier_case. A name in double quotes keeps its case: the
+    quotes go and a doubled quote is one quote. A name that starts with '"' must end with one and hold
+    no lone double quote inside (a doubled "" is one quote, an apostrophe is a normal character)."""
+    if not isinstance(text, str):
+        raise CatalogError("a name must be text, not %s" % type(text).__name__)
+    if text.startswith('"'):
+        # A quoted name keeps its case: it needs no identifier_case.
+        body = text[1:-1] if len(text) >= 2 and text.endswith('"') else None
+        if body is None or body.replace('""', "").count('"'):
+            raise CatalogError("the quoted name %r is not complete: a quote inside must be doubled" % text)
+        return body.replace('""', '"')
+    return FOLDS[fold_row(doc, identifier_case)["fold"]](text)
+
+
+def fold_params(doc, identifier_case, params):
+    """The parameters of a named catalog function with each name and each LIKE pattern read by fold_name.
+    Any other parameter, and a value that is None, stays as it is."""
+    spec = doc["identifier_folds"]
+    names = set(spec["name_params"]) | set(spec["pattern_params"])
+    return {k: (fold_name(doc, identifier_case, v) if k in names and v is not None else v)
+            for k, v in params.items()}
+
+
+# ---------------------------------------------------------------- DDL export (ddl.export)
+
+EXPORT_ARGS = {"schema", "database"}
+
+
+def escape_like(doc, name):
+    """A LIKE pattern that matches `name` and nothing else (parameter_contract.like_escape)."""
+    esc = doc["parameter_contract"]["like_escape"]
+    return "".join(esc + ch if ch in ("_", "%", esc) else ch for ch in str(name))
+
+
+def export_rows(doc, version, objects=None):
+    """The rows of ddl.export.order that apply on the server version, in rule_order.
+
+    objects limits the object kinds, folded to lower case. A plain string, a
+    value that is not text and an empty list are caller errors; a kind with no
+    row is an error, never an export that leaves the kind out in silence."""
+    if isinstance(version, str):
+        version = parse_version(version)
+    rows = [r for r in sorted(doc["ddl"]["export"]["order"], key=lambda r: r["rule_order"])
+            if r["is_active"] and _in_range(r, version)]
+    if objects is None:
+        return rows
+    # A string is iterable: "view" would ask for the kinds v, i, e and w.
+    if isinstance(objects, str) or not all(isinstance(k, str) for k in objects):
+        raise CatalogError("objects must be a list of DDL kinds, for example ['table', 'view']")
+    wanted = [k.lower() for k in objects]
+    if not wanted:
+        # An empty filter exports nothing: that is a caller error, not an empty schema.
+        raise CatalogError("objects is empty: give at least one DDL kind, or None for every kind")
+    missing = sorted(set(wanted) - {r["object"] for r in rows})
+    if missing:
+        raise CatalogError("the DDL export has no active row for %s on NPS %s"
+                           % (", ".join(missing), ".".join(map(str, version))))
+    return [r for r in rows if r["object"] in wanted]
+
+
+def _list_params(doc, version, row, args):
+    """The parameters of the list query of an export row (or of schema_check)."""
+    lq = query(doc, row["list_query"], version)
+    kinds = {p["name"]: p["kind"] for p in lq["params"]}
+    params = dict(row.get("list_values") or {})
+    for pname, arg in (row.get("list_args") or {}).items():
+        v = args[arg]
+        if v is None:
+            continue
+        # The schema goes to a LIKE parameter: escape it, so MY_S does not also match MYXS.
+        params[pname] = escape_like(doc, v) if kinds[pname] == "like" else v
+    return params
+
+
+def export_ddl(doc, version, schema, fetch, database=None, objects=None, identifier_case=None):
+    """The DDL of the objects of one schema, as statements in the order of ddl.export.
+
+    The export holds six kinds: sequence, table, external_table, view,
+    procedure and synonym. It does not export functions, aggregates,
+    libraries or materialized views, and a schema that holds them is not an
+    error. fetch(key, params) runs a catalog query (as for render_ddl). A
+    schema that does not exist (or a name in the wrong case) is an error. A
+    guard that refuses a listed object, or a listed object that is not found,
+    is an error that names the object: the export never skips one. With identifier_case (the value that
+    the server gives), a plain schema or database name folds first (identifier_folds); None takes both
+    names as NPS stores them."""
+    if not isinstance(schema, str) or not schema:
+        raise CatalogError("the DDL export needs a schema")
+    if identifier_case is not None:
+        schema = fold_name(doc, identifier_case, schema)
+        database = None if database is None else fold_name(doc, identifier_case, database)
+    args = {"schema": schema, "database": database}
+    rows = export_rows(doc, version, objects)
+    check = doc["ddl"]["export"]["schema_check"]
+    found = fetch(check["list_query"], _list_params(doc, version, check, args))
+    # The list query matches with LIKE; the check needs the exact name, so an
+    # empty list never stands for a schema that is not there.
+    if not any(r[check["match_field"]] == schema for r in found):
+        raise CatalogError("the DDL export found no schema %r%s: no such schema (NPS keeps names in upper "
+                           "case unless they were quoted)" % (schema, "" if database is None else
+                                                              " in database %r" % database))
+    statements = []
+    for row in rows:
+        params = _list_params(doc, version, row, args)
+        listed = fetch(row["list_query"], params)
+        if row.get("sort_field"):
+            listed = sorted(listed, key=lambda r: r[row["sort_field"]])  # a stable sort keeps the list order
+        for item in listed:
+            ddl_params = {p: item[f] for p, f in row["ddl_params"].items()}
+            try:
+                statements.extend(render_ddl(doc, row["object"], version, ddl_params, fetch))
+            except CatalogError as exc:
+                raise CatalogError("DDL export of %s %s: %s" % (row["object"], ddl_params, exc))
+    return statements
+
+
 # ---------------------------------------------------------------- validation
 
 def _check_version_field(where, row, field, errors):
@@ -336,6 +484,43 @@ def _check_params(where, params, errors):
     return defs
 
 
+def _validate_folds(doc, errors):
+    """The section identifier_folds: the query that reads the case, the names that fold, one row for each case."""
+    sec = doc.get("identifier_folds")
+    if not isinstance(sec, dict):
+        errors.append("identifier_folds is required")
+        return
+    keys = {q.get("key") for q in doc["queries"] if isinstance(q, dict)}
+    if sec.get("query") not in keys:
+        errors.append("identifier_folds.query must name a query")
+    for field in ("name_params", "pattern_params"):
+        names = sec.get(field)
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            errors.append("identifier_folds.%s must be a non-empty list of parameter names" % field)
+    rows = sec.get("rows")
+    if not isinstance(rows, list) or not rows:
+        errors.append("identifier_folds.rows must be a non-empty list")
+        return
+    seen = set()
+    for i, row in enumerate(rows):
+        where = "identifier_folds.rows[%d]" % i
+        if not isinstance(row, dict):
+            errors.append("%s must be an object" % where)
+            continue
+        if not isinstance(row.get("rule_order"), int) or not isinstance(row.get("is_active"), bool):
+            errors.append("%s needs rule_order and is_active" % where)
+        if not isinstance(row.get("identifier_case"), str) or not row["identifier_case"]:
+            errors.append("%s needs an identifier_case" % where)
+        if row.get("fold") not in FOLDS:
+            errors.append("%s: fold must be one of %s" % (where, sorted(FOLDS)))
+        if (row.get("identifier_case"), row.get("rule_order")) in seen:
+            errors.append("%s: identifier_case and rule_order are not unique" % where)
+        seen.add((row.get("identifier_case"), row.get("rule_order")))
+        for field in ("source", "first_seen"):
+            if not row.get(field):
+                errors.append("%s needs %s" % (where, field))
+
+
 def validate(doc):
     """Return a list of errors; an empty list means the file is valid."""
     errors = []
@@ -352,6 +537,7 @@ def validate(doc):
     queries = doc.get("queries")
     if not isinstance(queries, list) or not queries:
         return errors + ["queries must be a non-empty list"]
+    _validate_folds(doc, errors)
     seen, keys = set(), set()
     for i, row in enumerate(queries):
         key = row.get("key") if isinstance(row, dict) else None
@@ -439,7 +625,108 @@ def validate(doc):
                 if not isinstance(p, dict) or not (p.get("if") or p.get("if_set")) \
                         or not isinstance(p.get("then"), str):
                     errors.append("%s: part %r needs 'if' or 'if_set', and 'then'" % (cw, pname))
+    _validate_export(doc, errors)
     return errors
+
+
+def _check_list(where, row, queries, errors):
+    """list_query, list_args and list_values of an export row or of schema_check.
+    Gives the columns that every row of the list query has, or None."""
+    lrows = queries.get(row.get("list_query"))
+    if not lrows:
+        errors.append("%s: list_query names the unknown query %r" % (where, row.get("list_query")))
+        return None
+    # Every row of the key must take the parameters and give the columns: the reader picks one by version.
+    lparams = set.intersection(*[{p["name"] for p in r.get("params") or [] if isinstance(p, dict)}
+                                 for r in lrows])
+    lcols = set.intersection(*[set(r.get("columns") or []) for r in lrows])
+    largs, lvals = row.get("list_args"), row.get("list_values")
+    if not isinstance(largs, dict) or not isinstance(lvals, dict):
+        errors.append("%s: list_args and list_values must be objects" % where)
+        return None
+    for pname, arg in largs.items():
+        if pname not in lparams:
+            errors.append("%s: list_args names %r, which is not a param of %s" % (where, pname, row["list_query"]))
+        if arg not in EXPORT_ARGS:
+            errors.append("%s: list_args %r must give one of %s" % (where, pname, sorted(EXPORT_ARGS)))
+    if "schema" not in largs.values():
+        errors.append("%s: list_args must pass the schema" % where)
+    for pname, v in lvals.items():
+        if pname not in lparams:
+            errors.append("%s: list_values names %r, which is not a param of %s" % (where, pname, row["list_query"]))
+        if not isinstance(v, (str, int)) or isinstance(v, bool):
+            errors.append("%s: list_values %r must be text or an integer" % (where, pname))
+    for pname in sorted(set(largs) & set(lvals)):
+        errors.append("%s: %r is in list_args and in list_values" % (where, pname))
+    return lcols
+
+
+def _validate_schema_check(export, queries, errors):
+    """ddl.export.schema_check: the query that proves the schema exists before the export lists it."""
+    check = export.get("schema_check")
+    where = "ddl.export.schema_check"
+    if not isinstance(check, dict):
+        errors.append("%s must be an object: without it an export of a missing schema gives an empty list"
+                      % where)
+        return
+    lcols = _check_list(where, check, queries, errors)
+    if lcols is not None and check.get("match_field") not in lcols:
+        errors.append("%s: match_field %r is not a column of %s"
+                      % (where, check.get("match_field"), check.get("list_query")))
+
+
+def _validate_export(doc, errors):
+    """ddl.export: the order of a schema export (CATALOG-AND-LOAD.md section 5)."""
+    export = doc["ddl"].get("export")
+    if not isinstance(export, dict) or not isinstance(export.get("_about"), str) \
+            or not isinstance(export.get("order"), list) or not export["order"]:
+        errors.append("ddl.export needs _about and a non-empty order list")
+        return
+    queries = {}
+    for r in doc["queries"]:
+        if isinstance(r, dict) and isinstance(r.get("key"), str):
+            queries.setdefault(r["key"], []).append(r)
+    _validate_schema_check(export, queries, errors)
+    objects = {}
+    for o in doc["ddl"]["objects"]:
+        objects.setdefault(o.get("object"), []).append(o)
+    seen_order, seen_object = set(), set()
+    for i, row in enumerate(export["order"]):
+        where = "ddl.export.order[%d] %s" % (i, row.get("object") if isinstance(row, dict) else None)
+        if not isinstance(row, dict):
+            errors.append("%s: a row must be an object" % where)
+            continue
+        _check_common(where, row, errors)
+        if row.get("rule_order") in seen_order:
+            errors.append("%s: rule_order is not unique" % where)
+        seen_order.add(row.get("rule_order"))
+        obj = row.get("object")
+        if obj in seen_object:
+            errors.append("%s: the object is in the list twice" % where)
+        seen_object.add(obj)
+        if not any(o.get("is_active") for o in objects.get(obj, [])):
+            errors.append("%s: object must name an active DDL object" % where)
+        lcols = _check_list(where, row, queries, errors)
+        if lcols is None:
+            continue
+        dparams = row.get("ddl_params")
+        if not isinstance(dparams, dict) or not dparams:
+            errors.append("%s: ddl_params must be a non-empty object" % where)
+            continue
+        for o in objects.get(obj, []):
+            defs = {p["name"]: p for p in o.get("params") or [] if isinstance(p, dict) and p.get("name")}
+            for pname in sorted(set(dparams) - set(defs)):
+                errors.append("%s: ddl_params names %r, which is not a param of DDL object %s" % (where, pname, obj))
+            for pname, p in sorted(defs.items()):
+                if p.get("required") and pname not in dparams:
+                    errors.append("%s: ddl_params misses the required param %r of %s" % (where, pname, obj))
+        for pname, field in dparams.items():
+            if field not in lcols:
+                errors.append("%s: ddl_params %r reads %r, which is not a column of %s"
+                              % (where, pname, field, row["list_query"]))
+        sf = row.get("sort_field")
+        if sf is not None and sf not in lcols:
+            errors.append("%s: sort_field %r is not a column of %s" % (where, sf, row["list_query"]))
 
 
 # ---------------------------------------------------------------- copies (the gate)

@@ -149,8 +149,14 @@ internal static class Catalog1015
 
         // View: the definition ends with ';', so no second terminator.
         var view = doc.RenderDdl(doc.DdlObject("view", V72), P(("schema", "S"), ("view", "V")),
-            new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>> { ["view"] = Rows(Row(("schema", "S"), ("viewname", "V"), ("description", "d"), ("definition", "SELECT 1; "))) }, Lit);
+            new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>> { ["view"] = Rows(Row(("schema", "S"), ("viewname", "V"), ("description", "d"), ("definition", "SELECT 1; "), ("objtype", "VIEW"))) }, Lit);
         T.Check(view.Count == 2 && view[0] == "CREATE OR REPLACE VIEW \"S\".\"V\" AS\nSELECT 1; " && view[1] == "COMMENT ON VIEW \"S\".\"V\" IS 'd';", $"#1015 the view DDL: {string.Join(" | ", view)}");
+        // _v_view also lists a materialized, system and management view for an ADMIN user: no CREATE VIEW for them.
+        foreach (var kind in new[] { "MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW" })
+        {
+            var notPlain = new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>> { ["view"] = Rows(Row(("schema", "S"), ("viewname", "V"), ("description", "d"), ("definition", "SELECT 1;"), ("objtype", kind))) };
+            T.Check(Fails(() => doc.RenderDdl(doc.DdlObject("view", V72), P(("schema", "S"), ("view", "V")), notPlain, Lit)).Contains("not rendered as CREATE VIEW"), $"#1015 the view rule refuses a {kind}");
+        }
         // Procedure: EXECUTE AS and VARARGS come from BOOLEAN fields.
         IReadOnlyList<string> Proc(bool varargs, object owner) => doc.RenderDdl(doc.DdlObject("procedure", V72), P(("schema", "S"), ("procedure", "P"), ("arguments", "(INTEGER)")),
             new Dictionary<string, IReadOnlyList<IReadOnlyDictionary<string, object?>>> { ["procedure"] = Rows(Row(("schema", "S"), ("procedure", "P"), ("arguments", varargs ? "()" : "(INTEGER)"),
@@ -234,7 +240,7 @@ internal static class Catalog1015
         T.Check(noDdl.Contains("no table (schema=ADMIN, relation=GONE)") && noDdl.Contains("no such object"), $"#1015 the DDL of a missing table is an error: {noDdl}");
         T.Check(Fails(() => cat.Ddl("index", P())).Contains("no active row for DDL object 'index'"), "#1015 an unknown DDL kind is an error");
         T.Check(Fails(() => cat.Ddl("table", P(("schema", "S"), ("relation", "R"), ("bogus", 1)))).Contains("has no parameter bogus"), "#1015 an unknown DDL parameter is an error");
-        T.Check(cat.QueryKeys.Contains("tables") && cat.DdlKinds.SequenceEqual(new[] { "table", "view", "procedure", "synonym", "sequence" }), "#1015 the keys and DDL kinds come from the file");
+        T.Check(cat.QueryKeys.Contains("tables") && cat.DdlKinds.SequenceEqual(new[] { "table", "view", "procedure", "synonym", "sequence", "external_table" }), "#1015 the keys and DDL kinds come from the file");
         // The async form.
         var ta = Task.Run(async () => await cat.QueryAsync("tables", P(("table_pattern", "T%")))).GetAwaiter().GetResult();
         T.Check(ta.Rows.Count == 2, "#1015 QueryAsync gives the same rows");

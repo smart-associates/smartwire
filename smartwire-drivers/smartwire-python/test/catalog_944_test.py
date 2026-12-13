@@ -71,6 +71,10 @@ class ReplayConnection(object):
 
     def __init__(self, calls=None, doc=None):
         self.calls = copy.deepcopy(RECORDED if calls is None else calls)
+        if not any(c["key"] == "identifier_case" for c in self.calls):
+            # Every named function reads the identifier_case once.
+            self.calls.append({"key": "identifier_case", "params": {},
+                               "rows": [{"identifier_case": "UPPERCASE"}]})
         self.doc = doc or catalog.document()
         self.executed = []
         self.cursors = []
@@ -269,6 +273,23 @@ def test_row_selection_by_version_and_rule_order():
           "version wins; no row is an error")
 
 
+def test_every_nps_11_release_takes_the_row_of_11_2():
+    # Owner rule: NPS 11.0 to 11.3 are one version. A row that names a minor
+    # release would refuse an 11.x server with "no active row".
+    doc = catalog.document()
+    v112 = (11, 2, 1, 10)
+    for v in ((11, 0, 0), (11, 1, 0, 0), (11, 3, 0), (11, 3, 2, 1)):
+        for key in sorted({r["key"] for r in doc["queries"]}):
+            assert catalog._query_row(doc, key, v) \
+                is catalog._query_row(doc, key, v112), (key, v)
+        for kind in sorted({o["object"] for o in doc["ddl"]["objects"]}):
+            assert catalog._ddl_object(doc, kind, v) \
+                is catalog._ddl_object(doc, kind, v112), (kind, v)
+    assert catalog._query_row(doc, "external_table", (11, 0, 0))["min_nps"] == "11"
+    print("ok   catalog: NPS 11.0, 11.1 and 11.3 take the row of 11.2 for "
+          "every query and DDL object")
+
+
 # ---------------------------------------------------------------- reading
 
 def test_list_functions_replay():
@@ -418,7 +439,10 @@ def test_ddl_equals_the_reference_renderer():
               dict(database="TESTDB")),
              ("synonym", "I944_S", dict(schema=S, synonym="I944_S"), {})]
     for kind, name, params, more in plan:
-        got = catalog.ddl_statements(c, kind, name, S, **more)
+        # A plain name folds to upper case; the recorded objects have mixed
+        # case, so the name goes in double quotes.
+        got = catalog.ddl_statements(
+            c, kind, '"%s"' % name.replace('"', '""'), S, **more)
         assert got == _reference_ddl(c, kind, params), (kind, name, got)
         assert all(s.rstrip().endswith(";") for s in got), got
     print("ok   #944 ddl_statements() equals the reference renderer for "
@@ -486,6 +510,28 @@ def test_ddl_guards():
             call["rows"][0]["data_type"] = None
     expect(E, lambda: catalog.ddl(odd, "sequence", "I944_SEQ", S,
                                   database="TESTDB"), "DATATYPE")
+    # A materialized view, a system view and a management view are in _v_view
+    # for an ADMIN user (live 2026-12-13). The view rule must refuse them: no
+    # CREATE VIEW for an object that is not a plain view.
+    for objtype in ("MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW"):
+        mat = ReplayConnection()
+        mat.rows("view", schema=S, view="I944_V")[0]["objtype"] = objtype
+        expect(E, lambda: catalog.ddl(mat, "view", "I944_V", S),
+               "not rendered as CREATE VIEW")
+    # A NULL in a {field:literal} or {field:ident} placeholder is an error:
+    # never the text 'None', never an empty literal.
+    for spec, text in ((":literal", "a literal"), (":ident", "an identifier")):
+        doc = copy.deepcopy(catalog.document())
+        rule = [o for o in doc["ddl"]["objects"] if o["object"] == "view"][0]
+        del rule["clauses"]["comment"]["if_set"]
+        rule["clauses"]["comment"]["template"] = (
+            "COMMENT ON VIEW {schema:ident} IS {description%s}" % spec)
+        nul = ReplayConnection(doc=doc)
+        nul.rows("view", schema=S, view="I944_V")[0]["description"] = None
+        expect(E, lambda: catalog._render(
+            doc, "view", VERSION, dict(schema=S, view="I944_V"),
+            lambda key, p: catalog._fetch(nul, doc, key, VERSION, p)),
+            "description' is NULL and cannot be " + text)
     expect(E, lambda: catalog.ddl(c, "index", "X", S), "no active row")
     expect(E, lambda: catalog.ddl(c, None, "X", S))
     expect(E, lambda: catalog.ddl(c, "procedure", "I944_P", S), "arguments")
@@ -497,8 +543,8 @@ def test_ddl_guards():
     nul = ReplayConnection()
     nul.rows("table", schema=S, relation="I944_T")[0]["description"] = "a\x00b"
     expect(E, lambda: catalog.ddl(nul, "table", "I944_T", S), "NUL")
-    assert set(catalog.DDL_KINDS) == {"table", "view", "procedure",
-                                      "synonym", "sequence"}
+    assert set(catalog.DDL_KINDS) == {"table", "external_table", "view",
+                                      "procedure", "synonym", "sequence"}
     print("ok   #944 the DDL guards: external table, two object rows, an "
           "unknown sequence type, an unknown kind, missing parameters")
 
@@ -643,6 +689,225 @@ def test_a_rule_row_changes_the_ddl_with_no_code_change():
     print("ok   #944 a new DDL rule row changes the DDL with no code change")
 
 
+# ---------------------------------------------------------------- catalog extension
+# (smartwire-drivers-program/CATALOG-AND-LOAD.md sections 3 to 5)
+
+def _replay(calls):
+    conn = ReplayConnection(calls=calls)
+    setattr(conn, catalog._VERSION_ATTR, VERSION)
+    return conn
+
+
+def _row_of(key, **values):
+    """A result row with every column of the query, NULL where not given."""
+    row = {c: None for c in catalog._query_row(catalog.document(), key,
+                                               VERSION)["columns"]}
+    row.update(values)
+    return row
+
+
+def test_new_list_functions_run_the_file_sql():
+    """Each named function sends exactly the SQL and values of its row in
+    the file, with its own filter parameters, and gives the rows back."""
+    cases = [
+        ("table_sizes", lambda c: catalog.table_sizes(c, "T%", schema_pattern=S),
+         {"schema_pattern": S, "table_pattern": "T%"}),
+        ("sessions", lambda c: catalog.sessions(c, user_pattern="U1"),
+         {"user_pattern": "U1"}),
+        ("running_queries", lambda c: catalog.running_queries(c), {}),
+        ("query_history", lambda c: catalog.query_history(
+            c, user_pattern="U1", database_pattern="DB1"),
+         {"user_pattern": "U1", "database_pattern": "DB1"}),
+        ("users", lambda c: catalog.users(c, "U%"), {"user_pattern": "U%"}),
+        ("groups", lambda c: catalog.groups(c), {}),
+        ("group_members", lambda c: catalog.group_members(c, "G1", "U1"),
+         {"group_pattern": "G1", "user_pattern": "U1"}),
+        ("functions", lambda c: catalog.functions(c, "F%", include_system=True),
+         {"function_pattern": "F%", "min_objid": 0}),
+        ("aggregates", lambda c: catalog.aggregates(c, "A%", database="DB2"),
+         {"aggregate_pattern": "A%", "database": "DB2"}),
+        ("objects", lambda c: catalog.objects(c, "O%", objtype_pattern="VIEW"),
+         {"object_pattern": "O%", "objtype_pattern": "VIEW"}),
+        ("external_table", lambda c: catalog.external_table(c, "E1", S),
+         {"schema": S, "relation": "E1"}),
+        ("plain_views", lambda c: catalog.plain_views(c, "V%",
+                                                      schema_pattern=S),
+         {"view_pattern": "V%", "schema_pattern": S}),
+    ]
+    for key, call, params in cases:
+        rows = [_row_of(key)]
+        conn = _replay([{"key": key, "params": params, "rows": rows}])
+        assert call(conn) == rows, key
+        sql, values = gate.build(gate.query(catalog.document(), key, VERSION),
+                                 params)
+        executed = [e for e in conn.executed
+                    if e[0] != "SELECT identifier_case"]
+        assert executed == [(sql, values)], (key, conn.executed)
+    # No such external table: ObjectNotFoundError, never an empty list.
+    conn = _replay([{"key": "external_table",
+                     "params": {"schema": S, "relation": "NONE"}, "rows": []}])
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.external_table(conn, "NONE", S))
+    # An empty answer of a list is a valid answer.
+    conn = _replay([{"key": "running_queries", "params": {}, "rows": []}])
+    assert catalog.running_queries(conn) == []
+    print("ok   catalog extension: the 11 list functions and external_table "
+          "run the SQL of the file and give its rows")
+
+
+_EXT = dict(database="DB1", schema=S, tablename="E1", description="ext",
+            dataobject="/tmp/e1.dat", delim="\t", escape="\\", nullvalue="",
+            nullvalue_given=True, quotedvalue="NO", maxerrors=0,
+            datestyle="YMD", datedelim="", timestyle="24HOUR", timedelim=":",
+            datetimedelim=" ", meridiandelim=" ", boolstyle="1_0",
+            encoding="INTERNAL", logdir="/tmp", socketbufsize=8388608,
+            fillrecord=True, recorddelim="\\r\\n", recorddelim_given=True,
+            format="TEXT", compress="FALSE", other_options="NONE",
+            dataobject_quote="NO")
+_EXT_COLS = [{"attnum": 1, "attname": "ID", "format_type": "INTEGER",
+              "attnotnull": True, "coldefault": None, "description": None}]
+
+
+def _ext_calls(**change):
+    params = {"database": "DB1", "schema": S, "relation": "E1"}
+    return [{"key": "external_table", "params": params,
+             "rows": [_row_of("external_table", **dict(_EXT, **change))]},
+            {"key": "columns", "params": params,
+             "rows": [_row_of("columns", **c) for c in _EXT_COLS]}]
+
+
+def test_external_table_ddl_equals_the_reference():
+    calls = _ext_calls()
+    got = catalog.ddl_statements(_replay(calls), "external_table", "E1", S,
+                                 database="DB1")
+    rows = {c["key"]: c["rows"] for c in calls}
+    ref = gate.render_ddl(catalog.document(), "external_table", VERSION,
+                          {"database": "DB1", "schema": S, "relation": "E1"},
+                          lambda k, p: rows[k])
+    assert got == ref, (got, ref)
+    text = got[0]
+    for part in ("DATAOBJECT ('/tmp/e1.dat')", "DELIMITER '\t'",
+                 "NULLVALUE ''", "MAXERRORS 0", "DATEDELIM ''",
+                 "FILLRECORD TRUE", "RECORDDELIM '\\r\\n'"):
+        assert part in text, (part, text)
+    assert "TRUNCSTRING" not in text and "REMOTESOURCE" not in text, text
+    assert got[1] == """COMMENT ON TABLE "ADMIN"."E1" IS 'ext';""", got
+    assert "external_table" in catalog.DDL_KINDS
+    print("ok   catalog extension: the external table DDL equals the "
+          "reference reader; '' and 0 render, NULL options do not")
+
+
+def test_external_table_guards_refuse():
+    for change, text in (({"format": "FIXED"}, "format is 'FIXED'"),
+                         ({"compress": "TRUE"}, "compress is 'TRUE'"),
+                         ({"other_options": "SET"}, "other_options is"),
+                         ({"dataobject_quote": "YES"}, "dataobject_quote is")):
+        conn = _replay(_ext_calls(**change))
+        expect(catalog.CatalogError, lambda: catalog.ddl_statements(
+            conn, "external_table", "E1", S, database="DB1"), text)
+    print("ok   catalog extension: each guard of the external table rule "
+          "refuses (fixed, compressed, unrendered option, quote in path)")
+
+
+def _schema_call(name="MY_S", found="MY_S"):
+    """The schema_check call of the export; found None gives no row."""
+    return {"key": "schemas",
+            "params": {"schema_pattern": name.replace("_", "\\_"),
+                       "min_schemaid": 0},
+            "rows": [] if found is None else
+            [_row_of("schemas", database="DB1", schema=found)]}
+
+
+def _view_export_calls():
+    lst = [_row_of("plain_views", database="DB1", schema="MY_S", viewname=n,
+                   objtype="VIEW", objid=o)
+           for n, o in (("VA", 12), ("VB", 11))]
+    calls = [_schema_call(),
+             {"key": "plain_views", "params": {"schema_pattern": "MY\\_S"},
+              "rows": lst}]
+    for n, src in (("VA", "VB"), ("VB", "T")):
+        calls.append({"key": "view",
+                      "params": {"database": "DB1", "schema": "MY_S", "view": n},
+                      "rows": [_row_of("view", database="DB1", schema="MY_S",
+                                       viewname=n, objtype="VIEW",
+                                       definition="SELECT ID FROM %s;" % src)]})
+    return calls
+
+
+def test_export_ddl():
+    """The public call: the schema goes to the LIKE parameter escaped, the
+    views come in OBJID order, and the result equals the reference."""
+    calls = _view_export_calls()
+    conn = _replay(calls)
+    got = catalog.export_ddl(conn, "MY_S", objects=["view"])
+    assert got == ['CREATE OR REPLACE VIEW "MY_S"."VB" AS\nSELECT ID FROM T;',
+                   'CREATE OR REPLACE VIEW "MY_S"."VA" AS\nSELECT ID FROM VB;'
+                   ], got
+    rows = {}
+    for c in calls:
+        rows[(c["key"], c["params"].get("view"))] = c["rows"]
+    ref = gate.export_ddl(catalog.document(), VERSION, "MY_S",
+                          lambda k, p: rows[(k, p.get("view"))],
+                          objects=["view"])
+    assert got == ref, (got, ref)
+    E = catalog.CatalogError
+    expect(E, lambda: catalog.export_ddl(conn, ""), "schema")
+    expect(E, lambda: catalog.export_ddl(conn, "MY_S", objects="view"),
+           "list")
+    expect(E, lambda: catalog.export_ddl(conn, "MY_S",
+                                         objects=["view", "index"]), "index")
+    # An empty filter is a caller error, not an empty schema.
+    expect(E, lambda: catalog.export_ddl(conn, "MY_S", objects=[]),
+           "objects is empty")
+    # Kinds fold to lower case.
+    assert catalog.export_ddl(_replay(_view_export_calls()), "MY_S",
+                              objects=["VIEW"]) == got
+    # A schema that does not exist raises ObjectNotFoundError, never [].
+    missing = _replay([_schema_call("NO_S", None)])
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.export_ddl(missing, "NO_S"), "no such schema")
+    assert [e[0] for e in missing.executed].count(
+        "SELECT identifier_case") == 1, missing.executed
+    assert len(missing.executed) == 2, missing.executed
+    # A name in the wrong case: a LIKE that ignored case would give MY_S,
+    # and the exact compare still refuses.
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.export_ddl(_replay([_schema_call("my_s")]),
+                                      '"my_s"'), "no such schema")
+    # A plain name folds: my_s exports MY_S.
+    assert catalog.export_ddl(_replay(_view_export_calls()), "my_s",
+                              objects=["view"]) == got
+    # An existing schema with no view is an empty export.
+    empty = _replay([_schema_call(),
+                     {"key": "plain_views",
+                      "params": {"schema_pattern": "MY\\_S"}, "rows": []}])
+    assert catalog.export_ddl(empty, "MY_S", objects=["view"]) == []
+    # A view that is gone between the list and its DDL stops the export and
+    # names the view: a skip would give a schema with a hole.
+    calls = _view_export_calls()
+    calls[2]["rows"] = []
+    expect(catalog.ObjectNotFoundError,
+           lambda: catalog.export_ddl(_replay(calls), "MY_S",
+                                      objects=["view"]), "view='VA'")
+    # A guard stops the export and names the object.
+    ext = _ext_calls(format="FIXED")
+    for c in ext:
+        c["params"] = dict(c["params"], schema="MY_S")
+    ext.append(_schema_call())
+    ext.append({"key": "tables",
+                "params": {"schema_pattern": "MY\\_S",
+                           "objtype_pattern": "EXTERNAL TABLE"},
+                "rows": [_row_of("tables", database="DB1", schema="MY_S",
+                                 tablename="E1", objtype="EXTERNAL TABLE",
+                                 objid=8)]})
+    expect(E, lambda: catalog.export_ddl(_replay(ext), "MY_S",
+                                         objects=["external_table"]),
+           "DDL export of external_table")
+    print("ok   catalog extension: export_ddl orders by the file, escapes "
+          "the schema, equals the reference and stops at a refused or "
+          "missing object")
+
+
 # ---------------------------------------------------------------- the wire
 
 class CatalogNps(FakeNps):
@@ -669,6 +934,74 @@ class CatalogNps(FakeNps):
         return FakeNps._run(self, stmt)
 
 
+def test_names_fold_like_sql_does():
+    """A plain name folds to the identifier_case of the server; a name in
+    double quotes keeps its case ("" is one quote); a LIKE pattern follows
+    the same rule; an unknown identifier_case is an error."""
+    # UPPERCASE: a plain lower-case name finds the UPPER object.
+    c = ReplayConnection()
+    got = catalog.columns(c, "i944_t", "admin")
+    assert got == c.rows("columns", schema="ADMIN", relation="I944_T")
+    # A quoted name keeps its case; the plain schema folds.
+    got = catalog.columns(c, '"I944_Mixed"', "admin")
+    assert got == c.rows("columns", schema="ADMIN", relation="I944_Mixed")
+    # "" is one quote and a quoted name keeps blanks and hyphens.
+    assert catalog.fold_name(catalog.document(), "UPPERCASE",
+                             '"a""b c-d"') == 'a"b c-d'
+    # A LIKE pattern: plain folds, quoted keeps; '\_' stays.
+    pat = _replay([{"key": "tables", "params": {
+        "schema_pattern": "ADMIN", "table_pattern": "I944\\_%",
+        "min_objid": 200000}, "rows": []}])
+    assert catalog.tables(pat, "i944\\_%", schema_pattern="admin") == []
+    # A number, an object type and the arguments of a procedure stay.
+    assert catalog._fold_params(c, dict(min_objid=5, objtype_pattern="view",
+                                        arguments="(integer)")) == dict(
+        min_objid=5, objtype_pattern="view", arguments="(integer)")
+    # A LOWERCASE server folds to lower case.
+    low = _replay([
+        {"key": "identifier_case", "params": {},
+         "rows": [{"identifier_case": "LOWERCASE"}]},
+        {"key": "columns", "params": {"schema": "admin", "relation": "t"},
+         "rows": [_row_of("columns", attname="x")]}])
+    assert catalog.columns(low, "T", "ADMIN")[0]["attname"] == "x"
+    # An unknown identifier_case is an error and sends no catalog query.
+    odd = _replay([
+        {"key": "identifier_case", "params": {},
+         "rows": [{"identifier_case": "MIXEDCASE"}]}])
+    expect(catalog.CatalogError, lambda: catalog.columns(odd, "t", "admin"),
+           "no active identifier_folds row")
+    assert not any("_v_relation_column" in sql for sql, _ in odd.executed), \
+        odd.executed
+    # A quoted name that is not complete is an error.
+    for bad in ('"abc', '"a"b"', '"'):
+        expect(catalog.CatalogError,
+               lambda: catalog.fold_name(catalog.document(), "UPPERCASE", bad),
+               "not complete")
+    print("ok   names fold like SQL: plain folds, quoted keeps, a LOWERCASE "
+          "server folds to lower case, an unknown case is an error")
+
+
+def test_fold_keeps_a_character_with_no_single_character_form():
+    """NPS folds each character on its own: it stores icx_stra\u00dfe as
+    ICX_STRA\u00dfE (live 7.2 and 11.2), while str.upper() on the whole
+    text gives ICX_STRASSE. The lower case of a dotted capital I (two
+    characters in Python) stays a capital. An apostrophe in a quoted name
+    is a normal character."""
+    doc = catalog.document()
+    assert catalog.fold_name(doc, "UPPERCASE", "icx_stra\u00dfe") \
+        == "ICX_STRA\u00dfE"
+    assert catalog.fold_name(doc, "UPPERCASE", "\u00e4\u00f6\u00fc") \
+        == "\u00c4\u00d6\u00dc"
+    assert catalog.fold_name(doc, "LOWERCASE", "ICX_\u0130") \
+        == "icx_\u0130"
+    assert catalog.fold_name(doc, "LOWERCASE", "ICX_\u00c4B") \
+        == "icx_\u00e4b"
+    assert catalog.fold_name(doc, "UPPERCASE", '"O\'Brien"') == "O'Brien"
+    assert catalog.fold_name(doc, "UPPERCASE", "o'brien") == "O'BRIEN"
+    print("ok   fold keeps a character with no single-character form; "
+          "'O'Brien' in quotes is O'Brien")
+
+
 def test_through_the_real_driver():
     """The boundary with the driver: the values arrive as quoted literals,
     the '?' in a quoted database name is not a placeholder, and the rows
@@ -678,8 +1011,10 @@ def test_through_the_real_driver():
                   ((b"D", b"S", b"Q1", b"O", b"1"),))
     c = _connection(srv, autocommit=True)
     setattr(c, catalog._VERSION_ATTR, VERSION)
-    rows = catalog.sequences(c, "it's_%", schema_pattern="S",
-                             database='odd?"db')
+    setattr(c, catalog._CASE_ATTR, "UPPERCASE")
+    # Double quotes keep the case of the odd names ("" is one quote).
+    rows = catalog.sequences(c, '"it\'s_%"', schema_pattern="S",
+                             database='"odd?""db"')
     assert rows == [{"database": "D", "schema": "S", "seqname": "Q1",
                      "owner": "O", "objid": "1"}], rows
     # The driver first sends its describe form of a SELECT with

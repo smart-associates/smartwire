@@ -10,7 +10,7 @@ Any Python project connecting to Netezza with smartwire-python, on any NPS gener
 cannot do client-side external tables on NPS 7.x, and legacy SQL written
 with `REMOTESOURCE 'odbc'` breaks on NPS 11.x.
 
-## Canonical version: `0.2.13`
+## Canonical version: `0.2.14`
 This is THE Python build to use in every Smart Associates project until a
 newer SmartWire release supersedes it. Never `pip install nzpy` from PyPI.
 From 0.2.12 (#941) the distribution is `smartwire` (`pip install smartwire`)
@@ -22,7 +22,7 @@ wrong order pip removes the module and reports success; repair it with
 `pip install --force-reinstall --no-deps smartwire`.
 
 ## Where to get it
-- **This skill ships it**: `wheels/smartwire-0.2.13-py3-none-any.whl`
+- **This skill ships it**: `wheels/smartwire-0.2.14-py3-none-any.whl`
   (alongside this SKILL.md) — copy into any project.
 - Fork source: the out-of-tree fork repo `smartwire-python-smart`, branch
   `smart/remotesource-nps7`. The wheel above is what that repo's `dist/`
@@ -226,3 +226,31 @@ customer value story without internal test detail.
 ## Check a lost session (#258, smart.56)
 
 `conn.session_id` is the server session id (`_V_SESSION.PID`). After a lost connection, `smartwire.session_state(session_id, **connect_options)` opens a new connection with the options you pass, reads that one `_V_SESSION` row and returns `SessionCheck(state, status, command, reason)`. `state` is `running` (row found; `status` `active` = a statement still runs), `gone` (no row and the own row is readable) or `unknown` (connect or read failed, or the view is not readable; never `gone`). It stops nothing and cannot prove a COMMIT landed.
+
+## Catalog API, DDL reconstruction and DDL export (#944, CATALOG-AND-LOAD.md)
+
+`smartwire.catalog` reads the NPS catalog on an open connection. Every query
+and every DDL rule is a row of the package file `catalog-queries.json`.
+README.md, "Catalog API and DDL reconstruction", has the full list.
+
+- Lists: `tables()`, `views()`, `columns()`, `keys()`, `procedures()`,
+  `synonyms()`, `sequences()`, `table_sizes()`, `sessions()`,
+  `running_queries()`, `query_history()`, `users()`, `groups()`,
+  `group_members()`, `functions()`, `aggregates()`, `objects()`,
+  `plain_views()`, `external_table()`.
+- DDL of one object: `ddl_statements(conn, kind, name, schema)` with `kind`
+  `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`.
+- DDL of one schema: `export_ddl(conn, schema, database=None, objects=None)`
+  gives the statements in the order to run them. It exports six kinds:
+  sequences, tables, external tables, views, procedures and synonyms. It
+  does not export functions, aggregates, libraries or materialized views.
+- A plain name folds to the `identifier_case` of the server, so "admin"
+  finds ADMIN; a name in double quotes keeps its case (`'"admin"'` finds
+  only a lower-case admin). This holds for every name and LIKE pattern of
+  the named functions; the generic `query()` does not fold. A schema that
+  does not exist raises `ObjectNotFoundError`. `objects` must be a
+  non-empty list of kinds; a plain string raises `CatalogError`.
+- A failed read raises. A refused or missing object raises an error that
+  names it. No call returns an empty or partial answer for a failure.
+- A user without ADMIN sees only some rows of the session, user, group and
+  query history lists. That is a valid answer.
