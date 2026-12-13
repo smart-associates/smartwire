@@ -94,6 +94,20 @@ defmodule LineEndB2Test do
     check("DATESTYLE guard: SET /* a /* b */ */ SESSION/**/\"DateStyle\" is found",
           SmartWire.sets_datestyle?(~s(SET /* a /* b */ */ SESSION/**/"DateStyle" TO 'SQL')))
 
+    # The FALLBACK (review of #1119): when the lexer cannot read the text
+    # (here BEGIN_PROC and E'x' make it give up), the regex check runs on the
+    # raw text and on the text with blanked comments. The first check proves
+    # that each case really takes the fallback.
+    for t <- ["SET/**/DATESTYLE TO 'SQL'; SELECT 1 AS BEGIN_PROC", "SET/**/DATESTYLE TO 'SQL'; SELECT E'x'",
+              ~s(SET --c\r"datestyle" TO 'SQL'; SELECT E'x'), ~s(SELECT '--'; SET/**/DATESTYLE TO 'SQL'; SELECT E'x')] do
+      check("DATESTYLE fallback: #{inspect(t)} takes the fallback", SmartWire.statement_keywords(t) == :unknown)
+      check("DATESTYLE fallback: #{inspect(t)} is found", SmartWire.sets_datestyle?(t))
+    end
+
+    check("DATESTYLE fallback: a SET of another name is not refused", not SmartWire.sets_datestyle?("SET/**/TIMEZONE TO 'UTC'; SELECT E'x'"))
+    check("blank_comments: '--' ends at CR, /* */ nests, a literal is kept",
+          SmartWire.blank_comments("a--x\rb/*1/*2*/3*/c'--'d", []) == "a \rb c'--'d")
+
     {port, st} =
       start(fn sql ->
         case String.upcase(sql) do

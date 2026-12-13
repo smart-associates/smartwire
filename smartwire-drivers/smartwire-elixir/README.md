@@ -716,17 +716,19 @@ r.inserted   # 2, from the command tag of the server
 
 {:ok, r} = SmartWire.load_csv(conn, "orders", "/data/orders.csv", max_errors: 10)
 r.rejected   # the rows that the server left out
-r.bad_rows   # [%{row: 7, line: 8, column: "AMOUNT", type: "NUMERIC(10,2)", reason: "..."}]
+r.bad_rows   # [%{row: 7, line: 8, column: "AMOUNT", column_type: "NUMERIC(10,2)", reason: "..."}]
 ```
 
 - The result is `%SmartWire.LoadResult{table, sent, inserted, rejected,
-  created, bad_rows}`. `load_rows!/4` and `load_csv!/4` return the result
-  and raise `SmartWire.LoadError`.
+  created, bad_rows}`. `load_rows/4` and `load_csv/4` never raise: every
+  failure is `{:error, exception}`. `load_rows!/4` and `load_csv!/4` return
+  the result and raise.
 - `max_errors:` is 0 by default: one bad row fails the whole load, and
-  nothing stays. The error message names each bad row (row, column,
-  error class) and never holds a field value. Its `sqlstate` is "22000".
-  The `bad_rows` field holds the full server reason, which can quote the
-  field. The driver logs no field value.
+  nothing stays. The error message names each bad row by its row, CSV
+  line, column and column type, with the fixed text "refused by the
+  server". It holds no part of the server reason, because that text can
+  hold a field value. Its `sqlstate` is "22000". The `bad_rows` field holds
+  the full server reason. Only a DEBUG log line shows it.
 - A new table gets the types from the `type_rules` of the file. The load
   reads EVERY value before it decides, never a sample. `columns:` with
   `{name, type}` pairs gives the types yourself.
@@ -749,6 +751,11 @@ r.bad_rows   # [%{row: 7, line: 8, column: "AMOUNT", type: "NUMERIC(10,2)", reas
   deletes the directory. During the load statement the driver serves only
   that file to the server and accepts logs only for that directory. A
   request for another file fails the load.
+- The driver checks that the bytes it sends have the size and the SHA-256
+  of the bytes that the load wrote. On a mismatch it fails the statement,
+  and nothing is loaded. On Windows Erlang gives inode 0 for every file, so
+  this check is the proof there. It proves what the server got. It does not
+  prove from which file name the bytes came.
 - `load_csv/4`: the file is UTF-8 (a BOM is removed); `header:` (default
   true), `delimiter:` (default `,`), `quote:` (default `"`). An unquoted
   empty field is NULL; a quoted empty field is the empty string.

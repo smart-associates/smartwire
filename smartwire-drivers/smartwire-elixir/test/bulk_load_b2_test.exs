@@ -167,7 +167,7 @@ defmodule BulkLoadB2Test do
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_bad0", [[1, "a"], ["x1", "b"], [3, "c"]], columns: [{"id", "BIGINT"}, "v"]) end)
     check("4 one bad row with max_errors 0 is the bad-rows error 22000",
           match?(%LoadError{kind: :bad_rows, sqlstate: "22000"}, e), inspect(e))
-    check("4 the error names row 2 and column ID", e.message =~ "row 2 (column ID, INT8): bad integer", e.message)
+    check("4 the error names row 2 and column ID", e.message =~ "row 2 (column ID, BIGINT): refused by the server", e.message)
     check("4 EXCEPTION PRIVACY: the message holds no field value", not String.contains?(e.message, "x1"), e.message)
     check("4 bad_rows keeps the full server reason", match?([%{row: 2, column: "ID", reason: "bad integer, \"x1\""}], e.bad_rows), inspect(e.bad_rows))
     check("4 MAXERRORS 1 went to the server", Enum.any?(seen(st), &(&1 =~ " MAXERRORS 1 ")))
@@ -183,8 +183,20 @@ defmodule BulkLoadB2Test do
     check("5 one bad row with max_errors 1 is counted", r.sent == 3 and r.inserted == 2 and r.rejected == 1, inspect(r))
     check("5 bad_rows names it", match?([%{row: 2, column: "ID"}], r.bad_rows))
     warns = for {:warning, t} <- logs(), do: t
-    check("5 a WARNING names row, column and error class", Enum.any?(warns, &(&1 =~ "1 rows rejected" and &1 =~ "row 2 (column ID, INT8): bad integer")), inspect(warns))
+    check("5 a WARNING names row, column and error class", Enum.any?(warns, &(&1 =~ "1 rows rejected" and &1 =~ "row 2 (column ID, BIGINT): refused by the server")), inspect(warns))
     check("5 LOG PRIVACY: no WARNING holds the field value", not Enum.any?(warns, &String.contains?(&1, "x1")), inspect(warns))
+
+    # SERVER REASON CLASS v2: the reason 'Bad numeric value Smith in column 1'
+    # holds the value before any quote. Neither the WARNING nor the error text
+    # may show any part of it; bad_rows keeps it.
+    logs()
+    {:ok, r} = SmartWire.load_rows(c, "icx_b2_smith", [[1], ["Smith"]], columns: [{"id", "BIGINT"}], max_errors: 1)
+    warns = for {:warning, t} <- logs(), do: t
+    check("5 SERVER REASON: the WARNING does not hold 'Smith'", warns != [] and not Enum.any?(warns, &String.contains?(&1, "Smith")), inspect(warns))
+    check("5 SERVER REASON: bad_rows keeps the full reason", match?([%{reason: "Bad numeric value Smith in column 1"}], r.bad_rows), inspect(r.bad_rows))
+    e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_smith0", [[1], ["Smith"]], columns: [{"id", "BIGINT"}]) end)
+    check("5 SERVER REASON: the error text does not hold 'Smith'", match?(%LoadError{kind: :bad_rows}, e) and not String.contains?(e.message, "Smith") and
+            not String.contains?(e.message, "Bad numeric"), e.message)
 
     # ---- 6. a server that ignores MAXERRORS is caught; inserted > sent; a wrong tag
     LoadNps.set(ag, ignore_maxerrors: true)
@@ -281,6 +293,18 @@ defmodule BulkLoadB2Test do
     check("9 map rows take the keys of row 1", r.inserted == 2)
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_map2", [%{"id" => 1}, %{"id" => 2, "extra" => 3}]) end)
     check("9 an extra key in a later row is refused (it would be dropped)", match?(%LoadError{kind: :programming}, e) and e.message =~ "row 2 has the keys")
+    # N5: the non-bang call returns {:error, _} for every failure, also for
+    # an exception from the caller's own enumerable; it never raises.
+    boom = Stream.map([[1]], fn _ -> raise ArgumentError, "boom from the caller" end)
+    r = try do
+      SmartWire.load_rows(c, "icx_b2_boom", boom, columns: [{"n", "INTEGER"}])
+    rescue
+      e -> {:raised, e}
+    end
+    check("9 N5: load_rows/4 returns {:error, _} for an exception of the caller's enumerable", match?({:error, %ArgumentError{}}, r), inspect(r))
+    {:ok, r} = SmartWire.load_rows(c, "icx_b2_stream", Stream.map(1..2, &[&1]), columns: [{"n", "INTEGER"}])
+    check("9 a Stream of rows loads", r.inserted == 2, inspect(r))
+    check("9 N5: the connection still works after it", match?({:ok, _}, SmartWire.query(c, "SELECT 1")) and SmartWire.transaction_status(c) == :idle)
     # The string key "id" and the atom key :id name one column: one of the
     # two values would be dropped in silence.
     e = err!(fn -> SmartWire.load_rows!(c, "icx_b2_map3", [%{"id" => 1}, %{"id" => 2, id: 3}]) end)
@@ -415,7 +439,14 @@ defmodule BulkLoadB2Test do
           {"an unknown CSV encoding", edit.(~s("encoding": "utf-8",\n    "strip_bom"), ~s("encoding": "latin1",\n    "strip_bom")), "only utf-8"},
           {"an unknown escape_rules key", edit.(~s("delimiter": "|"), ~s("quote": "x", "delimiter": "|")), "escape_rules has the key"},
           {"an unknown column encoding", edit.(~s("encoding": "latin9"), ~s("encoding": "ebcdic")), "ebcdic"},
-          {"another file version", edit.(~s("version": 1), ~s("version": 2)), "version"}
+          {"another file version", edit.(~s("version": 1), ~s("version": 2)), "version"},
+          # RULE KEYS DETAIL (ruby #1121 review): (a) to (e) of the reference
+          {"(a) an unknown limit stat 'min_valu'", edit.(~s("stat": "min_value"), ~s("stat": "min_valu")), "min_valu"},
+          {"(a) a limit key other than stat, min, max", edit.(~s("stat": "precision", "max": 38), ~s("stat": "precision", "max": 38, "maxx": 1)), "maxx"},
+          {"(b) an unknown template placeholder", edit.(~s|"NUMERIC({precision},0)"|, ~s|"NUMERIC({precison},0)"|), "{precison}"},
+          {"(c) an unknown USING placeholder", edit.(~s("{logdir}"), ~s("{log_dir}")), "{log_dir}"},
+          {"(d) a value_refusals.ignore_case that is not a boolean", edit.(~s("ignore_case": true), ~s("ignore_case": "yes")), "ignore_case"},
+          {"(e) an escape of two characters", edit.(~s("escape": "\\\\"), ~s("escape": "\\\\\\\\")), "not one character"}
         ] do
       e = err!(fn -> SmartWire.Load.parse(t) end)
       check("13 #{what} is refused", match?(%LoadError{kind: :rules}, e) and e.message =~ word, inspect(e))
@@ -427,6 +458,8 @@ defmodule BulkLoadB2Test do
     check("13 an INACTIVE row with an unknown encoding is allowed", match?(%{}, SmartWire.Load.parse(off)))
     on = edit.(~s("encoding": "latin9"), ~s("encoding": "latin9"}, {"rule_order": 25, "is_active": true, "format_type_pattern": "^X", "encoding": "ebcdic"))
     check("13 an ACTIVE row with an unknown encoding is refused", match?(%LoadError{kind: :rules}, err!(fn -> SmartWire.Load.parse(on) end)))
+    off = edit.(~s|"NUMERIC({precision},0)"|, ~s|"NUMERIC({precision},0)", "limits": []}, {"rule_order": 21, "is_active": false, "kind": "integer", "template": "NUMERIC({precison},0)"|)
+    check("13 an INACTIVE type rule with an unknown placeholder is allowed", match?(%{}, SmartWire.Load.parse(off)))
 
     # strip_bom is honoured for both values: false keeps the BOM in the first name.
     d = SmartWire.Load.doc()

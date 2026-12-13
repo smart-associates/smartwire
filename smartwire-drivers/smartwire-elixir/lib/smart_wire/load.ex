@@ -10,8 +10,10 @@ defmodule SmartWire.LoadResult do
   - `created`: true when the load created the table.
   - `bad_rows`: the rows that the server logged as bad: maps with `:row`
     (the 1-based record of the load), `:line` (the CSV line, or nil),
-    `:column`, `:type` and `:reason` (the full server text, which can quote
-    the field).
+    `:column`, `:column_type` (the type that the driver loaded, or nil),
+    `:type` (the type in the server log) and `:reason` (the full server
+    text, which can hold the field). A message or a log line above DEBUG
+    never shows `:reason`.
   """
   defstruct [:table, :sent, :inserted, :rejected, :created, bad_rows: []]
 end
@@ -122,6 +124,8 @@ defmodule SmartWire.Load do
   @esc_keys ~w(delimiter escape null_marker record_end escaped_characters refused_characters about proof)
   @encodings ~w(latin9 utf-8 ascii binary)
   @text_kinds ~w(integer decimal float boolean date timestamp time text)
+  @stats ~w(min_value max_value precision scale max_chars max_bytes)
+  @placeholder ~r/\{([a-z_]+)\}/
 
   defp check_rule_keys(d) do
     bad = fn what -> rules_error("#{what}; this driver does not implement it") end
@@ -176,6 +180,21 @@ defmodule SmartWire.Load do
         do: bad.("text_rules has the kind #{inspect(r["kind"])}, which cannot come from CSV text")
 
     for r <- on.("value_refusals"), not is_boolean(r["ignore_case"]), do: bad.("value_refusals.ignore_case is not true or false")
+
+    # RULE KEYS DETAIL (ruby #1121 review): (a) a limit names a known stat
+    # and has only the keys stat, min and max; (b) a template names only
+    # known stats (an unknown placeholder would render as "" and send
+    # NUMERIC(,0)); (c) a USING value names only {maxerrors} or {logdir}.
+    # All three are refused when the file is read, never at load time.
+    for r <- on.("type_rules"), lim <- List.wrap(r["limits"]),
+        not (is_map(lim) and lim["stat"] in @stats and Enum.all?(Map.keys(lim), &(&1 in ~w(stat min max)))),
+        do: bad.("type_rules has the limit #{inspect(lim)} (known stats: #{Enum.join(@stats, ", ")}; keys stat, min, max)")
+
+    for r <- on.("type_rules"), [_, name] <- Regex.scan(@placeholder, to_string(r["template"])), name not in @stats,
+        do: bad.("type_rules has the template placeholder {#{name}}")
+
+    for r <- on.("using_options"), [_, name] <- Regex.scan(@placeholder, to_string(r["value"])), name not in ~w(maxerrors logdir),
+        do: bad.("using_options has the placeholder {#{name}} (known: {maxerrors}, {logdir})")
     if d["null_kind"] not in kinds, do: bad.("null_kind is #{inspect(d["null_kind"])}, not a value kind")
     :ok
   end
@@ -197,7 +216,6 @@ defmodule SmartWire.Load do
   def active(rows, version),
     do: rows |> Enum.sort_by(& &1["rule_order"]) |> Enum.filter(&(&1["is_active"] == true and in_range?(&1, version)))
 
-  @placeholder ~r/\{([a-z_]+)\}/
 
   defp fill(template, values, what) do
     Regex.replace(@placeholder, template, fn _, k ->
@@ -761,6 +779,7 @@ defmodule SmartWire.Load do
   defp bad_rows(log, cols, line_map) do
     ncols = length(cols)
     names = List.to_tuple(Enum.map(cols, & &1.name))
+    types = List.to_tuple(Enum.map(cols, & &1.sql_type))
 
     log
     |> String.split(["\r\n", "\n"])
@@ -776,6 +795,7 @@ defmodule SmartWire.Load do
 
           [%{row: row, line: line_of(line_map, row),
              column: if(colno > 0 and colno <= ncols, do: elem(names, colno - 1), else: colno),
+             column_type: if(colno > 0 and colno <= ncols, do: elem(types, colno - 1)),
              type: String.trim(type), reason: String.trim(reason)}]
 
         nil ->
@@ -784,30 +804,20 @@ defmodule SmartWire.Load do
     end)
   end
 
-  @doc false
-  # The error class of an NPS bad-row reason: the text before the quoted
-  # field content ('month greater than 12, "2024-13-45"' gives 'month
-  # greater than 12').
-  def error_class(reason) do
-    part = case :binary.match(reason, ["\"", "'", "["]) do
-      {i, _} -> binary_part(reason, 0, i)
-      :nomatch -> reason
-    end
-
-    String.trim_trailing(part, " ") |> String.trim_trailing(",") |> String.trim_trailing(":") |> String.trim_trailing(" ")
-  end
-
-  # The bad rows for a WARNING or an error message: row, line, column, type
-  # and the error class, never the field content (LOG and EXCEPTION PRIVACY,
-  # review of jdbc #1117). The full server reason stays in bad_rows.
+  # The bad rows for a WARNING or an error message: row, CSV line, column
+  # and the driver's own column type, then the fixed text "refused by the
+  # server". No part of the server reason: even the text before the quoted
+  # field can hold a value ('Bad numeric value Smith in column 3'; SERVER
+  # REASON CLASS v2, julia review). The full reason stays in bad_rows and
+  # in the DEBUG line.
   @doc false
   def describe_bad(bad) do
     shown =
       bad
       |> Enum.take(10)
       |> Enum.map_join("; ", fn b ->
-        cls = error_class(b.reason)
-        "row #{b.row}#{if b.line, do: " line #{b.line}", else: ""} (column #{b.column}, #{b.type})#{if cls != "", do: ": " <> cls, else: ""}"
+        type = Map.get(b, :column_type)
+        "row #{b.row}#{if b.line, do: " line #{b.line}", else: ""} (column #{b.column}#{if type, do: ", " <> type, else: ""}): refused by the server"
       end)
 
     if length(bad) > 10, do: shown <> "; and #{length(bad) - 10} more", else: shown
@@ -863,6 +873,22 @@ defmodule SmartWire.Load do
 
   # The data file: a NEW file (O_EXCL: never an existing file or a link),
   # mode 0600 on Unix before any byte is written.
+  @write_hash {__MODULE__, :write_hash}
+
+  # One record into the data file, counted into the size and SHA-256 of what
+  # the load wrote. A failed write is an error, never a short file.
+  defp put_record(io, iodata) do
+    bin = IO.iodata_to_binary(iodata)
+
+    case IO.binwrite(io, bin) do
+      :ok -> :ok
+      {:error, why} -> raise LoadError, kind: :operational, message: "load: cannot write the data file: #{:file.format_error(why)}"
+    end
+
+    {n, ctx} = Process.get(@write_hash)
+    Process.put(@write_hash, {n + byte_size(bin), :crypto.hash_update(ctx, bin)})
+  end
+
   defp open_data_file(path, label) do
     case File.open(path, [:write, :exclusive, :binary, {:delayed_write, 65_536, 2_000}]) do
       {:ok, f} ->
@@ -958,6 +984,10 @@ defmodule SmartWire.Load do
       data = Path.join(work, "rows.txt")
       io = open_data_file(data, label)
 
+      # WINDOWS INODE 0: the size and SHA-256 of the bytes written; the
+      # driver checks the bytes that it sends to the server against them.
+      Process.put(@write_hash, {0, :crypto.hash_init(:sha256)})
+
       {sent, line_map} =
         try do
           pass2.(cols, w, io)
@@ -965,7 +995,9 @@ defmodule SmartWire.Load do
           File.close(io)
         end
 
-      execute(conn, d, version, label, qualified, cols, create_sql, data, work, sent, max_errors, line_map)
+      {size, ctx} = Process.delete(@write_hash)
+      expect = {size, :crypto.hash_final(ctx)}
+      execute(conn, d, version, label, qualified, cols, create_sql, {data, expect}, work, sent, max_errors, line_map)
     after
       remove_work_dir(work, label)
     end
@@ -986,7 +1018,7 @@ defmodule SmartWire.Load do
 
   @tag_re ~r/\AINSERT [0-9]+ ([0-9]+)\z/
 
-  defp execute(conn, d, version, label, qualified, cols, create_sql, data, work, sent, max_errors, line_map) do
+  defp execute(conn, d, version, label, qualified, cols, create_sql, {data, _} = data_expect, work, sent, max_errors, line_map) do
     options =
       d["using_options"]
       |> active(version)
@@ -1020,14 +1052,17 @@ defmodule SmartWire.Load do
         end
       end
 
-      if sent == 0, do: {0, []}, else: run_insert(c, label, qualified, cols, insert_sql, data, work, sent, max_errors, line_map, own_tx)
+      if sent == 0, do: {0, []}, else: run_insert(c, label, qualified, cols, insert_sql, data_expect, work, sent, max_errors, line_map, own_tx)
     end
 
     {inserted, bad} =
       try do
         if own_tx do
-          {:ok, r} = SmartWire.transaction(conn, body)
-          r
+          # N5: never a MatchError; transaction/2 raises or gives {:ok, r}.
+          case SmartWire.transaction(conn, body) do
+            {:ok, r} -> r
+            _ -> raise LoadError, kind: :operational, sent: sent, message: "#{label}: the transaction of the load did not commit"
+          end
         else
           body.(conn)
         end
@@ -1045,8 +1080,8 @@ defmodule SmartWire.Load do
     Logger.info("smartwire: #{label}: #{qualified}: #{sent} rows sent, #{inserted} inserted, #{result.rejected} rejected")
 
     if result.rejected > 0 do
-      # LOG PRIVACY: row, column, type and error class only; the full reason
-      # (it can quote the field) goes to DEBUG and to bad_rows.
+      # LOG PRIVACY: row, line, column and the driver's column type only; the
+      # full reason (it can hold the field) goes to DEBUG and to bad_rows.
       Logger.warning("smartwire: #{label}: #{qualified}: #{result.rejected} rows rejected (max_errors #{max_errors}): " <>
                        if(bad == [], do: "no bad row is logged", else: describe_bad(bad)))
 
@@ -1056,8 +1091,8 @@ defmodule SmartWire.Load do
     result
   end
 
-  defp run_insert(c, label, qualified, cols, insert_sql, data, work, sent, max_errors, line_map, own_tx) do
-    SmartWire.load_guard_start(data, work)
+  defp run_insert(c, label, qualified, cols, insert_sql, {data, expect}, work, sent, max_errors, line_map, own_tx) do
+    SmartWire.load_guard_start(data, work, expect)
 
     outcome =
       try do
@@ -1151,7 +1186,9 @@ defmodule SmartWire.Load do
     rows =
       cond do
         is_list(rows) -> rows
-        is_map(rows) or is_binary(rows) or rows == nil -> prog("load_rows: rows must be a list of rows")
+        # A plain map is one row, not a list of rows; a struct such as a
+        # Stream is an enumerable of rows.
+        (is_map(rows) and not is_struct(rows)) or is_binary(rows) or rows == nil -> prog("load_rows: rows must be a list of rows")
         Enumerable.impl_for(rows) != nil -> Enum.to_list(rows)
         true -> prog("load_rows: rows must be a list of rows")
       end
@@ -1245,7 +1282,7 @@ defmodule SmartWire.Load do
               end
             end)
 
-          IO.binwrite(io, [Enum.intersperse(fields, w.delim), w.end])
+          put_record(io, [Enum.intersperse(fields, w.delim), w.end])
           k
         end)
 
@@ -1324,7 +1361,7 @@ defmodule SmartWire.Load do
               end
             end)
 
-          IO.binwrite(io, [Enum.intersperse(row, w.delim), w.end])
+          put_record(io, [Enum.intersperse(row, w.delim), w.end])
           {n + 1, line_map_add(map, line)}
         end)
 

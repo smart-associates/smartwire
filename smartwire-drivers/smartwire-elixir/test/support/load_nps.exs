@@ -259,6 +259,9 @@ defmodule LoadNps do
     |> Enum.find_value(fn {{v, ty}, i} ->
       cond do
         v == nil -> nil
+        # A letters-only value comes back unquoted inside the reason (SERVER
+        # REASON CLASS v2): no prefix of the reason is safe to show.
+        ty in ["BIGINT", "INTEGER", "INT8", "INT4"] and Regex.match?(~r/\A[A-Za-z]+\z/, v) -> {i, "INT8", "Bad numeric value #{v} in column #{i}"}
         ty in ["BIGINT", "INTEGER", "INT8", "INT4"] and not Regex.match?(~r/\A-?[0-9]+\z/, v) -> {i, "INT8", "bad integer, \"#{v}\""}
         ty == "DATE" and not match?({:ok, _}, Date.from_iso8601(v)) -> {i, "DATE", "month greater than 12, \"#{v}\""}
         true -> nil

@@ -879,9 +879,10 @@ defmodule SmartWire do
   # `dir` (both in their normal form). load_guard_end/0 ends it and returns
   # %{served: true when the server read the file to its end, log: the .nzlog
   # text}.
-  def load_guard_start(file, dir),
+  # `expect` is {size, sha256} of the bytes that the load wrote, or nil.
+  def load_guard_start(file, dir, expect \\ nil),
     do: Process.put({__MODULE__, :load_guard}, %{file: normal_path(file), dir: normal_path(dir), served: false,
-                                                 log: [], log_bytes: 0, log_over: false})
+                                                 log: [], log_bytes: 0, log_over: false, expect: expect})
 
   @doc false
   # The real path of a directory that exists (for the load work directory).
@@ -898,7 +899,8 @@ defmodule SmartWire do
   @doc """
   Load rows from memory into a table (CATALOG-AND-LOAD.md section 7).
   Returns `{:ok, %SmartWire.LoadResult{}}` or `{:error, exception}`
-  (`SmartWire.LoadError`, or `SmartWire.Error` from the catalog).
+  (`SmartWire.LoadError`, `SmartWire.Error` from the catalog, or the
+  exception of your own enumerable). It never raises.
 
       {:ok, r} = SmartWire.load_rows(conn, "orders", [[1, "a"], [2, "b"]], columns: ["id", "name"])
       r.inserted
@@ -953,10 +955,19 @@ defmodule SmartWire do
   @doc "As `load_csv/4`, but it returns the result and raises on failure."
   def load_csv!(conn, table, path, opts \\ []), do: SmartWire.Load.load_csv(conn, table, path, opts)
 
+  # N5 (review of #1119): the non-bang load returns {:error, _} for every
+  # failure, never a raise. A driver error is returned as it is; any other
+  # exception too (for example one from the caller's own enumerable). An exit
+  # or a throw becomes a LoadError with no detail in the message (the detail
+  # can hold a value); the detail goes to DEBUG.
   defp load_call(fun) do
     {:ok, fun.()}
   rescue
-    e in [SmartWire.LoadError, Error] -> {:error, e}
+    e -> {:error, e}
+  catch
+    kind, why ->
+      Logger.debug(fn -> "smartwire: load: #{kind}: #{inspect(why)}" end)
+      {:error, SmartWire.LoadError.exception(kind: :operational, message: "load: the load stopped with #{kind}")}
   end
 
   @doc "As `execute/2`, but it returns the count and raises `SmartWire.Error` on failure (#817)."
@@ -1898,6 +1909,8 @@ defmodule SmartWire do
   # SET "DATESTYLE" TO 'SQL' and SET "datestyle" TO 'SQL'. So this check reads
   # a double-quoted word by its content ("" is one quote), without regard to
   # case, as well as the plain word.
+  @datestyle_re ~r/\bSET\s+((SESSION|LOCAL)\s+)?(DATESTYLE\b|"DATESTYLE")/i
+
   def sets_datestyle?(sql) when is_binary(sql) do
     sql
     |> lex(Map.put(new_stmt(), :qwords, true), [])
@@ -1907,10 +1920,44 @@ defmodule SmartWire do
       _ -> false
     end)
   catch
-    :unknown -> Regex.match?(~r/\bSET\s+((SESSION|LOCAL)\s+)?(DATESTYLE\b|"DATESTYLE")/i, sql)
+    # (review of #1119) The fallback must see SET/**/DATESTYLE and
+    # SET --c<CR>"datestyle" too: it checks the raw text and the text with
+    # every comment made a blank. Either match refuses (the check may refuse
+    # too much, never too little).
+    :unknown -> Enum.any?([sql, blank_comments(sql, [])], &Regex.match?(@datestyle_re, &1))
   end
 
   def sets_datestyle?(_sql), do: false
+
+  # The text with each comment replaced by one blank, left to right: '--'
+  # ends at CR or LF, '/* */' nests, and a '...' or "..." literal is copied
+  # as it is (a '--' inside it starts no comment). Text that does not end
+  # (a comment or a literal) runs to the end; nothing throws.
+  @doc false
+  def blank_comments(<<>>, acc), do: acc |> Enum.reverse() |> IO.iodata_to_binary()
+
+  def blank_comments(<<"--", r::binary>>, acc) do
+    case split_line_end(r) do
+      {_comment, eol, rest} -> blank_comments(rest, [eol, " " | acc])
+      {_comment} -> blank_comments(<<>>, [" " | acc])
+    end
+  end
+
+  def blank_comments(<<"/*", r::binary>>, acc), do: blank_comments(skip_block_soft(r, 1) || <<>>, [" " | acc])
+
+  def blank_comments(<<q, r::binary>>, acc) when q in [?', ?"] do
+    rest = skip_quoted_soft(r, q)
+    blank_comments(rest, [<<q>> <> binary_part(r, 0, byte_size(r) - byte_size(rest)) | acc])
+  end
+
+  def blank_comments(<<c, r::binary>>, acc), do: blank_comments(r, [<<c>> | acc])
+
+  # After the opening quote: the rest after the closing quote ('' or "" is
+  # one quote inside), or <<>> when the literal does not end.
+  defp skip_quoted_soft(<<>>, _q), do: <<>>
+  defp skip_quoted_soft(<<q, q, r::binary>>, q), do: skip_quoted_soft(r, q)
+  defp skip_quoted_soft(<<q, r::binary>>, q), do: r
+  defp skip_quoted_soft(<<_, r::binary>>, q), do: skip_quoted_soft(r, q)
 
   defp datestyle_word?("DATESTYLE"), do: true
   defp datestyle_word?({:quoted, name}), do: ascii_upcase(name) == "DATESTYLE"
@@ -3904,6 +3951,15 @@ defmodule SmartWire do
       # 'I' (EmptyQueryResponse) has an int32 length (1) and a NUL body,
       # like every standard message (brief rule A)
       r == ?I -> read_body(conn); drain_to_ready(conn)
+      # DRAIN TYPES (perl #1120 and elixir #1119 reviews): after an 'E' (or a
+      # cancel) a load can still send 'e' (a log file) and 'x' (parser abort).
+      # Neither is a length-framed message: read 'e' through the log-file
+      # receive (the load guard keeps the .nzlog in memory and discards the
+      # rest; outside a load the #523 rules apply) and 'x' with its 4 bytes.
+      # Read as a length, they block or desync the stream, and the #188 path
+      # then cancels and closes the socket mid-answer.
+      r == ?e -> ext_receive_log_file(conn); drain_to_ready(conn)
+      r == ?x -> read_n(conn, 4); drain_to_ready(conn)
       true ->
         body = read_body(conn)
         if r == ?C, do: on_tag(conn, body |> :binary.split(<<0>>) |> hd())
@@ -4304,6 +4360,18 @@ defmodule SmartWire do
   defp windows_os?, do: match?({:win32, _}, Process.get({__MODULE__, :ext_test_os}, :os.type()))
 
   defp ext_load_open(conn, path, block_size, sent_name) do
+    ext_test_hook(:load_open, path)
+    # WINDOWS INODE 0 (review of #1119): Erlang gives inode 0 for every file
+    # on Windows, so the same-file checks of open_ext_file prove nothing
+    # there. For the load's own file the driver has a proof that does not
+    # need an inode: it sends the file and checks that the bytes it sent have
+    # the size and the SHA-256 of the bytes that the load wrote. On a
+    # mismatch it sends EXTAB_ERROR, not DONE, so the server fails the
+    # statement and nothing is loaded. This proves what the server got; it
+    # does not prove which file name the bytes came from (in the 0700 work
+    # directory that only the driver's user can write).
+    expect = with %{expect: {_, _} = e} <- Process.get({__MODULE__, :load_guard}), do: e
+
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     case open_ext_file(conn, path, [:read, :binary], true) do
@@ -4315,17 +4383,32 @@ defmodule SmartWire do
 
         result =
           try do
-            stream_file(conn, f, block_size)
+            stream_file(conn, f, block_size, if(expect, do: {0, :crypto.hash_init(:sha256)}))
           after
             if st, do: :atomics.put(st, 12, 0)
           end
 
         File.close(f)
+
+        result =
+          case {result, expect} do
+            {{:ok, {n, ctx}}, {size, sha}} ->
+              if n == size and :crypto.hash_final(ctx) == sha,
+                do: :ok,
+                else: {:error, {:policy, "the file that the server read is not the file that the load wrote (size or SHA-256 differ)"}}
+
+            {{:ok, _}, _} -> :ok
+            {other, _} -> other
+          end
+
         case result do
           :ok ->
             transport_send(conn, <<@extab_done::signed-32>>)
             # The load guard: the server read the helper's file to its end.
             if g = Process.get({__MODULE__, :load_guard}), do: Process.put({__MODULE__, :load_guard}, %{g | served: true})
+
+          {:error, {:policy, _} = reason} ->
+            ext_load_fail(conn, reason, sent_name)
 
           {:error, reason} ->
             ext_load_fail(conn, reason, path)
@@ -4339,13 +4422,16 @@ defmodule SmartWire do
     end
   end
 
-  defp stream_file(conn, f, block_size) do
+  # {:ok, acc} at the end of the file; acc is nil, or {bytes, sha256 state}
+  # of what was sent.
+  defp stream_file(conn, f, block_size, acc) do
     case IO.binread(f, block_size) do
-      :eof -> :ok
+      :eof -> {:ok, acc}
       {:error, reason} -> {:error, reason}
       data ->
         transport_send(conn, <<@extab_data::signed-32, byte_size(data)::signed-32>> <> data)
-        if byte_size(data) == block_size, do: stream_file(conn, f, block_size), else: :ok
+        acc = with {n, ctx} <- acc, do: {n + byte_size(data), :crypto.hash_update(ctx, data)}
+        if byte_size(data) == block_size, do: stream_file(conn, f, block_size, acc), else: {:ok, acc}
     end
   end
 
@@ -4680,8 +4766,11 @@ defmodule SmartWire do
     end
   end
 
-  defp same_file?(a, b),
-    do: a.type == b.type and a.inode == b.inode and a.major_device == b.major_device
+  # A test can set inode 0 on both sides, as Erlang gives on Windows.
+  defp same_file?(a, b) do
+    {ia, ib} = if Process.get({__MODULE__, :ext_test_inode0}), do: {0, 0}, else: {a.inode, b.inode}
+    a.type == b.type and ia == ib and a.major_device == b.major_device
+  end
 
   # Unload and log open: a refusal goes to the null device, as a containment
   # refusal does; the statement fails at ReadyForQuery.
@@ -5410,7 +5499,7 @@ defmodule SmartWire do
 
   defp read_n_now(conn, n) do
     case sock_read(conn, n) do
-      {:ok, data} when byte_size(data) == n -> data
+      {:ok, data} when byte_size(data) == n -> idle_after_abort(); data
       {:ok, data} -> data <> read_n(conn, n - byte_size(data))
       {:error, :timeout} -> on_timeout(conn, n)
       {:error, why} -> raise Error, message: "recv: #{inspect(why)}"
@@ -5465,6 +5554,21 @@ defmodule SmartWire do
 
       true ->
         raise Error, message: "recv: :timeout"
+    end
+  end
+
+  # N1 (review of #1119): after a parser abort 'x' the server still sends the
+  # log files ('e') and then 'E' and 'Z'. While data arrives the guard waits:
+  # each read moves the deadline and the half-time cancel on, so a large
+  # .nzlog is never cancelled mid-stream. Only a server that goes quiet for
+  # half the drain time gets the cancel. Once a cancel has gone out (no
+  # resend time left) the deadline stays fixed.
+  defp idle_after_abort do
+    if Process.get({__MODULE__, :ext_abort}) && Process.get({__MODULE__, :resend_at}) &&
+         !Process.get({__MODULE__, :ext_load_err}) do
+      now = System.monotonic_time(:millisecond)
+      Process.put({__MODULE__, :deadline}, now + drain_ms())
+      Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
     end
   end
 

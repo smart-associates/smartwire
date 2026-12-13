@@ -107,6 +107,31 @@ defmodule LoadGuardB2Test do
     check("UNLOAD the connection still works", match?({:ok, _}, SmartWire.query(c, "SELECT 1")))
     LoadNps.set(ag, unload: nil)
 
+    # ---- WINDOWS INODE 0 (review of #1119): with inode 0 on both sides (as
+    # Erlang gives on Windows) the same-file checks prove nothing. The file
+    # is swapped between the write and the server's read; the size and
+    # SHA-256 of the bytes sent must fail the load, never load the swap.
+    Process.put({SmartWire, :ext_test_inode0}, true)
+
+    Process.put({SmartWire, :ext_test_hook}, fn
+      :load_open, path ->
+        tmp = path <> ".swap"
+        File.write!(tmp, "999\n")
+        File.rename!(tmp, path)
+
+      _, _ ->
+        :ok
+    end)
+
+    e = guarded("INODE0", 30_000, fn -> err!(fn -> SmartWire.load_rows!(c, "icx_g_swap", [[1]], columns: [{"id", "BIGINT"}]) end) end)
+    Process.delete({SmartWire, :ext_test_hook})
+    check("INODE0 a swapped load file fails the load", match?(%LoadError{}, e) and e.message =~ "not the file that the load wrote", inspect(e))
+    check("INODE0 the swapped rows are not loaded and the table does not stay", not Map.has_key?(LoadNps.tables(ag), {"ADMIN", "ICX_G_SWAP"}))
+    check("INODE0 the connection still works", match?({:ok, _}, SmartWire.query(c, "SELECT 1")) and SmartWire.transaction_status(c) == :idle)
+    {:ok, r} = SmartWire.load_rows(c, "icx_g_noswap", [[1], [2]], columns: [{"id", "BIGINT"}])
+    check("INODE0 the same load with no swap still loads (inode 0 is not refused)", r.inserted == 2, inspect(r))
+    Process.delete({SmartWire, :ext_test_inode0})
+
     # outside a load the guard is off: the old unload path is unchanged
     check("GUARD is off after the load", Process.get({SmartWire, :load_guard}) == nil)
 
@@ -222,6 +247,67 @@ defmodule LoadGuardB2Test do
     check("ABORT 'x' and 'Z' with no 'E' is an error, never success", m =~ "parser abort", m)
     check("ABORT the connection stays usable after it", match?({:ok, _}, SmartWire.query(c3, "SELECT 1")))
     SmartWire.close(c3)
+
+    # ---- DRAIN AFTER 'E' (elixir #1119 review): the drain after a server
+    # error reads 'e' (a log file) and 'x' (4 bytes, here not zero) in their
+    # real layouts. Read as length-framed messages, 'e' blocks the drain and
+    # 'x' desyncs it; the #188 path then cancels and closes mid-answer.
+    logd2 = Path.join(root, "pe")
+    File.mkdir_p!(logd2)
+
+    {port4, st4} = start(fn
+      "LOAD e after E" -> {:send, err("boom e") <> LoadNps.log_frame(logd2, "T2", 1, "late log\n")}
+      "LOAD x after E" -> {:send, err("boom x") <> "x" <> <<0xFF, 0xFF, 0xFF, 0xFF, 7::32>>}
+      _ -> {:send, select1("1")}
+    end)
+
+    {:ok, c4} = connect(port4)
+
+    for {q, word} <- [{"LOAD e after E", "boom e"}, {"LOAD x after E", "boom x"}] do
+      clear(st4)
+      r = guarded("DRAIN #{q}", 15_000, fn -> SmartWire.query(c4, q) end)
+      check("DRAIN #{q}: the server error comes back", match?({:error, m} when is_binary(m), r) and elem(r, 1) =~ word, inspect(r))
+      check("DRAIN #{q}: no cancel is sent", "CANCEL" not in seen(st4), inspect(seen(st4)))
+      check("DRAIN #{q}: the connection stays open and usable", SmartWire.open?(c4) and
+              match?({:ok, %{rows: [["1"]]}}, SmartWire.query(c4, "SELECT 1")))
+    end
+
+    check("DRAIN the log file of the 'e' after 'E' is written (no load guard)", File.read(Path.join(logd2, "T2.nzlog")) == {:ok, "late log\n"})
+    SmartWire.close(c4)
+
+    # ---- N1 IDLE DEADLINE after 'x': a slow .nzlog that takes longer than
+    # the drain time in total (but is never quiet for half of it) is read to
+    # 'Z' with no cancel. Drain time 2 s here; 6 chunks 600 ms apart.
+    Application.put_env(:smart_wire, :cancel_drain_ms, 2_000)
+    logd3 = Path.join(root, "pi")
+    File.mkdir_p!(logd3)
+    marker = <<0xFF, 0xFF, 0xFF, 0xFF>>
+
+    {port5, st5} = start(fn
+      "LOAD slow log" ->
+        {:exchange, "x" <> marker <> <<5::32>> <> "e" <> marker <> <<byte_size(logd3)::32>> <> logd3 <> "T3" <> <<0, 1::32>>,
+         fn sock ->
+           for i <- 1..6 do
+             Process.sleep(600)
+             :gen_tcp.send(sock, <<6::32>> <> "line#{i}\n")
+           end
+
+           :gen_tcp.send(sock, <<0::32>> <> err("External Table : count of bad input rows reached maxerrors limit") <> z())
+         end}
+
+      _ ->
+        {:send, select1("1")}
+    end)
+
+    {:ok, c5} = connect(port5)
+    clear(st5)
+    r = guarded("N1 idle", 20_000, fn -> SmartWire.query(c5, "LOAD slow log") end)
+    Application.delete_env(:smart_wire, :cancel_drain_ms)
+    check("N1 a slow log after 'x' is read to the server error", match?({:error, m} when is_binary(m), r) and elem(r, 1) =~ "maxerrors limit", inspect(r))
+    check("N1 no cancel goes out while the log still arrives", "CANCEL" not in seen(st5), inspect(seen(st5)))
+    check("N1 the whole log is written", File.read(Path.join(logd3, "T3.nzlog")) == {:ok, Enum.map_join(1..6, &"line#{&1}\n")})
+    check("N1 the connection stays usable", match?({:ok, _}, SmartWire.query(c5, "SELECT 1")))
+    SmartWire.close(c5)
 
     # ---- WINDOWS PATHS and CONTAINMENT (the OS is set by the test)
     Process.put({SmartWire, :ext_test_os}, {:unix, :linux})
