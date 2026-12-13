@@ -169,7 +169,7 @@
     "schema": "S",
     "view": "V"
    },
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
    "values": [
     "S",
     "V"
@@ -522,7 +522,7 @@
     "schema": "S",
     "view": "V"
    },
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
    "values": [
     "S",
     "V"

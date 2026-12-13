@@ -620,8 +620,17 @@ print(catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 Rules:
 
 - Each row is a dict. The keys are the lower-case column names of the query.
-- A name is the name as NPS stores it. An unquoted name is upper case. A
-  quoted name keeps its case. The module does not fold the case.
+- A name reads as an SQL statement reads it. A plain name folds to the
+  `identifier_case` of the server (`UPPERCASE` on NPS 7.2 and NPS 11.2), so
+  `columns(conn, "orders", "admin")` finds ORDERS in ADMIN. A name in
+  double quotes keeps its case: `'"MixedCase"'` finds MixedCase, and a
+  doubled `""` is one quote. A name that starts with a double quote must
+  end with one. The fold works on each character on its own and keeps a
+  character that has no single-character form (NPS stores `icx_straße` as
+  `ICX_STRAßE`). The same rule holds for each name and each LIKE pattern
+  of every named function. The module reads `identifier_case` once for each
+  connection, with the query `identifier_case` of the file. The generic
+  `query()` does not fold: it takes a name as NPS stores it.
 - A pattern is a LIKE pattern: `_` matches one character and `%` matches
   any text. `None` matches every name. Use `escape_like()` for an exact
   name: `catalog.tables(conn, catalog.escape_like("MY_TABLE"))`.
@@ -671,9 +680,10 @@ DDL export:
 - The export holds these six kinds only. It does not export functions,
   aggregates, libraries or materialized views. A schema that holds them is
   not an error.
-- A schema that does not exist raises `ObjectNotFoundError`. NPS keeps a
-  name in upper case unless it was quoted, so `export_ddl(conn, "admin")`
-  raises: give `"ADMIN"`.
+- A schema that does not exist raises `ObjectNotFoundError`. A plain name
+  folds first, so `export_ddl(conn, "admin")` exports ADMIN on an UPPERCASE
+  system. A quoted name keeps its case, so `export_ddl(conn, '"admin"')`
+  raises on such a system.
 - `objects` is a list of kinds; the case of a kind does not matter. A plain
   string, an empty list or an unknown kind raises `CatalogError`.
 - A listed object that a rule refuses, or that another session drops

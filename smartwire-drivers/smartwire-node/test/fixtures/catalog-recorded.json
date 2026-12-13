@@ -1486,7 +1486,8 @@
      "VIEWNAME",
      "OWNER",
      "DESCRIPTION",
-     "DEFINITION"
+     "DEFINITION",
+     "OBJTYPE"
     ],
     "rows": [
      [
@@ -1495,10 +1496,11 @@
       "I970C_V",
       "OWNER3",
       null,
-      "SELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);"
+      "SELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);",
+      "VIEW"
      ]
     ],
-    "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+    "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
     "values": [
      "ADMIN",
      "I970C_V"
@@ -3311,7 +3313,8 @@
      "VIEWNAME",
      "OWNER",
      "DESCRIPTION",
-     "DEFINITION"
+     "DEFINITION",
+     "OBJTYPE"
     ],
     "rows": [
      [
@@ -3320,10 +3323,11 @@
       "I970C_V",
       "OWNER2",
       null,
-      "SELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);"
+      "SELECT I970C_T.\"ID\", I970C_T.\"NAME\" FROM ADMIN.I970C_T WHERE (I970C_T.AMT > '0'::NUMERIC);",
+      "VIEW"
      ]
     ],
-    "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+    "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
     "values": [
      "ADMIN",
      "I970C_V"

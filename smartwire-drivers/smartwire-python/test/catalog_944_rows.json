@@ -11,6 +11,15 @@
    ]
   },
   {
+   "key": "identifier_case",
+   "params": {},
+   "rows": [
+    {
+     "identifier_case": "UPPERCASE"
+    }
+   ]
+  },
+  {
    "key": "table",
    "params": {
     "relation": "I944_PARENT",
@@ -816,7 +825,8 @@
      "description": "issue 944 view",
      "owner": "OWNER",
      "schema": "ADMIN",
-     "viewname": "I944_V"
+     "viewname": "I944_V",
+     "objtype": "VIEW"
     }
    ]
   },
@@ -833,7 +843,8 @@
      "description": null,
      "owner": "OWNER",
      "schema": "ADMIN",
-     "viewname": "I944_vMixed"
+     "viewname": "I944_vMixed",
+     "objtype": "VIEW"
     }
    ]
   },
