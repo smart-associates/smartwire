@@ -30,6 +30,7 @@ import re
 import shutil
 import sys
 import tempfile
+import uuid
 from typing import Any, Dict, List, Optional
 
 try:
@@ -51,6 +52,8 @@ except ImportError:  # dev-checkout convenience
             "smartwire-singer needs the smartwire_async package, which is not installed. "
             "Install it with: pip install smartwire-async"
         ) from None
+
+import smartwire_async.load  # noqa: E402,F401  the bulk load (contract 7.1)
 
 try:
     from . import _sigterm
@@ -211,110 +214,10 @@ def _bind(col: str, typ: str, v: Any) -> Any:
     return v
 
 
-# #991: the text width of the external-table field of each non-text column
-# type. The server casts the text to the column type, as it cast the INSERT
-# literal before. The widths are tight: NPS limits the row of the external
-# table to 65535 bytes too, and wide fields (120 for each NUMERIC) made a
-# stream with long strings and many numbers pass that limit. A value that
-# is longer than its field raises before the load, with no value in the
-# text. bigint: "-9223372036854775808"; boolean: "false"; date:
-# "0044-03-15 BC"; timestamp: "0044-03-15 10:00:00.123456789 BC".
-_FIELD_WIDTH = {"bigint": 20, "integer": 11, "smallint": 6, "boolean": 5, "date": 16,
-                "timestamp": 32, "float": 32, "double precision": 32, "real": 32}
-_NULL_TOKEN = "NULL"
-
-
-def _field_text(col: str, v: Any) -> str:
-    """#991: one value as its field of the load file, in the text that the
-    INSERT literal held before. NPS reads '\\' before '|', '\\', LF and CR
-    as the character itself, and the NULL token without regard to case, so
-    a string equal to it gets a '\\' in front (measured on NPS 7.2 and 11.2)."""
-    if v is None:
-        return _NULL_TOKEN
-    if isinstance(v, bool):
-        s = "true" if v else "false"
-    elif isinstance(v, int):
-        s = int.__repr__(v)
-    elif isinstance(v, float):
-        if v != v or v in (float("inf"), float("-inf")):
-            raise ValueError(f"column {col}: a value is NaN or infinite, not a finite number")
-        s = float.__repr__(v)
-    elif isinstance(v, (dict, list)):
-        s = json.dumps(v, ensure_ascii=False, allow_nan=False)
-    elif isinstance(v, _decimal.Decimal):
-        if not v.is_finite():
-            # NaN and Infinity have no NPS NUMERIC form: fail before the load.
-            raise ValueError(f"column {col}: a decimal value is NaN or infinite, not a"
-                             " finite number")
-        # "f": never the exponent form ("1E+5"), which is longer than the
-        # field and which the server may refuse.
-        s = format(v, "f")
-    elif isinstance(v, (str, _dt.date, _dt.time)):
-        s = str(v)
-    else:
-        raise ValueError(f"column {col}: unsupported value type {type(v).__name__}")
-    if "\0" in s:
-        # NPS cannot store a NUL character; the INSERT path refused it too.
-        raise ValueError(f"column {col}: value contains a NUL character")
-    if s.upper() == _NULL_TOKEN:
-        return "\\" + s
-    return (s.replace("\\", "\\\\").replace("|", "\\|")
-            .replace("\n", "\\\n").replace("\r", "\\\r"))
-
-
-def _field_type(typ: str) -> str:
-    """#991: the external-table column type that carries a column's text."""
-    if typ.startswith("nvarchar("):
-        return typ
-    m = re.match(r"^numeric\((\d+),(\d+)\)$", typ)
-    if m:
-        # The digits, a sign, a decimal point and a leading "0".
-        return "varchar(%d)" % (int(m.group(1)) + 3)
-    return "varchar(%d)" % _FIELD_WIDTH[typ]
-
-
-def _sql_text(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"
-
-
 # Row values can hold personal or secret data, and an error text goes to the
 # logs of the pipeline. So no error or log text of a load quotes a value.
-# The .nzlog file of NPS gives each reject as
-#   1: 2(22) [2, VARCHAR(20)] text field too long for column, "SECRET..."[O]
-# (measured on NPS 7.2 and 11.2): the input row, the field, its declaration
-# and the reason, then the consumed text. Only the parts before the text
-# are used. The .nzbad file holds the rejected rows themselves: it is never
-# read.
-_NZLOG_REJECT = re.compile(
-    r'^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([A-Za-z0-9_(), ]{1,40})\]\s+'
-    r'([A-Za-z][A-Za-z0-9 _()/.:-]{0,120}?),\s+"', re.M)
-_NZLOG_BAD_COUNT = re.compile(r"number of bad records:\s+(\d+)")
-
-
-def _reject_report(batch_dir: str) -> str:
-    """#991: the counts and the first reject of the .nzlog file, with no
-    row content. An unreadable log is said, never hidden."""
-    try:
-        names = sorted(f for f in os.listdir(batch_dir) if ".nzlog" in f)
-    except OSError as e:
-        return f"; the reject log cannot be read ({type(e).__name__})"
-    for f in names:
-        try:
-            with open(os.path.join(batch_dir, f), encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-        except OSError as e:
-            return f"; the reject log cannot be read ({type(e).__name__})"
-        parts = []
-        count = _NZLOG_BAD_COUNT.findall(text)
-        if count:
-            parts.append(f"NPS rejected {count[-1]} row(s)")
-        m = _NZLOG_REJECT.search(text)
-        if m:
-            parts.append(f"first reject: input row {m.group(1)} of the batch, field"
-                         f" {m.group(2)} ({m.group(3)}): {m.group(4)}")
-        if parts:
-            return "; " + "; ".join(parts)
-    return "; NPS wrote no reject details"
+# The bulk load of smartwire_async builds the reject report itself, with the
+# same rule (contract section 7.5, rule 8).
 
 
 def _server_text(e: Exception) -> str:
@@ -372,6 +275,7 @@ class Target:
         # #991: the load files go below work_dir, one directory per batch.
         # The connection must accept files there (local_data_dir).
         self._work = work_dir
+        self._split(self._prefix + "x")      # a prefix the load cannot take fails at once
 
     def _qualified(self, name: str) -> str:
         # Netezza folds unquoted identifiers to upper case; keep tables
@@ -466,72 +370,107 @@ class Target:
         await self._load(st, rows)
         st.batch = []
 
-    async def _load(self, st: _Stream, rows: List[List[Any]]) -> None:
-        """#991: load the rows with ONE external-table statement (two more
-        for a keyed stream). The row count that the server reports must
-        equal len(rows): a lost row raises, never reads as a good load."""
-        if self._work is None:
-            raise RuntimeError("target-smartwire: no work directory for the load files")
-        batch_dir = tempfile.mkdtemp(prefix="batch_", dir=self._work)
-        try:
-            path = os.path.join(batch_dir, "rows.dat")
-            fields = [(f"X{i + 1}", _field_type(st.types[c])) for i, c in enumerate(st.cols)]
-            with open(path, "w", encoding="utf-8", newline="\n") as fh:
-                for row in rows:
-                    texts = []
-                    for (name, ftype), c, v in zip(fields, st.cols, row):
-                        t = _field_text(c, v)
-                        if ftype.startswith("varchar(") and len(t) > int(ftype[8:-1]):
-                            raise ValueError(f"column {c}: value of {len(t)} characters is "
-                                             f"too long for {st.types[c]}")
-                        texts.append(t)
-                    fh.write("|".join(texts) + "\n")
-            # CTRLCHARS: without it NPS rejects a string with a control
-            # character (codes 1-31 except TAB, LF, CR), which the INSERT
-            # path stored (measured on NPS 7.2 and 11.2).
-            ext = ("EXTERNAL %s (%s) USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\'"
-                   " NULLVALUE '%s' CTRLCHARS 'TRUE' MAXERRORS 1 LOGDIR %s)"
-                   % (_sql_text(path), ", ".join(f"{n} {t}" for n, t in fields), _NULL_TOKEN,
-                      _sql_text(batch_dir)))
-            collist = ", ".join(_col(c) for c in st.cols)
-            if not st.keys:
-                await self._count(f"INSERT INTO {st.table} ({collist}) SELECT * FROM {ext}",
-                                  len(rows), st, batch_dir)
-                return
-            stage = "SW_SINGER_STAGE"
-            await self._conn.execute(
-                f"CREATE TEMP TABLE {stage} ("
-                + ", ".join(f"{n} {st.types[c]}" for (n, _), c in zip(fields, st.cols)) + ")")
-            try:
-                await self._count(f"INSERT INTO {stage} SELECT * FROM {ext}", len(rows), st,
-                                  batch_dir)
-                xs = {c: n for (n, _), c in zip(fields, st.cols)}
-                match = " AND ".join(f"{stage}.{xs[k]} = {st.table}.{_col(k)}" for k in st.keys)
-                await self._conn.execute(
-                    f"DELETE FROM {st.table} WHERE EXISTS (SELECT 1 FROM {stage} WHERE {match})")
-                await self._count(f"INSERT INTO {st.table} ({collist}) SELECT "
-                                  + ", ".join(n for n, _ in fields) + f" FROM {stage}",
-                                  len(rows), st, batch_dir)
-            finally:
-                # The public flag of the driver: a DROP inside a failed
-                # transaction fails too and hides the load error.
-                if not self._conn.transaction_failed:
-                    await self._conn.execute(f"DROP TABLE {stage}")
-        finally:
-            shutil.rmtree(batch_dir, ignore_errors=True)
+    @staticmethod
+    def _split(name: str):
+        """The (schema, table) pair of a name that carries the schema prefix.
+        The bulk load takes them apart. The split is at the last dot that is
+        outside double quotes, so a quoted schema ("My Schema". or "a.b".)
+        stays whole; a prefix with no dot is part of the table name. The
+        bulk load takes one schema name only: a database part (DB.SCHEMA.)
+        has no place in its call, so it fails here with a clear text."""
+        def last_dot(text):
+            quoted, cut = False, -1
+            for i, ch in enumerate(text):
+                if ch == '"':
+                    quoted = not quoted
+                elif ch == "." and not quoted:
+                    cut = i
+            return cut
+        cut = last_dot(name)
+        if cut < 0:
+            return None, name
+        schema, table = name[:cut], name[cut + 1:]
+        if last_dot(schema) >= 0:
+            raise ValueError(f"schema prefix {schema + '.'!r}: the bulk load takes one schema "
+                             "name, with no database part (DB.SCHEMA.); name the schema only")
+        return schema, table
 
-    async def _count(self, sql: str, want: int, st: _Stream, batch_dir: str) -> None:
+    async def _load(self, st: _Stream, rows: List[List[Any]]) -> None:
+        """Load the rows with the bulk load of smartwire_async (contract
+        section 7.1 and 7.5), inside the open transaction of the run. The
+        bulk load never commits there, and a failure marks the transaction
+        failed, so the rollback of the run still removes every row. The
+        row count that the server reports must equal len(rows): a lost row
+        raises, never reads as a good load. A keyed stream loads into a
+        stage table first, then replaces the rows with the same key."""
+        # The bulk load takes only the plain value kinds. A JSON object or
+        # array goes in as its JSON text, as before.
+        rows = [[json.dumps(v, ensure_ascii=False, allow_nan=False)
+                 if isinstance(v, (dict, list)) else v for v in row] for row in rows]
+        schema, table = self._split(st.table)
+        # The external DATE and TIMESTAMP types of NPS refuse a BC value
+        # ('0044-03-15 BC'), which the old load accepted as text and cast.
+        # The stage holds these columns as text, and the INSERT casts them
+        # (measured on NPS 11.2 and 7.2, Issue #444 BC dates).
+        dated = [c for c in st.cols if st.types[c] in ("date", "timestamp")]
+        if not st.keys and not dated:
+            await self._bulk(st, schema, table, rows, None)
+            return
+        # Quoted, in upper case: the stage is the same table for the load and
+        # for the SQL below, whatever identifier case the server folds to.
+        stage = '"SW_SINGER_STAGE_%s"' % uuid.uuid4().hex[:12].upper()
+        # A real table, created in this transaction: a rollback removes it.
+        await self._bulk(st, schema, stage, rows, [
+            (_col(c), "nvarchar(40)" if c in dated else st.types[c]) for c in st.cols])
+        quoted = f"{schema}.{stage}" if schema else stage
         try:
-            res = await self._conn.query(sql)
+            if st.keys:
+                def mine(k):
+                    return (f"CAST({quoted}.{_col(k)} AS {st.types[k]})" if k in dated
+                            else f"{quoted}.{_col(k)}")
+                match = " AND ".join(f"{mine(k)} = {st.table}.{_col(k)}" for k in st.keys)
+                await self._stmt(st, f"DELETE FROM {st.table} WHERE EXISTS "
+                                     f"(SELECT 1 FROM {quoted} WHERE {match})")
+            collist = ", ".join(_col(c) for c in st.cols)
+            picks = ", ".join(f"CAST({_col(c)} AS {st.types[c]})" if c in dated else _col(c)
+                              for c in st.cols)
+            res = await self._stmt(
+                st, f"INSERT INTO {st.table} ({collist}) SELECT {picks} FROM {quoted}")
+            self._check_count(st, len(rows), getattr(res, "update_count", -1))
+        finally:
+            # The public flag of the driver: a DROP inside a failed
+            # transaction fails too and hides the load error.
+            if not self._conn.transaction_failed:
+                await self._conn.execute(f"DROP TABLE {quoted}")
+
+    async def _bulk(self, st: _Stream, schema, table, rows, columns) -> None:
+        # Quoted upper-case names, as the CREATE TABLE of the stream wrote them.
+        names = columns if columns is not None else [_col(c) for c in st.cols]
+        try:
+            # max_errors=0: the first bad row fails the load, as before.
+            res = await smartwire_async.load.load_rows(
+                self._conn, table, rows, columns=names, schema=schema,
+                create="if_missing" if columns is not None else "never", max_errors=0)
         except Exception as e:
             # "from None": the cause holds the server text with the value,
             # and the traceback in the log would show it.
-            raise RuntimeError(f"stream {st.table}: the load of {want} rows failed: "
-                               f"{_server_text(e)}{_reject_report(batch_dir)}") from None
-        got = getattr(res, "update_count", -1)
+            raise RuntimeError(f"stream {st.table}: the load of {len(rows)} rows failed: "
+                               f"{_server_text(e)}") from None
+        self._check_count(st, len(rows), res.inserted)
+
+    async def _stmt(self, st: _Stream, sql: str):
+        """A statement of the keyed or dated path. The CAST of a bad date text
+        fails on the server, and its error text quotes the value. Same rule as
+        _bulk: cut the text, and drop the cause with "from None"."""
+        try:
+            return await self._conn.query(sql)
+        except Exception as e:
+            raise RuntimeError(f"stream {st.table}: the load failed: {_server_text(e)}") from None
+
+    @staticmethod
+    def _check_count(st: _Stream, want: int, got: int) -> None:
         if got != want:
-            raise RuntimeError(f"stream {st.table}: the load wrote {got} rows, not {want}"
-                               f"{_reject_report(batch_dir)}")
+            raise RuntimeError(f"stream {st.table}: the load wrote {got} rows, not {want}")
 
     async def flush_all(self) -> None:
         for st in self._streams.values():

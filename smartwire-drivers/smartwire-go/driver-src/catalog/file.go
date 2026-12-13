@@ -28,6 +28,9 @@ var shippedFile []byte
 type File struct {
 	queries    []*queryRow
 	objects    []*ddlObject
+	export     []*exportRow
+	check      *schemaCheck
+	folds      *foldSpec
 	terminator string
 }
 
@@ -96,6 +99,18 @@ type ddlObject struct {
 	Clauses      map[string]clause `json:"clauses"`
 }
 
+// exportRow is one row of ddl.export.order: which objects of a schema a
+// DDL export lists, with which query, and in which order.
+type exportRow struct {
+	ruleRow
+	Object     string                 `json:"object"`
+	ListQuery  string                 `json:"list_query"`
+	ListArgs   map[string]string      `json:"list_args"`
+	ListValues map[string]interface{} `json:"list_values"`
+	DDLParams  map[string]string      `json:"ddl_params"`
+	SortField  string                 `json:"sort_field"`
+}
+
 var paramKinds = map[string]bool{"value": true, "like": true, "int": true, "identifier": true}
 
 var versionRe = regexp.MustCompile(`^\d+(\.\d+)*$`)
@@ -109,7 +124,12 @@ func Load(data []byte) (*File, error) {
 		DDL     *struct {
 			Terminator *string      `json:"statement_terminator"`
 			Objects    []*ddlObject `json:"objects"`
+			Export     *struct {
+				Order       []*exportRow `json:"order"`
+				SchemaCheck *schemaCheck `json:"schema_check"`
+			} `json:"export"`
 		} `json:"ddl"`
+		Folds *foldSpec `json:"identifier_folds"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -119,7 +139,11 @@ func Load(data []byte) (*File, error) {
 	if len(doc.Queries) == 0 || doc.DDL == nil || doc.DDL.Terminator == nil {
 		return nil, errors.New("catalog: catalog-queries.json needs 'queries', 'ddl' and 'ddl.statement_terminator'")
 	}
-	f := &File{queries: doc.Queries, objects: doc.DDL.Objects, terminator: *doc.DDL.Terminator}
+	f := &File{queries: doc.Queries, objects: doc.DDL.Objects, terminator: *doc.DDL.Terminator, folds: doc.Folds}
+	if doc.DDL.Export != nil {
+		f.export = doc.DDL.Export.Order
+		f.check = doc.DDL.Export.SchemaCheck
+	}
 	keys := map[string]bool{}
 	for i, q := range f.queries {
 		where := fmt.Sprintf("query %d (%q)", i, q.Key)
@@ -167,6 +191,43 @@ func Load(data []byte) (*File, error) {
 				if _, ok := o.Sources[c.Source]; !ok {
 					return nil, fmt.Errorf("catalog: %s: clause %q uses the source %q, which is not in sources", where, cname, c.Source)
 				}
+			}
+		}
+	}
+	names := map[string]bool{}
+	for _, o := range f.objects {
+		names[o.Object] = true
+	}
+	for i, r := range f.export {
+		where := fmt.Sprintf("DDL export row %d (%q)", i, r.Object)
+		if err := checkRule(where, r.ruleRow, nil); err != nil {
+			return nil, err
+		}
+		if !names[r.Object] {
+			return nil, fmt.Errorf("catalog: %s: the file has no DDL object %q", where, r.Object)
+		}
+		if !keys[r.ListQuery] {
+			return nil, fmt.Errorf("catalog: %s: list_query names the query %q, which the file does not have", where, r.ListQuery)
+		}
+		if len(r.DDLParams) == 0 {
+			return nil, fmt.Errorf("catalog: %s: ddl_params is required", where)
+		}
+		for _, arg := range r.ListArgs {
+			if arg != "schema" && arg != "database" {
+				return nil, fmt.Errorf("catalog: %s: list_args may name only 'schema' or 'database', not %q", where, arg)
+			}
+		}
+	}
+	if err := f.checkFolds(keys); err != nil {
+		return nil, err
+	}
+	if c := f.check; c != nil {
+		if !keys[c.ListQuery] || c.MatchField == "" {
+			return nil, fmt.Errorf("catalog: ddl.export.schema_check needs a list_query of the file and a match_field")
+		}
+		for _, arg := range c.ListArgs {
+			if arg != "schema" && arg != "database" {
+				return nil, fmt.Errorf("catalog: ddl.export.schema_check: list_args may name only 'schema' or 'database', not %q", arg)
 			}
 		}
 	}

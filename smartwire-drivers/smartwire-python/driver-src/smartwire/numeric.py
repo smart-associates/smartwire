@@ -128,6 +128,38 @@ def div10_128(numeratorP, quotientP):
             remainder = 0
     return remainder
 
+def fast_numeric_text(fieldData, num_parts, count, scale):
+    """Speed: the text that PYTHON_numeric_load_var plus get_str_from_var
+    give, from Python integers (one division per digit, 38 times, before).
+    Returns None when the old path must run: more words than the field has,
+    a count other than the word count, a scale past 37, or a value of 38
+    or more digits (the old code cuts such a value to 38 digits or gives
+    an empty text)."""
+    if NDIGIT_INT64 or count != num_parts or not 0 <= scale < NUMERIC_MAX_PRECISION:
+        return None
+    if len(fieldData) < 4 * num_parts:
+        return None
+    # The words come least significant byte first, each 32 bits wide, and
+    # the first word is the most significant: swap the word order.
+    words = [int.from_bytes(fieldData[4 * i:4 * i + 4], 'little')
+             for i in range(num_parts)]
+    val = 0
+    for w in words:
+        val = (val << 32) | w
+    if words[0] & 0x80000000:
+        val -= 1 << (32 * num_parts)
+    neg = val < 0
+    if neg:
+        val = -val
+    if val >= 10 ** NUMERIC_MAX_PRECISION:
+        return None
+    digits = str(val)
+    if scale:
+        if len(digits) <= scale:
+            digits = '0' * (scale + 1 - len(digits)) + digits
+        digits = digits[:-scale] + '.' + digits[-scale:]
+    return '-' + digits if neg else digits
+
 def PYTHON_numeric_load_var(dataP, precision, scale, digitCount):
     varP = NumericVar()
 

@@ -31,6 +31,19 @@ BEGIN every statement but ROLLBACK is refused (25P02) and COMMIT becomes
 ROLLBACK plus an error (40000). EmptyQueryResponse 'I' carries a length (1)
 like every other frame on NPS 7.2 and 11.2.
 
+## Catalog, DDL and DDL export (data-driven)
+`smartwire_catalog_*` functions read rows of the shared `catalog-queries.json` (the
+library holds a copy). Lists: `databases schemas tables views plain_views procedures
+synonyms sequences functions aggregates objects table_sizes sessions running_queries
+query_history users groups group_members`; lookups: `columns keys external_table`.
+`smartwire_catalog_ddl(c, "table"|"external_table"|"view"|"procedure"|"synonym"|"sequence", params)`
+returns one row for each statement. `smartwire_catalog_export_ddl(c, database, schema, kinds)`
+returns the DDL of a whole schema in the order of the file (`kinds` NULL = every kind;
+`{ NULL }` is an error). Every call returns NULL with `smartwire_error()` on a failure; a list
+with no row is a result with 0 rows. Names: a plain name folds to the server case
+(`"admin"` finds ADMIN), `"\"Mixed\""` keeps its case; `smartwire_catalog_query()` does not fold.
+Never edit the generated catalog block of `src/smartwire.c`: run `tools/gen_catalog_queries.py`.
+
 ## Design decisions (locked)
 - **Announce as ODBC (client type 2) — the universal client type.** One code path for
   NPS 7 + NPS 11; `REMOTESOURCE 'odbc'` in external-table SQL.

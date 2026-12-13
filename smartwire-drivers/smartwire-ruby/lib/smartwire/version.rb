@@ -5,5 +5,5 @@ module SmartWire
   # constant, so this line is the one source of the gem version. The tag
   # ruby-vX.Y.Z of .github/workflows/rubygems-publish.yml must name the
   # same version.
-  VERSION = '0.2.13'
+  VERSION = '0.2.15'
 end

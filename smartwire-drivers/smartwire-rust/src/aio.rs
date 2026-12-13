@@ -42,7 +42,8 @@ use std::task::{Context, Poll};
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{CancelHandle, Column, ConnectOpts, Connection, Error, Result, Rows, StatementResult, TlsInfo, Value};
+use crate::{CancelHandle, Column, ConnectOpts, Connection, CsvFormat, Error, LoadOptions, LoadResult, Result, Rows,
+            StatementResult, TlsInfo, Value};
 
 /// The rows that a [`RowStream`] keeps between the connection thread and
 /// the consumer. When the consumer is slower, the connection thread stops
@@ -250,6 +251,29 @@ impl AsyncConnection {
         let sql = sql.to_string();
         let sets: Vec<Vec<Value>> = param_sets.iter().map(|p| p.as_ref().to_vec()).collect();
         self.interact(move |c| c.execute_batch(&sql, &sets)).await?
+    }
+    /// (CATALOG-AND-LOAD.md 7) See [`Connection::load_rows`]. The rows are
+    /// copied to the connection thread, which runs the same load code as
+    /// the sync client.
+    pub async fn load_rows<R: AsRef<[Value]>>(&mut self, table: &str, rows: &[R], opts: &LoadOptions)
+        -> Result<LoadResult> {
+        let (table, opts) = (table.to_string(), opts.clone());
+        let rows: Vec<Vec<Value>> = rows.iter().map(|r| r.as_ref().to_vec()).collect();
+        self.interact(move |c| c.load_rows(&table, &rows, &opts)).await?
+    }
+    /// See [`Connection::load_maps`].
+    pub async fn load_maps<K: AsRef<str>, R: AsRef<[(K, Value)]>>(&mut self, table: &str, rows: &[R], opts: &LoadOptions)
+        -> Result<LoadResult> {
+        let (table, opts) = (table.to_string(), opts.clone());
+        let rows: Vec<Vec<(String, Value)>> = rows.iter()
+            .map(|r| r.as_ref().iter().map(|(k, v)| (k.as_ref().to_string(), v.clone())).collect()).collect();
+        self.interact(move |c| c.load_maps(&table, &rows, &opts)).await?
+    }
+    /// See [`Connection::load_csv`].
+    pub async fn load_csv(&mut self, table: &str, path: impl AsRef<std::path::Path>, format: &CsvFormat,
+                          opts: &LoadOptions) -> Result<LoadResult> {
+        let (table, path, format, opts) = (table.to_string(), path.as_ref().to_path_buf(), format.clone(), opts.clone());
+        self.interact(move |c| c.load_csv(&table, &path, &format, &opts)).await?
     }
     /// See [`Connection::begin`].
     pub async fn begin(&mut self) -> Result<()> { self.interact(|c| c.begin()).await? }

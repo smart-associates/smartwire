@@ -885,6 +885,40 @@ def _is_statement_list(query):
         if semis else False
 
 
+def _block_comment_end(text, i):
+    """The index after the end of the block comment that starts at text[i]
+    ('/*'), or -1 when it does not end. NPS nests block comments, as
+    PostgreSQL does (live on NPS 7.2 and 11.2, review of PR #1110, N6):
+    'SELECT 1 /* a /* b */ c */' gives one row, and 'SELECT 2 /* a /* b */'
+    gives "Unterminated /* comment"."""
+    depth, j, n = 1, i + 2, len(text)
+    while j < n:
+        if text.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif text.startswith("*/", j):
+            depth -= 1
+            j += 2
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
+def _line_comment_end(text, start):
+    """The index of the character that ends a '--' comment that starts at
+    start: the first CR or LF, or -1 when the comment runs to the end of the
+    text. NPS ends the comment at a bare CR as well as at LF (proven live on
+    NPS 7.2 and 11.2: 'SELECT 1 AS a --x\\r, 2 AS b' gives two columns). A
+    scanner that waits for LF alone reads code as comment, and a ';' after a
+    bare CR would pass the check for a fragment of one statement."""
+    cr, lf = text.find("\r", start), text.find("\n", start)
+    if cr < 0 or (0 <= lf < cr):
+        return lf
+    return cr
+
+
 def _code_positions(query):
     """Return the indexes of the code characters of the SQL text: every
     non-blank character outside comments. A literal or quoted identifier
@@ -911,18 +945,16 @@ def _code_positions(query):
                 i = k + 1
                 break
         elif c == '-' and query.startswith('--', i):
-            k = query.find('\n', i)
+            k = _line_comment_end(query, i)
             i = n if k < 0 else k + 1
         elif c == '/' and query.startswith('/*', i):
-            k = query.find('*/', i + 2)
+            # Block comments nest, as on the server (N6 of the PR #1110
+            # review). Before, a nested comment was refused here.
+            k = _block_comment_end(query, i)
             if k < 0:
                 raise ProgrammingError(
                     "unterminated /* comment at offset %d in statement" % i)
-            if query.find('/*', i + 2, k) >= 0:
-                # Nesting rules differ between lexers; refuse, never guess.
-                raise ProgrammingError(
-                    "nested /* comment at offset %d in statement" % i)
-            i = k + 2
+            i = k
         else:
             if not c.isspace():
                 positions.append(i)
@@ -1053,7 +1085,9 @@ def convert_paramstyle(style, query):
 
         elif state == INSIDE_CO:
             output_query.append(c)
-            if c == '\n':
+            # NPS ends a -- comment at CR as well as at LF (proven live on
+            # 7.2 and 11.2); the driver must end it at the same place.
+            if c == '\n' or c == '\r':
                 state = OUTSIDE
 
         prev_c = c
@@ -1277,6 +1311,12 @@ _REMOTESOURCE_RE = re.compile(
 #  inside an ordinary string value, a comment or an alias stays as it is.
 _EXTERNAL_RE = re.compile(r"\bexternal\b", re.IGNORECASE)
 _NPS_VERSION_RE = re.compile(r"(\d+)")
+# CATALOG-AND-LOAD.md section 6: the procedure name of callproc(), NAME or
+# SCHEMA.NAME. A part is an unquoted identifier or a quoted one with each
+# " doubled. Nothing else may reach the SQL text.
+_PROC_NAME_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00]|"")+")'
+_PROC_NAME_RE = re.compile(
+    r"\A" + _PROC_NAME_PART + r"(?:\." + _PROC_NAME_PART + r")?\Z")
 
 
 def _external_in_code(sql):
@@ -1362,6 +1402,60 @@ class Cursor():
         # #661: set by the reader when a statement failed after at least
         # one complete set of the same execute().
         self._sets_before_error = False
+        # CATALOG-AND-LOAD.md section 6: the rows that the caller has
+        # fetched from the current result set, and the last command tag.
+        self._rownumber = 0
+        self._status_message = None
+
+    @property
+    def rownumber(self):
+        """The 0-based index of the next row of the current result set, or
+        None when the last statement gave no result set (PEP 249
+        extension). nextset() starts the count again at 0."""
+        if self.ps is None or len(self.ps.get("row_desc") or ()) == 0:
+            return None
+        return self._rownumber
+
+    @property
+    def statusmessage(self):
+        """The command tag of the last statement of the last execute()
+        that completed, for example 'INSERT 0 5', or None. NPS sends the
+        tag of a query after its rows, and the tag is 'SELECT' with no
+        count. When the whole result came in execute() (no more rows than
+        cursor.fetch_size), the tag is there at once. A result that
+        streams gives its tag when the caller has read the last row; until
+        then the value is None. When a later statement of a SQL text
+        fails, the value keeps the tag of the last statement that
+        completed before it. When the first statement fails, it is None
+        (review of PR #1110, N4; checked live on NPS 7.2 and 11.2)."""
+        return self._status_message
+
+    def callproc(self, procname, parameters=None):
+        """Run the stored procedure procname with CALL procname(?, ...) and
+        the parameters as bound values (PEP 249). procname is an identifier
+        with an optional schema: NAME, SCHEMA.NAME, or a quoted part such
+        as "My Proc". NPS has no OUT parameters, so the return value is a
+        copy of the parameters. The value that the procedure returns is
+        the result set of the cursor."""
+        # The name goes into the SQL text, so it must be a name and
+        # nothing more: a check here stops "p(); DROP TABLE t" before the
+        # send. The values never go into the text by this code: they are
+        # bound as for execute().
+        if not isinstance(procname, str) or not _PROC_NAME_RE.match(procname):
+            raise ProgrammingError(
+                "callproc: %r is not a procedure name (NAME or SCHEMA.NAME; "
+                "a quoted part may hold any character except NUL)"
+                % (procname,))
+        if parameters is None:
+            parameters = ()
+        if not isinstance(parameters, (list, tuple)):
+            raise ProgrammingError(
+                "callproc: the parameters must be a list or a tuple, not %s"
+                % type(parameters).__name__)
+        params = tuple(parameters)
+        sql = "CALL %s(%s)" % (procname, ", ".join("?" * len(params)))
+        self.execute(sql, params if params else None)
+        return params
 
     @property
     def fetch_size(self):
@@ -1483,6 +1577,19 @@ class Cursor():
             if _sets_datestyle(operation):
                 raise NotSupportedError(_DATESTYLE_REFUSED)
 
+            # CATALOG-AND-LOAD.md section 6: inside conn.transaction() the
+            # block ends the transaction. A COMMIT or ROLLBACK in the SQL
+            # text would end it in the middle, and the rest of the block
+            # would run in a new transaction that the caller did not ask
+            # for.
+            if (getattr(self._c, "_tx_block", False)
+                    and _tx_end_statements(
+                        operation, rollback_fast_path=True) != (0, 0)):
+                raise ProgrammingError(
+                    "COMMIT or ROLLBACK in the SQL text inside "
+                    "conn.transaction(): the block commits or rolls back "
+                    "at its end")
+
             # #154: the server ignores every statement of a failed
             # transaction except ROLLBACK. Refuse them here, before the
             # REMOTESOURCE version probe can run. COMMIT as SQL text acts
@@ -1515,6 +1622,9 @@ class Cursor():
                         "BEGIN did not open a transaction (last transaction "
                         "tag %r); the statement was not sent"
                         % self._c._last_tx_tag)
+                # statusmessage belongs to the caller's statement, not to
+                # the BEGIN that the driver sent before it.
+                self._status_message = None
             ends = _tx_end_statements(operation)
             if ends[0]:
                 self._execute_text_commit(operation, args, ends)
@@ -1848,7 +1958,7 @@ class Cursor():
             # it is set; the data file is created with O_EXCL (#656).
             work = tempfile.mkdtemp(
                 prefix="smartwire-bulk-",
-                dir=os.path.realpath(root) if root else None)
+                dir=_realpath(root) if root else None)
         except OSError as exc:
             c.log.warning("executemany: the bulk path cannot create its "
                           "temporary directory (%s); the sets run one by "
@@ -1906,8 +2016,15 @@ class Cursor():
                    "CRINSTRING TRUE MAXERRORS %d LOGDIR '%s')"
                    % (table, _sql_literal_path(data), table, n,
                       _sql_literal_path(work)))
+            # Review of PR #1110 (N2): the guard of the load helper. The
+            # server may read only this data file and write its log files
+            # only into the work directory; any other file is refused.
+            c._ext_expect(data)
             try:
-                self.execute(sql)
+                try:
+                    self.execute(sql)
+                finally:
+                    c._ext_expect_end()
             except Error as exc:
                 # A statement error (for example a NUMERIC overflow in the
                 # INSERT) names no set. Roll back and run the sets one by
@@ -1958,8 +2075,13 @@ class Cursor():
                                     hit.group(4).strip()))
         missing = n - (loaded if loaded >= 0 else 0)
         if bad and len(bad) == missing:
-            shown = "; ".join("set %d (column %d, %s): %s" % b
-                              for b in bad[:10])
+            # EXCEPTION PRIVACY (review of jdbc #1117): the server reason
+            # can quote the field content; the message holds its error
+            # class only. The full reason is in exc.bad_rows.
+            shown = "; ".join(
+                "set %d (column %d, %s) refused by the server" % (
+                    b[0], b[1], b[2])
+                for b in bad[:10])
             more = "" if len(bad) <= 10 else "; and %d more" % (len(bad) - 10)
             text = ("executemany: %d of %d parameter sets failed: %s%s"
                     % (len(bad), n, shown, more))
@@ -1970,6 +2092,8 @@ class Cursor():
                     "(the load log lists %d)" % (loaded, n, len(bad)))
             sets = [b[0] for b in bad] or [0]
         exc = DataError(text)
+        exc.bad_rows = [{"row": b[0], "column": b[1], "type": b[2],
+                         "reason": b[3]} for b in bad]
         exc.executemany_failed_sets = sets
         exc.executemany_failed_set = sets[0]
         exc.executemany_rowcount = 0
@@ -2120,6 +2244,18 @@ class Cursor():
         except TypeError as e:
             self._unexecuted(e)
 
+    def fetch_arrow(self):
+        """The rest of the result set as a pyarrow Table (typed columns).
+        Needs pip install 'smartwire[arrow]'."""
+        from smartwire import _arrow
+        return _arrow.fetch_arrow(self)
+
+    def fetch_dataframe(self):
+        """The rest of the result set as a pandas DataFrame with
+        Arrow-backed dtypes. Needs pip install 'smartwire[pandas]'."""
+        from smartwire import _arrow
+        return _arrow.fetch_dataframe(self)
+
     def _unexecuted(self, exc):
         """#408: a TypeError or AttributeError means "not executed" only
         when no statement ran. A streamed fetch decodes rows, and a decode
@@ -2160,6 +2296,7 @@ class Cursor():
         self.ps, self._cached_rows, self._row_count = \
             self._pending_sets.popleft()
         self._deferred_armed = False
+        self._rownumber = 0
         return True
 
     def close(self):
@@ -2206,9 +2343,12 @@ class Cursor():
             raise InterfaceError("Cursor closed")
         while True:
             try:
-                return self._cached_rows.popleft()
+                row = self._cached_rows.popleft()
             except IndexError:
                 pass
+            else:
+                self._rownumber += 1
+                return row
             if self._stream_error is not None:
                 exc, self._stream_error = self._stream_error, None
                 raise exc
@@ -2260,6 +2400,8 @@ class Cursor():
         self._deferred_armed = False
         self._sets_before_error = False
         self.notices.clear()
+        self._rownumber = 0
+        self._status_message = None
 
 
 # Message codes
@@ -2300,6 +2442,9 @@ MAX_NOTICES = 100
 MAX_NOTICE_BYTES = 1 << 20
 # Rule F2: the longest time to drain an interrupted answer to ReadyForQuery.
 DRAIN_SECONDS = 10
+# After a server error: the idle limit is drain_timeout (60 s by default);
+# all frames together must end within this many times it.
+_DRAIN_TOTAL_FACTOR = 5
 
 # A context manager that does nothing (a connection with no cancel lock).
 _NO_LOCK = contextlib.nullcontext()
@@ -2333,13 +2478,13 @@ def _first_keyword(sql):
         if sql[i].isspace():
             i += 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
+            e = _line_comment_end(sql, i)
             i = n if e < 0 else e + 1
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
+            e = _block_comment_end(sql, i)
             if e < 0:
                 return ""
-            i = e + 2
+            i = e
         else:
             break
     j = i
@@ -2360,11 +2505,31 @@ _SESSION_CLEAN_KEYWORDS = frozenset((
 _TEMP_WORDS = frozenset(("TEMP", "TEMPORARY", "GLOBAL", "LOCAL"))
 
 
-def _statement_words(sql):
+def _quoted_name_at(sql, i):
+    """The content of the double-quoted identifier that starts at index i,
+    with "" read as one quote. _code_positions has already checked that it
+    is terminated."""
+    out, j = [], i + 1
+    while True:
+        k = sql.find('"', j)
+        out.append(sql[j:k])
+        if k + 1 < len(sql) and sql[k + 1] == '"':
+            out.append('"')
+            j = k + 2
+            continue
+        return "".join(out)
+
+
+def _statement_words(sql, quoted_names=False):
     """#977: the words (upper case) of each statement of the SQL text,
     outside literals and comments. A literal or quoted identifier is the
     word "'" or '"'. Raises ProgrammingError when the text cannot be split
-    (an unterminated literal, a nested comment)."""
+    (an unterminated literal or block comment).
+
+    quoted_names=True: a quoted identifier is the word of its content in
+    upper case ("" is one quote), so that "DATESTYLE" and "datestyle" read
+    as DATESTYLE. NPS reads a quoted parameter name of SET that way (review
+    S2 of #1126)."""
     statements, words, word, last = [], [], [], -2
     for i in _code_positions(sql):
         c = sql[i]
@@ -2382,6 +2547,8 @@ def _statement_words(sql):
             if words:
                 statements.append(words)
             words = []
+        elif c == '"' and quoted_names:
+            words.append(_quoted_name_at(sql, i).upper())
         elif c in "'\"":
             words.append(c)
     if word:
@@ -2600,34 +2767,75 @@ def _bulk_text(v, col=None):
     raise _NotBulk(type(v).__name__)
 
 
+def _no_verbatim_prefix(p):
+    """A Windows path without the verbatim prefix \\\\?\\ (or \\\\?\\UNC\\).
+    On Windows os.path.realpath can give a path with this prefix, for
+    example a long path or a path under a prefixed local_data_dir. The
+    driver puts the path into SQL, NPS sends it back in its file request,
+    and the driver compares the two. The prefix is for the Win32 API only:
+    it must not go into SQL, and both sides of a compare must have the
+    same form (review of the Rust port #1118). A POSIX path never starts
+    with a backslash, so this is the same on every platform."""
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _realpath(p):
+    """os.path.realpath without the Windows verbatim prefix. The driver
+    compares a path that it resolves with the path in the SQL and with
+    the path that NPS sends back, and those never have the prefix. Every
+    containment and file check resolves its paths here, so both sides of
+    each compare have one form. Found live on Windows: with local_data_dir
+    \\\\?\\D:\\data the load's own file D:\\data\\...\\rows.txt was "outside
+    local_data_dir".
+
+    The prefix goes BEFORE the resolve too (review S1 of #1126). On Python
+    3.9 and 3.10, ntpath.normpath leaves a \\\\?\\ path as it is, '..'
+    included. So the server path \\\\?\\D:\\data\\..\\..\\x resolved to
+    itself, and the strip after it gave D:\\data\\..\\..\\x: it starts with
+    the root D:\\data\\ and passed the inside-root check. Without the prefix
+    realpath removes the '..' first. The strip after the resolve stays,
+    because realpath can add the prefix (a long path)."""
+    return _no_verbatim_prefix(os.path.realpath(_no_verbatim_prefix(p)))
+
+
 def _sql_literal_path(p):
-    """#842: a client path as an SQL string literal body."""
-    return p.replace("'", "''")
+    """#842: a client path as an SQL string literal body, without the
+    Windows verbatim prefix (_no_verbatim_prefix)."""
+    return _no_verbatim_prefix(p).replace("'", "''")
 
 
-def _tx_end_statements(sql):
+def _tx_end_statements(sql, rollback_fast_path=False):
     """#243: (number of COMMIT statements, number of ROLLBACK statements)
     of the SQL text. COMMIT, COMMIT WORK and END count as COMMIT; ROLLBACK
     and ABORT as ROLLBACK. Statements are split at the ';' outside
     literals, quoted identifiers and comments. When the text cannot be
-    split (an unterminated literal, a nested comment), the COMMIT count is
+    split (an unterminated literal or comment), the COMMIT count is
     the first keyword and the ROLLBACK count is every ROLLBACK or ABORT
-    word, so that the check can only miss a case."""
+    word, so that the check can only miss a case.
+
+    rollback_fast_path=True (CATALOG-AND-LOAD.md section 6): the fast path
+    also looks for a ROLLBACK or ABORT word, so that a text with only a
+    ROLLBACK is counted too. The #243 callers need only the COMMIT count."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
     if not isinstance(sql, str):
         return (0, 0)
     # Fast path: most SQL has no COMMIT or END word, and a full scan of a
     # large statement (a long INSERT ... VALUES) costs time on every call.
-    if not _TX_END_WORD_RE.search(sql):
+    if not _TX_END_WORD_RE.search(sql) and not (
+            rollback_fast_path and _TX_ROLLBACK_WORD_RE.search(sql)):
         return (0, 0)
     try:
         code = _code_positions(sql)
     except ProgrammingError:
         code = None
     if code is None:
-        # The text cannot be split (for example a nested comment, which
-        # NPS accepts and the splitter refuses). Review SHOULD1: the count
+        # The text cannot be split (for example an unterminated literal;
+        # nested comments split as on NPS since PR #1110). Review SHOULD1: the count
         # may only miss a case, never invent a 40000. So the COMMIT count
         # is the first keyword only, and the ROLLBACK count is every
         # ROLLBACK or ABORT word, also in comments and literals.
@@ -2647,37 +2855,44 @@ def _tx_end_statements(sql):
     return (commits, rollbacks)
 
 
-_SET_DATESTYLE_RE = re.compile(
-    r"SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b", re.IGNORECASE)
 _DATESTYLE_REFUSED = (
     "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
     "the ISO style only, and another DateStyle makes it decode dates wrongly "
     "or return them as text (#488). Format a date in SQL with TO_CHAR.")
+_DATESTYLE_QUALIFIERS = frozenset(("SESSION", "LOCAL"))
 
 
 def _sets_datestyle(sql):
     """#488: True when a statement of the SQL text is SET DATESTYLE. After
     it the server sends dates in another text form, and the driver would
-    return a str or a wrong value. A statement start is a position after a
-    ';' outside literals, quoted identifiers and comments. When the text
-    cannot be split, any SET DATESTYLE text counts, so the check can only
-    refuse too much, never too little."""
+    return a str or a wrong value.
+
+    The words come from _statement_words, the comment-aware scanner of the
+    other checks. NPS reads a comment as a blank, so 'SET /* c */
+    DATESTYLE', 'SET --c<CR>DATESTYLE' and 'SET --c<LF>DATESTYLE' all set
+    the DateStyle. Before, a regular expression wanted blanks only between
+    the words, and these texts reached the server. Block comments nest and
+    a '--' comment ends at CR or LF, as on the server. When the text cannot
+    be split, a text with the words SET and DATESTYLE counts, so the check
+    can only refuse too much, never too little."""
     if isinstance(sql, (bytes, bytearray)):
         sql = bytes(sql).decode("utf8", "replace")
-    if not isinstance(sql, str) or not _SET_DATESTYLE_RE.search(sql):
+    if not isinstance(sql, str) or "DATESTYLE" not in sql.upper():
         return False
     try:
-        code = _code_positions(sql)
+        # Review S2 of #1126: NPS accepts SET "DATESTYLE" TO 'SQL' and SET
+        # "datestyle" TO 'SQL' (proven live on 7.2 and 11.2); the dates then
+        # came back as text. A quoted name is read by its content, case-
+        # insensitive, as the server reads it.
+        statements = _statement_words(sql, quoted_names=True)
     except ProgrammingError:
-        return True
-    start = True
-    for i in code:
-        if sql[i] == ";":
-            start = True
-        elif start:
-            start = False
-            if _SET_DATESTYLE_RE.match(sql, i):
-                return True
+        return re.search(r"\bSET\b", sql, re.IGNORECASE) is not None
+    for words in statements:
+        if words[0] != "SET":
+            continue
+        k = 2 if len(words) > 2 and words[1] in _DATESTYLE_QUALIFIERS else 1
+        if len(words) > k and words[k] == "DATESTYLE":
+            return True
     return False
 
 
@@ -2780,6 +2995,16 @@ def _unload_unlink(path, **kw):
     os.unlink(path, **kw)
 
 
+def _same_file(a, b):
+    """WINDOWS SAME FILE (7.5 rule 13): True only when two stat results
+    name one file. The device of the two names is always compared. An inode
+    (file index) of 0 proves nothing, so it never counts as the same file:
+    the caller then refuses the file instead of trusting it."""
+    if a.st_ino == 0 or b.st_ino == 0:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def _created_unload(name, fh, st):
     """#862: the record of an unload file that this statement created:
     (name, file, fstat, parent directory fd or None). The parent fd is
@@ -2795,7 +3020,7 @@ def _created_unload(name, fh, st):
                           | getattr(os, "O_CLOEXEC", 0))
             now = os.stat(os.path.basename(name), dir_fd=dfd,
                           follow_symlinks=False)
-            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            if not _same_file(now, st):
                 os.close(dfd)
                 dfd = None
         except OSError:
@@ -3123,6 +3348,60 @@ dataType = {
 arr_trans = dict(zip(map(ord, "[] 'u"), list('{}') + [None] * 3))
 
 
+class _TransactionBlock(object):
+    """The context manager of Connection.transaction()."""
+
+    def __init__(self, conn, handle=None):
+        self._c = conn
+        # What `with ... as x` gives: the connection, or the pooled lease
+        # that wraps it (review of PR #1110, N3), so that the cursors of the
+        # block are tracked by the lease and end with it.
+        self._handle = conn if handle is None else handle
+        self._autocommit = None
+
+    def __enter__(self):
+        c = self._c
+        c._check_open()
+        if c._tx_block:
+            raise ProgrammingError(
+                "nested conn.transaction(): NPS has no savepoints, so a "
+                "block cannot hold another block")
+        if c.in_transaction or c._tx_failed:
+            # With autocommit off, a statement before the block opened a
+            # transaction. The commit at the end of the block would commit
+            # that work too.
+            raise ProgrammingError(
+                "conn.transaction(): a transaction is already open; call "
+                "commit() or rollback() before the block")
+        self._autocommit = c._autocommit
+        # The block owns the transaction: the next statement sends BEGIN.
+        c._autocommit = False
+        c._tx_block = True
+        return self._handle
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        c = self._c
+        c._tx_block = False
+        try:
+            if exc_type is None:
+                # commit() rolls back a failed transaction and raises
+                # TransactionRolledBackError: never a false success.
+                c.commit()
+            elif c._sock is not None and (c.in_transaction or c._tx_failed):
+                try:
+                    c.rollback()
+                except Exception as rb_exc:
+                    # The error of the block is the one the caller needs.
+                    # A failed ROLLBACK closes or breaks the connection;
+                    # the server rolls back the transaction of a closed
+                    # session.
+                    c.log.warning("conn.transaction(): the ROLLBACK after "
+                                  "%s failed: %s", exc_type.__name__, rb_exc)
+        finally:
+            c._autocommit = self._autocommit
+        return False
+
+
 class Connection():
     # Class defaults for the #37 containment state, so that a Connection
     # built without __init__ (offline tests) has the unrestricted behaviour.
@@ -3131,6 +3410,14 @@ class Connection():
     # #739: the server sent an external-table parser abort ('x').
     _extab_parser_abort = False
     _extab_file_error = None
+    # CATALOG-AND-LOAD.md section 7: during a load statement of
+    # smartwire.load (or of the executemany bulk path), the canonical path
+    # of its own temporary file and of the private directory that holds
+    # it. The server may then read that file and no other, and write only
+    # its log files into that directory (review of PR #1110, N1).
+    _ext_expected_load = None
+    _ext_expected_dir = None
+    _ext_expected_served = False
     # #342: the typed table results; connect(text_values=True) sets it.
     _text_values = False
     # #656: False (the default) refuses an unload to a file that exists;
@@ -3162,6 +3449,8 @@ class Connection():
     in_transaction = False
     _tx_failed = False
     _autocommit = True
+    # CATALOG-AND-LOAD.md section 6: True inside conn.transaction().
+    _tx_block = False
     _last_tx_tag = None
     _interrupt_rolled_back = False
     _commit_ignored = ()
@@ -3233,7 +3522,14 @@ class Connection():
             tcp_keepalive_idle=60, tcp_keepalive_interval=15,
             tcp_keepalive_count=4, text_values=False,
             unload_overwrite=False, unload_timestamp=False,
-            executemany_bulk_rows=20, json_encoding="auto"):
+            executemany_bulk_rows=20, json_encoding="auto",
+            drain_timeout=60.0):
+        if (isinstance(drain_timeout, bool)
+                or not isinstance(drain_timeout, (int, float))
+                or not drain_timeout > 0):
+            raise InterfaceError("drain_timeout must be a number of seconds "
+                                 "above 0: %r" % (drain_timeout,))
+        self._drain_timeout = float(drain_timeout)
         # #1063: checked before any network I/O, as char_varchar_encoding.
         self._json_encoding = _check_json_encoding(json_encoding)
         # #656: the server names the unload file. Without local_data_dir it
@@ -3780,6 +4076,15 @@ class Connection():
                 results = self._cursor.fetchall()
                 for c1, c2, c3 in results:
                     self.log.debug("c1 = %s, c2 = %s, c3 = %s" % (c1, c2, c3))
+                    # CATALOG-AND-LOAD.md 5.1: the login already asks the
+                    # server for identifier_case. Keep the value as the
+                    # catalog keeps its own read (catalog._CASE_ATTR), so
+                    # that neither a catalog function nor the bulk load
+                    # sends the same query again. A value that no
+                    # identifier_folds row knows still fails in
+                    # catalog.fold_name when a plain name needs it.
+                    if isinstance(c1, str) and c1.strip():
+                        self._catalog_identifier_case = c1.strip()
 
             return True
 
@@ -4104,6 +4409,9 @@ class Connection():
     _late_cancel_sent = False
     _ext_loading = False
     _drain_saw_error = False
+    _drain_timeout = 60.0
+    _err_watchdog = None
+    _err_deadline = 0.0
     # Review M2: a Ctrl-C that came just after a probe read got data. The
     # reader raises it at the next message boundary.
     _read_interrupt = None
@@ -4491,6 +4799,7 @@ class Connection():
 
     @autocommit.setter
     def autocommit(self, value):
+        self._refuse_in_tx_block("setting autocommit")
         value = bool(value)
         if value and not self._autocommit and self.in_transaction:
             self.commit()
@@ -4499,6 +4808,58 @@ class Connection():
     def _check_open(self):
         if self._sock is None:
             raise ConnectionClosedError()
+
+    def _ext_expect(self, path):
+        """Before a load statement of the driver's own temporary file: the
+        server may read only this file, and write its log files only into
+        the directory of the file (CATALOG-AND-LOAD.md section 7; review
+        of PR #1110, N1 and N2). _ext_expect_end() ends it."""
+        # The same form as the path in the SQL and as the compare of the
+        # file request (_is_expected_load): no Windows verbatim prefix.
+        real = _realpath(path)
+        self._ext_expected_load = real
+        self._ext_expected_dir = os.path.dirname(real)
+        self._ext_expected_served = False
+
+    def _ext_expect_end(self):
+        """End _ext_expect(). True when the server read the file to its
+        end (the driver sent DONE)."""
+        served = bool(self._ext_expected_served)
+        self._ext_expected_load = None
+        self._ext_expected_dir = None
+        self._ext_expected_served = False
+        return served
+
+    def _refuse_in_tx_block(self, what):
+        # Inside conn.transaction() only the end of the block commits or
+        # rolls back. An early commit() would make the rest of the block a
+        # second transaction, and an exception after it could no longer
+        # undo the committed part.
+        if self._tx_block:
+            raise ProgrammingError(
+                "%s inside conn.transaction(): the block commits or rolls "
+                "back at its end" % what)
+
+    def transaction(self):
+        """A context manager for one transaction (CATALOG-AND-LOAD.md
+        section 6)::
+
+            with conn.transaction():
+                cur.execute(...)
+                cur.execute(...)
+
+        The block commits when it ends normally. An exception in the block
+        rolls the transaction back and raises again. If a statement of the
+        block failed and the caller caught the error, the end of the block
+        raises TransactionRolledBackError: NPS rolled the transaction back.
+
+        Under autocommit the block turns autocommit off and back on at its
+        end. The block must start with no open transaction: NPS has no
+        savepoints, so a nested call or a call while a transaction is open
+        raises ProgrammingError and sends nothing. Inside the block,
+        commit(), rollback(), setting autocommit and COMMIT or ROLLBACK in
+        SQL text raise ProgrammingError."""
+        return _TransactionBlock(self)
 
     def commit(self):
         """Commits the current database transaction.
@@ -4510,6 +4871,7 @@ class Connection():
         unknown: CommitOutcomeUnknownError (sqlstate 08007) is raised (#242).
         """
         self._check_open()
+        self._refuse_in_tx_block("commit()")
         # #408: an open result can still change the transaction state (an
         # error after its rows fails the transaction). Read it first.
         self._end_stream(any_thread=True)
@@ -4613,6 +4975,7 @@ class Connection():
         transaction.
         """
         self._check_open()
+        self._refuse_in_tx_block("rollback()")
         self._end_stream(any_thread=True)
         if not self.in_transaction:
             return
@@ -5500,6 +5863,18 @@ class Connection():
         code = self._read(1)
         self._pos_known = False
         self._read(4)
+        if code == b"x":
+            # DRAIN TYPES (CATALOG-AND-LOAD.md 7.5 rule 14): the parser
+            # abort of an external table has one 4-byte field. A drain that
+            # stopped here closed the socket under the answer, and NPS 7.2
+            # restarts (#188).
+            self._read(4)
+            self._pos_known = True
+            return None
+        if code == b"e":
+            return self._drain_log_frame()
+        if code == b"l":
+            return self._drain_file_request()
         if code in (READY_FOR_QUERY, b"L"):
             return True
         if code in (b"0", b"A"):
@@ -5520,6 +5895,45 @@ class Connection():
             self._pos_known = True
             return None
         return False
+
+    def _drain_log_frame(self):
+        """An 'e' frame (a log file of an external table) in the drain:
+        read it with its real layout and write it to nowhere. The caller
+        already failed or cancelled; the log must not make the drain stop
+        before 'Z'. Returns None to go on, or False for a malformed frame."""
+        length = i_unpack(self._read(4))[0]
+        if not 0 <= length <= _MAX_EXT_NAME:
+            return False
+        self._read(length)        # the log directory and its NUL (0: none)
+        self._read_ext_cname()    # the file name
+        self._read(4)             # the log type
+        while True:
+            count = i_unpack(self._read(4))[0]
+            if count == 0:
+                break
+            if count < 0:
+                return False
+            self._read(count)
+        self._pos_known = True
+        return None
+
+    def _drain_file_request(self):
+        """An 'l' frame (the server asks for the load file) in the drain.
+        Late request (7.5 rule 19): the statement is already cancelled or
+        failed, so the driver answers with the error frame, never with
+        data, and reads on to 'Z'. The exchange is the one of xferTable up
+        to the answer. Returns None to go on, or False for a bad frame."""
+        self._read(4)
+        self._read_ext_cname()
+        self._read(4)                         # the host version
+        self._write(bytearray(i_pack(1)))     # the client version
+        self._flush()
+        self._read(4)                         # the format
+        self._read(4)                         # the block size
+        self._write(bytearray(_EXTAB_ERROR_FRAME))
+        self._flush()
+        self._pos_known = True
+        return None
 
     def _track_tx(self):
         """Follow the transaction tags of the last SQL text. Returns True
@@ -5600,7 +6014,12 @@ class Connection():
             try:
                 now = os.stat(base, follow_symlinks=False, **kw)
                 if (not stat.S_ISREG(now.st_mode)
-                        or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino)):
+                        or not _same_file(now, st)):
+                    if now.st_ino == 0 or st.st_ino == 0:
+                        self.log.warning("unload failed: cannot prove same "
+                                         "file: inode 0 for %r; the driver "
+                                         "does not remove it (#862)", name)
+                        continue
                     self.log.warning("unload failed: the name %r now points "
                                      "at another file; the driver does not "
                                      "remove it (#862)", name)
@@ -5981,6 +6400,59 @@ class Connection():
             return stop.value
 
     def _answer_reader(self, cursor, pause):
+        """Read the answer to 'Z', with a time limit after a server error.
+        After an 'E' frame the server must send a frame at least every
+        drain_timeout seconds (an idle limit that starts again at each
+        frame, 60 s by default, as in the async driver), and 'Z' within
+        _DRAIN_TOTAL_FACTOR times drain_timeout in all. Else the watchdog
+        shuts the socket down, the driver closes the connection, and
+        raises ConnectionClosedError. Before, a server that sent 'E' and
+        then nothing held the call without end."""
+        self._err_watchdog = None
+        try:
+            return (yield from self._answer_reader_body(cursor, pause))
+        except BaseException as exc:
+            wd = self._err_watchdog
+            self._err_watchdog = None
+            if wd is not None and self._stop_watchdog(*wd):
+                self._err_timeout_close(
+                    "sent no message for %g s (drain_timeout)"
+                    % self._drain_timeout, exc)
+            raise
+        finally:
+            wd = self._err_watchdog
+            self._err_watchdog = None
+            if wd is not None:
+                self._stop_watchdog(*wd)
+
+    def _err_timeout_close(self, what, cause=None):
+        """After a server error the server %s and no ReadyForQuery came:
+        close the connection and raise (never a hang, never a success)."""
+        self.log.warning("the server sent an error, then %s, and no "
+                         "ReadyForQuery: the connection is closed", what)
+        self._close_quietly()
+        raise ConnectionClosedError(
+            "the server sent an error, then %s, and no ReadyForQuery; the "
+            "connection is closed" % what) from cause
+
+    def _err_rearm(self):
+        """A frame came after the 'E': the idle limit starts again, within
+        the total cap."""
+        wd, deadline = self._err_watchdog, self._err_deadline
+        if self._stop_watchdog(*wd):
+            self._err_watchdog = None
+            self._err_timeout_close("sent no message for %g s "
+                                    "(drain_timeout)" % self._drain_timeout)
+        left = deadline - _monotonic()
+        if left <= 0:
+            self._err_watchdog = None
+            self._err_timeout_close(
+                "kept sending messages for more than %g s (%d times "
+                "drain_timeout)" % (self._drain_timeout * _DRAIN_TOTAL_FACTOR,
+                                    _DRAIN_TOTAL_FACTOR))
+        self._err_watchdog = self._start_watchdog(self._drain_timeout)
+
+    def _answer_reader_body(self, cursor, pause):
         """Read the answer to 'Z'. A generator (#408): with pause > 0 it
         yields when the current result set holds pause rows. It pauses only
         in the first result set, so that the rows of the later sets of a
@@ -5997,6 +6469,8 @@ class Connection():
                 self._raise_read_interrupt()    # review M2
             response = self._read(1)
             self._pos_known = False
+            if self._err_watchdog is not None:
+                self._err_rearm()
             self.log.debug("Backend response: %s", response)
             if response not in _ANSWER_CODES:
                 # #739: an unknown type has a body of unknown length. Before,
@@ -6024,6 +6498,9 @@ class Connection():
                                "backend: %s", str(data, self._client_encoding))
                 continue
             if response == READY_FOR_QUERY or response == b"L":
+                wd, self._err_watchdog = self._err_watchdog, None
+                if wd is not None:
+                    self._stop_watchdog(*wd)
                 self._at_z = True
                 self._pos_known = True
                 # #1025: from here a cancel would reach an idle session.
@@ -6045,6 +6522,12 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.error = str(data, self._client_encoding)
+                if self._err_watchdog is None:
+                    self._err_deadline = (
+                        _monotonic() + self._drain_timeout
+                        * _DRAIN_TOTAL_FACTOR)
+                    self._err_watchdog = self._start_watchdog(
+                        self._drain_timeout)
                 # #495: error text can carry row and bound values (RAISE
                 # EXCEPTION, conversion errors), as #343 and #392. The log
                 # gets the length and the SQLSTATE; the exception the text.
@@ -6114,8 +6597,18 @@ class Connection():
                 fname = str(fnameBuf, self._client_encoding)
                 # Refused (#37): keep the protocol, but write the data to
                 # os.devnull. execute raises the refusal after 'Z'.
-                checked = self._checked_ext_path(fname)
-                fname = checked if checked is not None else os.devnull
+                if self._ext_expected_load is not None:
+                    # Review of PR #1110 (N1): a load of the driver's own
+                    # file writes no client file. A server that asks for
+                    # an unload in that statement gets nothing written.
+                    self._ext_refuse(
+                        "unload refused: the server asked to write %r during "
+                        "a load from the driver's own temporary file; that "
+                        "statement writes no client file" % (fname,))
+                    fname = os.devnull
+                else:
+                    checked = self._checked_ext_path(fname)
+                    fname = checked if checked is not None else os.devnull
                 try:
                     is_fifo = stat.S_ISFIFO(os.stat(fname).st_mode) if os.path.exists(fname) else False
                     if is_fifo:
@@ -6230,14 +6723,17 @@ class Connection():
             if response == b"e":
 
                 length = i_unpack(self._read(4))[0]
-                if not 1 <= length <= _MAX_EXT_NAME:
+                if not 0 <= length <= _MAX_EXT_NAME:
                     self._malformed_dbos("external table log directory length "
-                                         "%d outside 1..%d" % (length, _MAX_EXT_NAME))
-                logDir = str(self._read(length - 1), self._client_encoding)
-
-                self._read(1)
-                #  ignore one byte as it is null character at
-                #  the end of the string
+                                         "%d outside 0..%d" % (length, _MAX_EXT_NAME))
+                # Length 0: the server names no folder (no bytes follow).
+                # Length n >= 1: n - 1 characters and one NUL.
+                if length == 0:
+                    logDir = ""
+                else:
+                    logDir = str(self._read(length - 1),
+                                 self._client_encoding)
+                    self._read(1)   # the NUL at the end of the string
                 filename = str(self._read_ext_cname(), self._client_encoding)
                 logType = i_unpack(self._read(4))[0]
                 if not self.getFileFromBE(logDir, filename, logType,
@@ -6600,16 +7096,66 @@ class Connection():
     def Res_read_dbos_tuple(self, cursor, tupdesc):
 
         numFields = tupdesc.numFields
+        # Speed: ask once per row whether DEBUG is on. Before, every field
+        # called log.debug (and built its value_info text) even when the
+        # level was off: about 2 million calls for 150000 rows.
+        dbg = self.log.isEnabledFor(logging.DEBUG)
 
         length = i_unpack(self._read(4))[0]
-        self.log.debug("Length of the message from backend:%s", length)
+        if dbg:
+            self.log.debug("Length of the message from backend:%s", length)
         length = i_unpack(self._read(4))[0]
-        self.log.debug("Length of the message from backend:%s", length)
+        if dbg:
+            self.log.debug("Length of the message from backend:%s", length)
         data = self._read(length)
         self._pos_known = True
         # #392: the record holds result values (personal data, secrets).
         # Log its size only.
-        self.log.debug("Actual message is: %d bytes", len(data))
+        if dbg:
+            self.log.debug("Actual message is: %d bytes", len(data))
+
+        # Optional native decode (the smartwire-speedups package). It gives
+        # a row only when it is sure that the code below gives the same
+        # row; for an error, a rare type or any doubt it returns None, and
+        # this method decodes the same frame. It is off when DEBUG is on
+        # (the per-field log lines come from the code below) and in
+        # text_values mode.
+        if _native is not None and not dbg and not self._text_values:
+            # The Plan holds the encodings as they were when it was built.
+            # client_encoding can change on a live connection (a
+            # ParameterStatus message), so the Plan carries its key and is
+            # rebuilt when the key differs.
+            key = (self._char_varchar_encoding, self._client_encoding,
+                   self._json_encoding)
+            cached = getattr(tupdesc, "_native_plan", None)
+            if cached is not None and cached[0] == key:
+                plan = cached[1]
+            else:
+                plan = _native_plan(self, tupdesc)
+                try:
+                    tupdesc._native_plan = (key, plan)
+                except AttributeError:
+                    pass
+            if plan:
+                try:
+                    row = plan.decode(data)
+                except (KeyboardInterrupt, SystemExit, GeneratorExit):
+                    raise
+                except BaseException as e:  # noqa: BLE001
+                    # Any failure inside the extension (a Rust panic arrives
+                    # as pyo3_runtime.PanicException, a BaseException; a
+                    # date or Decimal construction can raise): decode this
+                    # same frame in Python. One WARNING per connection.
+                    row = None
+                    if not getattr(self, "_native_warned", False):
+                        self._native_warned = True
+                        self.log.warning(
+                            "smartwire_speedups failed on a row (%s: %s); "
+                            "this row and any later failing row use the "
+                            "pure-Python decoder", type(e).__name__, e)
+                if row is not None:
+                    cursor._cached_rows.append(row)
+                    return
 
         #  if length > tupdesc.maxRecordSize:
         #  maxRecordSize = length
@@ -6622,15 +7168,21 @@ class Connection():
             bitmaplen += 1
 
         bitmap = []
-        for i in range(bitmaplen):
-            # We ignore first 2 bytes as that denotes
-            # length of message. Now convert hex to dec
-            hex = data[2 + i:3 + i].hex()
-            dec = int(hex, 16)
+        if 2 + bitmaplen <= len(data):
+            # Speed: a table of the 8 bits (lowest first) of each byte value
+            # gives the list decimalToBinary(byte, 8) builds.
+            for i in range(bitmaplen):
+                bitmap.extend(_BYTE_BITS[data[2 + i]])
+        else:
+            for i in range(bitmaplen):
+                # We ignore first 2 bytes as that denotes
+                # length of message. Now convert hex to dec
+                hex = data[2 + i:3 + i].hex()
+                dec = int(hex, 16)
 
-            # convert dec to binary
-            temp = decimalToBinary(dec, 8)
-            bitmap.extend(temp)
+                # convert dec to binary
+                temp = decimalToBinary(dec, 8)
+                bitmap.extend(temp)
 
         field_lf = 0
         cur_field = 0
@@ -6644,47 +7196,30 @@ class Connection():
             if bitmap[tupdesc.field_physField[field_lf]] == 1 \
                     and tupdesc.nullsAllowed != 0:
                 row.append(None)
-                self.log.debug("field=%d, value= NULL", cur_field + 1)
+                if dbg:
+                    self.log.debug("field=%d, value= NULL", cur_field + 1)
                 cur_field += 1
                 field_lf += 1
                 continue
 
             #  Fldlen is byte-length of backend-datatype
-            #  memsize is byte-length of ODBC-datatype or
-            #  internal-datatype for (Numeric/Interval)
             fldlen = self.CTable_i_fieldSize(tupdesc, cur_field)
-            memsize = fldlen
             fldtype = self.CTable_i_fieldType(tupdesc, cur_field)
 
+            # An unknown type reads as VARCHAR. (The ODBC memory size that
+            # an older copy of this code worked out here was never used.)
             if fldtype == NzTypeUnknown:
                 fldtype = NzTypeVarChar
-                memsize += 1
-            if fldtype in [NzTypeChar, NzTypeVarChar, NzTypeVarFixedChar, NzTypeGeometry, NzTypeVarBinary]:
-                memsize += 1
-            if fldtype in [NzTypeNChar, NzTypeNVarChar, NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
-                memsize *= 4
-                memsize += 1
-            if fldtype == NzTypeDate:
-                memsize = 12
-            if fldtype == NzTypeTime:
-                memsize = 8
-            if fldtype == NzTypeInterval:
-                memsize = 12
-            if fldtype == NzTypeTimeTz:
-                memsize = 15
-            if fldtype == NzTypeTimestamp:
-                memsize = 8
-            if fldtype == NzTypeBool:
-                memsize = 1
 
             if fldtype == NzTypeChar:
                 value = self._decode_char(cursor, fieldDataP[:fldlen],
                                           cur_field)
                 row.append(value)
-                self.log.debug("field=%d, datatype=CHAR, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=CHAR, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype in [NzTypeNChar, NzTypeNVarChar]:
+            elif fldtype in [NzTypeNChar, NzTypeNVarChar]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 try:
                     value = str(fieldDataP[2:cursize + 2],
@@ -6704,20 +7239,22 @@ class Connection():
                     # already comes padded from the server.
                     value = value.ljust(fldlen)
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, value_info=%s",
-                               cur_field + 1, dataType[fldtype], _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=%s, value_info=%s",
+                                   cur_field + 1, dataType[fldtype], _value_size(value))
 
-            if fldtype in [NzTypeGeometry, NzTypeVarBinary]:
+            elif fldtype in [NzTypeGeometry, NzTypeVarBinary]:
                 # #341: binary data is bytes. The old code decoded it with
                 # the CHAR/VARCHAR encoding (LATIN9), which maps 8 byte
                 # values to other code points, so the bytes were lost.
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 value = bytes(fieldDataP[2:cursize + 2])
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, length=%d",
-                               cur_field + 1, dataType[fldtype], len(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=%s, length=%d",
+                                   cur_field + 1, dataType[fldtype], len(value))
 
-            if fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
+            elif fldtype in [NzTypeVarChar, NzTypeVarFixedChar,
                            NzTypeJson, NzTypeJsonb, NzTypeJsonpath, NzTypeVector]:
                 cursize = int.from_bytes(fieldDataP[0:2], 'little') - 2
                 if fldtype in (NzTypeJson, NzTypeJsonb, NzTypeJsonpath):
@@ -6732,63 +7269,72 @@ class Connection():
                         _CHAR_VALUE_NAMES.get(fldtype,
                                               "a CHAR or VARCHAR value"))
                 row.append(value)
-                self.log.debug("field=%d, datatype=%s, "
-                               "value_info=%s", cur_field + 1,
-                               dataType[fldtype], _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=%s, "
+                                   "value_info=%s", cur_field + 1,
+                                   dataType[fldtype], _value_size(value))
 
-            if fldtype == NzTypeInt8:  # int64
+            elif fldtype == NzTypeInt8:  # int64
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt8, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt8, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInt:  # int32
+            elif fldtype == NzTypeInt:  # int32
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt4, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt4, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInt2:  # int16
+            elif fldtype == NzTypeInt2:  # int16
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt2, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt2, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInt1:  # int8
+            elif fldtype == NzTypeInt1:  # int8
                 value = int.from_bytes(fieldDataP[:fldlen],
                                        byteorder='little', signed=True)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeInt1, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeInt1, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeDouble:
+            elif fldtype == NzTypeDouble:
                 value = struct.unpack('d', fieldDataP[:fldlen])[0]
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeDouble, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeDouble, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeFloat:
+            elif fldtype == NzTypeFloat:
                 value = struct.unpack('f', fieldDataP[:fldlen])[0]
                 row.append(value)
-                self.log.debug("field=%d, datatype=NzTypeFloat, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NzTypeFloat, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeDate:
+            elif fldtype == NzTypeDate:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
                 # #340: 4-digit year and the BC marker; see _iso_date_text.
-                value = _dbos_date_text(workspace)
-                if not self._text_values:
+                if self._text_values:
+                    value = _dbos_date_text(workspace)
+                else:
                     # #342: a date, as the text path gives. BC raises.
-                    value = _typed_date(value)
+                    value = _typed_date_of_days(workspace)
                 row.append(value)
-                self.log.debug("field=%d, datatype=DATE, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=DATE, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeTime:
+            elif fldtype == NzTypeTime:
                 workspace = int.from_bytes(fieldDataP[:fldlen],
                                            byteorder='little', signed=True)
                 time_value = time2struct(workspace)
@@ -6804,10 +7350,11 @@ class Connection():
                     # #342: a time, as the text path gives.
                     value = time(*time_value[:4])
                 row.append(value)
-                self.log.debug("field=%d, datatype=TIME, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=TIME, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeInterval:
+            elif fldtype == NzTypeInterval:
                 interval_time = int.from_bytes(fieldDataP[:fldlen - 4],
                                                byteorder='little', signed=True)
                 interval_month = int.from_bytes(fieldDataP[fldlen - 4:fldlen],
@@ -6815,23 +7362,30 @@ class Connection():
                                                 signed=True)
                 value = IntervalToText(interval_time, interval_month)
                 row.append(value)
-                self.log.debug("field=%d, datatype=INTERVAL, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=INTERVAL, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeTimeTz:
+            elif fldtype == NzTypeTimeTz:
                 timetz_time = int.from_bytes(fieldDataP[:fldlen - 4],
                                              byteorder='little', signed=True)
                 timetz_zone = int.from_bytes(fieldDataP[fldlen - 4:fldlen],
                                              byteorder='little', signed=True)
                 value = timetz_out_timetzadt(timetz_time, timetz_zone)
                 row.append(value)
-                self.log.debug("field=%d, datatype=TIMETZ,"
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=TIMETZ,"
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeTimestamp:
+            elif fldtype == NzTypeTimestamp:
                 if fldlen in [4, 8]:
                     workspace = int.from_bytes(fieldDataP[:fldlen], byteorder='little', signed=True)
-                if fldlen == 8:
+                value = None
+                if fldlen == 8 and not self._text_values:
+                    value = _typed_datetime_of_micros(workspace)
+                if value is not None:
+                    pass
+                elif fldlen == 8:
                     timestamp_value = timestamp2struct(workspace)
                 elif fldlen == 4:
                     # abstime (OID 702 — OBJCREATED/OBJMODIFIED and the
@@ -6846,16 +7400,19 @@ class Connection():
                                        _abs.hour, _abs.minute, _abs.second,
                                        _abs.microsecond)
 
-                # #340: 4-digit year and the BC marker; see _iso_date_text.
-                value = _dbos_timestamp_text(timestamp_value)
-                if not self._text_values:
-                    # #342: a datetime. BC raises DataError.
-                    value = _typed_timestamp(value)
+                if value is None:
+                    # #340: 4-digit year and the BC marker; see
+                    # _iso_date_text.
+                    value = _dbos_timestamp_text(timestamp_value)
+                    if not self._text_values:
+                        # #342: a datetime. BC raises DataError.
+                        value = _typed_timestamp(value)
                 row.append(value)
-                self.log.debug("field=%d, datatype=TIMESTAMP, "
-                               "value_info=%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=TIMESTAMP, "
+                                   "value_info=%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeNumeric:
+            elif fldtype == NzTypeNumeric:
 
                 prec = self.CTable_i_fieldPrecision(tupdesc, cur_field)
                 scale = self.CTable_i_fieldScale(tupdesc, cur_field)
@@ -6869,9 +7426,13 @@ class Connection():
                 else:
                     num_parts = 4
 
+                value = numeric.fast_numeric_text(fieldDataP, num_parts,
+                                                  count, scale)
                 dataBuffer = []
 
-                if numeric.NDIGIT_INT64:
+                if value is not None:
+                    pass
+                elif numeric.NDIGIT_INT64:
                     for i in range(num_parts):
                         dataBuffer.append(int.from_bytes(fieldDataP[:8],
                                                          byteorder='little',
@@ -6884,22 +7445,26 @@ class Connection():
                                                          signed=False))
                         fieldDataP = fieldDataP[4:]
 
-                buffer = numeric.PYTHON_numeric_load_var(dataBuffer,
-                                                         prec, scale, count)
-                value = numeric.get_str_from_var(buffer, buffer.rscale)
+                if value is None:
+                    buffer = numeric.PYTHON_numeric_load_var(dataBuffer,
+                                                             prec, scale,
+                                                             count)
+                    value = numeric.get_str_from_var(buffer, buffer.rscale)
                 if not self._text_values:
                     # #342: a Decimal, as the text path gives. As str,
                     # max() and sorted() compared text ('10.00' < '9.00').
                     value = Decimal(value)
                 row.append(value)
-                self.log.debug("field=%d, datatype=NUMERIC, value_info="
-                               "%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=NUMERIC, value_info="
+                                   "%s", cur_field + 1, _value_size(value))
 
-            if fldtype == NzTypeBool:
+            elif fldtype == NzTypeBool:
                 value = fieldDataP[:fldlen] == b'\x01'
                 row.append(value)
-                self.log.debug("field=%d, datatype=BOOL, value_info="
-                               "%s", cur_field + 1, _value_size(value))
+                if dbg:
+                    self.log.debug("field=%d, datatype=BOOL, value_info="
+                                   "%s", cur_field + 1, _value_size(value))
 
             cur_field += 1
             field_lf += 1
@@ -7057,7 +7622,7 @@ class Connection():
                                       else None)
 
     def _inside_root(self, resolved):
-        root = os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(
             root.rstrip(os.sep) + os.sep)
 
@@ -7145,7 +7710,7 @@ class Connection():
         else:
             flags = os.O_RDONLY
         flags |= nofollow | getattr(os, "O_CLOEXEC", 0)
-        root = os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         before = None
         walk = nofollow and os.open in os.supports_dir_fd
         if walk:
@@ -7178,11 +7743,14 @@ class Connection():
         why = None
         real = self._fd_real_path(fd)
         if real is None and not walk:
-            real = os.path.realpath(target)
+            real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = "the opened file is %r, outside local_data_dir" % (real,)
-        elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
-            why = "the file changed between the check and the open"
+        elif before is not None and not _same_file(st, before):
+            if st.st_ino == 0 or before.st_ino == 0:
+                why = "cannot prove same file: inode 0"
+            else:
+                why = "the file changed between the check and the open"
         elif stat.S_ISFIFO(st.st_mode):
             pass
         elif fifo:
@@ -7226,7 +7794,7 @@ class Connection():
             target = self._checked_ext_path(asked)
             if target is None:
                 self._extab_refused = before
-                root = os.path.realpath(self._local_data_dir)
+                root = _realpath(self._local_data_dir)
                 target = self._checked_ext_path(
                     os.path.join(root, os.path.basename(asked)))
                 if target is not None:
@@ -7315,7 +7883,7 @@ class Connection():
         if not root_cfg:
             return candidate
         try:
-            root = os.path.realpath(root_cfg)
+            root = _realpath(root_cfg)
         except OSError as e:
             self._ext_refuse("external-table containment: local_data_dir "
                              "%r cannot be resolved: %s" % (root_cfg, e))
@@ -7332,7 +7900,7 @@ class Connection():
             candidate = os.path.join(root, candidate)
         parent = os.path.dirname(candidate) or "."
         try:
-            resolved = os.path.join(os.path.realpath(parent), base)
+            resolved = os.path.join(_realpath(parent), base)
         except OSError as e:
             self._ext_refuse("external-table path refused: the server asked "
                              "for %r, whose directory cannot be resolved: %s"
@@ -7366,13 +7934,25 @@ class Connection():
                       "Host version=%d ", format,
                       blockSize, hostversion)
 
+        expected = self._ext_expected_load
+        if expected is not None and not self._is_expected_load(filename):
+            # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly
+            # one file for this statement. Any other file that the server
+            # names is refused, also when local_data_dir is not set: a
+            # server must not read other client files through the helper.
+            self._ext_refuse(
+                "external-table path refused: the load helper sent the file "
+                "%r, and the server asked for %r" % (expected, filename))
+            self._send_load_error()
+            return
+
         load_from = self._checked_ext_path(filename)
         if load_from is not None and self._local_data_dir:
             # The parent check above does not follow a symlink at the final
             # component. A load only reads an existing file, so resolve the
             # full path too: a link inside the root that points out of it is
             # refused (#37).
-            real = os.path.realpath(load_from)
+            real = _realpath(load_from)
             if not self._inside_root(real):
                 self._ext_refuse(
                     "external-table path refused: the server asked for %r, "
@@ -7466,6 +8046,9 @@ class Connection():
         self._write(val)
         self._flush()
         self.log.info("sent EXTAB_SOCK_DONE to reader")
+        if expected is not None:
+            # The load helper checks that the server read its file.
+            self._ext_expected_served = True
 
     def _load_failed(self, e, filename, filehandle):
         """#29, #292: a client file that does not open, or a read error
@@ -7631,6 +8214,23 @@ class Connection():
     #   Out      boolean - success or failure.
     #
     #################################################################
+    def _is_expected_load(self, filename):
+        """True when the file that the server asks for is the file of
+        _ext_expect(). Both sides have no Windows verbatim prefix."""
+        return _realpath(filename) == self._ext_expected_load
+
+    def _in_expected_dir(self, path):
+        """True when the file `path` is directly in the work directory of
+        _ext_expect(), after the directory part is resolved."""
+        base = os.path.basename(path)
+        if not base or base in (".", ".."):
+            return False
+        try:
+            parent = _realpath(os.path.dirname(path) or ".")
+        except OSError:
+            return False
+        return parent == self._ext_expected_dir
+
     def getFileFromBE(self, logDir, filename, logType, cursor=None):
 
         status = True
@@ -7652,6 +8252,23 @@ class Connection():
         # end, and execute raises after 'Z' with a text that says what the
         # server did.
         def _failed(what, exc):
+            if self._ext_expected_dir is not None:
+                # CANCEL CLEANUP RULE (review of python-async #1112): during
+                # a load from the driver's own temporary file (the load
+                # helper, the executemany bulk path) a log file that cannot
+                # be opened or written (directory gone, permission, disk
+                # full) is never an error (#513). The rest of the log goes
+                # to nowhere, the read goes on to 'Z', and a WARNING and a
+                # cursor notice say so. The load then reports the server's
+                # own result: a count from the command tag, or the server
+                # error. Before, the log problem failed a good load.
+                note = ("external table: the driver cannot %s the log file "
+                        "%r: %s; the rest of the log is discarded"
+                        % (what, fullpath, exc))
+                self.log.warning("%s", note)
+                if cursor is not None:
+                    _add_notice(cursor, note)
+                return
             self._ext_refuse(
                 "external table: the driver cannot %s the log file %r: %s; "
                 "the server finished the load statement%s, so do not run "
@@ -7661,7 +8278,21 @@ class Connection():
                     if getattr(self, "autocommit", False) else
                     " (commit or roll back the open transaction)"), exc)
 
-        if self._local_data_dir:
+        expected_dir = self._ext_expected_dir
+        if expected_dir is not None and not self._in_expected_dir(fullpath):
+            # Review of PR #1110 (N1): during a load from the driver's own
+            # temporary file, the server writes its log files only into the
+            # private directory of that file (the LOGDIR of the statement).
+            # Another path is refused: the stream is read to nowhere and
+            # execute raises after 'Z', so the load fails and its
+            # transaction rolls back.
+            self._ext_refuse(
+                "external table: the server asked to write the log file %r "
+                "outside the work directory %r of the load; the driver "
+                "refuses it" % (fullpath, expected_dir))
+            fh = _DiscardFile()
+            status = False
+        elif self._local_data_dir:
             fh, fullpath = self._log_file(fullpath, cursor)
         else:
             try:
@@ -7770,6 +8401,10 @@ class Connection():
         values = data[:-1].split(b' ')
         command = values[0]
         self._record_tag(data)
+        if cursor is not None:
+            # CATALOG-AND-LOAD.md section 6: Cursor.statusmessage. The
+            # load helper reads the inserted row count from this tag.
+            cursor._status_message = data[:-1].decode("ascii", "replace")
         if command in self._commands_with_count:
             row_count = int(values[-1])
             if cursor._row_count == -1:
@@ -8206,6 +8841,143 @@ def _iso_date_text(year, month, day):
     if year <= 0:
         return "%04d-%02d-%02d BC" % (1 - year, month, day)
     return "%04d-%02d-%02d" % (year, month, day)
+
+
+_BYTE_BITS = [[(b >> n) & 1 for n in range(8)] for b in range(256)]
+
+
+# Optional native row decoder (the separate smartwire-speedups package, see
+# speedups/README.md). The pure-Python decoder stays the default and the
+# fallback: with no extension installed, or with SMARTWIRE_NO_NATIVE=1, this
+# module works as before. The extension returns a row only when it is sure
+# that Res_read_dbos_tuple gives the same row, and it returns None for every
+# error and every rare type, so errors always come from the Python code.
+_native = None
+_NATIVE_ABI = 1
+
+
+def _load_native():
+    if os.environ.get("SMARTWIRE_NO_NATIVE", "").strip().lower() \
+            not in ("", "0", "false", "no"):
+        return None
+    try:
+        import smartwire_speedups
+    except ImportError as e:
+        # Not installed is normal. An extension that is installed but does
+        # not load (wrong platform, wrong library) is worth one warning.
+        if getattr(e, "name", None) != "smartwire_speedups":
+            logging.getLogger("smartwire").warning(
+                "smartwire_speedups is installed but does not load (%s); "
+                "the pure-Python decoder is used", e)
+        return None
+    if getattr(smartwire_speedups, "ABI", None) != _NATIVE_ABI:
+        logging.getLogger("smartwire").warning(
+            "smartwire_speedups has ABI %r, this driver needs %r; the "
+            "pure-Python decoder is used",
+            getattr(smartwire_speedups, "ABI", None), _NATIVE_ABI)
+        return None
+    return smartwire_speedups
+
+
+_native = _load_native()
+
+
+def native_decoder_active():
+    """True when rows are decoded by the optional native extension."""
+    return _native is not None
+
+
+# The kind codes of speedups/src/lib.rs. Types that are not in the table
+# (INTERVAL, TIMETZ, MONEY and so on) make the whole row take the Python path.
+_NATIVE_KIND = {
+    NzTypeChar: 1, NzTypeNChar: 2, NzTypeNVarChar: 3,
+    NzTypeGeometry: 4, NzTypeVarBinary: 4,
+    NzTypeVarChar: 5, NzTypeUnknown: 5, NzTypeVarFixedChar: 5,
+    NzTypeVector: 5,
+    NzTypeJson: 6, NzTypeJsonb: 6, NzTypeJsonpath: 6,
+    NzTypeInt8: 7, NzTypeInt: 8, NzTypeInt2: 9, NzTypeInt1: 10,
+    NzTypeDouble: 11, NzTypeFloat: 12, NzTypeDate: 13, NzTypeTime: 14,
+    NzTypeTimestamp: 15, NzTypeNumeric: 16, NzTypeBool: 17,
+}
+
+
+def _native_text_mode(name):
+    """1 = LATIN9, 2 = UTF-8, 0 = a codec that the extension does not know."""
+    try:
+        codec = codecs.lookup(name).name
+    except (LookupError, TypeError):
+        return 0
+    return {"iso8859-15": 1, "utf-8": 2}.get(codec, 0)
+
+
+def _native_plan(conn, tupdesc):
+    """The native Plan of one row description, or False when the native
+    decoder cannot serve it (the Python decoder then runs, as before)."""
+    try:
+        cols = []
+        for i in range(tupdesc.numFields):
+            cols.append((
+                _NATIVE_KIND.get(conn.CTable_i_fieldType(tupdesc, i), 0),
+                conn.CTable_i_fieldSize(tupdesc, i),
+                tupdesc.field_offset[i],
+                tupdesc.field_fixedSize[i] != 0,
+                tupdesc.field_physField[i],
+                conn.CTable_i_fieldPrecision(tupdesc, i),
+                conn.CTable_i_fieldScale(tupdesc, i),
+                conn.CTable_i_fieldNumericDigit32Count(tupdesc, i)))
+        json_mode = {"auto": 0, "latin9": 1, "utf8": 2}[conn._json_encoding]
+        return _native.Plan(
+            cols, tupdesc.fixedFieldsSize, tupdesc.nullsAllowed != 0,
+            _native_text_mode(conn._char_varchar_encoding),
+            _native_text_mode(conn._client_encoding), json_mode,
+            bytes(range(256)).decode("iso8859-15"),
+            Decimal, date, Datetime, time)
+    except Exception:  # noqa: BLE001 - any doubt means: no native plan
+        return False
+
+# Speed: typed DATE and TIMESTAMP values repeat a lot. The date of one day
+# number is immutable, so keep it. The cache stops growing at a fixed size.
+_DAY_CACHE = {}
+_DAY_CACHE_MAX = 65536
+
+
+def _typed_date_of_days(days_since_2000):
+    """The datetime.date of a dbos DATE for typed mode, equal to
+    _typed_date(_dbos_date_text(n)). A BC or a year past 9999 takes the text
+    path, so its error stays the same."""
+    d = _DAY_CACHE.get(days_since_2000)
+    if d is None:
+        y, m, dd = j2date(days_since_2000 + date2j(2000, 1, 1))
+        if 1 <= y <= 9999:
+            d = date(y, m, dd)
+            if len(_DAY_CACHE) < _DAY_CACHE_MAX:
+                _DAY_CACHE[days_since_2000] = d
+        else:
+            return _typed_date(_dbos_date_text(days_since_2000))
+    return d
+
+
+def _typed_datetime_of_micros(workspace):
+    """The datetime of a dbos 8-byte TIMESTAMP for typed mode, equal to
+    _typed_timestamp(_dbos_timestamp_text(timestamp2struct(n))). Returns
+    None when the text path must decide (BC, before 4713 BC, past 9999)."""
+    days, tod = divmod(workspace, 86400000000)
+    ymd = _TS_DAY_CACHE.get(days)
+    if ymd is None:
+        if days < -date2j(2000, 1, 1):
+            return None
+        ymd = tuple(j2date(days + date2j(2000, 1, 1)))
+        if len(_TS_DAY_CACHE) < _DAY_CACHE_MAX:
+            _TS_DAY_CACHE[days] = ymd
+    if not 1 <= ymd[0] <= 9999:
+        return None
+    secs, frac = divmod(tod, 1000000)
+    mins, sec = divmod(secs, 60)
+    hour, minute = divmod(mins, 60)
+    return Datetime(ymd[0], ymd[1], ymd[2], hour, minute, sec, frac)
+
+
+_TS_DAY_CACHE = {}
 
 
 def _dbos_date_text(days_since_2000):

@@ -149,6 +149,7 @@ public sealed class SmartWireConnection : DbConnection
         // session still holds a pool slot: free it first, else each such
         // Open loses one slot until the pool is exhausted.
         if (_lease is not null) CloseCore(false);
+        IdentifierCaseCache = null; // a new session can reach another server
         var p = Parse(_connectionString);
         try
         {
@@ -308,6 +309,54 @@ public sealed class SmartWireConnection : DbConnection
         catch (SmartWireException)
         {
             ReleaseFailedLease();
+            throw;
+        }
+        // Only a new session gets here: a session that the pool lends again
+        // returned above and keeps the setup of its first Open.
+        RunOnConnect();
+    }
+
+    /// <summary>
+    /// CATALOG-AND-LOAD.md section 6: a delegate that gets the new connection
+    /// after the login and before Open returns, for example to set the
+    /// session up. It runs once for each NEW NPS session: a session that the
+    /// connection pool (Pooling=true) lends again keeps the setup of its
+    /// first Open and does not run the delegate again. If the delegate throws,
+    /// the driver closes the session (a pool never takes it back) and the
+    /// exception goes to the caller of Open. The delegate must not leave a
+    /// transaction open: commit or roll it back in the delegate, else Open
+    /// throws InvalidOperationException. OpenAsync runs the delegate on the
+    /// thread of the Open call. Set the property before Open.
+    /// </summary>
+    public Action<SmartWireConnection>? OnConnect { get; set; }
+
+    private void RunOnConnect()
+    {
+        var hook = OnConnect;
+        if (hook is null) return;
+        try
+        {
+            hook(this);
+            if (_inTx)
+                // The first statement of the caller would join this
+                // transaction, and a pool would roll back the setup.
+                throw new InvalidOperationException("OnConnect left a transaction open: commit or roll it back in OnConnect");
+        }
+        catch
+        {
+            // A half set-up session must not reach the caller, and must not go
+            // back to the pool, where the next Open would get it with no setup.
+            try
+            {
+                _sessionDirty = true;
+                Close();
+            }
+            catch (Exception closeError)
+            {
+                string w = $"smartwire: WARNING - OnConnect failed, and the close of the connection failed too: {closeError.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
             throw;
         }
     }
@@ -512,8 +561,8 @@ public sealed class SmartWireConnection : DbConnection
             }
             else if (string.CompareOrdinal(part, i, "--", 0, 2) == 0)
             {
-                int e = part.IndexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                // A "--" comment ends at the first CR or LF (NPS rule).
+                i = SqlText.LineCommentEnd(part, i);
             }
             else if (string.CompareOrdinal(part, i, "/*", 0, 2) == 0)
             {
@@ -556,6 +605,23 @@ public sealed class SmartWireConnection : DbConnection
 
     /// <summary>#982: close every idle session of every pool.</summary>
     public static void ClearAllPools() => SessionPool.ClearAll();
+
+    /// <summary>
+    /// CATALOG-AND-LOAD.md section 6: the state of the connection pool of this
+    /// connection's connection string, read as one snapshot: size, idle, in
+    /// use, the largest size (MaxPoolSize), and the counters waits and
+    /// timeouts. When the string has more than one pool (a changed session
+    /// setting gives another pool), the numbers add up. A connection string
+    /// with no pool yet (Pooling=false, or no Open yet) gives all zero.
+    /// </summary>
+    public static SmartWirePoolStats GetPoolStats(SmartWireConnection connection)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        var pools = SessionPool.FindByPrefix(connection._connectionString + "\u0001");
+        var all = pools.Select(p => p.Stats()).ToList();
+        return new SmartWirePoolStats(all.Sum(x => x.Size), all.Sum(x => x.Idle), all.Sum(x => x.InUse),
+            all.Sum(x => x.MaxSize), all.Sum(x => x.Waits), all.Sum(x => x.Timeouts));
+    }
 
     private static bool ParseBoolKey(Dictionary<string, string> p, string key, string name)
         => p.GetValueOrDefault(key)?.Trim().ToLowerInvariant() switch
@@ -692,6 +758,11 @@ public sealed class SmartWireConnection : DbConnection
     /// procedures, synonyms, sequences and keys, and the CREATE text of a
     /// table, view, procedure, synonym or sequence.</summary>
     public SmartWireCatalog Catalog => new(this);
+
+    /// <summary>The identifier_case of the server, read once for each
+    /// connection by <see cref="SmartWireCatalog.GetIdentifierCase"/> (names
+    /// follow the SQL rule, CATALOG-AND-LOAD.md 5.1). Cleared at each Open.</summary>
+    internal string? IdentifierCaseCache;
 
     /// <summary>#1015: the ADO.NET schema collections. With no name: the
     /// list of the collections (MetaDataCollections). The collections are
@@ -935,6 +1006,110 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>True while a transaction is open on this connection.</summary>
     public bool InTransaction => _inTx;
 
+    /// <summary>Batch B2: a statement of the open transaction failed.</summary>
+    internal bool TxFailed => _txFailed;
+
+    /// <summary>Rule 18: the load helper failed a load whose INSERT ran in
+    /// the caller's transaction. Commit then throws; only Rollback runs.</summary>
+    internal void MarkTxFailedByLoad() { if (_inTx) _txFailed = true; }
+
+    // ---- batch B2: the bulk load (CATALOG-AND-LOAD.md section 7) --------------
+
+    /// <summary>
+    /// Load rows from memory into a table through ONE external-table
+    /// statement (<c>INSERT INTO t SELECT * FROM EXTERNAL '&lt;file&gt;'</c>)
+    /// from a private temporary file. Each row is an array of values in the
+    /// order of the columns: <paramref name="columns"/>, or the columns of
+    /// the existing table. For a new table a column with a type uses it; a
+    /// column with no type takes its type from the rules of bulk-load.json
+    /// (every value counts). For an existing table its types decide. A plain
+    /// name folds to the case of the server (<c>orders</c> loads ORDERS); a
+    /// name in double quotes keeps its case. <paramref name="schema"/> null
+    /// is the current schema. <paramref name="maxErrors"/> is the number of
+    /// bad rows that the load may leave out (0: one bad row fails the load).
+    /// With no open transaction the load runs CREATE TABLE and the INSERT in
+    /// one transaction of its own; in the caller's transaction it never
+    /// commits. A table that the load created does not stay after a failed
+    /// load. The result counts the rows from the command tag of the INSERT.
+    /// </summary>
+    /// <exception cref="ArgumentException">A name, a column list or a row
+    /// is not usable; nothing was sent to the server.</exception>
+    /// <exception cref="SmartWireException">The load failed. SQLSTATE 22000:
+    /// the server refused more rows than maxErrors allows
+    /// (<see cref="SmartWireException.BadRows"/> names them).</exception>
+    public SmartWireLoadResult LoadRows(string table, IEnumerable<object?[]> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0)
+        => LoadRowsA(table, rows, null, columns, schema, create, maxErrors, false, default).GetAwaiter().GetResult();
+
+    /// <summary>Load mapping rows: each row maps a column name to its value.
+    /// With no <paramref name="columns"/> the names are the keys of the first
+    /// row, and every row must have exactly these keys. See
+    /// <see cref="LoadRows(string, IEnumerable{object?[]}, IEnumerable{SmartWireLoadColumn}?, string?, SmartWireLoadCreate, int)"/>.</summary>
+    public SmartWireLoadResult LoadRows(string table, IEnumerable<IReadOnlyDictionary<string, object?>> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0)
+        => LoadRowsA(table, null, rows, columns, schema, create, maxErrors, false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of LoadRows (array rows).</summary>
+    public Task<SmartWireLoadResult> LoadRowsAsync(string table, IEnumerable<object?[]> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0, CancellationToken cancellationToken = default)
+        => LoadRowsA(table, rows, null, columns, schema, create, maxErrors, true, cancellationToken).AsTask();
+
+    /// <summary>The async form of LoadRows (mapping rows).</summary>
+    public Task<SmartWireLoadResult> LoadRowsAsync(string table, IEnumerable<IReadOnlyDictionary<string, object?>> rows, IEnumerable<SmartWireLoadColumn>? columns = null,
+        string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0, CancellationToken cancellationToken = default)
+        => LoadRowsA(table, null, rows, columns, schema, create, maxErrors, true, cancellationToken).AsTask();
+
+    /// <summary>
+    /// Load a CSV file into a table. The file is UTF-8 (a BOM is removed).
+    /// <paramref name="header"/> true: the first record names the columns,
+    /// and <paramref name="columns"/> replaces those names. An unquoted empty
+    /// field is NULL; a quoted empty field ("") is the empty string. For a
+    /// new table the type of each column comes from the text rules and the
+    /// type rules of bulk-load.json: the load reads EVERY row of the file
+    /// before it decides. A bad row names its CSV line. The other rules are
+    /// those of LoadRows.
+    /// </summary>
+    public SmartWireLoadResult LoadCsv(string table, string path, bool header = true, char delimiter = ',', char? quote = '"',
+        IEnumerable<SmartWireLoadColumn>? columns = null, string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0)
+        => LoadCsvA(table, path, header, delimiter, quote, columns, schema, create, maxErrors, false, default).GetAwaiter().GetResult();
+
+    /// <summary>The async form of <see cref="LoadCsv"/>.</summary>
+    public Task<SmartWireLoadResult> LoadCsvAsync(string table, string path, bool header = true, char delimiter = ',', char? quote = '"',
+        IEnumerable<SmartWireLoadColumn>? columns = null, string? schema = null, SmartWireLoadCreate create = SmartWireLoadCreate.IfMissing, int maxErrors = 0,
+        CancellationToken cancellationToken = default)
+        => LoadCsvA(table, path, header, delimiter, quote, columns, schema, create, maxErrors, true, cancellationToken).AsTask();
+
+    private async ValueTask<SmartWireLoadResult> LoadRowsA(string table, IEnumerable<object?[]>? seq, IEnumerable<IReadOnlyDictionary<string, object?>>? maps,
+        IEnumerable<SmartWireLoadColumn>? columns, string? schema, SmartWireLoadCreate create, int maxErrors, bool async, CancellationToken ct)
+    {
+        BulkLoad.CheckCommon(table, schema, create, maxErrors);
+        var given = BulkLoad.ParseColumns(columns);
+        if (seq is null && maps is null) throw new ArgumentNullException("rows", "LoadRows: rows must not be null");
+        var seqList = seq is null ? null : seq as IReadOnlyList<object?[]> ?? seq.ToList();
+        var mapList = maps is null ? null : maps as IReadOnlyList<IReadOnlyDictionary<string, object?>> ?? maps.ToList();
+        List<string>? names = null;
+        if (mapList is { Count: > 0 } && given is null)
+            names = (mapList[0] ?? throw new ArgumentException("LoadRows: row 1 is null")).Keys.ToList();
+        return await BulkLoad.LoadA(this, new RowsSource(seqList, mapList), table, schema, create, maxErrors, given, names, async, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask<SmartWireLoadResult> LoadCsvA(string table, string path, bool header, char delimiter, char? quote,
+        IEnumerable<SmartWireLoadColumn>? columns, string? schema, SmartWireLoadCreate create, int maxErrors, bool async, CancellationToken ct)
+    {
+        BulkLoad.CheckCommon(table, schema, create, maxErrors);
+        var given = BulkLoad.ParseColumns(columns);
+        ArgumentNullException.ThrowIfNull(path);
+        if (delimiter is '\r' or '\n')
+            throw new ArgumentException("LoadCsv: the delimiter must not be CR or LF", nameof(delimiter));
+        if (quote is '\r' or '\n')
+            throw new ArgumentException("LoadCsv: the quote must not be CR or LF", nameof(quote));
+        if (quote == delimiter)
+            throw new ArgumentException("LoadCsv: the quote and the delimiter must differ", nameof(quote));
+        var src = new CsvSource(path, header, delimiter, quote, LoadRules.Shipped.Section("csv_rules"));
+        var names = src.HeaderNames(wanted: given is null);
+        return await BulkLoad.LoadA(this, src, table, schema, create, maxErrors, given, names, async, ct).ConfigureAwait(false);
+    }
+
     internal const string RolledBackNotCommitted = "the transaction was rolled back, not committed";
 
     /// <summary>#248: the error for a connection lost during the COMMIT
@@ -1142,11 +1317,38 @@ public sealed class SmartWireConnection : DbConnection
         foreach (var p in StatementParts(sql))
         {
             if (KeywordFrom(p, 0, out int e) != "SET") continue;
-            string w = KeywordFrom(p, e, out int e2);
-            if (w is "SESSION" or "LOCAL") w = KeywordFrom(p, e2, out _);
+            string w = SetNameFrom(p, e, out int e2);
+            if (w is "SESSION" or "LOCAL") w = SetNameFrom(p, e2, out _);
             if (w == "DATESTYLE") return true;
         }
         return false;
+    }
+
+    /// <summary>QUOTED SET NAME (review of #1126): NPS accepts SET
+    /// "DATESTYLE" and SET "datestyle" (proven live on 7.2 and 11.2), so the
+    /// name after SET is a plain word or a double-quoted name, read by its
+    /// content ("" is one quote) and compared without case. A quoted
+    /// SESSION or LOCAL is returned with a mark, so it is never taken as
+    /// the keyword.</summary>
+    private static string SetNameFrom(string sql, int i, out int end)
+    {
+        string w = KeywordFrom(sql, i, out end);
+        if (w.Length > 0 || end >= sql.Length || sql[end] != '"') return w;
+        var sb = new System.Text.StringBuilder();
+        int j = end + 1;
+        while (j < sql.Length)
+        {
+            if (sql[j] == '"')
+            {
+                if (j + 1 < sql.Length && sql[j + 1] == '"') { sb.Append('"'); j += 2; continue; }
+                end = j + 1;
+                string name = sb.ToString().ToUpperInvariant();
+                return name is "SESSION" or "LOCAL" ? "\"" + name : name;
+            }
+            sb.Append(sql[j++]);
+        }
+        end = sql.Length;
+        return "";   // an unterminated quote: the server refuses the text
     }
 
     /// <summary>The statements of a SQL text, split at ';' outside quotes,
@@ -1180,8 +1382,8 @@ public sealed class SmartWireConnection : DbConnection
             }
             else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
             {
-                int e = sql.IndexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                // A "--" comment ends at the first CR or LF (NPS rule).
+                i = SqlText.LineCommentEnd(sql, i);
             }
             else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
             {
@@ -1200,17 +1402,7 @@ public sealed class SmartWireConnection : DbConnection
     /// depth count, "/* /* x */ COMMIT; */ ROLLBACK" shows a COMMIT that the
     /// user never sent. Returns the index after the comment, or -1 when it
     /// is not closed. The caller must point at a "/*".</summary>
-    private static int SkipBlockComment(string s, int i)
-    {
-        int depth = 0, n = s.Length;
-        while (i < n)
-        {
-            if (string.CompareOrdinal(s, i, "/*", 0, 2) == 0) { depth++; i += 2; }
-            else if (string.CompareOrdinal(s, i, "*/", 0, 2) == 0) { i += 2; if (--depth == 0) return i; }
-            else i++;
-        }
-        return -1;
-    }
+    private static int SkipBlockComment(string s, int i) => SqlText.SkipBlockComment(s, i);
 
     /// <summary>#290: true when the text starts with CREATE [OR REPLACE]
     /// PROCEDURE.</summary>
@@ -1233,7 +1425,7 @@ public sealed class SmartWireConnection : DbConnection
         while (i < n)
         {
             if (char.IsWhiteSpace(p[i])) i++;
-            else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) { int e = p.IndexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) i = SqlText.LineCommentEnd(p, i);   // ends at CR or LF
             else if (string.CompareOrdinal(p, i, "/*", 0, 2) == 0) { int e = SkipBlockComment(p, i); i = e < 0 ? n : e; }
             else return false;
         }
@@ -1345,8 +1537,8 @@ public sealed class SmartWireConnection : DbConnection
             if (char.IsWhiteSpace(sql[i])) i++;
             else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
             {
-                int e = sql.IndexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                // A "--" comment ends at the first CR or LF (NPS rule).
+                i = SqlText.LineCommentEnd(sql, i);
             }
             else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
             {
@@ -1485,3 +1677,10 @@ public sealed class SmartWireNoticeEventArgs : EventArgs
     /// <summary>The NOTICE texts joined by new lines.</summary>
     public string Message => string.Join("\n", Notices);
 }
+
+/// <summary>CATALOG-AND-LOAD.md section 6: the state of a connection pool
+/// (<see cref="SmartWireConnection.GetPoolStats"/>). <c>Size</c> is the number
+/// of NPS sessions of the pool (idle plus in use). <c>Waits</c> counts the
+/// Open calls that found no free slot and waited. <c>Timeouts</c> counts the
+/// Open calls that gave up after PoolTimeout.</summary>
+public sealed record SmartWirePoolStats(int Size, int Idle, int InUse, int MaxSize, long Waits, long Timeouts);

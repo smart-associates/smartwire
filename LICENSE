@@ -37,13 +37,13 @@ which are NOT all the same licence:
   1. smartwire-drivers/smartwire-python/
      Derived from IBM/nzpy 1.17.6 (upstream commit 76434bb).
      Licence: Apache License 2.0.
-     Distributed as the wheel `smartwire-0.2.13`.
+     Distributed as the wheel `smartwire-0.2.15`.
 
   2. smartwire-drivers/smartwire-sqlalchemy/
      Derived from IBM/nzalchemy master commit a844fbe (sqlalchemy-netezza,
      post-11.1.1).
      Licence: Apache License 2.0.
-     Distributed as the wheel `smartwire_sqlalchemy-0.2.13`
+     Distributed as the wheel `smartwire_sqlalchemy-0.2.15`
      (which also bundles the smartwire_python wheel as a runtime dependency).
 
   3. smartwire-drivers/smartwire-go/driver-src/

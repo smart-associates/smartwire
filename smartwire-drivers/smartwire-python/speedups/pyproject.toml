@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "smartwire-speedups"
+version = "0.2.15"
+description = "Optional native row decoder for smartwire, the Python driver for IBM Netezza Performance Server (NPS) and IBM PureData System for Analytics"
+readme = "PYPI.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Smart Associates", email = "smartwire-support@smart.associates" }]
+maintainers = [{ name = "Smart Associates", email = "smartwire-support@smart.associates" }]
+keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server",
+            "puredata", "puredata-system-for-analytics", "ibm",
+            "data-warehouse", "database", "driver", "dbapi", "pep-249", "sql",
+            "kerberos", "tls", "speedups", "rust", "native"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Database",
+]
+
+[project.urls]
+Homepage = "https://smart-associates.biz"
+Source = "https://github.com/smart-associates/smartwire"
+Documentation = "https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-python/speedups/PYPI.md"
+Issues = "https://github.com/smart-associates/smartwire/issues"
+
+[tool.maturin]
+module-name = "smartwire_speedups"

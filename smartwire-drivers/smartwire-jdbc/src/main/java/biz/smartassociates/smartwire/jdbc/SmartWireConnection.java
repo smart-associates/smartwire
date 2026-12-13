@@ -30,7 +30,7 @@ import java.util.concurrent.Executor;
  * {@link PreparedStatement}, savepoints, LOB factories, and the rest throw
  * {@link SQLFeatureNotSupportedException} until later increments.
  */
-final class SmartWireConnection implements Connection, SmartWireCatalog {
+final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWireSession, SmartWireLoad {
 
     private final WireConnection wire;
     private final String database;
@@ -44,8 +44,10 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     static final String ABORT_STATE = "*ABORT STATE*";
     /** #140: per _x view, whether its _xdb form is readable for this user (probed once). */
     final java.util.Map<String, Boolean> xdbReadable = new java.util.concurrent.ConcurrentHashMap<>();
-    /** #184: the batch fast path is on (connection property batchExternalTable; default off). */
+    /** #184: the batch fast path is on (connection property batchLoad; default on, from batchLoadThreshold rows). */
     boolean batchExternalTable;
+    /** The fast path needs at least this many rows in the batch (smaller batches run the loop). */
+    int batchLoadThreshold = 1;
 
     static final java.util.logging.Logger LOG =
         java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
@@ -107,6 +109,8 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         default int droppedSteps() { return 0; }
         /** #151: the NOTICE texts of the last query, in arrival order. */
         default java.util.List<String> notices() { return java.util.Collections.emptyList(); }
+        /** Section 6 (statusmessage): the last command tag of the last query, or null. */
+        default String lastTag() { return null; }
     }
     private final Sender sender;
 
@@ -140,6 +144,10 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
             @Override public java.util.List<String> notices() { return w.lastNotices; }
             @Override public int droppedSteps() { return w.lastDroppedSteps; }
             @Override public boolean open() { return w.isOpen(); }
+            @Override public String lastTag() {
+                java.util.List<String> t = w.lastCommandTags;
+                return t.isEmpty() ? null : t.get(t.size() - 1);
+            }
         };
     }
 
@@ -244,6 +252,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         this.wire.jsonEncoding = WireConnection.JsonEncoding.valueOf(p.jsonEncoding.toUpperCase(java.util.Locale.ROOT));   // #1063
         applyKeepAlive(p, this.wire);   // #257
         this.batchExternalTable = p.batchExternalTable;
+        this.batchLoadThreshold = p.batchLoadThreshold;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
         String user = resolveUser(p);   // #141: before the socket opens
@@ -940,6 +949,16 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         }
         if (txFailed && !isRollback(sql)) throw aborted();
         refuseDateStyle(sql);   // #478: before anything is sent
+        if (txBlock) {
+            // Section 6: inside transaction() only the end of the work ends the
+            // transaction. A COMMIT or ROLLBACK in the text would end it in the
+            // middle, and the rest of the work would run in a second transaction
+            // that an error at the end could no longer undo.
+            java.util.List<String> kws = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.txControls(sql);
+            if (kws.contains("COMMIT") || kws.contains("END") || kws.contains("ROLLBACK") || kws.contains("ABORT"))
+                throw new SQLException("COMMIT, END, ROLLBACK or ABORT in the SQL text inside transaction(): the transaction"
+                    + " ends at the end of the work; nothing was sent", "25000");
+        }
         // BEGIN runs inside the caller's timed run; an IOException (also a
         // cancel) stays an IOException, so a timeout still reads as one.
         if (!autoCommit && !inTx) connTracked("BEGIN");
@@ -1147,6 +1166,9 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     /** #184: the batch fast path saw a result it cannot trust inside the
      *  open transaction; commit() must then roll back, as after a failed statement. */
     void markTransactionFailed() { if (inTx) txFailed = true; }
+
+    /** Section 6 (statusmessage): the last command tag of the last query, or null. */
+    String lastCommandTag() { return sender.lastTag(); }
 
     /** The row count of the last command tag of the last query, or -1. */
     long lastUpdateCount() { return sender.updateCount(); }
@@ -1454,7 +1476,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         while (i < n) {
             char ch = sql.charAt(i);
             if (Character.isWhitespace(ch)) i++;
-            else if (sql.startsWith("--", i)) { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (sql.startsWith("--", i)) i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(sql, i);   // CR or LF ends it
             else if (sql.startsWith("/*", i)) {   // #185: block comments nest
                 i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);
                 if (i < 0) return false;
@@ -1477,6 +1499,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     @Override
     public void setAutoCommit(boolean v) throws SQLException {
         checkOpen();
+        refuseInBlock("setAutoCommit()");
         if (v == autoCommit) return;
         // JDBC: switching auto-commit on commits the open transaction.
         if (v && inTx) commit();
@@ -1488,6 +1511,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     @Override
     public void commit() throws SQLException {
         checkOpen();
+        refuseInBlock("commit()");
         // In auto-commit mode only a transaction that SQL text opened (BEGIN) can be committed.
         if (autoCommit && !inTx) throw new SQLException("commit() in auto-commit mode: call setAutoCommit(false) first", "25000");
         if (!inTx) return;   // nothing ran since the last commit or rollback
@@ -1525,9 +1549,86 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
     @Override
     public void rollback() throws SQLException {
         checkOpen();
+        refuseInBlock("rollback()");
         if (autoCommit && !inTx) throw new SQLException("rollback() in auto-commit mode: call setAutoCommit(false) first", "25000");
         if (!inTx) return;
         txQuery("ROLLBACK");
+    }
+
+    // ---- CATALOG-AND-LOAD.md section 6: transaction(work) ----------------------
+
+    /** True while the work of transaction() runs. */
+    private volatile boolean txBlock;
+
+    private void refuseInBlock(String what) throws SQLException {
+        // An early commit() would make the rest of the work a second
+        // transaction, and an error after it could no longer undo the
+        // committed part.
+        if (txBlock) throw new SQLException(what + " inside transaction(): the transaction ends at the end of the work", "25000");
+    }
+
+    @Override public <T> T transaction(SmartWireSession.Work<T> work) throws SQLException {
+        return runTransaction(this, work);
+    }
+
+    /**
+     * Section 6 (item 10 of the port rules): the work of one transaction.
+     * exposed is the connection that the work gets: this connection, or the
+     * handle of a pooled connection, so that the statements of the work
+     * belong to the handle and close with it (item 16).
+     */
+    <T> T runTransaction(Connection exposed, SmartWireSession.Work<T> work) throws SQLException {
+        checkOpen();
+        if (work == null) throw new SQLException("transaction(): the work is null", "HY009");
+        if (txBlock)
+            throw new SQLException("nested transaction(): NPS has no savepoints, so the work of a transaction cannot hold"
+                + " another one", "25000");
+        if (inTx || txFailed)
+            // With auto-commit off, a statement before the call opened a
+            // transaction. The commit at the end would commit that work too.
+            throw new SQLException("transaction(): a transaction is already open; call commit() or rollback() first", "25000");
+        boolean saved = autoCommit;
+        autoCommit = false;   // the next statement of the work sends BEGIN
+        txBlock = true;
+        T result;
+        try {
+            result = work.run(exposed);
+        } catch (Throwable t) {
+            txBlock = false;
+            try {
+                if (!isClosed() && (inTx || txFailed)) rollback();
+            } catch (SQLException | RuntimeException rb) {
+                // The error of the work is the one the caller needs. A failed
+                // ROLLBACK closes or breaks the connection, and the server rolls
+                // back the transaction of a closed session.
+                // Log privacy: the message of t can hold row data (a load names
+                // its bad rows), so WARNING names only its class and SQLSTATE.
+                LOG.warning("transaction(): the ROLLBACK after " + t.getClass().getName()
+                    + (t instanceof SQLException ? " (SQLSTATE " + ((SQLException) t).getSQLState() + ")" : "") + " failed: " + rb);
+                if (LOG.isLoggable(java.util.logging.Level.FINE)) LOG.fine("transaction(): the error before the failed ROLLBACK: " + t);
+                t.addSuppressed(rb);
+            } finally {
+                autoCommit = saved;
+            }
+            throw t;
+        }
+        txBlock = false;
+        try {
+            if (exposed != this && exposed.isClosed()) {
+                // The work closed its pooled handle. The handle cleanup could not
+                // end the transaction (it is refused inside the work), so roll
+                // back here: a commit would write the work of a closed handle.
+                if (!isClosed() && (inTx || txFailed)) rollback();
+                throw new SQLException("transaction(): the work closed its connection handle; the transaction is rolled"
+                    + " back, not committed", "08003");
+            }
+            // commit() rolls back a failed transaction and throws 40000: never a false success.
+            if (inTx || txFailed) commit();
+            else checkOpen();   // a work that closed the connection never reads as a commit
+        } finally {
+            autoCommit = saved;
+        }
+        return result;
     }
 
     /**
@@ -1659,16 +1760,8 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
      * of the query row, so a changed view never gives a value under a wrong name.
      */
     private java.util.List<java.util.Map<String, String>> catalogRows(java.util.Map<String, Object> queryRow, String sql) throws SQLException {
-        WireConnection.Result r;
-        try { r = metaQuery(sql); }
-        catch (IOException e) {
-            String m = String.valueOf(e.getMessage());
-            if (serverAnswered(e)) throw SqlStates.exception("catalog query '" + queryRow.get("key") + "' failed: " + m, m, e);
-            throw new SQLException("catalog query '" + queryRow.get("key") + "' failed: " + m, isClosed() ? "08006" : null, e);
-        }
+        WireConnection.Result r = catalogResult(queryRow, sql);
         java.util.List<?> cols = (java.util.List<?>) queryRow.get("columns");
-        if (r == null) throw new SQLException("catalog query '" + queryRow.get("key") + "' gave no row set", "XX000");
-        if (r.more) throw new SQLException("catalog query '" + queryRow.get("key") + "': the row set is not complete", "XX000");
         java.util.List<java.util.Map<String, String>> out = new java.util.ArrayList<>();
         for (String[] row : r.rows) {
             if (row.length != cols.size())
@@ -1679,6 +1772,124 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
             out.add(m);
         }
         return out;
+    }
+
+    /** #956: the complete row set of one catalog query; a failed read is an error, never an empty set. */
+    private WireConnection.Result catalogResult(java.util.Map<String, Object> queryRow, String sql) throws SQLException {
+        WireConnection.Result r;
+        try { r = metaQuery(sql); }
+        catch (IOException e) {
+            String m = String.valueOf(e.getMessage());
+            if (serverAnswered(e)) throw SqlStates.exception("catalog query '" + queryRow.get("key") + "' failed: " + m, m, e);
+            throw new SQLException("catalog query '" + queryRow.get("key") + "' failed: " + m, isClosed() ? "08006" : null, e);
+        }
+        if (r == null) throw new SQLException("catalog query '" + queryRow.get("key") + "' gave no row set", "XX000");
+        if (r.more) throw new SQLException("catalog query '" + queryRow.get("key") + "': the row set is not complete", "XX000");
+        return r;
+    }
+
+    // ---- CATALOG-AND-LOAD.md sections 3 to 5: the catalog lists and the DDL export ----
+
+    /**
+     * The generic catalog query: the rows as a client-side result set, as
+     * DatabaseMetaData gives them. The columns carry the names of the file
+     * and the types of the server. The server must give exactly the columns
+     * of the file (names and count): a view of another NPS release with
+     * other columns must never put a value under a wrong name.
+     */
+    @Override public ResultSet catalogQuery(String key, java.util.Map<String, ?> params) throws SQLException {
+        checkOpen();
+        if (key == null || key.trim().isEmpty()) throw new SQLException("catalogQuery: the query key is empty", "HY024");
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        java.util.Map<String, Object> row = CatalogQueries.query(doc, key.trim(), catalogVersion());
+        // build(): a null value takes the default of the file (parameter_contract.null_means_default).
+        WireConnection.Result r = catalogResult(row, CatalogQueries.build(row,
+            params == null ? java.util.Collections.<String, Object>emptyMap() : params));
+        java.util.List<?> cols = (java.util.List<?>) row.get("columns");
+        String[] names = new String[cols.size()];
+        for (int i = 0; i < names.length; i++) names[i] = cols.get(i).toString().toLowerCase(java.util.Locale.ROOT);
+        boolean same = r.cols() == names.length;
+        for (int i = 0; same && i < names.length; i++) same = names[i].equals(String.valueOf(r.colNames[i]).toLowerCase(java.util.Locale.ROOT));
+        if (!same)
+            throw new SQLException("catalog query '" + key + "': the server gave the columns " + String.join(", ", r.colNames)
+                + ", and catalog-queries.json names " + String.join(", ", names), "XX000");
+        if (r.rows.isEmpty() && "not_found".equals(row.get("empty_means")))
+            throw new SQLException("catalog query '" + key + "' found no row: no such object (a name is the name as NPS stores it,"
+                + " so an unquoted name is upper case)", "42704");
+        WireConnection.Result out = new WireConnection.Result(names, r.oids, r.typmods, r.typmodHeader);
+        out.rows.addAll(r.rows);
+        return new SmartWireResultSet(null, out);
+    }
+
+    /** CATALOG-AND-LOAD.md 5.1: the identifier_case of the server, read once for each connection. */
+    private volatile String identifierCase;
+
+    @Override public String getIdentifierCase() throws SQLException {
+        checkOpen();
+        String known = identifierCase;
+        if (known != null) return known;
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        int[] version = catalogVersion();
+        synchronized (queryLock) {
+            if (identifierCase != null) return identifierCase;
+            java.util.Map<String, Object> row = CatalogQueries.query(doc, String.valueOf(CatalogQueries.folds(doc).get("query")), version);
+            java.util.List<java.util.Map<String, String>> rows = catalogRows(row, CatalogQueries.build(row, java.util.Collections.<String, Object>emptyMap()));
+            if (rows.size() != 1)
+                throw new SQLException("the server gave " + rows.size() + " identifier_case rows, not 1", "XX000");
+            String value = rows.get(0).get("identifier_case");
+            // An unknown case is an error now, and it is not kept: a guess
+            // would fold every later name the wrong way.
+            CatalogQueries.foldOf(doc, value);
+            identifierCase = value;
+            return value;
+        }
+    }
+
+    /** A name of the caller as SQL reads it (5.1); the identifier_case query runs only for a plain name. */
+    private String fold(String name) throws SQLException {
+        return CatalogQueries.foldName(CatalogQueries.shipped(), this::getIdentifierCase, name);
+    }
+
+    // ---- CATALOG-AND-LOAD.md section 7: the bulk load (SmartWireLoad) ----------
+
+    @Override public SmartWireLoad.Result loadRows(String table, java.util.List<?> rows, SmartWireLoad.Options options) throws SQLException {
+        checkOpen();
+        return BulkLoad.loadRows(this, table, rows, options);
+    }
+
+    @Override public SmartWireLoad.Result loadCsv(String table, java.nio.file.Path path, SmartWireLoad.CsvOptions options) throws SQLException {
+        checkOpen();
+        return BulkLoad.loadCsv(this, table, path, options);
+    }
+
+    /** Section 7: the NPS release numbers of this session (the rows of bulk-load.json have version ranges). */
+    int[] loadVersion() throws SQLException { return catalogVersion(); }
+
+    /** Section 7: the rows of the catalog query 'columns' for one relation; empty when it does not exist. */
+    java.util.List<java.util.Map<String, String>> relationColumns(String schema, String relation) throws SQLException {
+        java.util.Map<String, Object> row = CatalogQueries.query(CatalogQueries.shipped(), "columns", catalogVersion());
+        java.util.Map<String, Object> params = new java.util.HashMap<>();
+        params.put("schema", schema);
+        params.put("relation", relation);
+        return catalogRows(row, CatalogQueries.build(row, params));
+    }
+
+    /** Section 7: a statement failed in the open transaction, so the server ignores the rest until ROLLBACK. */
+    boolean txFailedNow() { return txFailed; }
+
+    /** Section 7: the localDataDir of the session, or null. */
+    String localDataDir() { return wire == null ? null : wire.localDataDir; }
+
+    @Override public java.util.List<String> exportDdl(String schema, String database, java.util.List<String> objects) throws SQLException {
+        checkOpen();
+        java.util.Map<String, Object> doc = CatalogQueries.shipped();
+        int[] version = catalogVersion();
+        // 5.1: "admin" exports ADMIN on an UPPERCASE server; "\"admin\"" finds no schema there.
+        String s = fold(schema), d = fold(database);
+        // One lock for all the queries of the export, as getDdl does.
+        synchronized (queryLock) {
+            return CatalogQueries.exportDdl(doc, version, s, d, objects, this::catalogRows);
+        }
     }
 
     @Override public java.util.List<String> getDdlKinds() throws SQLException {
@@ -1700,8 +1911,10 @@ final class SmartWireConnection implements Connection, SmartWireCatalog {
         if (!CatalogQueries.ddlKinds(doc, version).contains(k))
             throw new SQLException("getDdl: no DDL rule for the object kind '" + k + "' on this server; the kinds are "
                 + CatalogQueries.ddlKinds(doc, version), "HY024");
+        // 5.1: the names of the caller fold; the current database is a name as
+        // NPS stores it and does not fold. The arguments of a procedure are type text.
         java.util.Map<String, Object> params = CatalogQueries.ddlParams(CatalogQueries.ddlObject(doc, k, version),
-            database, getCatalog(), schema, name, arguments);
+            fold(database), getCatalog(), fold(schema), fold(name), arguments);
         // One lock for all the queries of the object: no other statement of
         // this connection runs between them.
         synchronized (queryLock) {

@@ -154,7 +154,7 @@ $FIX = [
     'distribution_columns' => [['distseqno' => 1, 'attname' => 'Cust "x"'], ['distseqno' => 2, 'attname' => 'ID']],
     'organize_columns' => [['orgseqno' => 1, 'attname' => 'AMT']],
     'view' => [['database' => 'DB', 'schema' => 'ADMIN', 'viewname' => 'I952_V', 'owner' => 'ADAM', 'description' => 'a view',
-                'definition' => "SELECT T.ID FROM ADMIN.I952_T T WHERE (T.AMT > '0'::NUMERIC);"]],
+                'definition' => "SELECT T.ID FROM ADMIN.I952_T T WHERE (T.AMT > '0'::NUMERIC);", 'objtype' => 'VIEW']],
     'procedure_definition' => [['database' => 'DB', 'schema' => 'ADMIN', 'procedure' => 'I952_P', 'proceduresignature' => 'I952_P(INTEGER)',
         'arguments' => '(INTEGER)', 'returns' => 'INTEGER', 'varargs' => false, 'executedasowner' => false, 'owner' => 'ADAM',
         'description' => null, 'proceduresource' => "\nBEGIN\n  RETURN \$1 + 1;\nEND;\n"]],
@@ -196,6 +196,13 @@ check(str_ends_with($r[0], "\n)\nDISTRIBUTE ON RANDOM;") && !str_contains($r[0],
 check($cat->renderDdl('view', V112, $P['view'], $fetch($FIX)) === [
     "CREATE OR REPLACE VIEW \"ADMIN\".\"I952_V\" AS\nSELECT T.ID FROM ADMIN.I952_T T WHERE (T.AMT > '0'::NUMERIC);",
     "COMMENT ON VIEW \"ADMIN\".\"I952_V\" IS 'a view';"], 'view DDL: the definition keeps its one terminator');
+// _v_view also lists a materialized, system and management view for an ADMIN user: no CREATE VIEW for them.
+foreach (['MATERIALIZED VIEW', 'SYSTEM VIEW', 'MANAGEMENT VIEW'] as $objtype) {
+    $mat = $FIX;
+    $mat['view'][0]['objtype'] = $objtype;
+    $e = thrown(fn() => $cat->renderDdl('view', V112, $P['view'], $fetch($mat)));
+    check($e !== null && str_contains($e, 'not rendered as CREATE VIEW'), "view DDL: a $objtype is refused");
+}
 check($cat->renderDdl('procedure', V112, $P['procedure'], $fetch($FIX)) === [
     "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"I952_P\"(INTEGER)\nRETURNS INTEGER\nEXECUTE AS CALLER\nLANGUAGE NZPLSQL AS\n"
     . "BEGIN_PROC\nBEGIN\n  RETURN \$1 + 1;\nEND;\nEND_PROC;"], 'procedure DDL: a $1 in the source stays as it is');
@@ -237,6 +244,113 @@ check(str_contains((string) thrown(fn() => (new SmartWireCatalog(json_encode($d4
       'a rule that renders no statement is an error, never empty DDL');
 check($cat->ddlNameParam('procedure', V112) === 'procedure' && $cat->ddlNameParam('table', V72) === 'relation', 'the name parameter comes from the rule');
 
+// ---- External table DDL (CATALOG-AND-LOAD.md section 4).
+$EXTROW = array_fill_keys($doc['queries'][array_search('external_table', array_column($doc['queries'], 'key'))]['columns'], null);
+$EXTROW = array_merge($EXTROW, ['database' => 'DB', 'schema' => 'ADMIN', 'tablename' => 'E1', 'description' => 'ext',
+    'dataobject' => '/tmp/e1.dat', 'delim' => "\t", 'escape' => '\\', 'nullvalue' => '', 'nullvalue_given' => true,
+    'quotedvalue' => 'NO', 'maxerrors' => 0, 'datestyle' => 'YMD', 'datedelim' => '', 'timestyle' => '24HOUR', 'timedelim' => ':',
+    'datetimedelim' => ' ', 'meridiandelim' => ' ', 'boolstyle' => '1_0', 'encoding' => 'INTERNAL', 'logdir' => '/tmp',
+    'socketbufsize' => 8388608, 'fillrecord' => true, 'recorddelim' => '\r\n', 'recorddelim_given' => true,
+    'format' => 'TEXT', 'compress' => 'FALSE', 'other_options' => 'NONE', 'dataobject_quote' => 'NO']);
+$FIX['external_table'] = [$EXTROW];
+$P['external_table'] = ['schema' => 'ADMIN', 'relation' => 'E1'];
+$ext = $cat->renderDdl('external_table', V112, $P['external_table'], $fetch($FIX));
+check(count($ext) >= 2 && str_starts_with($ext[0], "CREATE EXTERNAL TABLE \"ADMIN\".\"E1\"")
+      && str_contains($ext[0], "DATAOBJECT ('/tmp/e1.dat')") && str_contains($ext[0], "DELIMITER '\t'")
+      && str_contains($ext[0], "NULLVALUE ''") && str_contains($ext[0], 'MAXERRORS 0') && str_contains($ext[0], "DATEDELIM ''")
+      && str_contains($ext[0], 'FILLRECORD TRUE') && str_contains($ext[0], "RECORDDELIM '\\r\\n'")
+      && !str_contains($ext[0], 'TRUNCSTRING') && !str_contains($ext[0], 'REMOTESOURCE')
+      && $ext[1] === "COMMENT ON TABLE \"ADMIN\".\"E1\" IS 'ext';",
+      "external_table DDL: '' and 0 render, a null option does not");
+foreach ([['format', 'FIXED'], ['compress', 'TRUE'], ['other_options', 'SET'], ['dataobject_quote', 'YES']] as [$f, $v]) {
+    $fx = $FIX; $fx['external_table'][0][$f] = $v;
+    check(state(fn() => $cat->renderDdl('external_table', V112, $P['external_table'], $fetch($fx))) === '0A000'
+          && str_contains((string) thrown(fn() => $cat->renderDdl('external_table', V112, $P['external_table'], $fetch($fx))), "$f is"),
+          "external_table guard '$f' refuses, and no DDL comes back");
+}
+$fx = $FIX; $fx['external_table'] = [];
+check(state(fn() => $cat->renderDdl('external_table', V112, $P['external_table'], $fetch($fx))) === '42704', 'a missing external table is an error (42704)');
+
+// ---- DDL export (section 5), the algorithm on recorded rows.
+$EXPFIX = $FIX;
+$EXPFIX['schemas'] = [['database' => 'DB', 'schema' => 'MY_S']];
+$EXPFIX['sequences'] = []; $EXPFIX['procedures'] = []; $EXPFIX['synonyms'] = [];
+$EXPFIX['tables:TABLE'] = [['database' => 'DB', 'schema' => 'MY_S', 'tablename' => 'I952_T', 'objtype' => 'TABLE', 'objid' => 5]];
+$EXPFIX['tables:EXTERNAL TABLE'] = [['database' => 'DB', 'schema' => 'MY_S', 'tablename' => 'E1', 'objtype' => 'EXTERNAL TABLE', 'objid' => 6]];
+$EXPFIX['plain_views'] = [['database' => 'DB', 'schema' => 'MY_S', 'viewname' => 'VA', 'objtype' => 'VIEW', 'objid' => 9],
+                          ['database' => 'DB', 'schema' => 'MY_S', 'viewname' => 'VB', 'objtype' => 'VIEW', 'objid' => 8]];
+$expFetch = function (array $fix, array &$calls = null) {
+    return function (string $key, array $p) use ($fix, &$calls): array {
+        $calls[] = [$key, $p];
+        if ($key === 'view') {
+            $r = $fix['view'][0]; $r['viewname'] = $p['view']; $r['definition'] = 'SELECT 1 FROM ' . $p['view'] . ';';
+            return [$r];
+        }
+        return $fix[$key . ':' . ($p['objtype_pattern'] ?? '')] ?? $fix[$key] ?? [];
+    };
+};
+$calls = [];
+$exp = $cat->exportDdl(V112, 'MY_S', null, null, $expFetch($EXPFIX, $calls));
+$starts = array_values(array_filter($exp, fn($t) => str_starts_with($t, 'CREATE ')));
+check(count($starts) === 4, 'export: one CREATE for each listed table, external table and view');
+$pos = fn(string $needle) => array_keys(array_filter($exp, fn($t) => str_contains($t, $needle)))[0] ?? -1;
+check($pos('CREATE TABLE') < $pos('CREATE EXTERNAL TABLE') && $pos('CREATE EXTERNAL TABLE') < $pos('"VB"') && $pos('"VB"') < $pos('"VA"'),
+      'export: the order is the order of the file (table, external table, views by objid)');
+check($calls[0] === ['schemas', ['min_schemaid' => 0, 'schema_pattern' => 'MY\\_S']],
+      'export: the schema_check runs first, with the schema escaped for LIKE and the values of the file');
+check(in_array(['plain_views', ['schema_pattern' => 'MY\\_S']], $calls, true),
+      'export: a list query gets the escaped schema and no database when the database is null');
+$c2 = []; $cat->exportDdl(V112, 'MY_S', 'D"B', ['view'], $expFetch($EXPFIX, $c2));
+check($c2[0][1]['database'] === 'D"B' && count(array_filter($c2, fn($c) => $c[0] === 'tables')) === 0,
+      'export: a database is passed to the list queries; the objects filter limits the kinds listed');
+$e1 = $cat->exportDdl(V112, 'MY_S', null, ['VIEW'], $expFetch($EXPFIX));
+check(count($e1) === 4 && str_contains($e1[0], 'VIEW'), 'export: a kind folds to lower case');
+check($e1 === $cat->exportDdl(V112, 'MY_S', null, ['view'], $expFetch($EXPFIX)), 'export: VIEW and view give the same statements');
+$fetchNone = fn(string $k, array $p) => [];
+check(state(fn() => $cat->exportDdl(V112, 'MY_S', null, null, $fetchNone)) === '42704'
+      && str_contains((string) thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, null, $fetchNone)), 'no such schema'),
+      'export: a schema that does not exist is an error (42704), never an empty list');
+$fx = $EXPFIX; $fx['schemas'] = [['database' => 'DB', 'schema' => 'MY_S']];
+check(state(fn() => $cat->exportDdl(V112, 'my_s', null, null, $expFetch($fx))) === '42704',
+      'export: a name in the wrong case is not the schema, although LIKE found MY_S');
+$ncalls = [];
+$spy = function ($k, $p) use (&$ncalls) { $ncalls[] = $k; return []; };
+thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, null, $spy));
+check($ncalls === ['schemas'], 'export: no object list is read when the schema is missing');
+check(thrown(fn() => $cat->exportDdl(V112, '', null, null, $fetchNone)) !== null, 'export: an empty schema name is an error');
+check(str_contains((string) thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, [], $expFetch($EXPFIX))), 'objects is empty'),
+      'export: an empty objects list is an error, not an empty export');
+check(thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, ['view', ['x']], $expFetch($EXPFIX))) !== null
+      && thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, ['a' => 'view'], $expFetch($EXPFIX))) !== null,
+      'export: an objects value that is not a list of text is an error');
+check(str_contains((string) thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, ['view', 'index'], $expFetch($EXPFIX))), 'index'),
+      'export: a kind with no row is an error that names it');
+check(str_contains((string) thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, ['function'], $expFetch($EXPFIX))), 'function'),
+      'export: functions are not an export kind');
+$fx = $EXPFIX; $fx['external_table'][0]['format'] = 'FIXED';
+$msg = (string) thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, ['external_table'], $expFetch($fx)));
+check(str_contains($msg, 'DDL export of external_table') && str_contains($msg, 'E1') && str_contains($msg, 'format is'),
+      'export: a guard stops the export and names the object');
+check(state(fn() => $cat->exportDdl(V112, 'MY_S', null, ['external_table'], $expFetch($fx))) === '0A000', 'export: the guard keeps its SQLSTATE');
+$fx = $EXPFIX; $fx['plain_views'] = [];
+check($cat->exportDdl(V112, 'MY_S', null, ['view'], $expFetch($fx)) === [], 'export: an existing schema with no object of the kind gives an empty list');
+$gone = function (string $k, array $p) use ($expFetch, $EXPFIX) { return $k === 'view' ? [] : $expFetch($EXPFIX)($k, $p); };
+check(str_contains((string) thrown(fn() => $cat->exportDdl(V112, 'MY_S', null, ['view'], $gone)), "DDL export of view")
+      && state(fn() => $cat->exportDdl(V112, 'MY_S', null, ['view'], $gone)) === '42704',
+      'export: a listed view that is gone stops the export and names the view');
+// The order is data: a row inserted into the file changes the export.
+$d5 = $doc;
+foreach ($d5['ddl']['export']['order'] as &$o) { if ($o['object'] === 'view') $o['rule_order'] = 5; }
+unset($o);
+$swapped = (new SmartWireCatalog(json_encode($d5)))->exportDdl(V112, 'MY_S', null, ['view', 'table'], $expFetch($EXPFIX));
+check(strpos(implode("\n", $swapped), 'VIEW') < strpos(implode("\n", $swapped), 'CREATE TABLE'), 'export: the views now come before the table, from the data alone');
+$d5 = $doc;
+foreach ($d5['ddl']['export']['order'] as &$o) { if ($o['object'] === 'view') $o['is_active'] = false; }
+unset($o);
+check(str_contains((string) thrown(fn() => (new SmartWireCatalog(json_encode($d5)))->exportDdl(V112, 'MY_S', null, ['view'], $expFetch($EXPFIX))), 'no active row'),
+      'export: a kind that the file switched off is an error');
+check($cat->escapeLike('A_B%C\\D') === 'A\\_B\\%C\\\\D', 'escapeLike puts the escape character of the file before _, % and itself');
+
 // The same cases through the reference reader, when python3 is there.
 $py = trim((string) @shell_exec('command -v python3 2>/dev/null'));
 $ref = __DIR__ . '/../../../packaging/catalog_queries.py';
@@ -267,10 +381,17 @@ for key, params in inp["cases"]:
     out["build"].append(text)
 for name, params in inp["ddl"].items():
     out["ddl"][name] = cq.render_ddl(doc, name, "11.2.1.10", params, lambda key, p: inp["fix"].get(key, []))
+ef = inp["efix"]
+def efetch(key, p):
+    if key == "view":
+        r = dict(ef["view"][0]); r["viewname"] = p["view"]; r["definition"] = "SELECT 1 FROM " + p["view"] + ";"
+        return [r]
+    return ef.get(key + ":" + p.get("objtype_pattern", ""), ef.get(key, []))
+out["export"] = cq.export_ddl(doc, (11, 2, 1, 10), "MY_S", efetch)
 json.dump(out, sys.stdout)
 PY;
     $proc = proc_open([$py, '-c', $prog, dirname($ref), MASTER], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-    fwrite($pipes[0], json_encode(['cases' => $cases, 'ddl' => $P, 'fix' => $FIX]));
+    fwrite($pipes[0], json_encode(['cases' => $cases, 'ddl' => $P, 'fix' => $FIX, 'efix' => $EXPFIX]));
     fclose($pipes[0]);
     $got = json_decode(stream_get_contents($pipes[1]), true);
     $err = stream_get_contents($pipes[2]);
@@ -286,6 +407,8 @@ PY;
         if (($got['build'][$i] ?? null) !== $text) { $same = false; fwrite(STDERR, "differs for $key:\n  php $text\n  ref " . ($got['build'][$i] ?? '') . "\n"); }
     }
     check($same, 'build() gives the SQL and the values of the reference reader for every query of the file');
+    check(($got['export'] ?? null) === $cat->exportDdl(V112, 'MY_S', null, null, $expFetch($EXPFIX)) && count($got['export'] ?? []) > 3,
+          'exportDdl() equals the reference reader on the same rows');
     foreach ($P as $name => $p) {
         check(($got['ddl'][$name] ?? null) === $cat->renderDdl($name, V112, $p, $fetch($FIX)), "renderDdl('$name') equals the reference reader");
     }
@@ -298,6 +421,17 @@ $lib = fake_lib();
 $TCOLS = [['DATABASE', 1043], ['SCHEMA', 1043], ['TABLENAME', 1043], ['OBJTYPE', 1043], ['OWNER', 1043], ['DESCRIPTION', 1043], ['OBJID', 26]];
 $answer = function (string $sql) use ($TCOLS) {
     if ($sql === 'SELECT version() AS version') return fr_select([['VERSION', 1043]], [['Release 11.2.1.10 [Build 300]']]);
+    if ($sql === 'SELECT identifier_case') return fr_select([['IDENTIFIER_CASE', 1043]], [[$GLOBALS['idcase'] ?? 'UPPERCASE']]);
+    // The new catalog views: the columns come from the row of the file whose select list the SQL has.
+    foreach ($GLOBALS['doc']['queries'] as $q) {
+        if (in_array($q['key'], ['table_sizes', 'sessions', 'running_queries', 'query_history', 'users', 'groups', 'group_members',
+                                 'functions', 'aggregates', 'objects', 'plain_views', 'external_table'], true)
+            && str_starts_with($sql, substr($q['sql'], 0, strpos($q['sql'], ' FROM ')) . ' FROM ')) {
+            $cols = array_map(fn($n) => [strtoupper($n), 1043], $q['columns']);
+            if (preg_match("/(?:'NONE%'|= 'NONE'$|LIKE 'NONE')/", $sql)) return fr_select($cols, []);
+            return fr_select($cols, [array_map(fn($n) => 'v_' . $n, $q['columns'])]);
+        }
+    }
     if (str_contains($sql, 'tablename LIKE')) {
         if (str_contains($sql, "'BOOM%'")) return fr_err('Permission denied.');
         if (str_contains($sql, "'SHORT%'")) return fr_select([['DATABASE', 1043]], [['DB']]);
@@ -335,14 +469,14 @@ $nz = SmartWire::connect('127.0.0.1', 'DB', 'u', 'p', $port, 1, $lib);
 
 $rows = $nz->tables('ADMIN', 'I952%');
 $sent = fake_sql($log);
-check($sent === ['SELECT version() AS version',
+check($sent === ['SELECT version() AS version', 'SELECT identifier_case',
     "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE 'I952%' AND objtype LIKE '%' AND objid > 200000 ORDER BY database, schema, tablename"],
-    'tables() reads the version, then sends the query of the file with the values as literals');
+    'tables() reads the version and the identifier_case, then sends the query of the file with the values as literals');
 check($rows === [['database' => 'DB', 'schema' => 'ADMIN', 'tablename' => 'I952_T', 'objtype' => 'TABLE', 'owner' => 'ADAM',
                   'description' => null, 'objid' => 300001]], 'rows are keyed by the lower-case names of the file; an object id (OID) is an int, NULL is null');
 check($nz->query('SELECT 1')[0]['N'] === '7', 'the catalog call does not change the value mode of the connection');
 
-$nz->tables("x' OR '1'='1", null, 'Db "q" ?');
+$nz->tables('"x\' OR \'1\'=\'1"', null, '"Db ""q"" ?"');     // quoted: the names keep their case
 $sent = fake_sql($log);
 check(str_contains(end($sent), "FROM \"Db \"\"q\"\" ?\".._v_table WHERE schema LIKE 'x'' OR ''1''=''1' AND tablename LIKE '%'"),
       'a quote in a value is doubled; a database name with a quote and a ? stays one quoted identifier');
@@ -380,6 +514,37 @@ $sent = fake_sql($log);
 check(end($sent) === "SELECT 'o''k' AS a, 7 AS n", 'the new row sends its SQL with the value as a literal and the integer default');
 $nz->setCatalog(null);
 check(thrown(fn() => $nz->catalogQuery('site_key', ['a' => 'x'])) !== null, 'setCatalog(null) goes back to the shipped copy');
+// ---- The wrappers of CATALOG-AND-LOAD.md sections 3 and 4, through the connection.
+$last = function () use ($log) { $s = fake_sql($log); return end($s); };
+$w = [
+    ['tableSizes', fn() => $nz->tableSizes('S', 'T%', 'D', 0), '_v_table_storage_stat', ["schema LIKE 'S'", "tablename LIKE 'T%'", 'objid > 0']],
+    ['sessions', fn() => $nz->sessions('U%', 'D%'), '_v_session', ["LIKE 'U%'", "LIKE 'D%'"]],
+    ['runningQueries', fn() => $nz->runningQueries(), '_v_qrystat', []],
+    ['queryHistory', fn() => $nz->queryHistory('U%'), '_v_qryhist', ["LIKE 'U%'", 'ORDER BY qh_tsubmit DESC']],
+    ['users', fn() => $nz->users('U%'), '_v_user', ["username LIKE 'U%'"]],
+    ['groups', fn() => $nz->groups('G%'), '_v_group', ["groupname LIKE 'G%'"]],
+    ['groupMembers', fn() => $nz->groupMembers('G%', 'U%'), '_v_groupusers', ["groupname LIKE 'G%'", "username LIKE 'U%'"]],
+    ['functions', fn() => $nz->functions('S', 'F%', 'D', 0), '_v_function', ["function LIKE 'F%'", 'objid > 0']],
+    ['aggregates', fn() => $nz->aggregates('S', 'A%', 'D'), '_v_aggregate', ["aggregate LIKE 'A%'", 'objid > 200000']],
+    ['objects', fn() => $nz->objects('S', 'O%', 'VIEW'), '_v_objects', ["objname LIKE 'O%'", "objtype LIKE 'VIEW'"]],
+    ['plainViews', fn() => $nz->plainViews('S', 'V%', 'D'), '_v_view', ["viewname LIKE 'V%'", "objtype = 'VIEW'"]],
+    ['externalTable', fn() => $nz->externalTable('S', 'E1', 'D'), '_v_external', ["'E1'"]],
+];
+foreach ($w as [$name, $call, $view, $parts]) {
+    $rows = $call();
+    $sql = $last();
+    $okSql = str_contains($sql, $view) && array_reduce($parts, fn($c, $x) => $c && str_contains($sql, $x), true);
+    check($okSql, "$name() sends the query of the file for $view with its values");
+    if (!$okSql) { fwrite(STDERR, "  sql: $sql\n"); }
+    check(count($rows) === 1 && array_key_first($rows[0]) !== null && str_starts_with(reset($rows[0]), 'v_'),
+          "$name() gives rows keyed by the names of the file");
+}
+check($nz->users('NONE') === [] && $nz->sessions('NONE') === [] && $nz->runningQueries() !== null,
+      'a list wrapper with no row gives an empty list');
+check($nz->plainViews('S', 'V%')[0]['viewname'] === 'v_viewname', 'plainViews() keys the rows by viewname');
+check(state(fn() => $nz->externalTable('S', 'NONE', 'D')) === '42704', 'externalTable() of a missing table throws 42704, never an empty list');
+$s0 = fake_sql($log);
+check(thrown(fn() => $nz->tableSizes("a\0b")) !== null && count(fake_sql($log)) === count($s0), 'a NUL byte in a wrapper value is refused, and nothing is sent');
 $nz->close();
 [$port2, $pid2, $log2] = fake_start(fn(string $sql) => $sql === 'SELECT version() AS version'
     ? fr_select([['VERSION', 1043]], [[null]]) : fr_select([['A', 1043]], [['x']]));

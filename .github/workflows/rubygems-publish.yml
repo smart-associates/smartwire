@@ -133,6 +133,7 @@ jobs:
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
       - run: ruby smartwire-ruby/test/batch_counts_716_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/decode_speed_perf_test.rb
       - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
@@ -142,6 +143,7 @@ jobs:
       - run: ruby smartwire-ruby/test/auth_code2_786_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
+      - run: ruby smartwire-ruby/test/load_rules_7_5_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: ruby smartwire-ruby/test/extab_error_292_test.rb
       - run: ruby smartwire-ruby/test/keepalive_257_test.rb
@@ -160,6 +162,13 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      - run: ruby smartwire-ruby/test/catalog_names_944_test.rb
+      - run: ruby smartwire-ruby/test/small_api_1121_test.rb
+      - run: ruby smartwire-ruby/test/line_end_b2_test.rb
+      - run: ruby smartwire-ruby/test/parser_abort_b2_test.rb
+      - run: ruby smartwire-ruby/test/owed_b2_test.rb
+      - run: ruby smartwire-ruby/test/bulk_load_b2_test.rb
+      - run: ruby smartwire-ruby/test/load_guard_b2_test.rb
       - run: ruby smartwire-ruby/test/gem_deps_test.rb
       - name: Build the gem, check its files and metadata, and use it installed
         working-directory: smartwire-drivers/smartwire-ruby

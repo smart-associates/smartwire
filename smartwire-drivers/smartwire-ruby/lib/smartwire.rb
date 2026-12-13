@@ -219,8 +219,10 @@ module SmartWire
   # text row as UTF-8 (the session is nz_encoding utf8), but not JSON, JSONB
   # and JSONPATH (#1063, json_text). A value with invalid bytes must never
   # reach the caller as data in silence.
-  def self.utf8_text(bytes, i, names, kind)
-    s = bytes.dup.force_encoding(Encoding::UTF_8)
+  # copy: false tags bytes in place: only for a String that the caller made
+  # for this one call (a slice of a record).
+  def self.utf8_text(bytes, i, names, kind, copy: true)
+    s = (copy ? bytes.dup : bytes).force_encoding(Encoding::UTF_8)
     return s if s.valid_encoding?
 
     raise CharDecodeError, utf8_fault(bytes, i, names, kind)
@@ -333,6 +335,33 @@ module SmartWire
     err
   end
 
+  # The end of a -- comment: the first CR or LF. NPS ends the comment at a
+  # bare CR too (live on NPS 7.2 and 11.2: "SELECT 1 AS a --x" CR ", 2 AS b"
+  # gives two columns). Every SQL scanner of the driver uses this rule: a
+  # scan that waits for LF reads the code after a CR as comment, and a bound
+  # value after it could leave its literal. LINE_END_B is for binary text.
+  LINE_END = /[\r\n]/.freeze
+  LINE_END_B = Regexp.new('[\r\n]'.b, Regexp::NOENCODING).freeze
+
+  # (B2) A path in its plain form: the Windows verbatim prefix goes
+  # (\\?\C:\x gives C:\x, \\?\UNC\srv\share gives \\srv\share). The bulk load
+  # puts its work directory into the SQL text, and the server cannot read
+  # a verbatim path there. No other path starts with the prefix.
+  def self.plain_path(path)
+    return "\\\\#{path[8..]}" if path.start_with?('\\\\?\\UNC\\')
+    return path[4..] if path.start_with?('\\\\?\\')
+
+    path
+  end
+
+  # (B2) The canonical path, in its plain form: the verbatim prefix goes
+  # BEFORE the resolve and again after it, so a '..' inside a \\?\ path is
+  # normalised before any inside-root check, and every check compares
+  # plain paths. A server-sent path is checked only in this form.
+  def self.real_plain(path)
+    plain_path(File.realpath(plain_path(path.to_s)))
+  end
+
   # (#252) Index just after the /* */ comment that starts at byte i of the
   # binary string s, or nil when it does not end. NPS nests block comments
   # ("/* a /* b */ c */" is one comment), so the scan counts the depth: the
@@ -372,6 +401,8 @@ module SmartWire
 
   # (#488) The first words (at most 4, upper case; '' for a literal) of each
   # statement, with the split rules of statement_heads. nil when unsure.
+  # (B2) After the first word, a "quoted" name counts as its content in
+  # upper case (SET "datestyle" gives SET, DATESTYLE).
   def self.statement_words(sql)
     s = sql.to_s.b
     n = s.bytesize
@@ -393,10 +424,20 @@ module SmartWire
           end
           break
         end
-        words << '' if words.empty?
+        if words.empty?
+          words << ''
+        elsif c == 34 && words.size < 4
+          # (B2) A quoted name after the first word counts by its content,
+          # in upper case, "" as one quote: NPS takes SET "DATESTYLE" and
+          # SET "datestyle" (live, NPS 7.2 and 11.2), so the guard must see
+          # the name. The first word of a statement stays '' (no keyword).
+          words << s.byteslice(i + 1, k - i - 1).gsub('""'.b, '"'.b).upcase
+        end
         i = k + 1
       elsif c == 45 && s.getbyte(i + 1) == 45 # --
-        k = s.index("\n", i)
+        # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
+        # 11.2). A scan that waits for LF reads code after a CR as comment.
+        k = s.index(LINE_END_B, i)
         i = k.nil? ? n : k + 1
       elsif c == 47 && s.getbyte(i + 1) == 42 # /*
         i = skip_block_comment(s, i) or return nil
@@ -443,13 +484,61 @@ module SmartWire
   # (#488) True when a statement of sql is SET [SESSION | LOCAL] DATESTYLE.
   # When the split is not sure, any such text counts: the check can only
   # refuse too much, never too little.
+  DATESTYLE_FALLBACK = /\bSET\s+(?:(?:SESSION|LOCAL)\s+)?(?:DATESTYLE\b|"DATESTYLE")/i.freeze
+
   def self.sets_datestyle?(sql)
     words = statement_words(sql)
-    return sql.to_s.b.match?(/\bSET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/i) if words.nil?
+    if words.nil?
+      # (B2, DATESTYLE GUARD WITH COMMENTS) In the unsure fallback a comment
+      # is a blank too: SET/**/DATESTYLE and SET --x<LF>"DATESTYLE" count.
+      # The driver checks the text as it is AND with the comments blanked,
+      # so a '--' inside a literal cannot hide a real SET: the check can
+      # only refuse more.
+      text = sql.to_s.b
+      return true if text.match?(DATESTYLE_FALLBACK)
+
+      return blank_comments(text).match?(DATESTYLE_FALLBACK)
+    end
 
     words.any? do |w|
       w[0] == 'SET' && (w[1] == 'DATESTYLE' || (%w[SESSION LOCAL].include?(w[1]) && w[2] == 'DATESTYLE'))
     end
+  end
+
+  # (B2) The text with every comment replaced by one blank: /* */ nests on
+  # NPS, and a -- comment ends at the first CR or LF. Only for the unsure
+  # fallback of sets_datestyle?: it ignores literals on purpose.
+  def self.blank_comments(text)
+    out = +''
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text.byteslice(i, 2) == '--'
+        j = text.index(LINE_END_B, i) || n
+        out << ' '
+        i = j
+      elsif text.byteslice(i, 2) == '/*'
+        depth = 0
+        while i < n
+          two = text.byteslice(i, 2)
+          if two == '/*'
+            depth += 1
+            i += 2
+          elsif two == '*/'
+            depth -= 1
+            i += 2
+            break if depth.zero?
+          else
+            i += 1
+          end
+        end
+        out << ' '
+      else
+        out << text.byteslice(i, 1)
+        i += 1
+      end
+    end
+    out
   end
 
   # (#1026 S-C) The first keywords of the statements that cannot change the
@@ -513,7 +602,9 @@ module SmartWire
         after_into = false
         i = k + 1
       elsif c == 45 && s.getbyte(i + 1) == 45 # --
-        k = s.index("\n", i)
+        # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
+        # 11.2). A scan that waits for LF reads code after a CR as comment.
+        k = s.index(LINE_END_B, i)
         i = k.nil? ? n : k + 1
       elsif c == 47 && s.getbyte(i + 1) == 42 # /*
         i = skip_block_comment(s, i) || n
@@ -577,11 +668,40 @@ module SmartWire
     end
   end
 
-  # Indexes of each '?' outside '...' literals, "..." identifiers (both
-  # with doubled-quote escapes), -- comments and /* */ comments (#80). An
-  # unterminated literal, identifier or block comment, or a nested /*,
-  # raises Error.
-  def self.placeholder_positions(sql)
+  # (#944) The index after the /* */ comment that starts at character i of
+  # the text sql, or nil when it does not end. NPS nests block comments
+  # ("/* a /* b */ c */" is one comment), so the scan counts the depth. This
+  # is the same rule as skip_block_comment, for a text that is indexed by
+  # characters.
+  def self.block_comment_end(sql, i)
+    depth = 1
+    j = i + 2
+    while j <= sql.length
+      open = sql.index('/*', j)
+      close = sql.index('*/', j)
+      return nil if close.nil?
+
+      if open && open < close
+        depth += 1
+        j = open + 2
+      else
+        depth -= 1
+        return close + 2 if depth.zero?
+
+        j = close + 2
+      end
+    end
+    nil
+  end
+
+  # (#944) The indexes of the code characters of a SQL text: each non-blank
+  # character outside comments. A literal or a quoted identifier counts once,
+  # at its opening quote ('...' and "..." with doubled-quote escapes). -- and
+  # nested /* */ comments are skipped. An unterminated literal, identifier or
+  # block comment raises Error. The catalog uses it to find a ';' that would
+  # start a second statement. only: a character; then only the positions of
+  # that character are kept (placeholder_positions uses it for '?').
+  def self.code_positions(sql, only: nil)
     pos = []
     i = 0
     n = sql.length
@@ -599,24 +719,36 @@ module SmartWire
             j = k + 2
             next
           end
+          pos << i if only.nil? || only == c
           i = k + 1
           break
         end
       elsif c == '-' && sql[i + 1] == '-'
-        k = sql.index("\n", i)
+        # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
+        # 11.2: "SELECT 1 AS a --x" CR ", 2 AS b" gives two columns).
+        k = sql.index(LINE_END, i)
         i = k.nil? ? n : k + 1
       elsif c == '/' && sql[i + 1] == '*'
-        k = sql.index('*/', i + 2)
+        # NPS nests /* */ comments (live, NPS 7.2 and 11.2): count the depth.
+        k = block_comment_end(sql, i)
         raise Error, "unterminated /* comment at offset #{i}" if k.nil?
-        inner = sql.index('/*', i + 2)
-        raise Error, "nested /* comment at offset #{i}" if inner && inner < k
-        i = k + 2
+
+        i = k
       else
-        pos << i if c == '?'
+        pos << i if only ? only == c : !c.match?(/\s/)
         i += 1
       end
     end
     pos
+  end
+
+  # Indexes of each '?' outside '...' literals, "..." identifiers (both
+  # with doubled-quote escapes), -- comments and /* */ comments (#80). An
+  # unterminated literal, identifier or block comment raises Error. A /*
+  # inside a comment opens a nested comment, as on NPS, so "/* a /* ? */ ? */"
+  # holds no placeholder.
+  def self.placeholder_positions(sql)
+    code_positions(sql, only: '?')
   end
 
   # (#816) The result of Client#each_row without a block: the rows of one
@@ -825,10 +957,21 @@ module SmartWire
     # DELETE statements (#635); with none of them, the count from the last
     # command tag ("INSERT 0 5"); -1 if none.
     attr_reader :last_update_count
+    # (#1121) The command tag of the last statement of the last call that
+    # completed, for example "INSERT 0 5" or "SELECT", or nil. Each call
+    # starts again at nil. When a later statement of a SQL text fails, the
+    # value keeps the tag of the last statement that completed before it; when
+    # the first one fails, it is nil. Result#tag holds the tag of each result.
+    attr_reader :status_message
     # (#298) What a Timeout or an Interrupt during COMMIT left behind: :rolled_back,
     # :unknown or :committed. nil when the last interrupt was not during COMMIT.
     attr_reader :last_commit_outcome
     attr_reader :host, :database, :user
+
+    # (B2) The identifier_case of the server for the session of this
+    # connection, or nil before the first read. Catalog#identifier_case
+    # reads and sets it; the leases of a pool share it through the Client.
+    attr_accessor :smartwire_identifier_case
 
     # (#656) false (default): an unload refuses a file that exists already.
     # true: an unload replaces it. A log file is never replaced.
@@ -893,6 +1036,15 @@ module SmartWire
     # Ruby sets only what the platform has: TCP_KEEPIDLE (TCP_KEEPALIVE on
     # macOS), TCP_KEEPINTVL, TCP_KEEPCNT. A missing option gives one WARNING.
     #
+    # on_connect (#1121, CATALOG-AND-LOAD.md section 6): a Proc that gets the
+    # new Client after the login and the session settings, and before
+    # connect returns, for example to set the session up. When it raises, the
+    # driver closes the connection and the error goes to the caller. It must
+    # not leave a transaction open: with autocommit false, call commit in it,
+    # or connect raises Error and closes the connection. The statements of
+    # on_connect are part of the connect: they do not count as a session
+    # change for a SmartWire::Pool.
+    #
     # connect_timeout (#271): seconds for the whole handshake (TCP connect,
     # TLS, login, authentication), default 30. nil means no deadline. A
     # server that stops in the middle of the handshake then fails the connect
@@ -904,7 +1056,8 @@ module SmartWire
                      connect_timeout: DEFAULT_CONNECT_TIMEOUT, tcp_keepalive: true,
                      tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
                      drain_seconds: DEFAULT_STREAM_DRAIN_SECONDS, char_varchar_encoding: 'latin9',
-                     json_encoding: 'auto', autocommit: true, on_notice: nil, typed: false, session: nil)
+                     json_encoding: 'auto', autocommit: true, on_notice: nil, typed: false, session: nil,
+                     on_connect: nil)
       # (#748) A port outside 1..65535 reaches the OS wrapped (70000 became
       # 4464) or as a raw SocketError, so the login went to another service.
       # Refuse it here, before any network I/O. A String is refused too.
@@ -947,6 +1100,12 @@ module SmartWire
       unless on_notice.nil? || on_notice.respond_to?(:call)
         raise Error, "on_notice must respond to call (a Proc), got #{on_notice.class}; nothing was sent"
       end
+      # (#1121) CATALOG-AND-LOAD.md section 6: a wrong on_connect is refused
+      # before any network I/O.
+      unless on_connect.nil? || on_connect.respond_to?(:call)
+        raise Error, "on_connect must respond to call (a Proc that takes the connection), got #{on_connect.class}; " \
+                     'no connection was opened'
+      end
 
       # (#983) Session settings (#102): resolve and check them all before any
       # network I/O. A bad name, value or file raises Session::SettingError.
@@ -978,6 +1137,9 @@ module SmartWire
       # (#1026) The SET statements of the connect are the session that every
       # user of the connection expects: they do not count as a change.
       client.instance_variable_set(:@session_changed, false)
+      client.send(:run_on_connect, on_connect) if on_connect
+      # The tags of the connect belong to no call of the caller.
+      client.instance_variable_set(:@status_message, nil)
       client
     end
 
@@ -1177,6 +1339,8 @@ module SmartWire
     def autocommit=(value)
       raise Error, "autocommit must be true or false, got #{value.inspect}" unless [true, false].include?(value)
 
+      refuse_in_tx_block('setting autocommit')
+
       commit if value && !@autocommit && @in_tx
       @autocommit = value
     end
@@ -1210,6 +1374,11 @@ module SmartWire
     # (#983) true when a statement failed inside the open transaction: only
     # #rollback (or a COMMIT, which rolls back and raises 40000) ends it.
     def transaction_failed? = @in_tx && @tx_failed
+
+    # (rule 18) The driver fails the open transaction when its own check fails a load.
+    def mark_tx_failed
+      @tx_failed = true if @in_tx
+    end
 
     # (#983) The notices (Strings such as "NOTICE:  ...") of the last call,
     # at most 100. Each call starts a new list.
@@ -1245,6 +1414,7 @@ module SmartWire
     def commit
       raise Error, 'connection is closed' unless @s
 
+      refuse_in_tx_block('commit')
       settle_claimed
       return nil unless @in_tx
 
@@ -1261,6 +1431,7 @@ module SmartWire
     def rollback
       raise Error, 'connection is closed' unless @s
 
+      refuse_in_tx_block('rollback')
       settle_claimed
       return nil unless @in_tx
 
@@ -1279,17 +1450,26 @@ module SmartWire
     # The block raises, or leaves early (break, return, throw): ROLLBACK, and
     # the exception goes on. An early exit is not a success, so the work is
     # never committed by accident. A transaction that is open already raises
-    # Error and sends nothing (NPS has no SAVEPOINT).
+    # Error and sends nothing (NPS has no SAVEPOINT): this holds for a nested
+    # call, and for a transaction that autocommit false opened before the
+    # block (the COMMIT at the end of the block would commit that work too).
+    # (#1121) Inside the block, #commit, #rollback, an #autocommit= call and
+    # COMMIT or ROLLBACK in the SQL text raise Error and send nothing: only
+    # the end of the block ends the transaction. A statement of the block
+    # that failed and was rescued makes the end of the block raise
+    # TransactionRolledBackError (NPS rolled the transaction back).
     def transaction
       raise ArgumentError, 'transaction needs a block' unless block_given?
       raise Error, 'a transaction is open already: NPS has no nested transactions; nothing was sent' if @in_tx
 
       begin_transaction
       done = false
+      @tx_block = true
       begin
         value = yield self
         done = true
       ensure
+        @tx_block = false # the end of the block is the only place that commits or rolls back
         rollback_after_block unless done
       end
       commit
@@ -1515,6 +1695,13 @@ module SmartWire
     end
 
     def execute_owned(sql, sink)
+      if @tx_block
+        ends = tx_end_statements(sql)
+        if (ends[:commits] + ends[:rollbacks]).positive?
+          raise Error, 'COMMIT or ROLLBACK in the SQL text inside Client#transaction: the block commits or ' \
+                       'rolls back at its end; nothing was sent'
+        end
+      end
       @notices = [] # (#983) each call starts a new list
       # (#1026) Mark the change before the send: a SET that fails or is
       # interrupted can still have changed the session.
@@ -2067,6 +2254,7 @@ module SmartWire
       @ext_refused = nil
       stop_load_guard
       @ext_load_failed = false
+      @ext_parser_abort = false
       @load_expired = nil
 
       # (#237) In a failed transaction the server ignores every statement and
@@ -2099,6 +2287,7 @@ module SmartWire
       res = nil # the result of the statement being read; nil between statements
       pending = nil # an error that this call raises at 'Z'
       @last_update_count = -1
+      @status_message = nil # (#1121) set by each statement that completes
       # (#635) The count of one call is the TOTAL of its INSERT, UPDATE and
       # DELETE statements (owner rule, as the Go driver). Before, it was the
       # count of the last statement: "insert 3; update 2; select 1" gave -1.
@@ -2135,6 +2324,12 @@ module SmartWire
             why = @ext_refused
             @ext_refused = nil
             raise Error, why
+          end
+          if @ext_parser_abort
+            # An 'x' with no 'E' after it: the load did not finish, and no
+            # tag of this answer may read as its success.
+            @ext_parser_abort = false
+            raise Error, 'external table: the server aborted the load (parser abort)'
           end
           if pending
             pending.results = results
@@ -2265,6 +2460,7 @@ module SmartWire
           end
           res ||= Result.new
           res.tag = text
+          @status_message = text
           res.update_count = @last_update_count
           dml_total = (dml_total || 0) + [@last_update_count, 0].max if %w[INSERT UPDATE DELETE].include?(up.split.first)
           results << res unless pending || verdict
@@ -2277,6 +2473,7 @@ module SmartWire
           # SELECT 3" gives T D C E Z), so the error ends the call.
           emsg = read_body.split("\0").first.to_s.strip
           e_seen = true
+          @ext_parser_abort = false # the server text names the cause of an earlier 'x'
           ignored = nil # (#282) the notice was not for a COMMIT tag
           @tx_failed = true if @in_tx # (#237) NPS aborts the transaction
           drain_to_ready
@@ -2339,9 +2536,13 @@ module SmartWire
         when 'x'
           read_n(4)
           # (#292) After our EXTAB_ERROR frame the server answers 'x', the log
-          # exchange 'e', 'E' and 'Z'. That 'x' is the answer to OUR failure,
-          # not a server abort: read on, and report the local reason at the end.
-          raise Error, 'external table: cancelled by server (parser abort)' unless @ext_load_failed
+          # exchange 'e', 'E' and 'Z'. The server sends the same frames when
+          # the bad rows of a load reach MAXERRORS (live NPS 11.2, batch B2).
+          # Read on to 'Z' in both cases: the call fails with the server's
+          # 'E' (or at 'Z' when no 'E' comes), and the connection stays in
+          # step. Before, a raise here closed the socket mid-answer, and a
+          # close mid-query restarts NPS 7.2 (#188).
+          @ext_parser_abort = true unless @ext_load_failed
         when 'e'
           ext_receive_log_file
         else
@@ -2478,7 +2679,29 @@ module SmartWire
     DRIVER_ERRORS = [Error, IOError, SystemCallError, OpenSSL::SSL::SSLError].freeze
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
-      done = false
+      done = false # the ensure below treats an exit with done false as an interrupt
+      # A close from another thread (or a failed drain) ended the connection
+      # in mid-answer. Rows that the read-ahead buffered must not end the
+      # statement as if nothing happened: the caller gets the lost-connection
+      # error, as it did when each message was read from the socket.
+      unless @s
+        done = true
+        raise ConnectionLostError, 'connection closed before the end of the answer'
+      end
+      # Fast path: a whole standard message is in the buffer already (a read
+      # of 64 KiB holds hundreds of rows). Nothing waits, so the clock, the
+      # timeout flag and the fill calls of the slow path have no work here.
+      # @read_t0 is for the wait on the server: the slow path sets it again
+      # before the next wait.
+      if (buf = @rbuf) && (avail = buf.bytesize - @rpos) >= 9 &&
+         STANDARD_TYPES.include?(t = buf.byteslice(@rpos, 1))
+        len = buf.byteslice(@rpos + 5, 4).unpack1('l>')
+        if len.between?(0, MAX_MESSAGE) && avail >= 9 + len
+          @rpos += 1
+          done = true
+          return t
+        end
+      end
       @read_t0 = mono # (9.10.1) the reading time of a held cancel
       @budget_on = true # (#816) only these waits count for the each_row timeout
       fill(1)
@@ -2831,7 +3054,7 @@ module SmartWire
       loop do
         i += 1 while i < s.bytesize && (s[i] =~ /\s/ || s[i] == ';')
         if s[i, 2] == '--'
-          nl = s.index("\n", i)
+          nl = s.index(LINE_END_B, i) # a -- comment ends at CR or LF, as on NPS
           return false if nl.nil?
 
           i = nl + 1
@@ -2843,6 +3066,33 @@ module SmartWire
         end
       end
       !!(s[i..] =~ /\A#{kw}(?![A-Za-z0-9_$])/i)
+    end
+
+    # (#1121) Run the on_connect Proc of Client.connect. A half set-up session
+    # must never reach the caller: any failure closes the connection (a failed
+    # close is only logged) and goes on. The first statement of the caller
+    # would join a transaction that on_connect left open, and a pool would
+    # roll the setup back.
+    def run_on_connect(handler)
+      handler.call(self)
+      if @in_tx
+        raise Error, 'on_connect left a transaction open: call commit or rollback in on_connect'
+      end
+
+      @session_changed = false # the setup is part of the connect (#1026)
+    rescue Exception # rubocop:disable Lint/RescueException
+      close_quietly
+      raise
+    end
+
+    # (#1121) Inside Client#transaction only the end of the block commits or
+    # rolls back. An early COMMIT would make the rest of the block a second
+    # transaction, and an exception after it could no longer undo the
+    # committed part.
+    def refuse_in_tx_block(what)
+      return unless @tx_block
+
+      raise Error, "#{what} inside Client#transaction: the block commits or rolls back at its end; nothing was sent"
     end
 
     # (#983) The block of #transaction did not end normally. Roll back when
@@ -3241,7 +3491,17 @@ module SmartWire
       loop do
         deadline = mono + idle if idle # (#816) a per-message deadline
         r = read_n_until(1, deadline)
-        return false if r.nil? || !'ZCTDXYNPLEIK'.include?(r)
+        return false if r.nil?
+        # (B2, cancel cleanup) A cancel or a timeout during a load: the server
+        # can still send the frames of the external-table exchange ('l', 'x',
+        # the log file 'e', an unload 'u'/'U') before its 'E' and 'Z'. Read
+        # them to their end: a close mid-answer restarts NPS 7.2 (#188).
+        if EXT_FRAME_TYPES.include?(r)
+          return false unless drain_ext_frame(r, deadline)
+
+          next
+        end
+        return false unless 'ZCTDXYNPLEIK'.include?(r)
 
         hdr = read_n_until(8, deadline) or return false
         len = hdr[4, 4].unpack1('l>')
@@ -3264,6 +3524,90 @@ module SmartWire
           return true
         end
       end
+    end
+
+    # The frame types of the external-table exchange (not length-framed).
+    EXT_FRAME_TYPES = 'xeluU'
+
+    # (B2, cancel cleanup) Read one external-table frame in the drain after
+    # a cancel or a timeout, with the drain deadline. Nothing is written to
+    # a client file: the statement is cancelled. A load request ('l') gets
+    # the EXTAB_SOCK_ERROR frame (#292), so the server ends the statement;
+    # an unload ('u') gets the open ack and its data ('U') is read and
+    # dropped. A log file ('e') is read and dropped: a log problem is never
+    # an error (#513). False at the deadline, at EOF or at a frame that is
+    # too large: the caller then closes the connection.
+    def drain_ext_frame(type, deadline)
+      read_n_until(4, deadline) or return false # marker
+      case type
+      when 'x'
+        read_n_until(4, deadline) or return false
+      when 'e'
+        len = drain_i32(deadline) or return false
+        return false unless len.between?(0, MAX_EXT_NAME)
+
+        read_n_until(len, deadline) or return false # the directory
+        drain_cname(deadline) or return false
+        read_n_until(4, deadline) or return false # the log kind
+        loop do
+          n = drain_i32(deadline) or return false
+          break if n.zero?
+          return false unless n.between?(1, MAX_MESSAGE)
+
+          read_n_until(n, deadline) or return false
+        end
+      when 'l'
+        read_n_until(4, deadline) or return false # pad
+        drain_cname(deadline) or return false
+        read_n_until(4, deadline) or return false # host version
+        @s.write([1].pack('N'))
+        @s.flush
+        read_n_until(8, deadline) or return false # format, block size
+        @s.write(EXT_LOAD_ERROR_FRAME)
+        @s.flush
+      when 'u'
+        read_n_until(26, deadline) or return false
+        len = drain_i32(deadline) or return false
+        return false unless len.between?(0, MAX_EXT_NAME)
+
+        read_n_until(len, deadline) or return false
+        @s.write("\0\0\0\0") # the ack: the data goes nowhere
+        @s.flush
+      when 'U'
+        read_n_until(4, deadline) or return false # pad
+        loop do
+          case drain_i32(deadline)
+          when nil then return false
+          when EXTAB_SOCK_DATA
+            n = drain_i32(deadline) or return false
+            return false unless n.between?(0, MAX_MESSAGE)
+
+            read_n_until(n, deadline) or return false
+          when EXTAB_SOCK_ERROR
+            2.times do
+              m = read_n_until(2, deadline) or return false
+              read_n_until(m.unpack1('n'), deadline) or return false
+            end
+            break
+          else break # DONE, or an unknown status ends the stream (as ext_unload_data)
+          end
+        end
+      end
+      true
+    end
+
+    def drain_i32(deadline)
+      b = read_n_until(4, deadline)
+      b && b.unpack1('l>')
+    end
+
+    # A NUL-terminated name of the external-table exchange, capped (#115).
+    def drain_cname(deadline)
+      MAX_EXT_NAME.times do
+        b = read_n_until(1, deadline) or return false
+        return true if b == "\0"
+      end
+      false
     end
 
     DRAIN_CHUNK = 65_536
@@ -3324,6 +3668,30 @@ module SmartWire
     def do(sql)
       query(sql)
       [last_update_count, 0].max
+    end
+
+    # (#1121) A procedure name: NAME or SCHEMA.NAME, each part a plain name or
+    # a name in double quotes (a quote doubled, no NUL). Nothing else may reach
+    # the SQL text of call_procedure.
+    PROC_NAME_PART = /(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\0]|"")+")/.freeze
+    PROC_NAME = /\A#{PROC_NAME_PART}(?:\.#{PROC_NAME_PART})?\z/.freeze
+
+    # (#1121) CATALOG-AND-LOAD.md section 6: run the stored procedure name with
+    # CALL name(?, ...) and the params as bound values (the literal rules of
+    # #query_params). name is NAME or SCHEMA.NAME; a part in double quotes
+    # keeps its case. The name goes into the SQL text, so it must be a name and
+    # nothing more: "p(); DROP TABLE t" raises Error before the send. NPS has no
+    # OUT parameters. Returns the Result of the CALL (the value that the
+    # procedure returns is its row set), or nil when it gave no row set.
+    #
+    #   c.call_procedure('ADMIN.ADD_ONE', 41).rows   # => [['42']]
+    def call_procedure(name, *params)
+      unless name.is_a?(String) && PROC_NAME.match?(name)
+        raise Error, "call_procedure: #{name.inspect} is not a procedure name (NAME or SCHEMA.NAME; a quoted " \
+                     'part may hold any character except NUL); nothing was sent'
+      end
+
+      query_params("CALL #{name}(#{(['?'] * params.size).join(', ')})", params)
     end
 
     # Injection-safe '?' parameter binding by client-side interpolation
@@ -3418,7 +3786,9 @@ module SmartWire
       loop do
         u = t.rstrip.sub(/;\z/, '')
         k = u.rindex('--')
-        if k && !u[k..].include?("\n")
+        # The comment runs to the end only when no CR or LF follows: NPS
+        # ends a -- comment at either, and the code after it must stay.
+        if k && !u[k..].match?(LINE_END)
           cut = u[0...k]
           u = cut if SmartWire.statement_words(cut)
         end
@@ -4041,6 +4411,8 @@ module SmartWire
     # raises before it returns any, so an interrupt never loses a byte.
     TIMEOUT_MSG = 'query timeout: the query timeout expired (the server did not answer ' \
                   'within the timeout); the statement was cancelled (SQLSTATE 57014)'
+    READ_AHEAD = 65_536
+
     def fill(n)
       @rbuf ||= +''.b # an instance made with allocate (tests) has no buffer yet
       @rpos ||= 0
@@ -4050,7 +4422,8 @@ module SmartWire
           @rpos = 0
         end
         begin
-          # Ask only for the missing bytes: never read past what is needed.
+          # The handshake reads only the missing bytes: it must not take
+          # bytes that belong to the TLS or GSS exchange that follows.
           want = n - (@rbuf.bytesize - @rpos)
           if @io_deadline
             # (#271) Handshake: read without a block past the deadline. Try
@@ -4065,6 +4438,7 @@ module SmartWire
           elsif @wait_budget && @budget_on
             # (#816) each_row timeout: count only the time spent waiting
             # for the server. The caller's block runs outside this wait.
+            want = [want, READ_AHEAD].max
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable, :wait_writable
               t0 = mono
@@ -4099,6 +4473,12 @@ module SmartWire
           else
             # (9.10.1) Read what has arrived; mark a wait on the server, so
             # that cancel() knows whether to send at once or hold.
+            # Read what has arrived, up to READ_AHEAD bytes, not only the
+            # bytes this one message needs: a row is three small messages
+            # (type, length, body), and one system call for each of them cost
+            # more than the decode of the row. Every reader of this socket
+            # takes its bytes from @rbuf, so the extra bytes are not lost.
+            want = [want, READ_AHEAD].max
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable then reader_wait(:read, nil)
             when :wait_writable then reader_wait(:write, nil)
@@ -4128,6 +4508,7 @@ module SmartWire
 
     def read_n(n)
       return +''.b if n <= 0
+      return take(n) if @rbuf && @rbuf.bytesize - @rpos >= n # buffered: no wait
 
       fill(n)
       take(n)
@@ -4362,12 +4743,41 @@ module SmartWire
       loop do
         r = next_message_type(nil)
         read_n(4)
+        # (rule 16) After an 'E' the server can still send the log file 'e'
+        # and the parser abort 'x'. They have their own layouts, not a length
+        # and a body: a read of them as a message desyncs the stream and the
+        # call hangs. Read them to their end, write nothing, go on to 'Z'.
+        if r == 'x'
+          read_n(4)
+          next
+        elsif r == 'e'
+          skip_log_frame
+          next
+        end
         read_body # (#237) 'I' has a length and a body too (live framing)
         if r == 'Z'
           @busy = false
           void_hold # (9.10.1)
           return
         end
+      end
+    end
+
+    # Read the rest of a log file frame 'e' (after its type and marker) and
+    # drop it: the directory, the name, the log kind and the chunks.
+    def skip_log_frame
+      len = read_i32
+      raise Error, "external table: bad log directory length #{len}" unless len.between?(0, MAX_EXT_NAME)
+
+      read_n(len)
+      read_ext_cname
+      read_n(4)
+      loop do
+        n = read_i32
+        break if n.zero?
+        raise Error, "external table: bad log chunk length #{n}" unless n.between?(1, MAX_MESSAGE)
+
+        read_n(n)
       end
     end
 
@@ -4470,11 +4880,13 @@ module SmartWire
       return candidate if @local_data_dir.nil? || @local_data_dir.empty?
 
       root = begin
-        File.realpath(@local_data_dir)
+        SmartWire.real_plain(@local_data_dir)
       rescue SystemCallError => e
         return ext_refuse("external-table containment: local_data_dir " \
                           "#{@local_data_dir.inspect} cannot be resolved: #{e.message}")
       end
+      # (B2) The server-sent path is checked only in its plain form.
+      candidate = SmartWire.plain_path(candidate)
       # (#466) A relative name resolves against local_data_dir, not the
       # process working directory. All drivers use the same rule.
       candidate = File.join(root, candidate) unless candidate.start_with?(File::SEPARATOR) ||
@@ -4486,7 +4898,7 @@ module SmartWire
       end
       parent = File.dirname(candidate)
       resolved = begin
-        File.join(File.realpath(parent), base)
+        File.join(SmartWire.real_plain(parent), base)
       rescue SystemCallError => e
         return ext_refuse("external-table path refused: the server asked for " \
                           "#{candidate.inspect}, whose directory cannot be resolved: #{e.message}")
@@ -4553,7 +4965,7 @@ module SmartWire
     def ext_walk_open(path, flags)
       return nil unless File.directory?('/proc/self/fd') && File.const_defined?(:NOFOLLOW)
 
-      root = File.realpath(@local_data_dir)
+      root = SmartWire.real_plain(@local_data_dir)
       prefix = root.chomp(File::SEPARATOR) + File::SEPARATOR
       return nil unless path.start_with?(prefix)
 
@@ -4579,7 +4991,7 @@ module SmartWire
     # (#122) True when the real directory of path is not the real root. An
     # unresolvable directory counts as below, so the caller refuses.
     def ext_below_subdir?(path)
-      File.realpath(File.dirname(path)) != File.realpath(@local_data_dir)
+      SmartWire.real_plain(File.dirname(path)) != SmartWire.real_plain(@local_data_dir)
     rescue SystemCallError
       true
     end
@@ -4606,11 +5018,19 @@ module SmartWire
                          'so the unload cannot start. Start the reader first (#656)')
     end
 
-    # (#656) NONBLOCK where the platform has it (not on Windows).
-    EXT_NONBLOCK = File.const_defined?(:NONBLOCK) ? File::NONBLOCK : 0
+    # (#656) NONBLOCK only where the platform can also clear it again.
+    # (B2) Ruby on Windows defines File::NONBLOCK but has no Fcntl::F_GETFL
+    # and no F_SETFL: the clear raised NameError, and every unload and every
+    # log write failed on Windows. Windows has no FIFO, so the open needs no
+    # NONBLOCK there: without both fcntl commands the flag is 0.
+    EXT_NONBLOCK = if File.const_defined?(:NONBLOCK) && Fcntl.const_defined?(:F_GETFL) && Fcntl.const_defined?(:F_SETFL)
+                     File::NONBLOCK
+                   else
+                     0
+                   end
 
     def ext_clear_nonblock(f)
-      # Windows has no fcntl and no FIFO: nothing to clear there.
+      # No NONBLOCK in the open (Windows): nothing to clear.
       return f if EXT_NONBLOCK.zero?
 
       f.fcntl(Fcntl::F_SETFL, f.fcntl(Fcntl::F_GETFL) & ~EXT_NONBLOCK)
@@ -4664,6 +5084,33 @@ module SmartWire
       end
       f.truncate(0) if replace
       f
+    end
+
+    # (B2) True when the stat of an open handle and the lstat of a name are
+    # one file. On Linux and macOS dev and ino must both be equal. Ruby on
+    # Windows gives dev 0 for an open handle (File#stat) and the drive
+    # number for a name (File.lstat), with the same ino (the file index):
+    # the dev compare refused every local_data_dir file on Windows. There a
+    # handle dev of 0 is not compared; the ino must still be equal.
+    def ext_same_file?(handle_st, name_st)
+      return false unless handle_st.ino == name_st.ino
+      return true if handle_st.dev == name_st.dev
+
+      # (review of PR #1121) An inode of 0 proves nothing on Windows: Ruby
+      # gives 0 when it cannot read the file index. Then the dev is not
+      # skipped, and dev 0 against a drive number is two files.
+      Gem.win_platform? && handle_st.dev.zero? && !handle_st.ino.zero?
+    end
+
+    # (B2) The opened handle (st) is the file of the name before the open
+    # (pre, nil when no lstat was taken) and after it (post). pre and post
+    # both come from lstat of the name, so their dev must be equal on every
+    # platform: the Windows dev rule of ext_same_file? is only for a handle.
+    def ext_unchanged?(st, post, pre)
+      return false if post.symlink? || !ext_same_file?(st, post)
+      return true if pre.nil?
+
+      ext_same_file?(st, pre) && pre.dev == post.dev
     end
 
     def open_ext_file(path, write, inside_root_check, replace: false, log: false)
@@ -4755,8 +5202,7 @@ module SmartWire
         st = f.stat
         if nofollow.zero?
           post = File.lstat(path)
-          if post.symlink? || post.dev != st.dev || post.ino != st.ino ||
-             (pre && (pre.dev != st.dev || pre.ino != st.ino))
+          unless ext_unchanged?(st, post, pre)
             raise ExtPathRefused, "external-table path refused: #{path.inspect} changed " \
                                   'between the check and the open (symbolic link or swapped file)'
           end
@@ -4771,8 +5217,9 @@ module SmartWire
         # root, for a write as well as a load: a parent directory swapped for
         # a symlink after checked_ext_path shows here. Where the platform
         # gives no descriptor path, the name is resolved again (racy).
-        root = File.realpath(@local_data_dir)
-        real = ext_fd_real_path(f) || (inside_root_check || write ? File.realpath(path) : nil)
+        root = SmartWire.real_plain(@local_data_dir)
+        real = ext_fd_real_path(f) || (inside_root_check || write ? SmartWire.real_plain(path) : nil)
+        real = SmartWire.plain_path(real) if real
         if real && !real.start_with?(root.chomp(File::SEPARATOR) + File::SEPARATOR)
           raise ExtPathRefused, "external-table path refused: #{path.inspect}: the opened file is " \
                                 "#{real.inspect}, outside the configured local_data_dir #{root.inspect}"
@@ -4841,7 +5288,15 @@ module SmartWire
       # Refused: keep speaking the protocol -- ack and stream as usual -- but send
       # the bytes to the null device so nothing lands outside the allowlist and no
       # temp litter is left. The statement fails at 'Z'.
-      target = checked_ext_path(path)
+      target = if @ext_expected_load
+                 # (B2) A load from the driver's own temporary file writes no
+                 # client file. A server that asks for an unload in that
+                 # statement gets nothing written, and the load fails at 'Z'.
+                 ext_refuse("external-table unload refused: the server asked to write #{path.inspect} during a " \
+                            "load from the driver's own temporary file; that statement writes no client file")
+               else
+                 checked_ext_path(path)
+               end
       f = open_ext_write(target)
       @s.write("\0\0\0\0") # ack: file open, start sending
       @s.flush
@@ -4896,6 +5351,14 @@ module SmartWire
         return ext_load_failed(name, Error.new("invalid block size #{block_size} from the server " \
                                                "(must be 1..#{EXT_MAX_BLOCK_SIZE})"))
       end
+      if (expected = @ext_expected_load) && ext_real_path(name) != expected
+        # (B2, CATALOG-AND-LOAD.md section 7) The load helper wrote exactly
+        # one file for this statement. Any other file that the server names
+        # is refused, also with no local_data_dir: a server must not read
+        # other client files through the helper.
+        return ext_load_failed(name, Error.new("external-table path refused: the load helper sent the file " \
+                                               "#{expected.inspect}, and the server asked for #{name.inspect}"))
+      end
       load_from = checked_ext_path(name)
       if load_from.nil?
         # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
@@ -4934,6 +5397,48 @@ module SmartWire
       end
       @s.write([EXTAB_SOCK_DONE].pack('N'))
       @s.flush
+      # (B2) The load helper checks that the server read its whole file.
+      @ext_expected_served = true if expected
+    end
+
+    # (B2) The canonical path of a file that the server names, or nil when it
+    # cannot be resolved (a missing file is never the expected file).
+    def ext_real_path(name)
+      SmartWire.real_plain(name)
+    rescue SystemCallError, ArgumentError
+      nil
+    end
+
+    # (B2) Before the INSERT of the bulk load (SmartWire::Load): during that
+    # statement the server may read only the file path, and write its log
+    # files only into the directory of the file (the LOGDIR of the
+    # statement). Every other request fails the statement at 'Z'.
+    # ext_expect_end ends it and returns true when the server read the
+    # file to its end.
+    def ext_expect(path)
+      real = SmartWire.real_plain(path)
+      @ext_expected_load = real
+      @ext_expected_dir = File.dirname(real)
+      @ext_expected_served = false
+      nil
+    end
+
+    def ext_expect_end
+      served = @ext_expected_served == true
+      @ext_expected_load = @ext_expected_dir = nil
+      @ext_expected_served = false
+      served
+    end
+
+    # (B2) True when the file path is directly in the work directory of
+    # ext_expect, after its directory part is resolved.
+    def ext_in_expected_dir?(path)
+      base = File.basename(path)
+      return false if base.empty? || ['.', '..'].include?(base)
+
+      SmartWire.real_plain(File.dirname(path)) == @ext_expected_dir
+    rescue SystemCallError, ArgumentError
+      false
     end
 
     # (#29, #292) The client file cannot be opened or read. Send the 12-byte
@@ -5027,20 +5532,62 @@ module SmartWire
       # abandoning it mid-message desyncs the connection. Drain to the terminator
       # either way and write nothing.
       log_path = File.join(dir, name + suffix)
-      # (#519) The server sends the log AFTER the load has committed. Its
-      # log directory (/tmp by default) lies outside local_data_dir, and a
-      # containment refusal here failed a load whose rows were stored: a
-      # retry loaded them twice. Write the same base name inside
-      # local_data_dir. A log file is a courtesy: when it cannot be written,
-      # skip it with a WARNING and never fail the load. (Go #333.)
-      if @local_data_dir && !@local_data_dir.empty?
-        log_path = File.join(@local_data_dir, File.basename(log_path))
+      if @ext_expected_dir
+        # (B2) During a load from the driver's own temporary file, the server
+        # writes its log files only into the private work directory of that
+        # file (the LOGDIR of the statement). Another path is refused: the
+        # stream goes to the null device and the load fails at 'Z', so its
+        # transaction rolls back.
+        if ext_in_expected_dir?(log_path)
+          log_path = File.join(@ext_expected_dir, File.basename(log_path))
+          f = ext_open_work_log(log_path)
+        else
+          ext_refuse("external table: the server asked to write the log file #{log_path.inspect} outside the " \
+                     "work directory #{@ext_expected_dir.inspect} of the load; the driver refuses it")
+          f = File.open(File::NULL, 'ab')
+        end
+      else
+        # (#519) The server sends the log AFTER the load has committed. Its
+        # log directory (/tmp by default) lies outside local_data_dir, and a
+        # containment refusal here failed a load whose rows were stored: a
+        # retry loaded them twice. Write the same base name inside
+        # local_data_dir. A log file is a courtesy: when it cannot be written,
+        # skip it with a WARNING and never fail the load. (Go #333.)
+        if @local_data_dir && !@local_data_dir.empty?
+          log_path = File.join(@local_data_dir, File.basename(log_path))
+        end
+        f = ext_open_log(log_path)
       end
+      begin
+        loop do
+          n = read_i32
+          break if n.zero? # zero length = end of file stream
+          data = read_n(n)
+          begin
+            f.write(data)
+          rescue SystemCallError, IOError => e
+            # (#513, B2) A log that cannot be written (disk full, directory
+            # gone) is never an error and never stops the read before 'Z':
+            # the rest of the log goes to the null device.
+            warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written to its end: " \
+                 "#{e.message}; the rest of the log is dropped"
+            close_log_quietly(f)
+            f = File.open(File::NULL, 'ab')
+          end
+        end
+      ensure
+        close_log_quietly(f)
+      end
+    end
+
+    # The open of a server log file that is allowed. A failure to open it is
+    # a WARNING, never a load failure (#519): the log goes to the null
+    # device.
+    def ext_open_log(log_path)
       prev = @ext_refused
       begin
-        log_to = checked_ext_path(log_path)
-        f = open_log_fresh(log_to)
-      rescue SystemCallError => e
+        f = open_log_fresh(checked_ext_path(log_path))
+      rescue SystemCallError, IOError => e
         @ext_refused ||= e.message
         f = File.open(File::NULL, 'ab')
       end
@@ -5048,15 +5595,34 @@ module SmartWire
         warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written: #{@ext_refused}"
         @ext_refused = prev
       end
-      begin
-        loop do
-          n = read_i32
-          break if n.zero? # zero length = end of file stream
-          f.write(read_n(n))
-        end
-      ensure
-        f.close
+      f
+    end
+
+    # (B2, LOCAL_DATA_DIR LOGS OFF LINUX) A log file of the load goes into
+    # the private work directory that the load helper just made (mode 0700).
+    # The open is relative to that directory and needs no descriptor walk of
+    # local_data_dir, so it works on Windows and macOS too: a new file
+    # (CREATE + EXCL, mode 0600), no link follow; a taken name gets .2, .3.
+    # A failure is a WARNING and the log goes to the null device (#513).
+    def ext_open_work_log(log_path)
+      flags = File::WRONLY | File::CREAT | File::EXCL | File::BINARY |
+              (File.const_defined?(:NOFOLLOW) ? File::NOFOLLOW : 0)
+      (1..1000).each do |n|
+        cand = n == 1 ? log_path : "#{log_path}.#{n}"
+        return File.open(cand, flags, 0o600)
+      rescue Errno::EEXIST
+        next
       end
+      raise Errno::EEXIST, "no free log file name after #{log_path}"
+    rescue SystemCallError, IOError => e
+      warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written: #{e.message}"
+      File.open(File::NULL, 'ab')
+    end
+
+    def close_log_quietly(f)
+      f&.close
+    rescue SystemCallError, IOError => e
+      warn "WARNING: smartwire: the server's log file was not closed cleanly: #{e.message}"
     end
   end
 
@@ -5097,20 +5663,26 @@ module SmartWire
       d
     end
 
-    def field_pos(rec, i)
+    # vpos is an optional Array that holds the start of each varying field
+    # already found in this record (vpos[k] is the start of varying field k).
+    # decode_tuple passes one per record, so that a table with many varying
+    # columns walks the record once, not once for each column.
+    def field_pos(rec, i, vpos = nil)
       return @offset[i] if @fixed[i]
-      p = @fixed_fields_size
       idx = @offset[i] # offset holds the varying INDEX here
       # #72: bound the server-chosen index and make each step move forward
       # inside the record, as Perl _dbos_field_pos does (#59).
       raise Error, "malformed row: varying index #{idx} out of range" if idx < 0 || idx > @num_fields
-      idx.times do
+      vpos ||= []
+      vpos << @fixed_fields_size if vpos.empty?
+      while vpos.size <= idx
+        p = vpos.last
         raise Error, "malformed row: varying field at #{p} past record end #{rec.bytesize}" if p < 0 || p + 2 > rec.bytesize
         len = rec[p, 2].unpack1('v')
         raise Error, "malformed row: varying field length #{len} at #{p}" if len < 2
-        p += len.even? ? len : len + 1 # records pad to even
+        vpos << p + (len.even? ? len : len + 1) # records pad to even
       end
-      p
+      vpos[idx]
     end
 
     C = SmartWire::Client # bring the NZ_* type constants into scope
@@ -5123,12 +5695,13 @@ module SmartWire
       rec_len = body[0, 4].unpack1('l>')
       rec = body[4, rec_len]
       row = Array.new(cols)
+      vpos = []
       [cols, @num_fields].min.times do |i|
         ph = @phys[i]
         if @nulls_allowed != 0 && ((rec.getbyte(2 + ph / 8) >> (ph % 8)) & 1) == 1
           next # stays nil = SQL NULL
         end
-        pos = field_pos(rec, i)
+        pos = field_pos(rec, i, vpos)
         flen = @size[i]
         row[i] =
           case @type[i]
@@ -5155,7 +5728,7 @@ module SmartWire
             # (#1000) NPS stores these types as UTF-8. Invalid bytes raise
             # CharDecodeError: a String with bad bytes would fail later, far
             # from the column that holds them, or reach the caller's data.
-            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR or NVARCHAR')
+            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR or NVARCHAR', copy: false)
             # (#486) The dbos size of NCHAR(n) is n, the character count
             # (live 7.2 and 11.2), not a byte count: pad to n characters.
             s = s.ljust(flen) if @type[i] == C::SW_NCHAR
@@ -5164,13 +5737,12 @@ module SmartWire
             len = rec[pos, 2].unpack1('v') - 2
             rec[pos + 2, len] # raw bytes, unmodified
           when C::SW_DATE # int32 days since 2000-01-01
-            jd = rec[pos, 4].unpack1('l<') + date2j(2000, 1, 1)
-            fmt_date(*j2date(jd))
+            day_text(rec[pos, 4].unpack1('l<'))
           when C::SW_TIME then fmt_time(rec[pos, 8].unpack1('q<'))
           when C::SW_TIMESTAMP # int64 µs since 2000-01-01
             us = rec[pos, 8].unpack1('q<')
             days, rem = us.divmod(86_400_000_000) # Ruby divmod floors: rem >= 0
-            fmt_date(*j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
+            day_text(days, fmt_time(rem))
           when C::SW_INTERVAL # int64 µs + int32 months
             fmt_interval(rec[pos, 8].unpack1('q<'), rec[pos + 8, 4].unpack1('l<'))
           when C::SW_TIMETZ # int64 µs + int32 zone seconds (west positive)
@@ -5185,17 +5757,25 @@ module SmartWire
             # integers are arbitrary precision, so assemble directly.
             prec = (@size[i] >> 8) & 0x7F
             scale = @size[i] & 0xFF
-            words = prec <= 9 ? 1 : prec <= 18 ? 2 : 4
-            acc = 0
-            words.times do |w|
-              word = rec[pos + w * 4, 4].unpack1('V')
-              acc = w.zero? ? word : (acc << 32) | word
+            if prec <= 9 # one word: a signed 32-bit integer
+              fmt_decimal(rec[pos, 4].unpack1('l<'), scale)
+            elsif prec <= 18 # two words, most significant first: one signed 64-bit integer
+              hi, lo = rec[pos, 8].unpack('VV')
+              acc = (hi << 32) | lo
+              acc -= 1 << 64 if acc >= 1 << 63
+              fmt_decimal(acc, scale)
+            else
+              acc = 0
+              4.times do |w|
+                word = rec[pos + w * 4, 4].unpack1('V')
+                acc = w.zero? ? word : (acc << 32) | word
+              end
+              acc -= 1 << 128 if acc >= 1 << 127 # sign
+              fmt_decimal(acc, scale)
             end
-            acc -= 1 << (32 * words) if acc >= 1 << (32 * words - 1) # sign
-            fmt_decimal(acc, scale)
           else # SW_UNKNOWN and anything unhandled: varying text
             len = [rec[pos, 2].unpack1('v') - 2, 0].max
-            SmartWire.utf8_text(rec[pos + 2, len], i, names, 'a') # (#1000)
+            SmartWire.utf8_text(rec[pos + 2, len], i, names, 'a', copy: false) # (#1000)
           end
       end
       row
@@ -5208,9 +5788,18 @@ module SmartWire
     # them. Under utf8, bytes that are not valid UTF-8 raise CharDecodeError:
     # a String with the bad bytes kept, scrubbed to U+FFFD or dropped would
     # give wrong data with no sign.
+    #
+    # bytes is a fresh String (a slice of the record): this method tags it
+    # in place and returns it, with no copy. Text that is pure ASCII is the
+    # same text in LATIN1, LATIN9 and UTF-8: it needs no transcoding, and
+    # that is most text.
     def char_text(bytes, enc, i, names)
-      s = bytes.dup.force_encoding(enc.encoding)
-      return s.encode(Encoding::UTF_8) unless enc.encoding == Encoding::UTF_8
+      s = bytes.force_encoding(enc.encoding)
+      unless enc.encoding == Encoding::UTF_8
+        return s.force_encoding(Encoding::UTF_8) if s.ascii_only?
+
+        return s.encode(Encoding::UTF_8)
+      end
       return s if s.valid_encoding?
 
       raise CharDecodeError, "#{SmartWire.utf8_fault(bytes, i, names, 'a CHAR or VARCHAR')}; " \
@@ -5270,42 +5859,70 @@ module SmartWire
       parts.join(' ')
     end
 
+    POW10 = Array.new(39) { |k| 10**k }.freeze
+    # Two-digit text of 0..99, for the time of day.
+    TWO_DIGITS = Array.new(100) { |k| format('%02d', k).freeze }.freeze
+
     def fmt_decimal(v, scale)
       return v.to_s if scale.zero?
-      neg = v.negative?
-      abs = v.abs.to_s.rjust(scale + 1, '0')
-      split = abs.length - scale
-      "#{neg ? '-' : ''}#{abs[0...split]}.#{abs[split..]}"
+
+      ip, fp = v.abs.divmod(POW10[scale] || 10**scale)
+      "#{'-' if v.negative?}#{ip}.#{fp.to_s.rjust(scale, '0')}"
     end
 
     def fmt_time(micros)
       s, frac = micros.divmod(1_000_000)
-      t = format('%02d:%02d:%02d', s / 3600, s % 3600 / 60, s % 60)
-      frac.zero? ? t : "#{t}.#{format('%06d', frac).sub(/0+$/, '')}"
+      hours = s / 3600
+      t = if hours < 100
+            "#{TWO_DIGITS[hours]}:#{TWO_DIGITS[s % 3600 / 60]}:#{TWO_DIGITS[s % 60]}"
+          else
+            format('%02d:%02d:%02d', hours, s % 3600 / 60, s % 60)
+          end
+      return t if frac.zero?
+
+      digits = 6 # drop the trailing zeros of the fraction
+      while (frac % 10).zero?
+        frac /= 10
+        digits -= 1
+      end
+      "#{t}.#{frac.to_s.rjust(digits, '0')}"
     end
 
-    # Julian day conversions (PostgreSQL's date2j/j2date). The algorithm
-    # needs C-style truncation toward zero; Ruby's / floors for negatives,
-    # so use .fdiv(..).truncate via integer ops (all operands here are
-    # positive in practice for years >= 1, but be exact anyway).
-    def tdiv(a, b) = (a.to_f / b).truncate
-
-    def date2j(y, m, d)
-      m12 = tdiv(m - 14, 12)
-      tdiv(1461 * (y + 4800 + m12), 4) + tdiv(367 * (m - 2 - 12 * m12), 12) -
-        tdiv(3 * tdiv(y + 4900 + m12, 100), 4) + d - 32075
+    # (#486) Civil date from days since 2000-01-01 in the proleptic
+    # Gregorian calendar (the days-to-civil algorithm of H. Hinnant). Integer
+    # division floors in Ruby, which the algorithm needs for dates before
+    # 0000-03-01. Year 0 and below are years BC (see fmt_date).
+    def civil_from_days(days)
+      z = days + 10_957 + 719_468 # shift the epoch to 0000-03-01
+      era = z.div(146_097)
+      doe = z - era * 146_097
+      yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+      doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+      mp = (5 * doy + 2) / 153
+      day = doy - (153 * mp + 2) / 5 + 1
+      month = mp < 10 ? mp + 3 : mp - 9
+      year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+      [year, month, day]
     end
 
-    def j2date(jd)
-      l = jd + 68569
-      n = tdiv(4 * l, 146097)
-      l -= tdiv(146097 * n + 3, 4)
-      i = tdiv(4000 * (l + 1), 1461001)
-      l += 31 - tdiv(1461 * i, 4)
-      j = tdiv(80 * l, 2447)
-      day = l - tdiv(2447 * j, 80)
-      l = tdiv(j, 11)
-      [100 * (n - 49) + i + l, j + 2 - 12 * l, day]
+    DAY_CACHE_MAX = 8192
+
+    # The text of one date, with the time of a TIMESTAMP before the " BC"
+    # suffix. A table has few distinct days; the text of each is built once.
+    # The cache holds only (days => text) and the cap bounds the memory.
+    def day_text(days, time = nil)
+      @day_cache ||= {}
+      base = (@day_cache[days] ||= begin
+        @day_cache.clear if @day_cache.size >= DAY_CACHE_MAX
+        fmt_date(*civil_from_days(days)).freeze
+      end)
+      return base unless time
+
+      if base.end_with?(' BC')
+        "#{base[0, base.bytesize - 3]} #{time} BC"
+      else
+        "#{base} #{time}"
+      end
     end
   end
 end
@@ -5313,3 +5930,4 @@ end
 require_relative 'smartwire/pool' # (#983)
 require_relative 'smartwire/session' # (#983)
 require_relative 'smartwire/catalog' # (#1017)
+require_relative 'smartwire/load' # (B2) bulk load: load_rows, load_csv

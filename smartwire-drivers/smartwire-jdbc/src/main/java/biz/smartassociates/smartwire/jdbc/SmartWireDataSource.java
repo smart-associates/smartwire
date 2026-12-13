@@ -41,6 +41,33 @@ public class SmartWireDataSource implements javax.sql.DataSource {
     private PrintWriter logWriter;
     /** The driver properties (user, password, database and every other key). */
     private final Properties props = new Properties();
+    /** Section 6 (on_connect): runs on each new physical connection; null for none. */
+    private volatile OnConnect onConnect;
+
+    /**
+     * CATALOG-AND-LOAD.md section 6 ({@code on_connect}): the set-up of a new
+     * physical connection. It runs after the login and before
+     * {@code getConnection} (or {@code getPooledConnection}) returns, for
+     * example to run SET statements of the session.
+     */
+    @FunctionalInterface
+    public interface OnConnect {
+        void onConnect(Connection connection) throws SQLException;
+    }
+
+    public OnConnect getOnConnect() { return onConnect; }
+
+    /**
+     * Sets the set-up of each new physical connection; null for none. If it
+     * throws, the driver closes the connection and throws the error to the
+     * caller of getConnection. It must not leave a transaction open (with
+     * auto-commit off, call commit() in it): the driver then closes the
+     * connection and throws SQLSTATE 25000, because the first statement of
+     * the caller would join that transaction. A pool of the application
+     * server calls it once for each physical connection, not for each
+     * handle.
+     */
+    public void setOnConnect(OnConnect onConnect) { this.onConnect = onConnect; }
 
     // ---- JDBC standard bean properties (JDBC 4.3 section 9.6.1) -------------
 
@@ -114,10 +141,36 @@ public class SmartWireDataSource implements javax.sql.DataSource {
                     + ") and setProperty(\"loginTimeout\", \"" + own + "\"); give one of them", "HY024");
             p.setProperty("loginTimeout", Integer.toString(loginTimeout));
         }
+        OnConnect hook = onConnect;   // one value for the whole call
         Connection c = new SmartWireDriver().connect(target(), p);
         // connect() returns null for a URL that is not ours: that is a wrong url bean value here.
         if (c == null) throw new SQLException("the url of the data source is not a jdbc:smartwire: URL (the URL is not shown)", "08001");
+        if (hook != null) runOnConnect(hook, c);
         return c;
+    }
+
+    /** Section 6 (item 11 of the port rules): a half set-up session must never reach the caller. */
+    static void runOnConnect(OnConnect hook, Connection c) throws SQLException {
+        try {
+            hook.onConnect(c);
+            if (c.isClosed()) throw new SQLException("onConnect closed the connection", "08003");
+            if (c instanceof SmartWireConnection
+                    && (((SmartWireConnection) c).inTransaction() || ((SmartWireConnection) c).transactionFailed()))
+                // The first statement of the caller would join this transaction,
+                // and a pool would roll the set-up back at the first handle close.
+                throw new SQLException("onConnect left a transaction open: call commit() or rollback() in onConnect;"
+                    + " the connection is closed", "25000");
+        } catch (Throwable t) {
+            // No query runs now (the hook returned or threw), so the close is
+            // safe for the server, also for NPS 7.2 (#188).
+            try {
+                c.close();
+            } catch (SQLException | RuntimeException ce) {
+                SmartWireConnection.LOG.warning("onConnect failed, and the close of the connection failed too: " + ce);
+                t.addSuppressed(ce);
+            }
+            throw t;
+        }
     }
 
     /** The driver URL: the url bean, or one built from serverName and portNumber. */

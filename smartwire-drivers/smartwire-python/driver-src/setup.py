@@ -68,6 +68,12 @@ setup(
     # nzpy releases). scramp is only used for SCRAM auth and 1.4.5+ works
     # fine on 3.9 — verified against NPS 7.2 and 11.2.
     install_requires=['scramp>=1.4.5', 'looseversion==1.3.0'],
+    # Optional: load_arrow, load_dataframe, Cursor.fetch_arrow and
+    # Cursor.fetch_dataframe. "import smartwire" needs neither package.
+    extras_require={
+        "arrow": ["pyarrow>=14"],
+        "pandas": ["pandas>=2.1", "pyarrow>=14"],
+    },
     # #941: only valid trove classifiers (scripts/ci/python_packages.py checks
     # them), and only the Python versions that CI or the lab runs.
     classifiers=[
@@ -104,7 +110,10 @@ setup(
     # The catalog queries and DDL rules (#944): an exact copy of
     # smartwire-drivers/catalog-queries.json; the packaging gate
     # packaging/catalog_queries.py and catalog_944_test.py check it.
+    # The bulk-load rules (CATALOG-AND-LOAD.md 7.3): an exact copy of
+    # smartwire-drivers/bulk-load.json; packaging/bulk_load.py checks it.
     package_data={"smartwire": ["session-settings.json",
                                 "error-rules.json",
-                                "catalog-queries.json"]},
+                                "catalog-queries.json",
+                                "bulk-load.json"]},
 )

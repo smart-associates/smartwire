@@ -271,6 +271,9 @@ public sealed class WireProtocol : IDisposable
     private volatile Task<int>? _curRead;
     /// <summary>Test seam: runs before each read of the stream (a slow reader).</summary>
     internal Action? BeforeFillHook;
+    /// <summary>Test seam: runs after the held-cancel check of a fill and
+    /// before the reader marks itself as in a read.</summary>
+    internal Action? ReadGapHook;
 
     /// <summary>Fill the empty buffer. False at the end of the stream.</summary>
     private async ValueTask<bool> FillA(bool async)
@@ -322,8 +325,17 @@ public sealed class WireProtocol : IDisposable
         if (t is null && async) t = StartRead();
         _curRead = t;
         Interlocked.Increment(ref _readSeq);
+        ReadGapHook?.Invoke();
         _readerInRead = true;
-        if (rearm) lock (_runLock) if (_heldRun == run) ArmWaitProbe(run);
+        // Batch B2: a cancel that came after the held-cancel check above and
+        // before the line before this one saw no read, so Hold() armed no
+        // probe, and the cancel stayed held until the 30 s cap while the
+        // reader waited on the server. Arm the probe for any hold of this
+        // run now; the probe sends only when this read still waits with no
+        // received byte, so a read that gets bytes is not cancelled early.
+        lock (_runLock)
+            if (rearm ? _heldRun == run : _heldRun != 0 && _heldRun == _runId && _running && !_inStep)
+                ArmWaitProbe(_heldRun);
         try
         {
             if (t is not null) n = async ? await t.ConfigureAwait(false) : t.GetAwaiter().GetResult();
@@ -2398,6 +2410,7 @@ public sealed class WireProtocol : IDisposable
         SawAbortState = false;
         _extRefused = null; // a refusal belongs to one statement only
         _extLoadFailed = false;
+        _parserAbort = false;
         _dbos = null; // descriptor is per-statement
         _charDecodeError = null; // #949: one answer only
         _createdUnload = null;   // #862: one statement only
@@ -2436,6 +2449,13 @@ public sealed class WireProtocol : IDisposable
                             // #995: a client-side read error only; the server
                             // statement did not fail.
                             throw new SmartWireException(why, "22021") { DecodeOnly = true };
+                        }
+                        // Batch B2: a parser abort with no server error. The
+                        // stream is in step; the statement did not complete.
+                        if (_parserAbort && _extRefused is null)
+                        {
+                            _parserAbort = false;
+                            throw new SmartWireException("external table: cancelled by server (parser abort)");
                         }
                         // GH #5: the server is ready again, so the connection is
                         // back in sync and a recorded containment refusal can now
@@ -2629,15 +2649,22 @@ public sealed class WireProtocol : IDisposable
                         unloadFile = null; // closed by the handler
                         break;
                     case 'l':
-                        ExtLoadFile();
+                        // Rule 19: after a cancel the driver serves no file.
+                        if (_cancelSent) DrainFileRequest(); else ExtLoadFile();
                         break;
                     case 'x':
                         await ReadNA(4, async).ConfigureAwait(false);
                         // #292: after our EXTAB_SOCK_ERROR frame the server
                         // sends 'x', the log-file exchange 'e', 'E' and 'Z'.
-                        // Read on to 'Z' and keep the connection.
-                        if (_extLoadFailed) break;
-                        throw new SmartWireException("external table: cancelled by server (parser abort)");
+                        // Batch B2 (PARSER ABORT, found live): the server also
+                        // sends 'x' when the bad rows of a load reach
+                        // MAXERRORS, then 'e', 'E' and 'Z'. The old code
+                        // threw here, in the middle of the answer: the rest
+                        // stayed in the socket, and a close then can restart
+                        // NPS 7.2. Read on to 'Z' in every case: 'E' raises
+                        // the server error, and the connection stays usable.
+                        _parserAbort = true;
+                        break;
                     case 'e':
                         ExtReceiveLogFile();
                         break;
@@ -2838,11 +2865,49 @@ public sealed class WireProtocol : IDisposable
             byte r = await ReadByteA(async).ConfigureAwait(false);
             IdleRestart();
             await ReadNA(4, async).ConfigureAwait(false);
+            // DRAIN TYPES (contract 7.5 rules 14 and 16): 'x', 'e' and 'l' have
+            // their own layouts, not a length body. Read as a length body,
+            // the 4-byte field of 'x' or the directory length of 'e' would
+            // put the drain out of step, and a close then can restart NPS 7.2 (#188).
+            if (r == 'x') { await ReadNA(4, async).ConfigureAwait(false); continue; }
+            if (r == 'e') { DrainLogFrame(); continue; }
+            if (r == 'l') { DrainFileRequest(); continue; }
             // Every message here has a length, 'I' too (#155, measured).
             var body = await ReadNA(await ReadI32A(async).ConfigureAwait(false), async).ConfigureAwait(false);
             if (r == 'N') AddNotice(body); // #155: keep a notice after the error
             if (r == 'Z') { lock (_runLock) { _inStep = true; ClearHeld(); } return; } // #1016, 9.10.1: no cancel after 'Z'
         }
+    }
+
+    /// <summary>An 'e' frame in a drain: read the whole log exchange and
+    /// write it nowhere. The statement already failed or was cancelled.</summary>
+    private void DrainLogFrame()
+    {
+        ReadN(ReadI32());
+        ReadCString("external table log");
+        ReadI32();
+        while (true)
+        {
+            int n = ReadI32();
+            if (n == 0) break;
+            ReadN(n);
+        }
+    }
+
+    /// <summary>LATE FILE REQUEST (contract 7.5 rule 19): the server asks for
+    /// a file after the statement failed or was cancelled. Answer with the
+    /// error frame, never with data, and read on to 'Z'.</summary>
+    private void DrainFileRequest()
+    {
+        ReadN(4); // fixed pad
+        ReadCString("external table load");
+        ReadN(4); // host version
+        _s.Write(I32(1)); // client version = 1
+        _s.Flush();
+        ReadN(4); // format
+        ReadI32(); // block size
+        _s.Write(ExtErrorFrame);
+        _s.Flush();
     }
 
     private void ParseCommandTag(string tag)
@@ -2901,6 +2966,54 @@ public sealed class WireProtocol : IDisposable
         _extRefused ??= message;   // keep the FIRST reason
     }
 
+    // ---- batch B2: the file guard of the bulk load ---------------------------
+
+    /// <summary>CATALOG-AND-LOAD.md section 7: during a load statement of the
+    /// load helper, the server may read ONLY the helper's own file, and may
+    /// write its log files only into the private work directory of that
+    /// file. Any other file and any unload is refused, and the statement
+    /// fails after 'Z'. Null when no load runs.</summary>
+    private string? _loadFile, _loadDir;
+    private bool _loadServed;
+
+    /// <summary>Start the guard for one load statement. <paramref name="file"/>
+    /// is the full path that the INSERT names.</summary>
+    internal void LoadExpect(string file)
+    {
+        _loadFile = file;
+        _loadDir = Path.GetDirectoryName(file);
+        _loadServed = false;
+    }
+
+    /// <summary>End the guard. True when the server read the helper's file
+    /// to its end (the driver sent DONE).</summary>
+    internal bool LoadExpectEnd()
+    {
+        bool served = _loadServed;
+        _loadFile = _loadDir = null;
+        _loadServed = false;
+        return served;
+    }
+
+    /// <summary>Windows: the path without a \\?\ or \\?\UNC\ prefix. A
+    /// prefixed path skips the normalisation of GetFullPath ('..' stays), and
+    /// the server cannot read such a path in SQL text.</summary>
+    internal static string NoVerbatim(string path) =>
+        path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + path[8..]
+        : path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..]
+        : path;
+
+    /// <summary>WINDOWS CONTAINMENT: strip the prefix, resolve, strip again.</summary>
+    internal static string NormalFullPath(string path) => NoVerbatim(Path.GetFullPath(NoVerbatim(path)));
+
+    /// <summary>The full form of a path that the server names, for the
+    /// guard's comparison; null when the path cannot be resolved.</summary>
+    private static string? FullOrNull(string path)
+    {
+        try { return NormalFullPath(path); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException) { return null; }
+    }
+
     /// <summary>
     /// Resolve a server-supplied external-table path and confirm it stays inside
     /// LocalDataDir. Returns null when the path is refused.
@@ -2912,12 +3025,28 @@ public sealed class WireProtocol : IDisposable
     /// often does not exist yet (an unload creates it), so the DIRECTORY is
     /// canonicalised and the file name re-attached.
     /// </remarks>
+    /// <summary>Test seam: the containment check of a server path; the
+    /// resolved path, or null with the refusal in <paramref name="refused"/>.</summary>
+    internal string? CheckExtPathForTest(string candidate, out string? refused)
+    {
+        _extRefused = null;
+        string? r = CheckedExtTabPath(candidate);
+        refused = _extRefused;
+        _extRefused = null;
+        return refused is null ? r : null;
+    }
+
     private string? CheckedExtTabPath(string candidate)
     {
         if (LocalDataDir is null) return candidate;   // unset: unchanged
 
+        // WINDOWS CONTAINMENT (review of #1126): GetFullPath does not remove
+        // '..' from a \\?\ path, so "\\?\C:\root\..\x" stayed "inside" a root
+        // given as "\\?\C:\root". Every path is checked in its normalised
+        // form only: the prefix goes before the resolve and again after it.
+        candidate = NoVerbatim(candidate);
         string root;
-        try { root = Path.GetFullPath(LocalDataDir); }
+        try { root = NormalFullPath(LocalDataDir); }
         catch (Exception e)
         {
             ExtRefuse($"external-table containment: LocalDataDir \"{LocalDataDir}\" cannot be resolved: {e.Message}");
@@ -2925,7 +3054,7 @@ public sealed class WireProtocol : IDisposable
         }
         // Resolve symlinks where the framework can, so a link out of the
         // allowlist cannot smuggle a path past a purely lexical comparison.
-        try { root = Path.TrimEndingDirectorySeparator(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root); }
+        try { root = Path.TrimEndingDirectorySeparator(NoVerbatim(new DirectoryInfo(root).ResolveLinkTarget(true)?.FullName ?? root)); }
         catch { /* not a link, or unresolvable: use the lexical form */ }
 
         // #466: a relative name resolves against LocalDataDir, not the process
@@ -2942,8 +3071,8 @@ public sealed class WireProtocol : IDisposable
                         + "whose final component is not a file name");
                 return null;
             }
-            string dirFull = Path.GetFullPath(string.IsNullOrEmpty(dir) ? "." : dir);
-            try { dirFull = new DirectoryInfo(dirFull).ResolveLinkTarget(true)?.FullName ?? dirFull; }
+            string dirFull = NormalFullPath(string.IsNullOrEmpty(dir) ? "." : dir);
+            try { dirFull = NoVerbatim(new DirectoryInfo(dirFull).ResolveLinkTarget(true)?.FullName ?? dirFull); }
             catch { /* not a link */ }
             resolved = Path.Combine(dirFull, name);
         }
@@ -3231,7 +3360,15 @@ public sealed class WireProtocol : IDisposable
             // the root would open by name and follow a directory swapped for a
             // symlink or junction. Refuse it; a file directly in the root and
             // every load (checked below) stay allowed.
-            if (write && BelowSubdir(path))
+            // Batch B2: the server log of a bulk load goes into the load's own
+            // work directory, which the driver made directly in the root with
+            // a random name. Without this exception the log of every load
+            // with LocalDataDir was skipped on Windows and macOS, so the load
+            // could not name its bad rows. A work directory that becomes a
+            // link during the open is refused after it (the same check, and
+            // the same short window, as for the final component below).
+            bool loadWork = write && InLoadWorkDir(path);
+            if (write && BelowSubdir(path) && !loadWork)
             {
                 refused = "the file is below a subdirectory of LocalDataDir, and this platform has no "
                         + "safe descriptor walk for a write there; write the file directly in LocalDataDir (GH #122)";
@@ -3247,6 +3384,7 @@ public sealed class WireProtocol : IDisposable
             FileStream? fs = write ? PortableOpenWrite(path, exclusive, out refused) : File.OpenRead(path);
             if (fs is null) return null;
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
+            if (loadWork && !PlainDir(_loadDir!)) { fs.Dispose(); refused = "the work directory of the load became a link"; return null; }
             // #466: an unload replaces the file, truncated after the checks.
             if (write && fs.CanSeek) fs.SetLength(0);
             return fs;
@@ -3320,6 +3458,26 @@ public sealed class WireProtocol : IDisposable
             handle.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Batch B2: the path is directly in the work directory of the
+    /// running load, and that directory is directly in the root. The path
+    /// comes from CheckedExtTabPath with its directory links resolved, so a
+    /// work directory that is a link already fails here.</summary>
+    private bool InLoadWorkDir(string path)
+    {
+        if (_loadDir is not { } d) return false;
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        return dir is not null && Path.TrimEndingDirectorySeparator(dir) == Path.TrimEndingDirectorySeparator(d)
+            && Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(d)) is { } parent
+            && Path.TrimEndingDirectorySeparator(parent) == Path.TrimEndingDirectorySeparator(_extRoot);
+    }
+
+    /// <summary>A directory that exists and is no link or reparse point.</summary>
+    private static bool PlainDir(string dir)
+    {
+        var di = new DirectoryInfo(dir);
+        return di.Exists && di.LinkTarget is null && (di.Attributes & FileAttributes.ReparsePoint) == 0;
     }
 
     /// <summary>(#122) True when the directory of path is not the canonical root.</summary>
@@ -3553,7 +3711,16 @@ public sealed class WireProtocol : IDisposable
         // the bytes nowhere, so nothing lands outside the allowlist. The statement
         // fails at 'Z'.
         // Stream.Null, not a temp file: a refusal must not leave litter on disk.
-        string? target = CheckedExtTabPath(path);
+        string? target;
+        if (_loadFile is not null)
+        {
+            // Batch B2: a load of the helper's own file writes no client
+            // file. An unload that the server asks for in that statement gets
+            // nothing written (Stream.Null), and the statement fails at 'Z'.
+            ExtRefuse($"unload refused: the server asked to write \"{path}\" during a load from the driver's own temporary file; that statement writes no client file");
+            target = null;
+        }
+        else target = CheckedExtTabPath(path);
         string? before = _extRefused;
         Stream f = target is null
             ? Stream.Null
@@ -3665,6 +3832,15 @@ public sealed class WireProtocol : IDisposable
         if (blockSize <= 0 || blockSize > MaxBlockBytes)
             throw new SmartWireException($"external table load: server block size {blockSize} is out of range");
         string path = Encoding.UTF8.GetString(name.ToArray());
+        if (_loadFile is { } expected && FullOrNull(path) != expected)
+        {
+            // Batch B2: the load helper wrote exactly one file for this
+            // statement. Any other file that the server names is refused,
+            // also when LocalDataDir is not set: a server must not read
+            // other client files through the helper.
+            ExtLoadRefused(path, $"the load helper sent the file \"{expected}\", and the server asked for \"{path}\"");
+            return;
+        }
         string? loadFrom = CheckedExtTabPath(path);
         if (loadFrom is null)
         {
@@ -3744,6 +3920,8 @@ public sealed class WireProtocol : IDisposable
             }
             _s.Write(I32(EXTAB_SOCK_DONE));
             _s.Flush();
+            // Batch B2: the load helper checks that the server read its file.
+            if (_loadFile is not null) _loadServed = true;
         }
         finally { _extSending = false; }
     }
@@ -3769,6 +3947,8 @@ public sealed class WireProtocol : IDisposable
         { 0, 0, 0, 2, 0, 2, (byte)'E', (byte)'R', 0, 2, (byte)'O', (byte)'R' };
 
     private bool _extLoadFailed;
+    /// <summary>Batch B2: the server sent 'x' (parser abort) in this answer.</summary>
+    private bool _parserAbort;
     private bool _loadGuardFired;
 
     /// <summary>(#29, #292) The client file cannot be opened or read. Send the
@@ -3874,10 +4054,28 @@ public sealed class WireProtocol : IDisposable
         Stream f = Stream.Null;
         string? skipped = null;
         string? keep = _extRefused;
+        string? loadRefusal = null;
         _extRefused = null;
         try
         {
-            if (LocalDataDir is not null)
+            if (_loadDir is not null)
+            {
+                // Batch B2: during a load of the helper's file the server
+                // writes its log files only into the private work directory
+                // (the LOGDIR of the statement). Another place is refused:
+                // the stream goes to Stream.Null, and the statement fails at
+                // 'Z', so the load fails and its transaction rolls back.
+                string? full = FullOrNull(path);
+                bool inside = full is not null && file.IndexOfAny(new[] { '/', '\\' }) < 0
+                    && file is not ("." or "..") && Path.GetDirectoryName(full) == _loadDir;
+                if (inside) path = full!;
+                else
+                {
+                    loadRefusal = $"external table: the server asked to write the log file \"{path}\" outside the work directory \"{_loadDir}\" of the load; the driver refuses it";
+                    ExtRefuse(loadRefusal);
+                }
+            }
+            else if (LocalDataDir is not null)
             {
                 string bare = Path.GetFileName(file.Replace('\\', '/'));
                 path = Path.Combine(LocalDataDir, bare);
@@ -3919,6 +4117,7 @@ public sealed class WireProtocol : IDisposable
         }
         if (_extRefused is not null) { skipped = _extRefused; f = Stream.Null; }
         _extRefused = keep;
+        if (loadRefusal is not null) ExtRefuse(loadRefusal);   // batch B2: this one fails the statement
         using (f)
         {
             while (true)
@@ -3936,7 +4135,11 @@ public sealed class WireProtocol : IDisposable
         }
         if (skipped is not null)
         {
-            string w = $"WARNING: the driver skipped the server load log \"{path}\": {skipped}. The load result does not change.";
+            // Review of PR #1122: a log that the load guard refuses fails the
+            // statement, so the usual "result does not change" would be false.
+            string w = loadRefusal is not null
+                ? $"WARNING: the driver refused the server load log \"{path}\": {skipped}. The load fails."
+                : $"WARNING: the driver skipped the server load log \"{path}\": {skipped}. The load result does not change.";
             Console.Error.WriteLine("smartwire: " + w);
             SessionSettings.Debug?.Invoke("smartwire: " + w);
             AddNotice(Encoding.UTF8.GetBytes(w));

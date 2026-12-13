@@ -29,7 +29,7 @@ use Math::BigInt ();
 use Carp         ();
 use Scalar::Util ();
 
-our $VERSION = '0.2.11';
+our $VERSION = '0.2.15';
 
 # Seconds the driver waits for the end of a cancelled statement or a failed load (#188, #292).
 our $DRAIN_SECONDS = 10;
@@ -90,6 +90,9 @@ use constant {
     EXTAB_SOCK_ERROR   => 2,
     EXTAB_SOCK_DONE    => 3,
     EXT_MAX_BLOCK_SIZE => 16 * 1024 * 1024,   # largest accepted load block (#44)
+    # The largest .nzlog of a load (Smart::Wire::Load) that the driver keeps
+    # in memory. A larger log is cut, and the load says so with a WARNING.
+    LOAD_LOG_MAX       => 64 * 1024 * 1024,
 };
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
@@ -201,7 +204,13 @@ sub _keepalive_options {
 sub _socket_const {
     my ($name, $sockmod) = @_;
     my $f = $sockmod->can($name) or return undef;
-    return eval { $f->() };
+    # Socket on Windows has the name, and the call dies ("Your vendor has not
+    # defined Socket macro"). A failed eval gives an empty list in list
+    # context, and the caller builds its option list in list context: the
+    # values then moved one place, and connect failed with "setsockopt
+    # tcp_keepalive_interval: Invalid argument". The scalar keeps one value.
+    my $v = eval { $f->() };
+    return $v;
 }
 
 # Turn keepalive on and set idle (s), interval (s) and probe count on a TCP
@@ -297,6 +306,10 @@ sub connect {
     my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
     my $json_enc = _json_encoding($o{json_encoding});    # #1063: the same
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
+    # CATALOG-AND-LOAD.md section 6: on_connect is a code reference. A value
+    # that cannot run must fail now, not after the login.
+    Carp::croak('on_connect must be a code reference; nothing was sent')
+        if defined $o{on_connect} && ref $o{on_connect} ne 'CODE';
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     # #984: Kerberos login from the ticket cache of the caller (KRB5CCNAME).
     # It is an explicit choice: without it a server that asks for Kerberos
@@ -641,7 +654,26 @@ sub connect {
         }
         $self->{typmod_header} = _typmod_header_of($all);
     }
+    $self->_run_on_connect($o{on_connect}) if $o{on_connect};
     return $self;
+}
+
+# CATALOG-AND-LOAD.md section 6: on_connect => sub { my ($client) = @_; ... }
+# runs after the login and the session setup, before connect returns. When it
+# dies, the connection closes and the error goes to the caller. A callback
+# that leaves a transaction open is an error too: the caller would get a
+# connection that is not in its start state.
+sub _run_on_connect {
+    my ($self, $code) = @_;
+    my $ok = eval { $code->($self); 1 };
+    my $err = $@;
+    if ($ok && $self->{s} && $self->transaction_status ne 'idle') {
+        $err = 'on_connect left a transaction open: commit or roll back in the callback' . "\n";
+        $ok = 0;
+    }
+    return if $ok;
+    eval { $self->disconnect; 1 } or warn "smartwire: WARNING - closing the connection after a failed on_connect: $@";
+    die $err;
 }
 
 # #984: the typmod header from the probe results (a VARCHAR(1) column):
@@ -692,6 +724,13 @@ sub disconnect {
 sub closed_in_transaction { $_[0]{closed_in_tx} ? 1 : 0 }
 sub last_update_count { $_[0]{last_update_count} }
 
+# CATALOG-AND-LOAD.md section 6: the command tag of the last statement that
+# completed in the last query of this connection, for example 'INSERT 0 5'
+# or 'SELECT', or undef. NPS sends the tag after the rows. When a later
+# statement of a text fails, the value keeps the tag of the last statement
+# that completed before it. When the first statement fails, it is undef.
+sub status_message { $_[0]{status_message} }
+
 # ---- low-level reads/writes (message envelope is BIG-endian) ----------------
 
 sub _send {
@@ -711,6 +750,10 @@ sub _send {
 # position is not known (an external-table exchange).
 sub _fill {
     my ($self, $n) = @_;
+    # PERF: the bytes are almost always in the buffer already (one read of
+    # 64 KB holds hundreds of rows), so answer that case first.
+    return if defined $self->{rbuf} && defined $self->{rpos}
+        && length($self->{rbuf}) - $self->{rpos} >= $n;
     $self->{rbuf} //= '';
     $self->{rpos} //= 0;
     while (length($self->{rbuf}) - $self->{rpos} < $n) {
@@ -816,11 +859,21 @@ sub _buffered {
 sub _read {
     my ($self, $n) = @_;
     return '' if $n <= 0;
+    # PERF: bytes already in the buffer are taken at once, with no call.
+    if (defined $self->{rbuf} && defined $self->{rpos}
+        && length($self->{rbuf}) - $self->{rpos} >= $n) {
+        my $b = substr($self->{rbuf}, $self->{rpos}, $n);
+        $self->{rpos} += $n;
+        return $b;
+    }
     $self->_fill($n);
     return $self->_take($n);
 }
 sub _byte { my $self = shift; return $self->_read(1) }
 
+# PERF: the Julian day of 2000-01-01, the day zero of DATE and TIMESTAMP. It was
+# computed again for every date value.
+use constant JD_2000 => 2451545;
 use constant STANDARD_TYPES => 'ZCTDXYNPLEIK';
 use constant MAX_MESSAGE    => 1 << 30;
 
@@ -829,6 +882,22 @@ use constant MAX_MESSAGE    => 1 << 30;
 # its end, before any of it is parsed. Returns the type byte (consumed).
 sub _next_type {
     my $self = shift;
+    # PERF: the whole message is usually in the buffer already. Frame it with
+    # no helper call. The result is the same as in the full path below.
+    if (!$self->{hold} && defined $self->{rbuf} && defined $self->{rpos}) {
+        my $avail = length($self->{rbuf}) - $self->{rpos};
+        if ($avail >= 9) {
+            my $t = substr($self->{rbuf}, $self->{rpos}, 1);
+            if (index(STANDARD_TYPES, $t) >= 0) {
+                my $len = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
+                if ($len >= 0 && $len <= MAX_MESSAGE && $avail >= 9 + $len) {
+                    $self->{resync} = $self->{rpos} + 9 + $len;
+                    $self->{rpos}++;
+                    return $t;
+                }
+            }
+        }
+    }
     $self->_hold_deadline if $self->{hold};    # #1066: the 30 s bound
     $self->{resync} = $self->{rpos};      # at a boundary
     $self->_fill(1);
@@ -847,7 +916,7 @@ sub _next_type {
     return $self->_take(1);
 }
 sub _i32  { my $self = shift; return unpack('l>', $self->_read(4)) }
-sub _body { my $self = shift; return $self->_read($self->_i32) }
+sub _body { my $self = shift; my $n = unpack('l>', $self->_read(4)); return $self->_read($n) }
 
 # #273: the text of an 'E' during the handshake. NPS sends two forms
 # (measured live on NPS 7.2 and 11.2): a bad password gives bare text up to
@@ -937,6 +1006,51 @@ use constant ABORTED_MSG => 'the transaction is aborted because an earlier state
 use constant NOT_COMMITTED_MSG => 'the transaction was rolled back, not committed: '
                                 . 'a statement in it failed (SQLSTATE 40000)';
 
+# CATALOG-AND-LOAD.md section 6: run $code inside one transaction.
+#
+#   $c->transaction(sub { my ($c) = @_; $c->query('insert ...'); ... });
+#
+# The block commits when $code returns. When $code dies, the transaction is
+# rolled back and the same error goes on to the caller. When a statement of
+# the block failed and $code caught the error, the end of the block raises
+# the "rolled back, not committed" error (SQLSTATE 40000): never a false
+# success. The block must start with no open transaction: NPS has no
+# savepoints, so a nested call, or a call while a transaction is open, croaks
+# and sends nothing. Inside the block a COMMIT or ROLLBACK statement
+# croaks: only the end of the block ends the transaction. A failed ROLLBACK
+# after an error of $code is a warning, and the error of $code goes on.
+# Returns what $code returns.
+sub transaction {
+    my ($self, $code) = @_;
+    Carp::croak('transaction() needs a code reference') unless ref $code eq 'CODE';
+    Carp::croak('the connection is closed') unless $self->{s};
+    Carp::croak('nested transaction(): NPS has no savepoints, so a block cannot hold another block')
+        if $self->{tx_block};
+    # An open transaction would be committed with the work of the block.
+    Carp::croak('transaction(): a transaction is already open; commit or roll back before the block')
+        if $self->transaction_status ne 'idle';
+    $self->query('BEGIN');
+    my $want = wantarray;
+    my @ret;
+    local $self->{tx_block} = 1;
+    my $ok = eval {
+        if ($want) { @ret = $code->($self) } elsif (defined $want) { $ret[0] = $code->($self) } else { $code->($self) }
+        1;
+    };
+    my $err = $@;
+    local $self->{tx_block} = 0;    # the end of the block is the one place that may end it
+    if ($ok) {
+        # A failed transaction: query('COMMIT') rolls back and croaks (SQLSTATE 40000).
+        $self->query('COMMIT');
+        return $want ? @ret : $ret[0];
+    }
+    if ($self->{s} && $self->transaction_status ne 'idle') {
+        eval { $self->query('ROLLBACK'); 1 }
+            or warn "smartwire: WARNING - transaction(): the ROLLBACK after an error failed: " . _strip_at($@) . "\n";
+    }
+    die $err;
+}
+
 # 'idle', 'active' or 'failed': the transaction state that the driver keeps
 # from the command tags and errors (#237).
 sub transaction_status {
@@ -948,30 +1062,78 @@ use constant DATESTYLE_REFUSED => 'SET DATESTYLE is refused: the driver reads DA
     . 'TIMESTAMP text in the ISO style only, and another DateStyle makes it decode dates '
     . 'wrongly (#488); format a date in SQL with TO_CHAR';
 
+# The offset after the block comment that starts at offset $i of the SQL
+# text, or -1 when it does not end. NPS block comments NEST (measured live on
+# NPS 7.2 and 11.2): '/* a /* b */ c */' is one comment, so the scanner
+# counts the depth. A scanner that ends the comment at the first '*/' would
+# read the text 'c */' as code, and a ';' in it as the end of a statement.
+sub _block_comment_end {
+    my ($sql, $i) = @_;
+    my $depth = 1;
+    pos($sql) = $i + 2;
+    while ($depth) {
+        $sql =~ m{\G.*?(/\*|\*/)}gcs or return -1;
+        $depth += $1 eq '/*' ? 1 : -1;
+    }
+    return pos($sql);
+}
+
 # #488: true when a statement of the SQL text is SET [SESSION|LOCAL]
 # DATESTYLE. Literals, quoted identifiers and comments are removed first, so
-# the words in them do not count. An unterminated literal or comment leaves
-# its text in place, so the check can only refuse too much.
+# the words in them do not count. Block comments nest. An unterminated
+# literal leaves its text in place, so the check can only refuse too much.
+# An open comment runs to the end of the text: NPS refuses that text, so
+# nothing in it runs.
 sub _sets_datestyle {
     my ($sql) = @_;
     return 0 unless $sql =~ /DATESTYLE/i;
-    (my $code = $sql) =~ s{'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?\*/}{ }gs;
+    my $code = '';
+    pos($sql) = 0;
+    while (pos($sql) < length $sql) {
+        # A '--' comment ends at the first CR or LF, as on NPS: after a bare
+        # CR the server runs the text as code, so the check must read it too.
+        if ($sql =~ m{\G(?:'(?:[^']|'')*'|--[^\r\n]*)}gc) { $code .= ' '; next }
+        # A quoted name counts by its content (review of #1126, live on NPS
+        # 7.2 and 11.2): NPS takes SET "DATESTYLE" and SET "datestyle" as SET
+        # DATESTYLE. Any other quoted name is not the word.
+        if ($sql =~ m{\G"((?:[^"]|"")*)"}gc) {
+            (my $name = $1) =~ s/""/"/g;
+            $code .= lc($name) eq 'datestyle' ? ' DATESTYLE ' : ' ';
+            next;
+        }
+        if ($sql =~ m{\G/\*}gc) {
+            my $at = pos($sql) - 2;
+            my $end = _block_comment_end($sql, $at);
+            last if $end < 0;    # an open comment runs to the end of the text, and the server refuses such a text
+            pos($sql) = $end;
+            $code .= ' ';
+            next;
+        }
+        $sql =~ m{\G([^'"/\-]+|.)}gcs and $code .= $1;
+    }
     return $code =~ /(?:\A|;)\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE(?![A-Za-z0-9_])/i ? 1 : 0;
 }
 
 # #237: the first keyword of the SQL text, after blanks, ';', -- comments and
-# /* */ comments, without regard to case. Used only to let ROLLBACK through,
-# and to turn COMMIT into ROLLBACK, in a failed transaction.
+# /* */ comments (they nest), without regard to case. Used only to let
+# ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
+# transaction.
 sub _first_keyword_is {
     my ($sql, $kw) = @_;
     my $s = $sql;
+    pos($s) = 0;
     while (1) {
-        $s =~ s/\A[\s;]+//;
-        if ($s =~ /\A--/) { $s =~ s/\A--[^\n]*//; next }
-        if ($s =~ /\A\/\*/) { return 0 unless $s =~ s/\A\/\*.*?\*\///s; next }
+        $s =~ m{\G[\s;]+}gc;
+        next if $s =~ m{\G--[^\r\n]*}gc;    # NPS ends '--' at CR or LF
+        if ($s =~ m{\G/\*}gc) {
+            my $end = _block_comment_end($s, pos($s) - 2);
+            return 0 if $end < 0;
+            pos($s) = $end;
+            next;
+        }
         last;
     }
-    return $s =~ /\A\Q$kw\E(?![A-Za-z0-9_])/i ? 1 : 0;
+    return $s =~ m{\G\Q$kw\E(?![A-Za-z0-9_])}gci ? 1 : 0;
 }
 
 # #256: the server rolled back the transaction that a COMMIT was to end.
@@ -1014,8 +1176,10 @@ sub _statement_heads {
     # One alternation per step. A pattern with a required substring (such as
     # /\G--/ alone) makes perl search the rest of the text for that
     # substring at every step: quadratic, and every query runs this lexer.
+    # A '--' comment ends at the first CR or LF, as NPS ends it (live on 7.2
+    # and 11.2): a statement after a bare CR is a statement of the text.
     pos($sql) = 0;
-    while ($sql =~ m{\G(?:(\s+|--[^\n]*)|(/\*)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*")|(['"])|(;)
+    while ($sql =~ m{\G(?:(\s+|--[^\r\n]*)|(/\*)|('[^']*(?:''[^']*)*'|"[^"]*(?:""[^"]*)*")|(['"])|(;)
                          |([A-Za-z_][A-Za-z0-9_\$]*)|([^\sA-Za-z_'";/\-]+|.))}gcsx) {
         next if defined $1;
         if (defined $2) {
@@ -1041,6 +1205,18 @@ sub _statement_heads {
     return undef if $body;
     push @heads, $w[0] if @w;
     return \@heads;
+}
+
+# True when a statement of the SQL text ends a transaction: COMMIT, COMMIT
+# WORK, END, ROLLBACK or ABORT. When the text cannot be split (an open
+# literal), the check reads the first keyword and every ROLLBACK or ABORT
+# word, so that it can only miss a case, never refuse a good text.
+sub _ends_transaction {
+    my ($sql) = @_;
+    my $heads = _statement_heads($sql);
+    return scalar grep { $_ eq 'COMMIT' || $_ eq 'END' || $_ eq 'ROLLBACK' || $_ eq 'ABORT' } @$heads if $heads;
+    return 1 if _first_keyword_is($sql, 'COMMIT') || _first_keyword_is($sql, 'END');
+    return $sql =~ /\b(?:ROLLBACK|ABORT)\b/i ? 1 : 0;
 }
 
 # #256: does the command tag fit the statement head? A mismatch means that
@@ -1134,6 +1310,7 @@ sub query_stream {
         $self->{rq} = { results => [], res => undef, unload_fh => undef };
         $q->{results} = $self->{rq}{results};
         $self->{last_update_count} = -1;
+        $self->{status_message} = undef;
         $self->{dbos} = undef;
         1;
     };
@@ -1148,6 +1325,61 @@ sub query_stream {
 use constant BUSY_MSG => "busy: a streamed result is open on this connection; "
     . "fetch it to the end or finish it first, or use a second connection\n";
 
+# Batch B2 (live test dbi_e2e.pl): the longest wait for the end of an open
+# stream whose caller has taken every row.
+our $SETTLE_WAIT = 0.25;
+
+# What follows the read position: 'end' when the buffer holds only complete
+# 'C', 'N' and 'Z' messages up to a 'Z'; 'rows' when a row or any other
+# message comes first; 'partial' when the buffer ends before a 'Z'.
+sub _rest_of_answer {
+    my $self = shift;
+    my ($buf, $p) = ($self->{rbuf} // '', $self->{rpos} // 0);
+    while (length($buf) - $p >= 9) {
+        my $t = substr($buf, $p, 1);
+        return 'rows' if index('CNZ', $t) < 0;
+        my $len = unpack('l>', substr($buf, $p + 5, 4));
+        return 'rows' if $len < 0 || $len > MAX_MESSAGE;
+        return 'partial' if length($buf) - $p < 9 + $len;
+        return 'end' if $t eq 'Z';
+        $p += 9 + $len;
+    }
+    return 'partial';
+}
+
+# Batch B2 (root cause of the live failure "busy: a streamed result is open"
+# of dbi_e2e.pl): a DBI caller takes the one row of a result with
+# fetchrow_array and runs the next statement. The server had sent the end of
+# the answer ('C' and 'Z') right after the row, but the stream stayed open
+# until a fetch read past the last row, so the next statement failed. Now a
+# new statement first looks at the bytes that are already received (and
+# waits up to $SETTLE_WAIT seconds for more): when they hold only the end of
+# the answer, the stream ends here, as a fetch past the last row would end
+# it, and the statement goes on. A row in the bytes, an error, a held
+# cancel or no end within the wait keeps the #816 rule: busy, nothing sent,
+# and no row is read out of the stream. An error of the ended stream goes to
+# its next fetch. Returns 1 when the stream ended.
+sub _settle_stream {
+    my $self = shift;
+    my $st = $self->{stream} or return 1;
+    return 0 if $self->{hold} || !$self->{s} || $st->{done};
+    my $end = Time::HiRes::time() + $SETTLE_WAIT;
+    while (1) {
+        my $rest = $self->_rest_of_answer;
+        return 0 if $rest eq 'rows';
+        last if $rest eq 'end';
+        my $left = $end - Time::HiRes::time();
+        return 0 if $left <= 0;
+        my $got = $self->_probe_read($left);
+        return 0 unless defined $got && $got > 0;
+    }
+    my $row = eval { $st->_pull(0) };
+    $st->{settle_err} = $@ if $@;
+    # Only 'C', 'N' and 'Z' were in the buffer, so no row can come here.
+    Carp::croak('internal error: a row after the end of the answer') if $row;
+    return $self->{stream} ? 0 : 1;
+}
+
 # The checks and the state reset before a SQL text goes to the server.
 sub _query_start {
     my ($self, $sql) = @_;
@@ -1160,7 +1392,7 @@ sub _query_start {
         # #1066: this call is a moment at which the driver runs, so it
         # applies the 30 s bound of a held cancel of the open stream.
         $self->_hold_deadline if $self->{hold};
-        Carp::croak(BUSY_MSG);
+        Carp::croak(BUSY_MSG) unless $self->_settle_stream;
     }
     $self->{failed_statement} = undef;
     $self->{unload_created} = [];    # #862: the files that this text creates
@@ -1180,6 +1412,12 @@ sub _query_start {
     # statement would read it as its own answer, and each later statement
     # would get the answer of the statement before it.
     $self->_absorb_late_cancel if $self->{cancel_sent};
+    # CATALOG-AND-LOAD.md section 6: inside transaction() only the end of the
+    # block commits or rolls back. A COMMIT or ROLLBACK in the SQL text would
+    # end it in the middle, and the rest of the block would run in a second
+    # transaction that the caller did not ask for.
+    Carp::croak('COMMIT or ROLLBACK in the SQL text inside transaction(): the block commits or rolls back at its end')
+        if $self->{tx_block} && _ends_transaction($sql);
     # #237: in a failed transaction the server ignores every statement but
     # still answers with a tag, and it answers COMMIT with "COMMIT" while it
     # rolls back. So refuse the statement here and send nothing, and make
@@ -1201,7 +1439,7 @@ sub _query_start {
     delete $self->{hold};
     # #292: the connection stays open after a failed load, so a reason or a
     # guard from an earlier statement must never reach this one.
-    delete @$self{qw(load_fail load_guard)};
+    delete @$self{qw(load_fail load_guard parser_abort)};
     delete $self->{char_err};    # #951: a decode error belongs to one text
     # #984: the notices of this text. A new array, so that a DBI statement
     # handle keeps the notices of its own execute.
@@ -1400,6 +1638,7 @@ sub _run_query {
     $self->{rq} = { results => [], res => undef, unload_fh => undef };
     $q->{results} = $self->{rq}{results};
     $self->{last_update_count} = -1;
+    $self->{status_message} = undef;
     $self->{dbos} = undef;    # descriptor is per-statement
     while (1) {
         my $r = $self->_step;
@@ -1419,7 +1658,7 @@ sub _step {
     $self->_read(4);      # 4-byte marker follows every control byte
     # #282: a message other than a notice, a log or a tag belongs to a
     # later statement: a notice from here on is not the COMMIT's.
-    $q->{after_commit} = 0 if $r !~ /[NLC]/;
+    $q->{after_commit} = 0 if index('NLC', $r) < 0;
     if ($r eq 'Z') {      # ReadyForQuery: length (always 0) + empty body
         $self->{busy} = 0;
         delete $self->{hold};          # #1066: the answer is complete, so a held cancel is void
@@ -1432,6 +1671,12 @@ sub _step {
         if (defined $self->{ext_refused}) {
             my $why = $self->{ext_refused};
             $self->{ext_refused} = undef;
+            # Review of PR #1120: a refusal of the load guard (a log outside
+            # the work directory, an unload) fails the load, but the INSERT
+            # ran on the server. In the caller's transaction its rows must
+            # not reach a COMMIT, so the transaction is failed: only ROLLBACK
+            # may follow, as after a failed load (#292).
+            $self->{tx_failed} = 1 if $self->{in_tx} && $self->{load_expect};
             $self->_body;          # consume the (empty) ReadyForQuery body
             Carp::croak($why);
         }
@@ -1446,6 +1691,15 @@ sub _step {
             $self->{server_error} = 1;
             $self->{failed_statement} = @{ $rq->{results} } + 1;
             Carp::croak(_load_fail_text($lf, undef));
+        }
+        # Batch B2: the server sent 'x' (parser abort) and no 'E'. The
+        # answer has ended, so the connection is in step; the statement
+        # failed all the same, and an open transaction is aborted.
+        if (delete $self->{parser_abort}) {
+            $self->{tx_failed} = 1 if $self->{in_tx};
+            $self->{server_error} = 1;
+            $self->{failed_statement} = @{ $rq->{results} } + 1;
+            Carp::croak('external table: cancelled by server (parser abort)');
         }
         # #951: a CHAR or VARCHAR value that char_varchar_encoding cannot
         # decode. The answer has ended here, so the connection is in step
@@ -1578,6 +1832,7 @@ sub _step {
         # text must not remove it.
         $self->{unload_created} = [];
         $tag =~ s/\0.*$//s;
+        $self->{status_message} = $tag;    # section 6: the command tag of the last completed statement
         $self->_note_tx_tag($tag);
         my ($th) = split ' ', uc $tag;
         $self->_commit_notice($q, $th // '');
@@ -1622,6 +1877,7 @@ sub _step {
         $self->{tx_failed} = 1 if $self->{in_tx};
         $self->{server_error} = 1;
         $self->{failed_statement} = @{ $rq->{results} } + 1;    # for query_multi
+        delete $self->{parser_abort};    # B2: the 'E' is the error of the abort
         $self->_drain_to_ready;
         # #292: after a failed local-file load, give the local reason
         # with the server text (the connection stays open).
@@ -1654,8 +1910,13 @@ sub _step {
         $self->_read(4);
         # #292: after the client's own ERROR frame the server answers 'x'
         # (abort), then 'e', 'E' and 'Z': read on to 'Z'.
-        Carp::croak('external table: cancelled by server (parser abort)')
-            unless $self->{load_fail};
+        # Batch B2 (found live by the Rust load run): a load whose bad rows
+        # reach MAXERRORS gets the same answer, with no ERROR frame of the
+        # client. A croak here stopped the read mid-answer: the recovery then
+        # sent a cancel and closed the socket, and a close mid-answer can
+        # restart NPS 7.2. So only note the abort and read on: the 'E' that
+        # follows gives the server error, and a 'Z' with no 'E' raises at 'Z'.
+        $self->{parser_abort} = 1 unless $self->{load_fail};
     }
     elsif ($r eq 'e') { $self->_ext_receive_log_file }
     else {
@@ -1722,12 +1983,20 @@ sub notices { return [ @{ $_[0]{notices} // [] } ] }
 # connection stays usable for the next statement.
 sub _drain_to_ready {
     my $self = shift;
-    while (1) {
-        my $r = $self->_next_type;
-        $self->_read(4);
-        $self->_body;    # #237: 'I' has a length and a body too
-        if ($r eq 'Z') { $self->{busy} = 0; delete @$self{qw(load_guard hold)}; return }
+    # DRAIN AFTER 'E' (review of PR #1120): the answer of a failed load can
+    # hold a parser abort 'x', a log file 'e' and a file request 'l' after
+    # the 'E'. They are not framed as type, marker, int32 length and body.
+    # The old loop read them so, took a wrong length and hung or lost the
+    # position. _drain_until reads every frame type of the load to 'Z'.
+    my $ok = eval { $self->_drain_until(Time::HiRes::time() + ($self->{drain_timeout} // 60)) };
+    if (!$ok) {
+        # Not a complete answer: the position is not known, so the socket
+        # cannot go on. The caller still raises the server error.
+        warn "smartwire: WARNING - the answer after a server error did not end; closing the connection\n";
+        $self->_close_quietly;
+        return;
     }
+    delete $self->{load_guard};
 }
 
 # ---- cancel and drain (#188) --------------------------------------------------
@@ -2116,6 +2385,15 @@ sub _drain_until {
         while (1) {
             $self->_fill_until(1, $deadline) or return 0;
             my $t = substr($self->{rbuf}, $self->{rpos}, 1);
+            # DRAIN TYPES (review of PR #1120): a load can send the parser
+            # abort 'x', a log file 'e' and a file request 'l', and these are
+            # not framed like the standard messages. A drain that stopped at
+            # them closed the socket in the middle of the answer (#188) after
+            # a timeout or a die from an alarm handler. Read them as _step
+            # does, to a null sink, and read on to 'Z'.
+            if ($t eq 'x') { $self->_fill_until(9, $deadline) or return 0; $self->_take(9); next }
+            if ($t eq 'e') { $self->_drain_log_frame($deadline) or return 0; next }
+            if ($t eq 'l') { $self->_drain_load_request($deadline) or return 0; next }
             return 0 if index(STANDARD_TYPES, $t) < 0;
             $self->_fill_until(9, $deadline) or return 0;
             my $len = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
@@ -2166,6 +2444,85 @@ sub _drain_until {
     };
     $s->blocking($was_blocking) if $self->{s};
     return $ok;
+}
+
+# The drain reads a log file frame 'e' to nowhere: type, marker, int32
+# length and directory, name to NUL, int32 type, then chunks (int32 length
+# and data) to a length 0. It takes each part as it comes. 1 at the end of
+# the frame, 0 at the deadline, at EOF or at a framing that is not valid.
+sub _drain_log_frame {
+    my ($self, $deadline) = @_;
+    $self->_fill_until(9, $deadline) or return 0;
+    my $dlen = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
+    return 0 if $dlen < 0 || $dlen > MAX_EXT_NAME();
+    $self->_take(9);
+    $self->_fill_until($dlen, $deadline) or return 0;
+    $self->_take($dlen);
+    $self->_drain_cname($deadline) or return 0;
+    $self->_fill_until(4, $deadline) or return 0;
+    $self->_take(4);
+    my $dropped = 0;
+    while (1) {
+        $self->_fill_until(4, $deadline) or return 0;
+        my $n = unpack('l>', $self->_take(4));
+        if ($n == 0) {
+            # The drain gives up the statement, so the server log goes to
+            # nowhere. A DEBUG line says so: a log that vanishes must leave a trace.
+            my $log = $Smart::Wire::Load::LOG;
+            $log->('debug', "the drain dropped a server log file of $dropped bytes") if ref $log eq 'CODE';
+            return 1;
+        }
+        return 0 if $n < 0 || $n > MAX_MESSAGE;
+        $self->_fill_until($n, $deadline) or return 0;
+        $self->_take($n);
+        $dropped += $n;
+    }
+}
+
+# A NUL-terminated name in the drain, up to MAX_EXT_NAME bytes.
+sub _drain_cname {
+    my ($self, $deadline) = @_;
+    while (1) {
+        my $at = index($self->{rbuf}, "\0", $self->{rpos});
+        if ($at >= 0) { $self->_take($at - $self->{rpos} + 1); return 1 }
+        my $have = length($self->{rbuf}) - $self->{rpos};
+        return 0 if $have > MAX_EXT_NAME();
+        $self->_fill_until($have + 1, $deadline) or return 0;
+    }
+}
+
+# A file request 'l' that reaches the drain: the statement is given up, so
+# the driver answers with its version and then the EXTAB_ERROR frame (#292).
+# The server then ends the load with 'x', 'e', 'E' and 'Z', which the drain
+# reads.
+sub _drain_load_request {
+    my ($self, $deadline) = @_;
+    $self->_fill_until(9, $deadline) or return 0;
+    $self->_take(9);                                  # type, marker, pad
+    $self->_drain_cname($deadline) or return 0;
+    $self->_fill_until(4, $deadline) or return 0;
+    $self->_take(4);                                  # host version
+    $self->_drain_write(pack('N', 1), $deadline) or return 0;
+    $self->_fill_until(8, $deadline) or return 0;
+    $self->_take(8);                                  # format and block size
+    return $self->_drain_write(EXTAB_ERROR_FRAME, $deadline);
+}
+
+# Write all bytes on the non-blocking socket of the drain before $deadline.
+sub _drain_write {
+    my ($self, $bytes, $deadline) = @_;
+    my $s = $self->{s};
+    local $SIG{PIPE} = 'IGNORE';
+    my $sel = IO::Select->new($s);
+    while (length $bytes) {
+        my $left = $deadline - Time::HiRes::time();
+        return 0 if $left <= 0;
+        next unless $sel->can_write($left);
+        my $n = syswrite($s, $bytes);
+        if (!defined $n) { next if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR}; return 0 }
+        substr($bytes, 0, $n, '');
+    }
+    return 1;
 }
 
 sub _fill_until {
@@ -2254,11 +2611,15 @@ sub query_params {
     return $self->query(render_params($sql, @params));
 }
 
-# Indexes of each '?' outside '...' literals, "..." identifiers (both with
-# doubled-quote escapes), -- comments and /* */ comments (#80). An
-# unterminated literal, identifier or block comment, or a nested /*, croaks.
-sub _placeholder_positions {
-    my ($sql) = @_;
+# The indexes of the code characters of the SQL text (a character outside
+# literals, quoted names and comments; a literal or a quoted name counts once,
+# at its opening quote), or with $only the indexes of that one character.
+# Blanks are not code. Block comments nest and the scanner counts the depth,
+# as NPS does. Returns (undef, $message) for an unterminated literal, quoted
+# identifier or block comment. The one statement scanner for the render of
+# '?' and for the check of the catalog text (#944).
+sub _code_positions {
+    my ($sql, $only) = @_;
     my @pos;
     my ($i, $n) = (0, length $sql);
     while ($i < $n) {
@@ -2269,30 +2630,45 @@ sub _placeholder_positions {
                 my $k = index($sql, $c, $j);
                 if ($k < 0) {
                     my $kind = $c eq "'" ? 'string literal' : 'quoted identifier';
-                    Carp::croak("unterminated $kind at offset $i");
+                    return (undef, "unterminated $kind at offset $i");
                 }
                 if ($k + 1 < $n && substr($sql, $k + 1, 1) eq $c) { $j = $k + 2; next }
+                push @pos, $i unless defined $only;
                 $i = $k + 1;
                 last;
             }
         }
-        elsif (substr($sql, $i, 2) eq '--') {
-            my $k = index($sql, "\n", $i);
-            $i = $k < 0 ? $n : $k + 1;
+        elsif ($c eq '-' && substr($sql, $i, 2) eq '--') {
+            # NPS ends a '--' comment at the first CR or LF (live on NPS 7.2
+            # and 11.2: 'SELECT 1 AS a --x' CR ', 2 AS b' gives two columns).
+            # A scan to LF alone would read the code after a bare CR as
+            # comment: a '?' there would not be bound, and a quote there
+            # would hide a bound value from the literal scan.
+            pos($sql) = $i;
+            $i = $sql =~ /\G--[^\r\n]*[\r\n]?/gc ? pos($sql) : $n;
         }
-        elsif (substr($sql, $i, 2) eq '/*') {
-            my $k = index($sql, '*/', $i + 2);
-            Carp::croak("unterminated /* comment at offset $i") if $k < 0;
-            my $inner = index($sql, '/*', $i + 2);
-            Carp::croak("nested /* comment at offset $i") if $inner >= 0 && $inner < $k;
-            $i = $k + 2;
+        elsif ($c eq '/' && substr($sql, $i, 2) eq '/*') {
+            my $end = _block_comment_end($sql, $i);
+            return (undef, "unterminated /* comment at offset $i") if $end < 0;
+            $i = $end;
         }
         else {
-            push @pos, $i if $c eq '?';
+            push @pos, $i if defined $only ? $c eq $only : $c !~ /\s/;
             $i++;
         }
     }
-    return @pos;
+    return (\@pos, undef);
+}
+
+# Indexes of each '?' outside '...' literals, "..." identifiers (both with
+# doubled-quote escapes), -- comments and /* */ comments (#80). An
+# unterminated literal, identifier or block comment croaks. A nested block
+# comment is one comment: NPS nests them.
+sub _placeholder_positions {
+    my ($sql) = @_;
+    my ($pos, $why) = _code_positions($sql, '?');
+    Carp::croak($why) unless $pos;
+    return @$pos;
 }
 
 # Render '?' placeholders as literals (#80). A plain function, for tests.
@@ -2820,8 +3196,20 @@ sub _ext_unload_init {
     # Refused: keep speaking the protocol -- ack and stream as usual -- but send
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
-    my $target = $self->_checked_ext_path($path);
-    my $fh = $self->_open_ext_write($target, 'unload');
+    my $fh;
+    if ($self->{load_expect}) {
+        # Review of PR #1110 (N1): a load from the driver's own temporary
+        # file writes no client file. An unload request in that statement
+        # is refused: the data goes to the null device and the statement
+        # fails at 'Z', so the load rolls back.
+        $self->_ext_refuse('unload refused: the server asked to write a client file during a '
+            . "load from the driver's own temporary file; that statement writes no client file");
+        $fh = $self->_open_ext_write(undef, 'unload');
+    }
+    else {
+        my $target = $self->_checked_ext_path($path);
+        $fh = $self->_open_ext_write($target, 'unload');
+    }
     my $s = $self->{s};
     print {$s} "\0\0\0\0";  # ack: file open, start sending
     $s->flush;
@@ -2882,7 +3270,32 @@ sub _ext_load_file {
         return $self->_ext_load_fail($name,
             "invalid block size $block_size from the server (must be 1.." . EXT_MAX_BLOCK_SIZE . ")");
     }
-    my $load_from = $self->_checked_ext_path($name);
+    my $load_from;
+    my $fh;
+    if (my $x = $self->{load_expect}) {
+        # CATALOG-AND-LOAD.md section 7 (review of PR #1110, N1): during a
+        # load from the driver's own temporary file the server may read
+        # only that file. Any other name is refused, also with no
+        # local_data_dir: a server must not read other client files
+        # through the load helper. The opened file must be the file that
+        # the helper created (device and inode), so a swapped name fails.
+        my $want = $x->{file};
+        my $got  = _load_norm_path($name);
+        return $self->_ext_load_fail($name, "external-table path refused: the load helper sent "
+            . "its own temporary file, and the server asked for another file")
+            unless defined $got && $got eq $want;
+        sysopen($fh, $want, O_RDONLY | $self->_ext_nofollow_flag)
+            or return $self->_ext_load_fail($name, "cannot open the load file: $!");
+        my @st = stat $fh;
+        unless (@st && -f _ && _same_file(\@st, $x->{dev}, $x->{ino})) {
+            close $fh;
+            return $self->_ext_load_fail($name, 'external-table path refused: the load file '
+                . 'is not the file that the load helper wrote');
+        }
+        binmode $fh;
+    }
+    else {
+    $load_from = $self->_checked_ext_path($name);
     unless (defined $load_from) {
         # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
         # DONE (DONE reads as an empty file) and never the detail (the resolved
@@ -2891,11 +3304,13 @@ sub _ext_load_file {
         my $detail = delete $self->{ext_refused};
         return $self->_ext_load_fail($name, $detail);
     }
-    my ($fh, $why) = $self->_open_ext_file($load_from, 0, 1);
+    (my $ofh, my $why) = $self->_open_ext_file($load_from, 0, 1);
     # A file that cannot be opened, or that breaks the local_data_dir rules (#51),
     # is answered with the EXTAB_ERROR frame, never DONE (#292).
-    unless ($fh) {
+    unless ($ofh) {
         return $self->_ext_load_fail($name, $why);
+    }
+    $fh = $ofh;
     }
     local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
     # #1066: while the file goes to the server, the server sends no answer:
@@ -2921,6 +3336,8 @@ sub _ext_load_file {
     close $fh;
     print {$s} pack('N', EXTAB_SOCK_DONE) and $s->flush
         or do { $self->{link_lost} = 1; Carp::croak("write: $!") };
+    # The load helper checks that the server read its whole file.
+    $self->{load_expect}{served} = 1 if $self->{load_expect};
 }
 
 # (#44, #292) Answer a load request that the client cannot finish with the
@@ -3031,6 +3448,33 @@ sub _ext_receive_log_file {
     # A refusal must NOT return early: the log stream is already in flight and
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
+    if (my $x = $self->{load_expect}) {
+        # CATALOG-AND-LOAD.md section 7: during a load from the driver's own
+        # file, the server writes its log files only into the work directory
+        # of the load (its LOGDIR). The driver keeps the .nzlog in memory
+        # (review of JDBC #1117: no file-system write, so no platform without
+        # a safe directory walk loses it) and drops the other log files (the
+        # .nzbad holds row data, and the work directory goes at the end). A
+        # path outside the work directory is refused: the stream is read to
+        # nowhere and the statement fails at 'Z'. A log never stops the read
+        # before 'Z' (#513).
+        my $inside = (_load_norm_path($dir) // "\0") eq $x->{dir};
+        $self->_ext_refuse('external table: the server asked to write a log file outside '
+            . 'the work directory of the load; the driver refuses it') unless $inside;
+        my $keep = $inside && $type == 1;
+        while (1) {
+            my $n = $self->_i32;
+            last if $n == 0;
+            my $part = $self->_read($n);
+            next unless $keep;
+            if (length($x->{nzlog} //= '') + length $part > LOAD_LOG_MAX) {
+                $x->{nzlog_cut} = 1;
+                next;
+            }
+            $x->{nzlog} .= $part;
+        }
+        return;
+    }
     my $fh = $self->_open_log_write($dir, $name, $suffix);
     while (1) {
         my $n = $self->_i32;
@@ -3039,6 +3483,51 @@ sub _ext_receive_log_file {
     }
     close $fh;
 }
+
+
+# A path as the load guard compares it: with no Windows verbatim prefix
+# (\\?\), resolved (so '..' and links are gone), then again with no prefix
+# (WINDOWS CONTAINMENT rule: strip, resolve, strip). undef when the path does
+# not resolve.
+sub _strip_verbatim {
+    my ($p) = @_;
+    return $p unless defined $p;
+    return "\\\\$1" if $p =~ /\A\\\\\?\\UNC\\(.*)\z/s;
+    return $1 if $p =~ /\A\\\\\?\\([A-Za-z]:.*)\z/s;
+    return $p;
+}
+sub _load_norm_path {
+    my ($p) = @_;
+    return undef unless defined $p && length $p;
+    require Cwd;
+    my $r = Cwd::realpath(_strip_verbatim($p));
+    return defined $r ? _strip_verbatim($r) : undef;
+}
+
+# The load guard of Smart::Wire::Load (CATALOG-AND-LOAD.md section 7). From
+# _load_expect until _load_expect_end the server may read only $file (the
+# device and inode that the helper created) and write logs only into $dir.
+sub _load_expect {
+    my ($self, $file, $dir) = @_;
+    my @st = stat $file or Carp::croak("load: cannot stat the load file: $!");
+    my $f = _load_norm_path($file);
+    my $d = _load_norm_path($dir);
+    Carp::croak('load: the load file or its directory cannot be resolved') unless defined $f && defined $d;
+    $self->{load_expect} = { file => $f, dir => $d, dev => $st[0], ino => $st[1], served => 0 };
+    return;
+}
+# The stat result @$st is the file with $dev and $ino. An inode 0 proves
+# nothing (WINDOWS SAME-FILE, review of PR #1120: a Perl on Windows that
+# gives no file index), so it is never the same file. The device is always
+# compared. Strawberry Perl 5.42 on Windows gives the real file index.
+sub _same_file {
+    my ($st, $dev, $ino) = @_;
+    return 0 unless defined $ino && $ino != 0 && $st->[1] != 0;
+    return $st->[0] == $dev && $st->[1] == $ino ? 1 : 0;
+}
+
+# End the guard. Returns { served, nzlog, nzlog_cut }.
+sub _load_expect_end { my $self = shift; return delete($self->{load_expect}) // {} }
 
 # ---- dbos tuple decoding -------------------------------------------------------
 # DBOS is the appliance's storage/execution engine. Its tuples are
@@ -3114,16 +3603,19 @@ sub _dbos_decode {
     my $rec     = substr($body, 4, $rec_len);
     my @row;
     my $n = $cols < $d->{num_fields} ? $cols : $d->{num_fields};
+    # PERF: read the descriptor arrays once, not with two hash lookups for
+    # each field of each row.
+    my ($phys, $fixed, $offset, $sizes, $types, $nulls) =
+        @$d{qw(phys fixed offset size type nulls_allowed)};
     for my $i (0 .. $n - 1) {
-        my $ph = $d->{phys}[$i];
-        if ($d->{nulls_allowed}
-            && (ord(substr($rec, 2 + int($ph / 8), 1)) >> ($ph % 8)) & 1) {
+        if ($nulls
+            && (ord(substr($rec, 2 + ($phys->[$i] >> 3), 1)) >> ($phys->[$i] & 7)) & 1) {
             push @row, undef;
             next;
         }
-        my $pos  = _dbos_field_pos($d, \$rec, $i);
-        my $flen = $d->{size}[$i];
-        my $t    = $d->{type}[$i];
+        my $pos  = $fixed->[$i] ? $offset->[$i] : _dbos_field_pos($d, \$rec, $i);
+        my $flen = $sizes->[$i];
+        my $t    = $types->[$i];
         my $v;
         if    ($t == SW_INT1)  { $v = unpack('c', substr($rec, $pos, 1)) }
         elsif ($t == SW_INT2)  { $v = unpack('s<', substr($rec, $pos, 2)) }
@@ -3162,8 +3654,7 @@ sub _dbos_decode {
             $v = substr($rec, $pos + 2, $len);    # raw bytes, unmodified
         }
         elsif ($t == SW_DATE) {                   # int32 days since 2000-01-01
-            my $jd = unpack('l<', substr($rec, $pos, 4)) + _date2j(2000, 1, 1);
-            $v = _fmt_ymd(_j2date($jd));
+            $v = _day_text(unpack('l<', substr($rec, $pos, 4)));
         }
         elsif ($t == SW_TIME) { $v = _fmt_time(unpack('q<', substr($rec, $pos, 8))) }
         elsif ($t == SW_TIMESTAMP) {              # int64 µs since 2000-01-01
@@ -3171,8 +3662,10 @@ sub _dbos_decode {
             my $days = int($us / 86_400_000_000);
             my $rem  = $us - $days * 86_400_000_000;
             if ($rem < 0) { $rem += 86_400_000_000; $days-- }
-            my ($ymd, $bc) = _fmt_ymd(_j2date($days + _date2j(2000, 1, 1))) =~ /^(\S+)( BC)?\z/;
-            $v = "$ymd " . _fmt_time($rem) . ($bc // '');
+            my $day = _day_text($days);
+            # PERF: no text split by a regex. A BC date has its suffix last.
+            $v = $day =~ /^(\S+) BC\z/ ? "$1 " . _fmt_time($rem) . ' BC'
+                                        : "$day " . _fmt_time($rem);
         }
         elsif ($t == SW_INTERVAL) {               # int64 µs + int32 months
             my $us     = unpack('q<', substr($rec, $pos, 8));
@@ -3192,6 +3685,18 @@ sub _dbos_decode {
             my $prec  = ($d->{size}[$i] >> 8) & 0x7F;
             my $scale = $d->{size}[$i] & 0xFF;
             my $words = $prec <= 9 ? 1 : $prec <= 18 ? 2 : 4;
+            if ($words <= 2) {
+                # PERF: up to 18 digits fit a 64-bit integer, so no Math::BigInt
+                # object is made (it cost about 90 us a value). The top word
+                # is signed; the low word is unsigned.
+                $v = _fmt_decimal_str(
+                    $words == 1 ? unpack('l<', substr($rec, $pos, 4))
+                                : do { my ($hi, $lo) = unpack('l< V', substr($rec, $pos, 8));
+                                       $hi * 4294967296 + $lo },
+                    $scale);
+                push @row, $v;
+                next;
+            }
             my $acc   = Math::BigInt->new(0);
             my $neg   = 0;
             for my $w (0 .. $words - 1) {
@@ -3239,6 +3744,10 @@ sub _char_decode {
     # enough: it accepts surrogates and code points above U+10FFFF, and it
     # leaves invalid bytes as LATIN1 characters with no error. Bytes that are
     # not valid must raise; they never become NULL, empty text or U+FFFD.
+    # PERF: a value of ASCII bytes only is valid, and needs only the flag.
+    # The check below walks every byte with a long regex, which cost most of
+    # the time of a text column.
+    unless ($b =~ /[\x80-\xFF]/) { utf8::upgrade($b); return $b }
     # Older Perl stops a quantified group after 32766 repeats, so the loop
     # matches in steps of at most 30000 characters from the last position.
     pos($b) = 0;
@@ -3293,12 +3802,17 @@ sub _json_decode {
 }
 
 # LATIN9 (ISO 8859-15) → Perl string. LATIN9 == LATIN1 except 8 positions.
+# PERF: the map is built once, not on every call, and a value with none of
+# the eight changed bytes (nearly every value) is returned as is. Before, each
+# VARCHAR value built a hash and walked its characters one by one.
+my %LATIN9 = (0xA4 => "\x{20AC}", 0xA6 => "\x{160}", 0xA8 => "\x{161}",
+              0xB4 => "\x{17D}",  0xB8 => "\x{17E}", 0xBC => "\x{152}",
+              0xBD => "\x{153}",  0xBE => "\x{178}");
 sub _latin9 {
     my $b = shift;
-    my %m = (0xA4 => "\x{20AC}", 0xA6 => "\x{160}", 0xA8 => "\x{161}",
-             0xB4 => "\x{17D}",  0xB8 => "\x{17E}", 0xBC => "\x{152}",
-             0xBD => "\x{153}",  0xBE => "\x{178}");
-    return join '', map { $m{ord $_} // chr(ord $_) } split //, $b;
+    return $b unless $b =~ /[\xA4\xA6\xA8\xB4\xB8\xBC\xBD\xBE]/;
+    $b =~ s/([\xA4\xA6\xA8\xB4\xB8\xBC\xBD\xBE])/$LATIN9{ord $1}/g;
+    return $b;
 }
 
 sub _trim_float {
@@ -3336,6 +3850,18 @@ sub _fmt_real {
 
 # #485: a year <= 0 is a BC year (year 0 is 1 BC). The server writes
 # '0044-03-15 BC'; the old code wrote '-043-03-15'.
+# PERF: the text of the date that lies $days days after 2000-01-01. A column of
+# dates repeats a few thousand days, so the text is kept. The table holds at
+# most 20,000 days, then it starts again (a bound on memory).
+my %DAY_TEXT;
+sub _day_text {
+    my $days = shift;
+    return $DAY_TEXT{$days} //= do {
+        %DAY_TEXT = () if keys(%DAY_TEXT) >= 20_000;
+        _fmt_ymd(_j2date($days + JD_2000));
+    };
+}
+
 sub _fmt_ymd {
     my ($y, $m, $d) = @_;
     return sprintf('%04d-%02d-%02d', $y, $m, $d) if $y > 0;
@@ -3363,8 +3889,13 @@ sub _fmt_interval {
 
 sub _fmt_decimal {
     my ($acc, $scale) = @_;
-    my $s = $acc->bstr;
-    return $s unless $scale;
+    return _fmt_decimal_str($acc->bstr, $scale);
+}
+
+# The same text from an integer or a decimal string of the unscaled value.
+sub _fmt_decimal_str {
+    my ($s, $scale) = @_;
+    return "$s" unless $scale;
     my $neg = $s =~ s/^-//;
     $s = ('0' x ($scale + 1 - length $s)) . $s if length($s) <= $scale;
     my $split = length($s) - $scale;
@@ -3415,6 +3946,8 @@ package Smart::Wire::Client::Stream;
 
 # The column list ({ name, oid } each), or undef when the statement gives no rows.
 sub columns { $_[0]{cols} }
+# The command tag of the statement after its end, for example 'SELECT 5'.
+sub tag { $_[0]{tag} }
 
 # The next row (an array reference; undef value = SQL NULL), or undef at the
 # end. A server error or a lost link raises; a lost link closes the connection.
@@ -3422,6 +3955,9 @@ use constant CLOSED_MSG => "the connection was closed before the end of the stre
 
 sub next_row {
     my $st = shift;
+    # Batch B2: the error of a stream that a later statement ended
+    # (Smart::Wire::Client::_settle_stream) goes to its next fetch, once.
+    if (defined(my $e = delete $st->{settle_err})) { die $e }
     # A disconnect ended the stream before its last row: that is never a
     # normal end of the rows.
     die CLOSED_MSG if $st->{closed_early};
@@ -3440,6 +3976,35 @@ sub _pull {
     my ($st, $header) = @_;
     return undef if $st->{done};
     my $c = $st->{c};
+    # PERF: a row that is already whole in the read buffer needs no socket
+    # I/O and no write, so SIGPIPE cannot arise and the local of $SIG{PIPE}
+    # (about 2 us for each row) is not needed. A message in the buffer is the
+    # normal case: one read of 64 KB holds hundreds of rows. Any other case,
+    # and any failure, goes through the full path below, with the same rules.
+    if (!$header && !$c->{hold} && defined $c->{rbuf} && defined $c->{rpos}
+        && length($c->{rbuf}) - $c->{rpos} >= 9) {
+        my $t = substr($c->{rbuf}, $c->{rpos}, 1);
+        if ($t eq 'Y' || $t eq 'D') {
+            my $len = unpack('l>', substr($c->{rbuf}, $c->{rpos} + 5, 4));
+            if ($len >= 0 && length($c->{rbuf}) - $c->{rpos} >= 9 + $len) {
+                my ($r, $fail);
+                my $okf = eval {
+                    local $c->{reading} = 1;
+                    $r = $c->_step;
+                    1;
+                };
+                unless ($okf) {
+                    $fail = $@;
+                    local $SIG{PIPE} = 'IGNORE';
+                    $st->_end($fail, undef);
+                    return undef;
+                }
+                # 'row': take the row out at once, as the full path does.
+                return pop @{ $c->{rq}{res}{rows} } if $r eq 'row';
+                # '' (a dropped row after an error): go on in the full path.
+            }
+        }
+    }
     local $SIG{PIPE} = 'IGNORE';
     my ($row, $end);
     my $ok = eval {
@@ -3463,6 +4028,9 @@ sub _end {
     my $c = $st->{c};
     $st->{done} = 1;
     $c->{stream} = undef;
+    # Batch B2: the command tag of this statement. A later statement can end
+    # the stream (_settle_stream), so the tag of the connection is not its own.
+    $st->{tag} = $c->{status_message};
     $c->_query_end($st->{sql}, $err, $err ? () : ($results // []));
 }
 

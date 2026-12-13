@@ -30,6 +30,10 @@ Usage:
         one version for each release group, a plain release number, the PyPI
         metadata rules, and with --tag that TAG is the tag of one group and
         has the version of that group.
+    python_packages.py check-native DIST_DIR [--tag TAG]
+        Check the wheels and the sdist of the native package smartwire-speedups:
+        an abi3 wheel for each platform, one version, the PyPI metadata rules,
+        and with --tag that TAG is py-vspeedups-X.Y.Z with that version.
     python_packages.py group (--tag TAG | --name NAME)
         Print the release group that TAG publishes, or NAME if it is a
         group. Exit 1 when TAG belongs to no group or NAME is no group.
@@ -106,7 +110,23 @@ PACKAGES = [
      "committed": False, "requires": "async",
      "keywords": ("singer", "singer-tap", "singer-target", "meltano", "elt"),
      "environment": "pypi-singer"},
+    # The optional native row decoder (Rust, PyO3, abi3). It has its own
+    # workflow (pypi-speedups-publish.yml) and its own tag, because it is a
+    # compiled package: one wheel for each platform, built by maturin. The
+    # pure-Python commands (build, check, match, urls) skip it (PURE).
+    # "check-native" checks its wheels. It is optional for "smartwire":
+    # "pip install smartwire smartwire-speedups". It is no "extras" entry of
+    # the smartwire wheel, because a change of that wheel needs a rebuild of
+    # the committed wheel and of the installers.
+    {"name": "smartwire-speedups", "group": "speedups",
+     "src": "smartwire-drivers/smartwire-python/speedups",
+     "committed": False, "requires": "none", "native": True,
+     "keywords": ("speedups", "rust", "native"),
+     "environment": "pypi-speedups"},
 ]
+# The packages that the pure-Python build builds: setuptools, one wheel each.
+PURE = [p for p in PACKAGES if not p.get("native")]
+NATIVE = [p for p in PACKAGES if p.get("native")]
 DRIVER = "smartwire"
 ASYNC_DRIVER = "smartwire-async"
 # PyPI refuses a local version ("+smart.69"); the owner chose plain release
@@ -133,6 +153,9 @@ UPGRADE_COMMANDS = ("pip uninstall -y smartwire-python smartwire-sqlalchemy smar
 GROUPS = {
     "core": {"tag": "py-v", "upgrade": UPGRADE_COMMANDS},
     "async": {"tag": "py-vasync-", "upgrade": ()},
+    # The tag py-vspeedups-X.Y.Z starts pypi-speedups-publish.yml only.
+    # pypi-publish.yml excludes it in its tag filter.
+    "speedups": {"tag": "py-vspeedups-", "upgrade": ()},
 }
 # The trademark notice at the end of every PyPI page. It ends with DISCLAIMER.
 NOTICE = ("IBM, Netezza and PureData are trademarks or registered trademarks of "
@@ -329,7 +352,7 @@ def check(dist_dir, tag=None, sdist=False):
     bad = []
     versions = {}
     groups = {}
-    for pkg in PACKAGES:
+    for pkg in PURE:
         name = pkg["name"]
         wheels = _one(dist_dir, name, ".whl")
         if len(wheels) != 1:
@@ -386,6 +409,103 @@ def check(dist_dir, tag=None, sdist=False):
     return bad, versions
 
 
+# The platforms of the native wheels: a pattern for each one. universal2
+# serves both macOS architectures.
+NATIVE_PLATFORMS = {
+    "linux x86_64": r"manylinux[0-9a-z_]*x86_64",
+    "linux aarch64": r"manylinux[0-9a-z_]*aarch64",
+    "macOS x86_64": r"macosx_[0-9_]+_(x86_64|universal2)",
+    "macOS arm64": r"macosx_[0-9_]+_(arm64|universal2)",
+    "windows x86_64": r"win_amd64",
+}
+
+
+def check_native(dist_dir, tag=None):
+    """Check the wheels and the sdist of the native packages (speedups).
+
+    One wheel for each platform (NATIVE_PLATFORMS) with the abi3 tag cp39, so
+    one wheel serves Python 3.9 and later; one sdist; one plain release
+    version; the PyPI metadata rules; and with tag that TAG is the tag of the
+    group with this version. Returns (bad, versions).
+    """
+    bad = []
+    versions = {}
+    for pkg in NATIVE:
+        name = pkg["name"]
+        wheels = _one(dist_dir, name, ".whl")
+        if not wheels:
+            bad.append("%s: no wheel in %s" % (name, dist_dir))
+            continue
+        seen = {}
+        for w in wheels:
+            base = os.path.basename(w)
+            if "-cp39-abi3-" not in base:
+                bad.append("%s: not an abi3 wheel for Python 3.9 and later" % base)
+            if "+" in base:
+                bad.append("%s: local version in the file name" % base)
+            for label, pattern in NATIVE_PLATFORMS.items():
+                if re.search(pattern, base):
+                    seen.setdefault(label, []).append(base)
+        for label in NATIVE_PLATFORMS:
+            if label not in seen:
+                bad.append("%s: no wheel for %s" % (name, label))
+        sdists = _one(dist_dir, name, ".tar.gz")
+        if len(sdists) != 1:
+            bad.append("%s: %d sdists in %s, want exactly 1" % (name, len(sdists), dist_dir))
+        # The metadata is the same in every wheel: check each one, so that
+        # a wheel of another build cannot hide.
+        version = None
+        for w in wheels:
+            meta, description = wheel_metadata(w)
+            got = meta.get("name", [""])[0]
+            if got != name:
+                bad.append("%s: Name is %r, want %r" % (w, got, name))
+            v = meta.get("version", [""])[0]
+            if version is not None and v != version:
+                bad.append("the wheels of %s have different versions: %s and %s"
+                           % (name, version, v))
+            version = v
+            if not RELEASE.match(v):
+                bad.append("%s: version %r is not a plain release number X.Y.Z" % (name, v))
+            for field in ("author-email", "maintainer-email"):
+                if EMAIL not in " ".join(meta.get(field, [])):
+                    bad.append("%s: %s must be %s" % (name, field, EMAIL))
+            _check_texts(name, meta, description, bad)
+            _check_urls(name, meta, description, bad)
+            _check_keywords(pkg, meta, bad)
+            _check_classifiers(name, meta, bad)
+            _check_requires(pkg, v, meta.get("requires-dist", []), bad)
+        if sdists and version:
+            smeta, _ = sdist_metadata(sdists[0])
+            if smeta.get("version", [""])[0] != version:
+                bad.append("%s: sdist version %s differs from wheel version %s"
+                           % (name, smeta.get("version"), version))
+        versions[name] = version
+        # The Rust crate must have the same version, or a user sees two.
+        cargo = os.path.join(REPO, pkg["src"], "Cargo.toml")
+        try:
+            m = re.search(r'^version = "([^"]+)"', open(cargo, encoding="utf-8").read(), re.M)
+        except OSError as e:
+            m = None
+            bad.append("%s: cannot read %s: %s" % (name, cargo, e))
+        else:
+            if m is None:
+                bad.append("%s: no version in %s" % (name, cargo))
+        if m and version and m.group(1) != version:
+            bad.append("%s: Cargo.toml version %s differs from the wheel version %s"
+                       % (name, m.group(1), version))
+    if tag is not None and versions:
+        group = tag_group(tag)
+        if group != "speedups":
+            bad.append("tag %s is not the tag of the group speedups: want %sX.Y.Z"
+                       % (tag, GROUPS["speedups"]["tag"]))
+        else:
+            want = GROUPS["speedups"]["tag"] + versions.get("smartwire-speedups", "?")
+            if tag != want:
+                bad.append("tag %s does not match the package version: want %s" % (tag, want))
+    return bad, versions
+
+
 def match(dist_dir, root=REPO):
     """The committed wheels must have the code of their driver-src rebuild.
 
@@ -401,7 +521,7 @@ def match(dist_dir, root=REPO):
     shipped_all = sorted(glob.glob(os.path.join(root, "smartwire-drivers", "*",
                                                 "wheels", "*.whl")))
     known = set()
-    for pkg in PACKAGES:
+    for pkg in PURE:
         if not pkg["committed"]:
             continue
         prefix = wheel_prefix(pkg["name"])
@@ -515,7 +635,7 @@ def build(out_dir, root=REPO, epoch=None):
 
 
 def _build_all(out_dir, root, epoch, env):
-    for pkg in PACKAGES:
+    for pkg in PURE:
         src = os.path.join(root, pkg["src"])
         for path in _scratch(src):  # a stale SOURCES.txt changes the sdist
             shutil.rmtree(path, ignore_errors=True)
@@ -572,7 +692,7 @@ def url_status(dist_dir):
     import urllib.error
     import urllib.request
     urls = set()
-    for pkg in PACKAGES:
+    for pkg in PURE:
         for wheel in _one(dist_dir, pkg["name"], ".whl"):
             meta, description = wheel_metadata(wheel)
             urls.update(project_urls(meta).values())
@@ -607,6 +727,9 @@ def main(argv=None):
     c.add_argument("dist_dir")
     c.add_argument("--tag")
     c.add_argument("--sdist", action="store_true")
+    cn = sub.add_parser("check-native")
+    cn.add_argument("dist_dir")
+    cn.add_argument("--tag")
     m = sub.add_parser("match")
     m.add_argument("dist_dir")
     sm = sub.add_parser("same")
@@ -620,13 +743,13 @@ def main(argv=None):
     one.add_argument("--name")
     args = ap.parse_args(argv)
     if args.cmd == "sources":
-        for pkg in PACKAGES:
+        for pkg in PURE:
             print(pkg["src"])
         return 0
     if args.cmd == "build":
         epoch = build(args.out_dir)
         print("built %d packages into %s with SOURCE_DATE_EPOCH=%d"
-              % (len(PACKAGES), args.out_dir, epoch))
+              % (len(PURE), args.out_dir, epoch))
         return 0
     if args.cmd == "check":
         bad, versions = check(args.dist_dir, args.tag, args.sdist)
@@ -634,6 +757,15 @@ def main(argv=None):
             print("PYTHON PACKAGE CHECK FAILED:\n  " + "\n  ".join(bad))
             return 1
         print("python packages: %s, metadata rules pass%s"
+              % (", ".join("%s %s" % kv for kv in sorted(versions.items())),
+                 ", tag %s matches" % args.tag if args.tag else ""))
+        return 0
+    if args.cmd == "check-native":
+        bad, versions = check_native(args.dist_dir, args.tag)
+        if bad:
+            print("NATIVE PACKAGE CHECK FAILED:\n  " + "\n  ".join(bad))
+            return 1
+        print("native packages: %s, platforms and metadata rules pass%s"
               % (", ".join("%s %s" % kv for kv in sorted(versions.items())),
                  ", tag %s matches" % args.tag if args.tag else ""))
         return 0

@@ -136,6 +136,36 @@ final class FakeWire {
         return this;
     }
 
+    /** The 'u' unload init as NPS sends it: type, marker, 10 + 16 preamble bytes, name length, name. */
+    FakeWire u(String name) throws IOException {
+        DataOutputStream d = new DataOutputStream(server);
+        byte[] nb = name.getBytes(StandardCharsets.UTF_8);
+        d.write('u'); d.writeInt(-1); d.write(new byte[26]);
+        d.writeInt(nb.length); d.write(nb);
+        return this;
+    }
+
+    /** The 'U' unload data: type, marker, 4 pad bytes, one DATA block per text, then DONE. */
+    FakeWire U(String... blocks) throws IOException {
+        DataOutputStream d = new DataOutputStream(server);
+        d.write('U'); d.writeInt(-1); d.writeInt(0);
+        for (String b : blocks) { byte[] bb = b.getBytes(StandardCharsets.UTF_8); d.writeInt(1); d.writeInt(bb.length); d.write(bb); }
+        d.writeInt(3);
+        return this;
+    }
+
+    /** The 'U' unload data that ends in an ERROR status: pad, one DATA block, status 2, message, object (int16 lengths). */
+    FakeWire Uerr(String data, String msg, String obj) throws IOException {
+        DataOutputStream d = new DataOutputStream(server);
+        d.write('U'); d.writeInt(-1); d.writeInt(0);
+        byte[] bb = data.getBytes(StandardCharsets.UTF_8);
+        d.writeInt(1); d.writeInt(bb.length); d.write(bb);
+        d.writeInt(2);
+        byte[] m = msg.getBytes(StandardCharsets.UTF_8), o = obj.getBytes(StandardCharsets.UTF_8);
+        d.writeShort(m.length); d.write(m); d.writeShort(o.length); d.write(o);
+        return this;
+    }
+
     /** #473: the scripted server bytes, for a test that sends them on a real socket. */
     byte[] serverBytes() { return server.toByteArray(); }
 

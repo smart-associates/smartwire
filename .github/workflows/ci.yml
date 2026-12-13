@@ -53,7 +53,7 @@ jobs:
           files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           echo "$files"
           all=0
-          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|smartwire-drivers/catalog-queries\.json|testing/)'; then all=1; fi
+          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|smartwire-drivers/catalog-queries\.json|smartwire-drivers/bulk-load\.json|testing/)'; then all=1; fi
           list=$(echo "$files" | sed -nE 's#^smartwire-drivers/smartwire-([a-z-]+)/.*#\1#p' | sort -u | tr '\n' ' ')
           echo "all=$all" >> "$GITHUB_OUTPUT"
           echo "list= $list" >> "$GITHUB_OUTPUT"
@@ -70,6 +70,24 @@ jobs:
       # run downloads from Maven Central and gets HTTP 429 (#1021).
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: {distribution: temurin, java-version: "17", cache: maven}
+      # Warm ~/.m2 with the exact plugins the jar build needs, before the test.
+      # The setup-java cache saves only after a green job, so a run that meets
+      # HTTP 429 never fills it (#1126). The build runs in a copy, so the
+      # committed jar stays untouched. After 5 failed tries the step fails, and
+      # the test then reports its own CAPACITY message as before.
+      - name: warm the Maven cache (retry with back-off)
+        run: |
+          rm -rf "$RUNNER_TEMP/jdbc-warm"
+          cp -r smartwire-drivers/smartwire-jdbc "$RUNNER_TEMP/jdbc-warm"
+          for delay in 0 20 40 80 160; do
+            sleep "$delay"
+            if (cd "$RUNNER_TEMP/jdbc-warm" && mvn -B -DskipTests package); then
+              exit 0
+            fi
+            echo "warm-up try failed after waiting ${delay}s"
+          done
+          echo "::error::Maven warm-up failed 5 times (HTTP 429 from Maven Central?)"
+          exit 1
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
@@ -130,6 +148,7 @@ jobs:
           python test/unload_datestyle_keepalive_466_test.py
           python test/nofrom_varbinary_672_test.py
           python test/hostile_frames_739_test.py
+          python test/drain_timeout_logdir_zero_test.py
           python test/reset_mid_query_744_test.py
           python test/tls_option_values_751_test.py
           python test/verify_level_752_test.py
@@ -147,10 +166,17 @@ jobs:
           python test/json_encoding_1063_test.py
           python test/catalog_1011_test.py
           python test/pool_session_dirty_test.py
+          python test/decode_speed_1112_test.py
+          python test/placeholder_scan_80_test.py
+          python test/nested_comment_b1_test.py
+          python test/api_items_b1_test.py
+          python test/cr_line_end_b2_test.py
+          python test/datestyle_comment_b2_test.py
+          python test/bulk_load_b2_test.py
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
-          pip install scramp looseversion numpy pandas  # numpy and pandas: #613
+          pip install scramp looseversion numpy pandas pyarrow  # numpy and pandas: #613; pyarrow: Arrow tests
           python test/closed_connection_test.py
           python test/transactions_146_test.py
           python test/rowcount_total_635_test.py
@@ -187,6 +213,8 @@ jobs:
           python test/remotesource_literal_344_test.py
           python test/date_bc_340_test.py
           python test/typed_values_342_test.py
+          python test/decode_speed_test.py
+          python test/native_decode_diff_test.py  # no extension here: the SKIP path and the fallback checks
           python test/varbinary_bytes_341_test.py
           python test/unload_file_error_345_test.py
           python test/result_log_392_test.py
@@ -231,6 +259,26 @@ jobs:
           python test/client_version_1024_test.py
           python test/json_encoding_1063_test.py
           python test/catalog_944_test.py
+          python test/api_items_test.py
+          python test/bulk_load_test.py
+          python test/load_review_1110_test.py
+          python test/load_followup_test.py
+          python test/load_rules_8_19_test.py
+          python test/drain_timeout_logdir_zero_test.py
+          python test/arrow_load_fetch_test.py
+      # The optional native row decoder (speedups/). The pure-Python steps
+      # above run with no extension. Here the extension is built and the
+      # differential test must run (SMARTWIRE_REQUIRE_NATIVE=1 makes a
+      # missing extension a failure). The Rust toolchain is on the runner.
+      - name: smartwire-python native decoder, build and differential test
+        working-directory: smartwire-drivers/smartwire-python
+        run: |
+          pip install maturin
+          (cd speedups && cargo fetch --locked && maturin build --release --locked -o "$RUNNER_TEMP/speedups")
+          pip install --no-deps "$RUNNER_TEMP"/speedups/smartwire_speedups-*.whl
+          SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py
+          python test/decode_speed_test.py
+          python test/nchar_pad_376_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
@@ -299,6 +347,7 @@ jobs:
           # install command of smartwire-async.
           python smartwire-arrow/test/missing_async_785_test.py
           python smartwire-singer/test/missing_async_785_test.py
+          python smartwire-singer/test/sigterm_991_test.py
       - name: rebuild the Python packages from source
         # #941: the same build as .github/workflows/pypi-publish.yml: each
         # wheel is built from its sdist, so a file missing from an sdist
@@ -480,6 +529,14 @@ jobs:
       # Windows. A check for that target needs no linker.
       - run: rustup target add x86_64-pc-windows-gnu && cargo check --target x86_64-pc-windows-gnu
         working-directory: smartwire-drivers/smartwire-rust
+      # (review of PR #1127, S3) The tests and every feature must compile
+      # for Windows too (the WSAPoll read wait, the Windows-only tests). The
+      # target add is repeated so that each step stands alone; it is a no-op
+      # when the target is there. A check needs no linker.
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --tests --target x86_64-pc-windows-gnu
+        working-directory: smartwire-drivers/smartwire-rust
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --tests --all-features --target x86_64-pc-windows-gnu
+        working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
     needs: changes
@@ -607,6 +664,7 @@ jobs:
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
       - run: ruby smartwire-ruby/test/batch_counts_716_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/decode_speed_perf_test.rb
       - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
@@ -617,6 +675,7 @@ jobs:
       - run: ruby smartwire-ruby/test/auth_code2_786_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
+      - run: ruby smartwire-ruby/test/load_rules_7_5_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: ruby smartwire-ruby/test/extab_error_292_test.rb
       - run: ruby smartwire-ruby/test/keepalive_257_test.rb
@@ -647,6 +706,18 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      - run: ruby smartwire-ruby/test/catalog_names_944_test.rb
+      - run: ruby smartwire-ruby/test/small_api_1121_test.rb
+      # (B2) a -- comment ends at CR or LF in every statement scanner
+      - run: ruby smartwire-ruby/test/line_end_b2_test.rb
+      # (B2) parser abort read on to 'Z'; late external-table frames drained; Windows plain paths
+      - run: ruby smartwire-ruby/test/parser_abort_b2_test.rb
+      # (B2) identifier_case per session (pool leases); blanks around a name
+      - run: ruby smartwire-ruby/test/owed_b2_test.rb
+      # (B2) bulk load: load_rows and load_csv (CATALOG-AND-LOAD.md section 7)
+      - run: ruby smartwire-ruby/test/bulk_load_b2_test.rb
+      # (B2) bulk load guards: only the helper file, logs in the work directory, cleanup, privacy
+      - run: ruby smartwire-ruby/test/load_guard_b2_test.rb
       - run: ruby smartwire-ruby/test/gem_deps_test.rb
       # The gem "smartwire": build it, check it as rubygems-publish.yml
       # does, install it alone into an empty GEM_HOME and use it outside the
@@ -734,6 +805,23 @@ jobs:
       - run: perl smartwire-perl/test/text_row_types_666_test.pl
       # (#1020) catalog API and DDL from catalog-queries.json, equal to the reference reader
       - run: perl smartwire-perl/test/catalog_1020_test.pl
+      # (batch B1) catalog names, the catalog API and the decode speed path
+      - run: perl smartwire-perl/test/decode_perf_test.pl
+      - run: perl smartwire-perl/test/catalog_names_b1_test.pl
+      - run: perl smartwire-perl/test/api_b1_test.pl
+      # (#80, #87, #115) placeholder scan, DBD connect, external-table name cap
+      - run: perl smartwire-perl/test/placeholder_scan_80_test.pl
+      - run: perl smartwire-perl/test/dbd_connect_87_test.pl
+      - run: perl smartwire-perl/test/exttab_name_cap_115_test.pl
+      # (batch B2) scanners, parser abort, quoted SET name, stream end, name trim, bulk load
+      - run: perl smartwire-perl/test/line_end_b2_test.pl
+      - run: perl smartwire-perl/test/parser_abort_b2_test.pl
+      - run: perl smartwire-perl/test/datestyle_quoted_b2_test.pl
+      - run: perl smartwire-perl/test/stream_settle_b2_test.pl
+      - run: perl smartwire-perl/test/name_trim_b2_test.pl
+      - run: perl smartwire-perl/test/bulk_load_b2_test.pl
+      - run: perl smartwire-perl/test/drain_types_b2_test.pl
+      - run: perl smartwire-perl/test/drain_after_e_b2_test.pl
       - run: make -C smartwire-c all
       # (#1033) every PHP connect reads the session files: the PHP steps
       # below run with both files switched off (an empty path)
@@ -791,6 +879,14 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
       # (#952) char_varchar_encoding: each value, unknown value, invalid UTF-8 (22021)
       - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
+      # (CATALOG-AND-LOAD 5.1, 6) names fold like SQL, DDL fragment checks, CR line end; transaction(), onConnect, statusMessage
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_names_b1_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/api_b1_test.php
+      # (CATALOG-AND-LOAD 5.1 rule 9) the libsmartwire scanners: CR line end, injection case, quoted SET DATESTYLE
+      - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
+      # (CATALOG-AND-LOAD 7) loadRows() and loadCsv() against a fake appliance: rules, refusals, bad rows, transactions, cancel cleanup
+      - run: php -d ffi.enable=1 smartwire-php/test/bulk_load_b2_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/load_c_gaps_b2_test.php
 
   other-runtimes:
     needs: changes
@@ -888,6 +984,20 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
       - run: julia --project=. test/catalog_1041_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#944) the catalog queries of the shared file
+      - run: julia --project=. test/catalog_944_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B1) the catalog name fold and the small API
+      - run: julia --project=. test/catalog_names_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/api_small_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) a line comment ends at CR in every scanner; the quoted SET DATESTYLE guard
+      - run: julia --project=. test/line_end_b2_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) the bulk load (load_rows, load_csv) against a fake server
+      - run: julia --project=. test/bulk_load_b2_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
       # Only these tests need registry packages; the driver needs none.
@@ -1004,6 +1114,24 @@ jobs:
       # (#1039) the catalog API and the DDL: the SQL and the DDL of the reference reader
       - run: elixir test/catalog_1039_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (batch B1) catalog names, DDL rendering, the catalog API, the external-table name cap, the pinned host name
+      - run: elixir test/catalog_names_b1_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/catalog_render_b1_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/api_b1_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/ext_name_cap_95_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/pinned_hostname_85_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (batch B2) a '--' comment ends at CR; the bulk load and its guards (contract section 7)
+      - run: elixir test/line_end_b2_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/bulk_load_b2_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/load_guard_b2_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       # (#988) The R driver is a package: DBI, bit64, blob and hms are its
       # imports, testthat runs its tests in R CMD check.
       # (#988) TLS and Kerberos are compiled code: the package links to
@@ -1089,6 +1217,9 @@ jobs:
         working-directory: smartwire-drivers/smartwire-r
       # (#1018) catalog reader and DDL reconstruction
       - run: Rscript test/catalog_1018_test.R
+        working-directory: smartwire-drivers/smartwire-r
+      # (CATALOG-AND-LOAD 5.1) a plain name folds, a quoted name keeps its case
+      - run: Rscript test/catalog_folds_test.R
         working-directory: smartwire-drivers/smartwire-r
       # (#988) TLS: levels 0..3, ssl_verify none / ca / full, the wrong CA and
       # the wrong host name are refused, the TLS 1.2 floor, forward secrecy,

@@ -63,6 +63,7 @@ all parameters.
 | External tables (bulk load and unload) + `.nzlog`/`.nzbad` retrieval | Yes, both directions |
 | TLS (`securityLevel` 2/3), including old self-signed appliance certificates | Yes |
 | `DatabaseMetaData` catalogue browsing | Yes: databases, schemas, tables, views, columns, types, nullability, primary keys |
+| `SmartWireCatalog`: DDL, schema export, catalog lists | Yes: DDL of tables, views, procedures, synonyms, sequences and external tables; `exportDdl` of a schema; table sizes, sessions, queries, users, groups, functions, aggregates, objects |
 | JDBC 4.0 auto-discovery | Yes |
 | `DataSource` and `ConnectionPoolDataSource` | Yes (#989) |
 | Batches on `Statement`, `PreparedStatement` and `CallableStatement` | Yes (`CallableStatement` since #989) |
@@ -338,13 +339,13 @@ What is not implemented throws a clear exception naming the method, never a
 silent wrong answer. The main edges are scrollable cursors and updatable
 result sets. Each other method that is not implemented throws
 `SQLFeatureNotSupportedException` with the method name. Batches (`addBatch`, `executeBatch`) run one statement at a
-time by default. For a large INSERT batch, see the opt-in fast path below.
+time by default. A large INSERT batch (1000 rows or more) loads through one external table by default, see the batch fast path below.
 
 - **REAL denormals.** NPS accepts no SQL text form of a REAL denormal, for
   example `Float.MIN_VALUE` (1.4E-45). Every form gives "underflow" (live,
   NPS 7.2 and 11.2), so `setFloat` of such a value fails in a REAL column.
   Use a DOUBLE PRECISION column, or the batch fast path
-  (`batchExternalTable=true`), which stores the value exactly.
+  (a batch of 1000 rows or more, or a lower `batchLoadThreshold`), which stores the value exactly.
 - **Result column sizes (#281).** `ResultSetMetaData.getPrecision`,
   `getScale` and `getColumnDisplaySize` come from the row descriptor: the
   declared NUMERIC(p,s) and the CHAR, VARCHAR, NCHAR, NVARCHAR and VARBINARY
@@ -456,17 +457,22 @@ driver never replaces or follows an existing file:
   log to the first free name `NAME.2`, `NAME.3`, up to `NAME.1000`. A
   `SQLWarning` names the new file. The load does not fail.
 
-## Batch fast path (opt-in, `batchExternalTable=true`)
+## Batch fast path (automatic from 1000 rows)
 
-By default a `PreparedStatement` batch runs one INSERT per row (#138). With
-the connection property `batchExternalTable=true`, the driver sends a batch
-of `INSERT INTO t [(cols)] VALUES (?, ..., ?)` as ONE external-table load
-(#184). The rows go from memory over the session socket. The driver reads
-and writes no file, also not the `.nzlog` and `.nzbad` files.
+By default a `PreparedStatement` batch of `INSERT INTO t [(cols)] VALUES (?, ..., ?)`
+with at least `batchLoadThreshold` rows (default 1000) goes as ONE external-table
+load (#184). Smaller batches run one INSERT per row (#138), as before. The rows
+go from memory over the session socket. The driver reads and writes no file.
 
 ```
-jdbc:smartwire://nps-host:5480/DEV?user=u&batchExternalTable=true
+jdbc:smartwire://nps-host:5480/DEV?user=u&batchLoadThreshold=500
+jdbc:smartwire://nps-host:5480/DEV?user=u&batchLoad=false
 ```
+
+Set `batchLoad=false` to keep per-row commit and per-row update counts. `batchLoadThreshold` is the
+smallest batch that uses it (1 or more). The old name `batchExternalTable=true`
+still works: it means a threshold of 1 unless `batchLoadThreshold` is given;
+`batchExternalTable=false` turns the fast path off.
 
 Measured on the lab appliances (2026-12-08), narrow rows (INTEGER,
 VARCHAR(20), NUMERIC(12,3)):
@@ -476,7 +482,7 @@ VARCHAR(20), NUMERIC(12,3)):
 | 200 | auto-commit | 7.0 s | 0.42 s | 13.2 s | 0.78 s |
 | 10 000 | one transaction | 83.5 s | 0.22 s | 274.9 s | 0.24 s |
 
-What changes with the property on:
+What differs from the row-by-row loop:
 
 - **All or nothing.** One bad row loads no row of the batch (MAXERRORS 1).
   `executeBatch` throws `BatchUpdateException` with no update counts. The
@@ -621,15 +627,25 @@ the catalog. A pooled handle gives it too.
 SmartWireCatalog cat = conn.unwrap(SmartWireCatalog.class);
 String ddl = cat.getDdl("table", "ADMIN", "ORDERS");          // one text, statements end with ';'
 List<String> stmts = cat.getDdlStatements("procedure", null, "ADMIN", "LOAD_DAY", "(DATE)");
-List<String> kinds = cat.getDdlKinds();                       // table, view, procedure, synonym, sequence
+String ext = cat.getDdl("external_table", "ADMIN", "ORDERS_EXT");   // CREATE EXTERNAL TABLE ... USING (...)
+List<String> kinds = cat.getDdlKinds();   // table, view, procedure, synonym, sequence, external_table
 ```
 
 - The catalog queries and the DDL rules are data. The jar holds a byte-equal
   copy of `catalog-queries.json`, the file that every SmartWire driver
   ships. Each row has a version range, so the driver reads the server
   version once per connection and takes the row for it.
-- A name is the name as NPS stores it: an unquoted name is upper case, and a
-  quoted name keeps its case. The driver does not fold the case.
+- Names (CATALOG-AND-LOAD.md 5.1): each method reads a name as an SQL
+  statement reads it. A plain name folds to the identifier case of the
+  server, so `cat.getDdl("table", "admin", "orders")` finds `ADMIN.ORDERS`
+  on a default (UPPERCASE) system. A name in double quotes keeps its case:
+  `"\"MixedCase\""` finds `MixedCase`, and `""` inside it is one quote. The
+  fold works on each character: `icx_straße` finds `ICX_STRAßE`, as NPS
+  stores it. `getIdentifierCase()` gives the case (read once for each
+  connection), and `foldName(name)` gives the name that a method looks up.
+  An unknown identifier case is an error, never a guess. Only
+  `catalogQuery` does not fold: it takes a name as NPS stores it, so a tool
+  that lists names and then asks for their DDL must quote them.
 - `database`: `null` is the current database. `arguments` is only for a
   procedure: the argument list as the catalog shows it, for example
   `(INTEGER, CHARACTER VARYING(10))`.
@@ -638,16 +654,247 @@ List<String> kinds = cat.getDdlKinds();                       // table, view, pr
   one `COMMENT ON` statement for each comment.
 - The calls open no transaction. Inside a failed transaction they throw
   25P02, as a metadata call does.
+- An external table gives `CREATE EXTERNAL TABLE` with the columns and
+  `USING (DATAOBJECT (...) ...)` with every option that the catalog holds,
+  then the comments. A fixed-length or compressed external table, an option
+  that the rule does not render (for example LAYOUT or a cloud connection
+  string), and a `DATAOBJECT` path with a single quote are 0A000: the
+  catalog does not hold enough to rebuild them.
 - An object that does not exist is SQLSTATE 42704. An object that the rules
-  cannot rebuild (an external table, a temporary table) is 0A000. A failed
-  catalog read is the error of the server. The methods never return empty
-  DDL.
+  cannot rebuild (a temporary table, a fixed-length external table) is
+  0A000. A failed catalog read is the error of the server. The methods
+  never return empty DDL.
 - The driver puts each value into the SQL as a literal with the rules of
   `PreparedStatement` (a quote is doubled, a NUL character is refused), and
   each identifier in double quotes.
+- #944: a column default, a view definition and a procedure body are text
+  of the owner of the object, and that can be another user. The driver
+  refuses the DDL (0A000, the message names the field) when such text has a
+  `;` outside a literal, a literal, quoted name or block comment that does
+  not end, or a `--` comment at its end. Block comments nest, as on NPS.
+  Only a view definition may end with one `;`. A procedure body that holds
+  the word `END_PROC` in any place is refused: NPS ends a body at that word,
+  also inside a name. A NULL in a field that the DDL needs as a name or a
+  literal is an error, never the text `null`.
 
 `DatabaseMetaData` stays the JDBC interface for lists (tables, columns,
-`getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`).
+`getPrimaryKeys`, `getImportedKeys`, `getExportedKeys`). As JDBC requires,
+its names and patterns are names as NPS stores them: it does not fold.
+
+### DDL export of a schema
+
+`exportDdl(schema, database, objects)` gives the DDL of every object of one
+schema, as statements in the order to run them.
+
+```java
+List<String> all = cat.exportDdl("admin", null, null);                    // every kind of ADMIN
+List<String> some = cat.exportDdl("ADMIN", "SALES", List.of("table", "view"));
+```
+
+- The order is data (`ddl.export` in `catalog-queries.json`): sequences,
+  tables, external tables, views, procedures, synonyms. Tables and views
+  follow their creation order, so a view that reads another view comes
+  after it.
+- The export covers these six kinds only. Functions, aggregates, libraries
+  and materialized views are not exported.
+- A schema that does not exist is 42704. The driver folds a plain name, then
+  checks the exact name, so a wrong name never gives an empty export:
+  `exportDdl("admin", ...)` exports ADMIN, and `exportDdl("\"admin\"", ...)`
+  is 42704 on an UPPERCASE system. An existing schema with no object gives
+  an empty list.
+- `objects`: `null` for every kind, or a list of kinds in any case. An empty
+  list, and a kind with no export rule (for example `function`), are errors.
+- An object that a rule refuses, or that is gone between the list and its
+  DDL, stops the export. The error names the object. The call never returns
+  a partial export.
+
+## Transactions, onConnect and the command tag
+
+CATALOG-AND-LOAD.md section 6 gives each driver a small API. JDBC has a
+standard form for part of it: `callproc` is a `CallableStatement`, and
+`rownumber` is `ResultSet.getRow()`. The driver adds the rest.
+
+```java
+SmartWireSession ses = conn.unwrap(SmartWireSession.class);
+long deleted = ses.transaction(c -> {
+    try (Statement s = c.createStatement()) {
+        s.executeUpdate("INSERT INTO ARCHIVE SELECT * FROM ORDERS WHERE YEAR < 2020");
+        return (long) s.executeUpdate("DELETE FROM ORDERS WHERE YEAR < 2020");
+    }
+});
+```
+
+- `transaction(work)` commits when the work returns. When the work throws,
+  the driver rolls back and throws the same error again. When a statement
+  of the work failed and the work caught the error, NPS rolled the
+  transaction back, so the end of the work is SQLSTATE 40000, never a
+  commit.
+- Under auto-commit the driver switches auto-commit off for the work and
+  back on at its end. NPS has no savepoints: a nested call, and a call
+  while a transaction is open, are 25000 and send nothing.
+- Inside the work, `commit()`, `rollback()`, `setAutoCommit` and COMMIT,
+  END, ROLLBACK or ABORT in SQL text are 25000 and send nothing.
+- On a pooled connection, the work gets the handle, not the physical
+  connection. A work that closes its handle gets 08003, and the
+  transaction is rolled back.
+- `SmartWireDataSource.setOnConnect(c -> ...)` runs on each new physical
+  connection, after the login and before `getConnection` (or
+  `getPooledConnection`) returns. If it throws, the driver closes the
+  connection and throws the same error. A transaction left open by it is
+  25000, and the connection is closed: with auto-commit off, call
+  `commit()` in it.
+- `statement.unwrap(SmartWireStatus.class).getStatusMessage()` gives the
+  last command tag of the last execute, for example `INSERT 0 5` or
+  `UPDATE 3`. It is null before an execute, after a failed execute, after
+  `executeBatch`, and while a row set streams.
+- Pool statistics: the driver has no pool of its own. A pool of the
+  application server (for example HikariCP) gives its own statistics.
+
+## Catalog lists
+
+The same interface gives lists that `DatabaseMetaData` has no method for.
+Each list is a `ResultSet` in memory, as `DatabaseMetaData` gives. The
+column names are the lower-case names of `catalog-queries.json`, and each
+column has the type of the server. A `...Pattern` argument is a `LIKE`
+pattern, and `null` matches every name. Names and patterns fold as the DDL
+methods say: `"ord%"` matches `ORDERS`, and the escape character stays. `database` `null` is the current
+database. `includeSystem` also lists the built-in objects. An empty list is
+a valid answer. A failed read is an error, never an empty list.
+
+```java
+ResultSet sizes = cat.getTableSizes(null, "ADMIN", "ORD%", false);   // allocated_bytes, used_bytes, skew
+ResultSet sess  = cat.getSessions(null, "SALES");                    // user pattern, database pattern
+ResultSet run   = cat.getRunningQueries();                           // qs_sql, qs_state, qs_tstart ...
+ResultSet hist  = cat.getQueryHistory("ETL%", null);                 // newest first (qh_tsubmit)
+ResultSet users = cat.getUsers(null);
+ResultSet grps  = cat.getGroups("PUB%");
+ResultSet mem   = cat.getGroupMembers("PUBLIC", null);               // groupname, username
+ResultSet fns   = cat.getFunctions(null, "ADMIN", null, false);      // one row for each signature
+ResultSet aggs  = cat.getAggregates(null, "ADMIN", null, false);
+ResultSet objs  = cat.getObjects(null, "ADMIN", "ORD%", "VIEW", false);   // search across object types
+ResultSet views = cat.getPlainViews(null, "ADMIN", null);           // plain views only, no materialized view
+ResultSet ext   = cat.getExternalTable(null, "ADMIN", "ORDERS_EXT"); // one row: dataobject and each option
+ResultSet any   = cat.catalogQuery("users", Map.of("user_pattern", "A%"));   // any query key of the file
+```
+
+- `allocated_bytes`, `used_bytes` and `skew` are NULL for a table with no
+  data on disk. NULL means "no storage", never 0.
+- A user without the ADMIN privilege sees only some rows of the sessions,
+  the users and the query history. That is a valid answer, not an error.
+  NPS gives the history rows of other users with `qh_user`, `qh_database`
+  and `qh_sql` NULL. A user or database pattern skips those rows.
+- `getExternalTable` takes exact names, not patterns. No such external
+  table is 42704.
+- `catalogQuery(key, params)` runs any query of the file with its named
+  parameters. A `null` value takes the default of the file.
+
+## Bulk load: `loadRows` and `loadCsv`
+
+`SmartWireLoad` (from `conn.unwrap(SmartWireLoad.class)`, also on a pooled
+handle) loads many rows through ONE external-table statement:
+`INSERT INTO t (...) SELECT * FROM EXTERNAL '<file>' (...) USING
+(REMOTESOURCE 'odbc' ...)`. The driver writes the rows to a private
+temporary file and serves that file to NPS. The same call works on NPS 7.2
+and NPS 11.2. This is a driver extension: `DatabaseMetaData` does not
+change.
+
+Load rows:
+
+```java
+SmartWireLoad load = conn.unwrap(SmartWireLoad.class);
+SmartWireLoad.Result r = load.loadRows("orders",
+    List.of(new Object[]{1, "Café", new BigDecimal("9.50")},
+            new Object[]{2, null, new BigDecimal("12.25")}),
+    new SmartWireLoad.Options().columns("id", "name", "price"));
+System.out.println(r.getSent() + " " + r.getInserted() + " " + r.isCreated());   // 2 2 true
+```
+
+Load a CSV file:
+
+```java
+SmartWireLoad.Result r = load.loadCsv("orders", Path.of("/data/orders.csv"),
+    new SmartWireLoad.CsvOptions().maxErrors(10));
+for (SmartWireLoad.BadRow bad : r.getBadRows())   // the rows that the server left out
+    System.out.println(bad);                       // row 7 line 8 (column PRICE, NUMERIC(5,2)): ...
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| table name, `schema(s)` | the current schema | Names follow the SQL identifier rules. A plain name folds to the identifier case of the server, so `orders` loads `ORDERS` on a default NPS. A name in double quotes, for example `"\"orders\""`, keeps its case; `""` inside it is one double quote. Column names, map keys and CSV header names follow the same rule. |
+| rows (`loadRows`) | required | A `List` of `Object[]`, of `List`, or of `Map`. Every map must have exactly the keys of the first row. |
+| path (`loadCsv`) | required | A UTF-8 CSV file. `header(true)` (the default) reads the column names from the first record. `delimiter(',')` and `quote('"')` set the dialect; `quote(null)` turns quoting off. |
+| `columns(names...)`, `column(name, sqlType)` | none | The loaded columns. `column` gives the type of a new column, for example `column("PRICE", "NUMERIC(12,2)")`. |
+| `create(...)` | `IF_MISSING` | `IF_MISSING` creates a missing table. `NEVER` gives 42704 when the table does not exist. |
+| `maxErrors(n)` | `0` | The number of bad rows that the load may leave out. With `0`, one bad row fails the whole load and nothing is inserted. |
+| `queryTimeout(s)` | the connection's query timeout | The timeout in seconds of each statement of the load; `0` is no timeout. |
+
+The `Result` gives `getTable()`, `getSent()`, `getInserted()`,
+`getRejected()` (sent minus inserted), `isCreated()` and `getBadRows()`.
+
+- `getInserted()` comes from the command tag of the INSERT, never from the
+  number of rows sent. A load never drops a row in silence: each row that
+  the server left out is in `getRejected()` and `getBadRows()`, and the
+  driver logs a WARNING.
+- More bad rows than `maxErrors` give `SmartWireLoad.BadRowsException`
+  (SQLSTATE 22000, a `SQLDataException`) with the bad rows. Any other
+  server error keeps its own SQLSTATE, for example 57014 after a timeout.
+  The bad rows that the server logged are then its next exception
+  (`getNextException()`).
+- The load refuses these names before any statement, with 42602: an empty
+  quoted name, a plain name with a double quote in it, a quoted name that
+  is not complete, and a plain name with a `.` in it. For `sales.orders`,
+  give `schema("sales")` or write `"\"sales.orders\""` for one name with a
+  dot. Two names that are one column (`a` and `A`) are also refused, before
+  the driver writes the file.
+- Under auto-commit the load runs CREATE TABLE and the INSERT in one
+  transaction of its own. So a failed load leaves no table and no row.
+- With auto-commit off, the load runs in your transaction and never
+  commits. A failed INSERT aborts your transaction on the server: call
+  `rollback()`. The rollback also removes a table that the load created.
+  Until you call `rollback()`, that table stays in your transaction, and
+  the driver logs a WARNING that names it. When the load fails and your
+  transaction is not aborted (the driver refuses the result of the INSERT),
+  the load drops the table that it created.
+- An existing table decides the types. For a new table, the type rules of
+  `bulk-load.json` give the type of each column from every value: integers
+  are `BIGINT`, `BigDecimal` values are `NUMERIC(p,s)`, `float` and
+  `double` are `DOUBLE PRECISION`, text is `NVARCHAR(n)`, `byte[]` is
+  `VARBINARY(n)`. The table is `DISTRIBUTE ON RANDOM`.
+- `java.time` values with a time zone (`OffsetDateTime`, `ZonedDateTime`,
+  `Instant`, `OffsetTime`) are refused: NPS has no time zone in a
+  timestamp. Convert them to `LocalDateTime` first.
+- `loadCsv` reads an unquoted empty field as NULL and a quoted empty field
+  (`""`) as the empty string. A bad row names its CSV line.
+- A value that the target column cannot hold fails before the load starts,
+  and the error names the row and the column. Examples: a character that
+  LATIN9 cannot hold in a `VARCHAR` column, a NUL character, and infinity
+  for a `REAL` column.
+- `VARCHAR` and `CHAR` values go as LATIN9. `NVARCHAR`, `NCHAR`, `JSON`,
+  `JSONB` and `JSONPATH` values go as UTF-8.
+- A load with no row into a new table needs the type of each column in
+  `column(name, sqlType)`: no value can choose it.
+- The temporary directory (mode 0700) and file (mode 0600) are deleted in
+  every case; a failed delete logs a WARNING. With `localDataDir` set, they
+  are inside that directory. During the load statement the driver serves
+  only that file. It refuses every other file that the server names and
+  every unload request, and the load fails. The server may write its log
+  files only into that directory.
+- After a timeout or a cancel, the driver reads the answer of the server to
+  its end before it deletes the directory. A log file that the driver
+  cannot write (a full disk, a missing directory) is discarded with a
+  WARNING. It is never the error of the load.
+- On Windows the SQL path has no `\\?\` prefix.
+
+Every rule is data: `bulk-load.json` in the jar, a byte-equal copy of
+`smartwire-drivers/bulk-load.json`. It holds the SQL text, the USING
+options, the type rules, the CSV text rules and the escape rule. A new row
+in the file changes the behaviour with no code change.
+
+The escape rule, proven live on NPS 7.2 and NPS 11.2: the delimiter is
+`|`, the escape character is `\`, and NULL is the bare marker `\N`. The
+writer puts `\` before `\`, `|`, CR and LF. So the empty string, the text
+`\N`, the text `NULL`, a backslash, the delimiter, CR and LF all load as
+the same text.
 
 ## Query timeout and cancel: no cancel after the complete answer (#1064)
 
@@ -781,7 +1028,9 @@ Give a property in the URL query or in the `Properties` object. The driver match
 | `unloadOverwrite` | boolean | `false` | `true` lets an external-table unload replace an existing local file. |
 | `unloadTimestamp` | boolean | `false` | `true` writes an unload whose file name is taken to `NAME.YYYYMMDD-HHMMSS`. See [External-table files](#external-table-files-no-overwrite-656). |
 | `remoteSourceRewrite` | boolean | `true` | `true` rewrites `REMOTESOURCE 'jdbc'` or `'dotnet'` to `'odbc'`. See [Client type and REMOTESOURCE](#client-type-and-remotesource-107). |
-| `batchExternalTable` | boolean | `false` | `true` sends an `INSERT ... VALUES` batch as one external-table load. See [Batch fast path](#batch-fast-path-opt-in-batchexternaltabletrue). |
+| `batchLoad` | boolean | `true` | `false` turns off the automatic external-table load of a large `INSERT ... VALUES` batch. See [Batch fast path](#batch-fast-path-automatic-from-1000-rows). |
+| `batchLoadThreshold` | integer | `1000` | A batch of at least this many rows uses the load. |
+| `batchExternalTable` | boolean | `false` | Old name: `true` means a threshold of 1; `false` turns the fast path off. |
 | `tcpKeepAlive` | boolean | `true` | TCP keepalive on the session socket. |
 | `tcpKeepAliveIdle` | integer, 1..32767 | `60` | Seconds of silence before the first probe. |
 | `tcpKeepAliveInterval` | integer, 1..32767 | `15` | Seconds between probes. |
@@ -814,7 +1063,10 @@ Connection c = DriverManager.getConnection("jdbc:smartwire://nps-host:5480/DEVEL
 | `SmartWireDriver.URL_PREFIX` | `String` constant `jdbc:smartwire:`. |
 | `SmartWireDriver.parse(String url, Properties info)` | Returns the public class `SmartWireDriver.Params` (the parsed host, port, database and options). Throws `SQLException` for a bad URL. |
 | `SmartWireDriver.getParentLogger()` | Returns the `java.util.logging` logger `biz.smartassociates.smartwire.jdbc`, the parent of every driver logger. |
-| `SmartWireCatalog` (public interface) | `getDdl`, `getDdlStatements`, `getDdlKinds` through `connection.unwrap(SmartWireCatalog.class)`. See [DDL reconstruction](#ddl-reconstruction-956). |
+| `SmartWireCatalog` (public interface) | `getDdl`, `getDdlStatements`, `getDdlKinds`, `exportDdl`, the catalog lists, `getIdentifierCase` and `foldName` through `connection.unwrap(SmartWireCatalog.class)`. See [DDL reconstruction](#ddl-reconstruction-956). |
+| `SmartWireSession` (public interface) | `transaction(work)` through `connection.unwrap(SmartWireSession.class)`. See [Transactions, onConnect and the command tag](#transactions-onconnect-and-the-command-tag). |
+| `SmartWireStatus` (public interface) | `getStatusMessage()` through `statement.unwrap(SmartWireStatus.class)`: the last command tag, for example `INSERT 0 5`. |
+| `SmartWireDataSource.setOnConnect(OnConnect)` | The set-up of each new physical connection. |
 | `Connection.abort(Executor)` | Returns at once. The close (cancel, drain, close) runs on the executor. |
 | `Connection.isValid(int timeout)` | Runs a probe query. Returns `false` when `timeout` seconds pass with no answer. A negative value throws HY024. |
 | `SmartWireDataSource`, `SmartWireConnectionPoolDataSource`, `SmartWirePooledConnection` | `javax.sql.DataSource`, `ConnectionPoolDataSource` and `PooledConnection`. See [DataSource and connection pools](#datasource-and-connection-pools-989). |

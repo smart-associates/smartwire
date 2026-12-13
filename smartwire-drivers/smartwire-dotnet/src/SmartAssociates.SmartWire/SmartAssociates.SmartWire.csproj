@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SmartAssociates.SmartWire</AssemblyName>
     <RootNamespace>SmartAssociates.SmartWire</RootNamespace>
-    <Version>0.2.14</Version>
+    <Version>0.2.15</Version>
     <Authors>Smart Associates Limited</Authors>
     <Description>Pure .NET ADO.NET driver for IBM Netezza (NPS) — no ODBC, no native libraries. Implements the NPS wire protocol over a TcpClient.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -21,7 +21,7 @@
        packed values (scripts/ci/registry_packages.py nupkg). -->
   <PropertyGroup>
     <PackageId>SmartAssociates.SmartWire</PackageId>
-    <PackageVersion>0.2.14</PackageVersion>
+    <PackageVersion>0.2.15</PackageVersion>
     <PackageDescription>Smart Associates pure .NET ADO.NET driver for IBM Netezza (NPS): the NPS wire protocol over a TcpClient, with no ODBC and no native libraries. Tested on NPS 7.2 and NPS 11.2.</PackageDescription>
     <PackageProjectUrl>https://smart-associates.biz</PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -49,5 +49,9 @@
          packaging/tests/test_catalog_queries_943.py and tests/AuthSecurityTest
          (Catalog1015) fail when the two differ. -->
     <EmbeddedResource Include="catalog-queries.json" LogicalName="SmartAssociates.SmartWire.catalog-queries.json" />
+    <!-- Batch B2: exact copy of smartwire-drivers/bulk-load.json (the rules of
+         the bulk load); packaging/bulk_load.py and tests/AuthSecurityTest
+         (LoadB2) fail when the two differ. -->
+    <EmbeddedResource Include="bulk-load.json" LogicalName="SmartAssociates.SmartWire.bulk-load.json" />
   </ItemGroup>
 </Project>

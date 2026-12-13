@@ -70,13 +70,34 @@ func (cn *conn) adaptRemoteSource(query string) string {
 			target = "golang"
 		}
 	}
-	return remoteSourceRe.ReplaceAllStringFunc(query, func(m string) string {
-		sub := remoteSourceRe.FindStringSubmatch(m)
-		if sub[2] != sub[4] {
-			return m // one quote only: not the option value
+	// Only an option keyword in code counts: the same words in a string
+	// literal, a quoted identifier or a comment stay as they are. The code
+	// scanner is the one of the placeholder scan, so a '--' comment ends at
+	// CR or LF as on NPS. A text that does not scan (an unterminated
+	// literal) stays as it is; the server refuses it.
+	code := map[int]bool{}
+	for _, b := range []byte{'r', 'R'} {
+		if err := scanSQLOutside(query, b, func(i int) error {
+			code[i] = true
+			return nil
+		}); err != nil {
+			return query
 		}
-		return sub[1] + sub[2] + target + sub[4]
-	})
+	}
+	var out strings.Builder
+	last := 0
+	for _, m := range remoteSourceRe.FindAllStringSubmatchIndex(query, -1) {
+		// m: the whole match, then the groups 1 (keyword and space),
+		// 2 (open quote), 3 (value) and 4 (close quote).
+		if !code[m[0]] || query[m[4]:m[5]] != query[m[8]:m[9]] {
+			continue // not code, or one quote only: not the option value
+		}
+		out.WriteString(query[last:m[6]])
+		out.WriteString(target)
+		last = m[7]
+	}
+	out.WriteString(query[last:])
+	return out.String()
 }
 
 // Common error types
@@ -456,13 +477,17 @@ func (cn *conn) checkedExtTabPath(candidate string) string {
 	if cfg == "" {
 		return candidate // unset: behaviour unchanged
 	}
-	root, err := filepath.EvalSymlinks(cfg)
+	root, err := resolvePlain(cfg)
 	if err != nil {
 		cn.extRefuse(fmt.Sprintf(
 			"external-table containment: localdatadir %q cannot be resolved: %v", cfg, err))
 		return ""
 	}
-	root, _ = filepath.Abs(root)
+	// WINDOWS CONTAINMENT (review of #1126): the server path is checked
+	// only in its normal form. The \\?\ prefix goes BEFORE the resolve,
+	// so a ".." inside a verbatim path is resolved like any other ".."
+	// and cannot step out of localdatadir past the check.
+	candidate = plainPath(candidate)
 
 	// #466: a relative name resolves against localdatadir, not the process
 	// working directory. All drivers use the same rule.
@@ -475,13 +500,12 @@ func (cn *conn) checkedExtTabPath(candidate string) string {
 			"whose final component is not a file name", candidate))
 		return ""
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(candidate))
+	parent, err := resolvePlain(filepath.Dir(candidate))
 	if err != nil {
 		cn.extRefuse(fmt.Sprintf("external-table path refused: the server asked for %q, "+
 			"whose directory cannot be resolved: %v", candidate, err))
 		return ""
 	}
-	parent, _ = filepath.Abs(parent)
 	resolved := filepath.Join(parent, base)
 
 	if resolved != root && !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
@@ -508,6 +532,25 @@ type conn struct {
 
 	// GH #5: a containment refusal recorded mid-statement, surfaced at 'Z'.
 	extRefused string
+
+	// The bulk load (load.go, CATALOG-AND-LOAD.md section 7) sets loadFile
+	// and loadDir before its INSERT and clears them after it. During that
+	// statement the server may read only loadFile and may write its log
+	// files only into loadDir; an unload is refused. Both are canonical
+	// paths. loadServed is true when the driver sent the whole file.
+	loadFile   string
+	loadDir    string
+	loadServed bool
+	// The load reads the release and the identifier_case of the server
+	// once for each connection and keeps them here (nil and "": not read).
+	loadVersion []int
+	identCase   string
+
+	// txBlock is true while fn of Transaction runs on this connection:
+	// then refuseTxControl refuses COMMIT, END, ROLLBACK and ABORT in the
+	// SQL text of a caller statement (port rule 10), before anything is
+	// sent. The driver's own COMMIT and ROLLBACK are not checked.
+	txBlock bool
 
 	// #292: the local reason of a failed load, the guard of the wait for the
 	// server's answer, and an 'x' abort seen in the open response.
@@ -590,6 +633,10 @@ type conn struct {
 	// so that a cancel request goes out only while a statement runs.
 	haveCancelKey bool
 	stmtRunning   atomic.Bool
+	// rollingBack is true while the driver sends its own ROLLBACK (the end of
+	// a transaction whose context ended). The cancel watcher must not cancel
+	// that ROLLBACK: a cancelled cleanup fails and marks the connection bad.
+	rollingBack atomic.Bool
 	// PR #1034 review M1 (late_cancel.go): cancelMu guards sockWaiting and
 	// cancelWake. sockWaiting is true while the statement reader waits in
 	// a socket read. cancelWake is set while an ended context waits for
@@ -639,6 +686,7 @@ type conn struct {
 	// openRows: the rows that own the open response (GH #152 review).
 	openRows      *rows
 	notices       []string
+	lastTag       string // the command tag of the last statement that completed (CommandTagReader)
 	noticeBytes   int
 	noticeHandler func(string)
 	// unloadFile is the client-side file of a running unload ('u' to 'U').
@@ -869,8 +917,38 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	if err = cn.startSession(settings); err != nil {
 		return nil, err
 	}
+	if c.onConnect != nil {
+		if err = cn.runOnConnect(ctx, c.onConnect); err != nil {
+			return nil, err
+		}
+	}
 
 	return cn, nil
+}
+
+// runOnConnect calls the function of Connector.SetOnConnect. A failure, a
+// panic or a transaction that the function leaves open closes the
+// connection: it must not reach the pool in a state that the caller did
+// not ask for.
+func (cn *conn) runOnConnect(ctx context.Context, fn func(ctx context.Context, c driver.Conn) error) (err error) {
+	done := false
+	defer func() {
+		if !done || err != nil {
+			// A panic (done is false) goes on after the close.
+			if cerr := cn.Close(); cerr != nil {
+				elog.Fatalf(chopPath(funName()), "close after a failed OnConnect function: %v", cerr)
+			}
+		}
+	}()
+	err = fn(ctx, cn)
+	done = true
+	if err != nil {
+		return err
+	}
+	if cn.isInTransaction() {
+		return errors.New("smartwire: the OnConnect function left a transaction open: the connection is closed")
+	}
+	return nil
 }
 
 func dial(ctx context.Context, d Dialer, o values) (net.Conn, error) {
@@ -1292,7 +1370,10 @@ func (cn *conn) Commit() (err error) {
 
 func (cn *conn) Rollback() (err error) {
 	defer cn.closeTxn()
-	return cn.rollback()
+	// The cancel watcher never cancels this ROLLBACK (rollingBack), so a
+	// deadline is the only bound: a server that never answers must not hang
+	// the caller for ever. On expiry rollback marks the connection bad.
+	return cn.rollbackWithin(cancelDrainTimeout)
 }
 
 // rollback sends ROLLBACK. Commit of a failed transaction uses it too, so
@@ -1307,6 +1388,8 @@ func (cn *conn) rollback() (err error) {
 	if err := cn.checkIsInTransaction(true); err != nil {
 		return err
 	}
+	cn.rollingBack.Store(true)
+	defer cn.rollingBack.Store(false)
 	_, commandTag, err := cn.simpleExec("ROLLBACK")
 	if err != nil {
 		if cn.isInTransaction() {
@@ -1540,7 +1623,30 @@ func (cn *conn) xferTable() error {
 	byteread = blockSize
 	elog.Debugf(chopPath(funName()), "Format=%d Block size=%d Host version=%d ", format.int32(), blockSize, hostversion)
 
-	loadFrom := cn.checkedExtTabPath(filename.string()) // string() consumes the buffer: read it once
+	asked := filename.string() // string() consumes the buffer: read it once
+	if cn.loadFile != "" && !sameRealPath(asked, cn.loadFile) {
+		// The load helper wrote exactly one file for this statement. Any
+		// other file that the server names is refused, also when
+		// localdatadir is not set: a server must not read other client
+		// files through the helper. The ERROR frame below fails the
+		// statement, and the load rolls back.
+		cn.extRefuse(fmt.Sprintf("external-table path refused: the load helper sent the file %q, and the server asked for %q", cn.loadFile, asked))
+		cn.failLoad(cn.extRefused)
+		return nil
+	}
+	if cn.loadFile != "" {
+		// Open the canonical path that the check compared, never the
+		// server's spelling of it: the check and the open use one path.
+		asked = cn.loadFile
+	}
+	// Late file request (contract 7.5 rule 19): after a cancel went out, a
+	// file request is late. Sending the file would only feed a statement that
+	// is ending. The driver answers with the error frame and reads on to 'Z'.
+	if cn.cancelWentOut() {
+		cn.failLoad("the statement was cancelled before the file was sent")
+		return nil
+	}
+	loadFrom := cn.checkedExtTabPath(asked)
 	if loadFrom == "" {
 		// The version exchange has happened and the server waits for data
 		// blocks. A refusal answers with the ERROR frame, never DONE: DONE
@@ -1594,9 +1700,70 @@ func (cn *conn) xferTable() error {
 		}
 		elog.Debugln(chopPath(funName()), "No. of bytes sent to BE: ", written)
 	}
-	_, _ = cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)})
+	if _, werr := cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)}); werr == nil && cn.loadFile != "" {
+		// The load helper checks that the server read its whole file: a
+		// count from a statement that never read it proves no load.
+		cn.loadServed = true
+	}
 	elog.Debugln(chopPath(funName()), "sent EXTAB_SOCK_DONE to reader ")
 	return nil
+}
+
+// sameRealPath reports whether the file that the server named is the file
+// want (a canonical path). The name is resolved through every symbolic
+// link; a name that does not resolve is not the file.
+func sameRealPath(name, want string) bool {
+	// The load keeps its paths without the Windows verbatim prefix
+	// (plainPath); compare both sides in that one form. resolvePlain
+	// strips the prefix before and after the resolve (WINDOWS
+	// CONTAINMENT, review of #1126).
+	name = plainPath(name)
+	if !filepath.IsAbs(name) {
+		return false
+	}
+	real, err := resolvePlain(name)
+	if err != nil {
+		return false
+	}
+	want = plainPath(want)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(real), filepath.Clean(want))
+	}
+	return filepath.Clean(real) == filepath.Clean(want)
+}
+
+// samePathText reports whether two paths are the same text after
+// filepath.Clean, without the Windows verbatim prefix, and on Windows
+// without case (NTFS names compare without case).
+func samePathText(a, b string) bool {
+	a, b = filepath.Clean(plainPath(a)), filepath.Clean(plainPath(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// loadDirTarget returns the path to open for a file that the server names
+// during a load: the same base name inside the canonical work directory
+// (cn.loadDir). It returns "" when the file is not directly inside that
+// directory after its directory part is resolved. The caller opens the
+// returned path, so the check and the open use one path: the server's
+// spelling (a link in a parent directory) is never opened.
+func (cn *conn) loadDirTarget(path string) string {
+	path = plainPath(path) // the normal form only (WINDOWS CONTAINMENT)
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return ""
+	}
+	// The server names the LOGDIR that the load sent, so the text matches
+	// first. That check needs no resolve: when the work directory is gone
+	// (a disk or permission problem), the open below fails with a WARNING
+	// instead of a refusal that fails the load (#513: a log problem is
+	// never an error). Another spelling must resolve to the directory.
+	if dir := filepath.Dir(path); !samePathText(dir, cn.loadDir) && !sameRealPath(dir, cn.loadDir) {
+		return ""
+	}
+	return filepath.Join(cn.loadDir, base)
 }
 
 /**************************************************************************
@@ -1641,7 +1808,33 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	case 3:
 		logSuffix = ".nzstats"
 	}
-	if logSuffix != "" {
+	loadLog := ""
+	if logSuffix != "" && cn.loadDir != "" {
+		loadLog = cn.loadDirTarget(fullpath + logSuffix)
+	}
+	if logSuffix != "" && cn.loadDir != "" && loadLog == "" {
+		// During a load from the helper's own file, the server writes its
+		// log files only into the private work directory of that file (the
+		// LOGDIR of the statement). Another path is refused: the stream is
+		// read to nowhere, and the error at 'Z' fails the load, so its
+		// transaction rolls back.
+		cn.extRefuse(fmt.Sprintf("external table: the server asked to write the log file %q outside the work directory %q of the load; the driver refuses it", fullpath+logSuffix, cn.loadDir))
+		status = false
+	} else if logSuffix != "" && cn.loadDir != "" {
+		// A log file of the load, inside its work directory. The #333 move
+		// into localdatadir does not apply: the work directory is already
+		// inside it. Open the path that the check returned.
+		fullpath = loadLog
+		var used string
+		if fh, used, err = openLoadLog(cn.loadDir, filepath.Base(loadLog)); err != nil {
+			msg := fmt.Sprintf("the server's log file %q was not written: %v", fullpath, err)
+			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+			cn.addNotice("WARNING: " + msg)
+			fh, err, status = nil, nil, false
+		} else if used != fullpath {
+			elog.Infof(chopPath(funName()), "WARNING: the server's log file %q exists already; the driver wrote the new log to %q (#656)", fullpath, used)
+		}
+	} else if logSuffix != "" {
 		fullpath = fullpath + logSuffix
 		// #333: with localdatadir set, the server's log directory (/tmp by
 		// default) lies outside it. Containment would refuse it and fail a
@@ -1711,7 +1904,12 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 
 		if status {
 			if _, err := fh.Write([]byte(dataBuffer)); err != nil {
-				elog.Infof(chopPath(funName()), "Error in writing data to file: %q", err)
+				// CANCEL CLEANUP RULE (#513): a log problem is never an
+				// error. The rest of the stream is read to nowhere, so the
+				// read goes on to 'Z' and the statement keeps its own result.
+				msg := fmt.Sprintf("the server's log file %q was not written completely: %v", fh.Name(), err)
+				elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+				cn.addNotice("WARNING: " + msg)
 				status = false
 			} else {
 				elog.Debugln(chopPath(funName()), "Successfully written data into file", fh.Name())
@@ -1949,6 +2147,9 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 	if setsDatestyle(q) { // #488: nothing is sent
 		return nil, errSetDatestyle
 	}
+	if err := cn.refuseTxControl(q); err != nil { // port rule 10
+		return nil, err
+	}
 	defer cn.errRecover(&err)
 	if len(q) >= 4 && strings.EqualFold(q[:4], "COPY") {
 		s, err := cn.prepareCopyIn(q)
@@ -2006,6 +2207,9 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	}
 	if setsDatestyle(query) { // #488: nothing is sent
 		return nil, errSetDatestyle
+	}
+	if err := cn.refuseTxControl(query); err != nil { // port rule 10
+		return nil, err
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleQuery" interface, which is
@@ -2072,6 +2276,9 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 	}
 	if setsDatestyle(query) { // #488: nothing is sent
 		return nil, errSetDatestyle
+	}
+	if err := cn.refuseTxControl(query); err != nil { // port rule 10
+		return nil, err
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleExec" interface, which is
@@ -2729,6 +2936,9 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 	if len(dest) < n {
 		malformed("'D' row has %d columns, the destination has %d", n, len(dest))
 	}
+	// One check per row, not per field: the Debug line below runs for every
+	// field of every row.
+	debugOn := logEnabled(&Debug)
 	for i := 0; i < n; i++ {
 		if bitmap[i/8]&(0x80>>(uint(i)%8)) == 0 {
 			dest[i] = nil
@@ -2750,7 +2960,9 @@ func (rs *rows) readTuples(body readBuf, dest []driver.Value) (err error) {
 			}
 			return err
 		}
-		elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
+		if debugOn {
+			elog.Debugln(chopPath(funName()), rs.rowsHeader.colNames[i], ":", dest[i])
+		}
 	}
 	return nil
 }
@@ -3366,6 +3578,9 @@ func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 }
 
 func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeErr error) {
+	// One check per row: each field writes a Debug line that nobody reads when
+	// logging is off, and the line costs a caller lookup and an allocation.
+	debugOn := logEnabled(&Debug)
 
 	// For alignment issues, the buffer is defined as Int8 array
 	// as this is used for Int8s (in date-time data-types)
@@ -3479,7 +3694,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 		// a bitmap with value of 1 denotes null column
 		if bitmap[res.dbosTupleDescriptor.field_physField[field_lf]] == 1 && res.dbosTupleDescriptor.nullsAllowed != 0 {
 			dest[field_lf] = nil
-			elog.Debugf(chopPath(funName()), "field=%d, value= NULL", cur_field+1)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, value= NULL", cur_field+1)
+			}
 			cur_field++
 			continue
 		}
@@ -3565,7 +3782,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// (upstream string(byteBuf) corrupted €/Š/ž/œ/Ÿ). #946: the
 			// connection key char_varchar_encoding selects the decode.
 			dest[field_lf] = decodeChar(byteBuf)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=CHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=CHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeVarFixedChar:
 			// CHAR stored varying: LATIN9 on the wire, exactly like CHAR and
@@ -3582,7 +3801,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				decoded += strings.Repeat(" ", fldlen-cursize)
 			}
 			dest[field_lf] = decoded
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeNChar:
 			// UTF-8 on the wire. Pad to fldlen CHARACTERS (code points), not
@@ -3604,7 +3825,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				decoded += strings.Repeat(" ", fldlen-cps)
 			}
 			dest[field_lf] = decoded
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeVarChar:
 			// Smart Associates fork: VARCHAR is LATIN9 — split out of the
@@ -3616,7 +3839,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
 			dest[field_lf] = decodeChar(byteBuf) // #946: char_varchar_encoding
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeNVarChar:
 			// GH #428: NVARCHAR is UTF-8 text, a string, as on the text row
@@ -3625,7 +3850,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			fieldDataP.next(2)
 			dest[field_lf] = decodeUTF8(fieldDataP.next(cursize), "NVARCHAR")
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
+			}
 
 		case NzTypeVarBinary:
 			// #374: VARBINARY is bytes. It shared the string block below, so a
@@ -3635,7 +3862,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			fieldDataP.next(2)
 			dest[field_lf] = append([]byte{}, fieldDataP.next(cursize)...)
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARBINARY, len=%d ", cur_field+1, fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=VARBINARY, len=%d ", cur_field+1, fldlen)
+			}
 
 		case NzTypeGeometry:
 			fallthrough
@@ -3659,29 +3888,39 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				dest[field_lf] = string(byteBuf)
 			}
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt8: //int64
 			byteBuf := fieldDataP.next(fldlen)
 			dest[field_lf] = int64(binary.LittleEndian.Uint64(fixedField(byteBuf, 8)))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt8, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt8, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt: //int32
 			byteBuf := fieldDataP.next(fldlen)
 			// #374: int64 for every integer type, the database/sql
 			// convention and what the text row decoder already returns.
 			dest[field_lf] = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt2: //int16
 			byteBuf := fieldDataP.next(fldlen)
 			dest[field_lf] = int64(int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2))))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt1: //int8
 			byteBuf := fieldDataP.next(fldlen)
 			dest[field_lf] = int64(int8(fixedField(byteBuf, 1)[0]))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeDouble: //double precision 64bits
 			byteBuf := fieldDataP.next(fldlen)
@@ -3691,7 +3930,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// 123456789012345.6 -> 123456789012346). doc.go promises float64,
 			// and REAL already returns float32.
 			dest[field_lf] = math.Float64frombits(bits)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeFloat: //double precision 32bits
 			byteBuf := fieldDataP.next(fldlen)
@@ -3699,7 +3940,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// GH #428: float64, as the text row path gives for FLOAT4. The
 			// widening is exact, so no digit changes.
 			dest[field_lf] = float64(math.Float32frombits(bits))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeFloat, value=%f, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeFloat, value=%f, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeDate:
 			{
@@ -3717,7 +3960,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				// year, so a BC date has year <= 0 (1 BC is year 0, 44 BC is
 				// -43), exactly as ParseTimestamp gives for "0044-03-15 BC".
 				dest[field_lf] = dbosTime428(date_value.year, date_value.month, date_value.day, 0, 0, 0, 0)
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				if debugOn {
+					elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				}
 				//fldlen = memsize
 			}
 			break
@@ -3736,7 +3981,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				// time2struct drops.
 				dest[field_lf] = time.Date(0, time.January, 1, int(time_value.hour), int(time_value.minute),
 					int(time_value.second), int(workspace%1000000)*1000, time.UTC)
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				if debugOn {
+					elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				}
 				fldlen = memsize
 			}
 			break
@@ -3751,7 +3998,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			byteBuf := fieldDataP[fldlen-4 : fldlen]
 			interval.month = int(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			dest[field_lf] = IntervalToText(&interval)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=INTERVAL, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=INTERVAL, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 			break
 
 		case NzTypeTimeTz:
@@ -3769,7 +4018,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// the Go offset is -zone.
 			dest[field_lf] = time.Date(0, time.January, 1, 0, 0, 0, 0,
 				time.FixedZone("", -timetz_value.zone)).Add(time.Duration(timetz_value.time) * time.Microsecond)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 			break
 
 		case NzTypeTimestamp:
@@ -3807,7 +4058,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				dest[field_lf] = dbosTime428(timestamp_value.year, timestamp_value.month, timestamp_value.day,
 					timestamp_value.hour, timestamp_value.minute, timestamp_value.second, timestamp_value.fraction)
 				fldlen = memsize
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				if debugOn {
+					elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				}
 			}
 			break
 
@@ -3844,14 +4097,18 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			nValStr := get_str_from_var(&buffer, buffer.rscale)
 			dest[field_lf] = nValStr
 			fldlen = len(nValStr)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeNumeric, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeNumeric, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 			break
 
 		case NzTypeBool:
 			// #374: a Go bool, as the text row decoder gives. The raw byte
 			// (uint8 1/0) read as a number in a Scan into interface{}.
 			dest[field_lf] = fieldDataP.byte() != 0
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 		}
 		cur_field++
 	}
@@ -4717,6 +4974,9 @@ func (st *stmt) Query(v []driver.Value) (r driver.Rows, err error) {
 	if st.cn.bad {
 		return nil, driver.ErrBadConn
 	}
+	if err := st.cn.refuseTxControl(st.query); err != nil { // port rule 10
+		return nil, err
+	}
 	defer st.cn.errRecover(&err)
 	r, err = st.execQuery(v)
 	if err != nil {
@@ -4729,6 +4989,9 @@ func (st *stmt) Query(v []driver.Value) (r driver.Rows, err error) {
 func (st *stmt) Exec(v []driver.Value) (res driver.Result, err error) {
 	if st.cn.bad {
 		return nil, driver.ErrBadConn
+	}
+	if err := st.cn.refuseTxControl(st.query); err != nil { // port rule 10
+		return nil, err
 	}
 	defer st.cn.errRecover(&err)
 
@@ -4881,15 +5144,16 @@ func scanSQLOutside(query string, want byte, fn func(i int) error) error {
 				i++
 			}
 		case ch == '/' && i+1 < n && query[i+1] == '*':
+			// NPS block comments nest (proved live on NPS 7.2 and 11.2):
+			// "/* a /* b */ ; */" is one comment. Count the depth, so a '?'
+			// or a ';' inside a nested comment is not a placeholder or a
+			// statement end, and a '?' after the outer end is one.
 			depth := 0
 			for {
 				if i >= n {
 					return fmt.Errorf("unterminated block comment in SQL text")
 				}
 				if query[i] == '/' && i+1 < n && query[i+1] == '*' {
-					if depth > 0 {
-						return fmt.Errorf("nested block comment in SQL text (refused: the server's nesting rule is not assumed)")
-					}
 					depth++
 					i += 2
 				} else if query[i] == '*' && i+1 < n && query[i+1] == '/' {

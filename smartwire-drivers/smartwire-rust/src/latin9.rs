@@ -140,6 +140,21 @@ pub fn decode(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// (CATALOG-AND-LOAD.md 7.2) The LATIN9 byte of one character, or `None`
+/// when LATIN9 has no such character. The bulk load writes CHAR and
+/// VARCHAR values with it and never replaces a character: a `None` is an
+/// error that names the row and the column.
+pub(crate) fn encode_char(c: char) -> Option<u8> {
+    Some(match c {
+        '€' => 0xA4, 'Š' => 0xA6, 'š' => 0xA8, 'Ž' => 0xB4,
+        'ž' => 0xB8, 'Œ' => 0xBC, 'œ' => 0xBD, 'Ÿ' => 0xBE,
+        // The eight LATIN1 characters that LATIN9 replaced are not in it.
+        '\u{A4}' | '\u{A6}' | '\u{A8}' | '\u{B4}' | '\u{B8}' | '\u{BC}' | '\u{BD}' | '\u{BE}' => return None,
+        c if (c as u32) < 0x100 => c as u8,
+        _ => return None,
+    })
+}
+
 /// Decode UTF-8 bytes strictly. Used for NCHAR, NVARCHAR, JSON and text
 /// rows, which the server always sends as UTF-8. (#964) The lossy decode
 /// changed bytes that are not UTF-8 into U+FFFD in silence, so a corrupt
@@ -155,6 +170,19 @@ mod tests {
 
     /// The issue's test value as LATIN9 bytes: "€uro Š ž œ Ÿ".
     const EURO_L9: &[u8] = b"\xa4uro \xa6 \xb8 \xbd \xbe";
+
+    /// Every byte decodes and encodes back to itself; a character outside
+    /// LATIN9 (and a LATIN1 character that LATIN9 replaced) has no byte.
+    #[test]
+    fn latin9_encode_is_the_inverse_of_decode() {
+        for b in 0u8..=255 {
+            let c = decode(&[b]).chars().next().unwrap();
+            assert_eq!(encode_char(c), Some(b), "byte {b:#04x}");
+        }
+        for c in ['\u{A4}', '\u{BD}', '你', 'ł', '😀'] {
+            assert_eq!(encode_char(c), None, "{c:?}");
+        }
+    }
 
     #[test]
     fn latin9_specials_roundtrip() {

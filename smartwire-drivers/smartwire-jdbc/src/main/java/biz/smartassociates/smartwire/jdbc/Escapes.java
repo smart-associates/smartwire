@@ -181,9 +181,8 @@ final class Escapes {
             }
         }
         if (ch == '-' && i + 1 < n && s.charAt(i + 1) == '-') {
-            int k = i;
-            while (k < n && s.charAt(k) != '\n') k++;
-            return k;
+            // A CR or a LF ends the comment, as on the server (5.1 rule 9).
+            return biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(s, i);
         }
         if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
             int k = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(s, i);

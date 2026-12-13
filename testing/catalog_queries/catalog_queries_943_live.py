@@ -30,6 +30,8 @@ sys.path.insert(0, os.path.join(ROOT, "packaging"))
 sys.path.insert(0, os.path.join(ROOT, "smartwire-drivers", "smartwire-python", "driver-src"))
 import catalog_queries as cq  # noqa: E402
 import smartwire  # noqa: E402
+sys.path.insert(0, HERE)
+import catalog_ext_live  # noqa: E402
 
 FAILS = []
 
@@ -155,6 +157,7 @@ def query_checks(label, r, doc, version, db, schema):
     sig = "I943_P(INTEGER, CHARACTER VARYING(20))"
     calls = {
         "nps_version": {},
+        "identifier_case": {},
         "databases": {"database_pattern": db},
         "schemas": {"schema_pattern": schema},
         "tables": {"schema_pattern": schema, "table_pattern": "I943%"},
@@ -178,6 +181,7 @@ def query_checks(label, r, doc, version, db, schema):
     col = lambda rows, f: [x[f] for x in rows]  # noqa: E731
     expect = {
         "nps_version": lambda rows: rows[0]["version"].startswith("Release"),
+        "identifier_case": lambda rows: len(rows) == 1 and rows[0]["identifier_case"] in ("UPPERCASE", "LOWERCASE"),
         "databases": lambda rows: col(rows, "database") == [db],
         "schemas": lambda rows: col(rows, "schema") == [schema],
         "tables": lambda rows: sorted(col(rows, "tablename")) == sorted(TABLES),
@@ -208,7 +212,8 @@ def query_checks(label, r, doc, version, db, schema):
                                               x["max_value"], cq.is_true(x["is_cycled"])) for x in rows]
         == [("BIGINT", 5, 3, 1, 1000, True)],
     }
-    keys = sorted({q["key"] for q in doc["queries"]})
+    # catalog_ext_live.py proves the keys of the catalog extension (CATALOG-AND-LOAD.md section 3).
+    keys = sorted({q["key"] for q in doc["queries"]} - set(catalog_ext_live.KEYS))
     check(label, "every key has a live check", set(keys) == set(calls), str(sorted(set(keys) ^ set(calls))))
     for key in keys:
         try:

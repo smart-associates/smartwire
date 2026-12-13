@@ -113,7 +113,7 @@
     "schema": "ADMIN",
     "view": "V"
    },
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
    "values": [
     "ADMIN",
     "V"
@@ -280,6 +280,197 @@
    "values": [
     "S",
     "T"
+   ]
+  },
+  {
+   "key": "table_sizes",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "DB 1",
+    "schema_pattern": "A\\_%",
+    "table_pattern": "T%",
+    "min_objid": 0
+   },
+   "sql": "SELECT schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid FROM \"DB 1\".._v_table_storage_stat WHERE schema LIKE ? AND tablename LIKE ? AND objid > ? ORDER BY schema, tablename",
+   "values": [
+    "A\\_%",
+    "T%",
+    0
+   ]
+  },
+  {
+   "key": "table_sizes",
+   "version": "7.2.1.11",
+   "params": {},
+   "sql": "SELECT schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid FROM _v_table_storage_stat WHERE schema LIKE ? AND tablename LIKE ? AND objid > ? ORDER BY schema, tablename",
+   "values": [
+    "%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "sessions",
+   "version": "11.2.1.10",
+   "params": {
+    "user_pattern": "AD%",
+    "database_pattern": "SW%"
+   },
+   "sql": "SELECT id, pid, username, dbname, type, conntime, status, command, priority, ipaddr, client_os_username FROM _v_session WHERE COALESCE(username, '') LIKE ? AND COALESCE(dbname, '') LIKE ? ORDER BY id",
+   "values": [
+    "AD%",
+    "SW%"
+   ]
+  },
+  {
+   "key": "running_queries",
+   "version": "11.2.1.10",
+   "params": {},
+   "sql": "SELECT qs_sessionid, qs_planid, qs_clientid, qs_cliipaddr, qs_sql, qs_state, qs_tsubmit, qs_tstart, qs_priority, qs_estcost, qs_snippets, qs_cursnipt, qs_resrows, qs_resbytes FROM _v_qrystat ORDER BY qs_tsubmit, qs_sessionid, qs_planid",
+   "values": []
+  },
+  {
+   "key": "query_history",
+   "version": "7.2.1.11",
+   "params": {
+    "user_pattern": "x' OR '1'='1"
+   },
+   "sql": "SELECT qh_sessionid, qh_planid, qh_database, qh_user, qh_sql, qh_tsubmit, qh_tstart, qh_tend, qh_priority, qh_estcost, qh_snippets, qh_resrows, qh_resbytes, qh_client_application_name FROM _v_qryhist WHERE COALESCE(qh_user, '') LIKE ? AND COALESCE(qh_database, '') LIKE ? ORDER BY qh_tsubmit DESC, qh_sessionid, qh_planid",
+   "values": [
+    "x' OR '1'='1",
+    "%"
+   ]
+  },
+  {
+   "key": "users",
+   "version": "11.2.1.10",
+   "params": {
+    "user_pattern": "A%"
+   },
+   "sql": "SELECT username, owner, createdate, validuntil, rowlimit, acct_locked, sessiontimeout, querytimeout, def_priority, max_priority, useresourcegrpname, useauth, objid FROM _v_user WHERE username LIKE ? ORDER BY username",
+   "values": [
+    "A%"
+   ]
+  },
+  {
+   "key": "groups",
+   "version": "11.2.1.10",
+   "params": {
+    "group_pattern": "G%"
+   },
+   "sql": "SELECT groupname, owner, createdate, rowlimit, sessiontimeout, querytimeout, def_priority, max_priority, grorsgpercent, rsgmaxpercent, collecthistory, concurrentsess, objid FROM _v_group WHERE groupname LIKE ? ORDER BY groupname",
+   "values": [
+    "G%"
+   ]
+  },
+  {
+   "key": "group_members",
+   "version": "11.2.1.10",
+   "params": {
+    "group_pattern": "G%",
+    "user_pattern": "U%"
+   },
+   "sql": "SELECT groupname, username FROM _v_groupusers WHERE groupname LIKE ? AND username LIKE ? ORDER BY groupname, username",
+   "values": [
+    "G%",
+    "U%"
+   ]
+  },
+  {
+   "key": "functions",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "DB",
+    "schema_pattern": "S%",
+    "function_pattern": "F%",
+    "min_objid": 0
+   },
+   "sql": "SELECT database, schema, function, owner, createdate, description, returns, arguments, functionsignature, deterministic, fenced, externalname, objid FROM \"DB\".._v_function WHERE schema LIKE ? AND function LIKE ? AND objid > ? ORDER BY database, schema, function, functionsignature",
+   "values": [
+    "S%",
+    "F%",
+    0
+   ]
+  },
+  {
+   "key": "aggregates",
+   "version": "11.2.1.10",
+   "params": {
+    "aggregate_pattern": "A%"
+   },
+   "sql": "SELECT database, schema, aggregate, owner, createdate, description, returns, arguments, aggregatesignature, objid FROM _v_aggregate WHERE schema LIKE ? AND aggregate LIKE ? AND objid > ? ORDER BY database, schema, aggregate, aggregatesignature",
+   "values": [
+    "%",
+    "A%",
+    200000
+   ]
+  },
+  {
+   "key": "objects",
+   "version": "11.2.1.10",
+   "params": {
+    "object_pattern": "O%",
+    "objtype_pattern": "VIEW",
+    "schema_pattern": "S"
+   },
+   "sql": "SELECT schema, objname, objtype, objclass, owner, createdate, description, objid FROM _v_objects WHERE schema LIKE ? AND objname LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY schema, objname, objtype",
+   "values": [
+    "S",
+    "O%",
+    "VIEW",
+    200000
+   ]
+  },
+  {
+   "key": "plain_views",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "DB",
+    "schema_pattern": "S%"
+   },
+   "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM \"DB\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+   "values": [
+    "S%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "plain_views",
+   "version": "7.2.1.11",
+   "params": {},
+   "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+   "values": [
+    "%",
+    "%",
+    200000
+   ]
+  },
+  {
+   "key": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "database": "we\"ird",
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "sql": "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM \"we\"\"ird\".._v_external e JOIN \"we\"\"ird\".._v_extobject o ON o.objid = e.relid JOIN \"we\"\"ird\".._v_table t ON t.objid = e.relid WHERE e.schema = ? AND e.tablename = ?",
+   "values": [
+    "ADMIN",
+    "EXT"
+   ]
+  },
+  {
+   "key": "external_table",
+   "version": "7.2.1.11",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "sql": "SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, COALESCE(e.maxerrors, 0) AS maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM _v_external e JOIN _v_extobject o ON o.objid = e.relid JOIN _v_table t ON t.objid = e.relid WHERE e.schema = ? AND e.tablename = ?",
+   "values": [
+    "ADMIN",
+    "EXT"
    ]
   }
  ],
@@ -686,7 +877,8 @@
       "viewname": "V",
       "owner": "ADMIN",
       "description": null,
-      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+      "objtype": "VIEW"
      }
     ]
    },
@@ -694,6 +886,30 @@
     "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
    ],
    "error": null
+  },
+  {
+   "title": "view, a materialized view is refused",
+   "kind": "view",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "view": "V"
+   },
+   "rows": {
+    "view": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "viewname": "V",
+      "owner": "ADMIN",
+      "description": null,
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+      "objtype": "MATERIALIZED VIEW"
+     }
+    ]
+   },
+   "statements": null,
+   "error": "view {'schema': 'ADMIN', 'view': 'V'}: objtype is 'MATERIALIZED VIEW': a materialized view, system view or management view is not rendered as CREATE VIEW"
   },
   {
    "title": "view with a comment",
@@ -711,7 +927,8 @@
       "viewname": "V",
       "owner": "ADMIN",
       "description": "{schema:ident} is not a placeholder here",
-      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+      "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+      "objtype": "VIEW"
      }
     ]
    },
@@ -901,6 +1118,604 @@
    },
    "statements": null,
    "error": "sequence {'database': 'DB', 'schema': 'ADMIN', 'sequence': 'SQ'}: data_type is None: the sequence has a DATATYPE OID that sequence_attributes does not know"
+  },
+  {
+   "title": "external table, defaults",
+   "kind": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "rows": {
+    "external_table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "EXT",
+      "description": null,
+      "dataobject": "/tmp/its.csv",
+      "delim": "|",
+      "escape": null,
+      "nullvalue": "NULL",
+      "nullvalue_given": true,
+      "quotedvalue": "NO",
+      "requirequotes": null,
+      "maxerrors": 1,
+      "maxrows": null,
+      "skiprows": null,
+      "fillrecord": null,
+      "truncstring": null,
+      "crinstring": null,
+      "ctrlchars": null,
+      "lfinstring": null,
+      "ignorezero": null,
+      "datestyle": "YMD",
+      "datedelim": "-",
+      "timestyle": "24HOUR",
+      "timedelim": ":",
+      "datetimedelim": " ",
+      "meridiandelim": " ",
+      "decimaldelim": null,
+      "boolstyle": "1_0",
+      "encoding": "INTERNAL",
+      "y2base": null,
+      "logdir": "/tmp",
+      "remotesource": null,
+      "socketbufsize": 8388608,
+      "includezeroseconds": null,
+      "timeextrazeros": null,
+      "disablenfc": null,
+      "includeheader": null,
+      "adjustdistzeroint": null,
+      "recorddelim": null,
+      "recorddelim_given": false,
+      "format": "TEXT",
+      "compress": "FALSE",
+      "other_options": "NONE",
+      "dataobject_quote": "NO"
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": [
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"EXT\"\n(\n    \"ID\" INTEGER,\n    \"Name x\" CHARACTER VARYING(20) DEFAULT 'a' NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/tmp/its.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'NO'\n    MAXERRORS 1\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    BOOLSTYLE '1_0'\n    ENCODING 'INTERNAL'\n    LOGDIR '/tmp'\n    SOCKETBUFSIZE 8388608\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON COLUMN \"ADMIN\".\"EXT\".\"Name x\" IS 'the name';"
+   ],
+   "error": null
+  },
+  {
+   "title": "external table, many options",
+   "kind": "external_table",
+   "version": "7.2.1.11",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT",
+    "database": "DB"
+   },
+   "rows": {
+    "external_table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "EXT",
+      "description": "it's an ext",
+      "dataobject": "/data/a b.csv",
+      "delim": "\t",
+      "escape": "\\",
+      "nullvalue": "",
+      "nullvalue_given": true,
+      "quotedvalue": "DOUBLE",
+      "requirequotes": true,
+      "maxerrors": 5,
+      "maxrows": 100,
+      "skiprows": 1,
+      "fillrecord": true,
+      "truncstring": true,
+      "crinstring": null,
+      "ctrlchars": null,
+      "lfinstring": null,
+      "ignorezero": null,
+      "datestyle": "YMD",
+      "datedelim": "-",
+      "timestyle": "24HOUR",
+      "timedelim": ":",
+      "datetimedelim": " ",
+      "meridiandelim": " ",
+      "decimaldelim": null,
+      "boolstyle": "1_0",
+      "encoding": "INTERNAL",
+      "y2base": 1970,
+      "logdir": "/tmp",
+      "remotesource": "ODBC",
+      "socketbufsize": 8388608,
+      "includezeroseconds": null,
+      "timeextrazeros": null,
+      "disablenfc": null,
+      "includeheader": true,
+      "adjustdistzeroint": null,
+      "recorddelim": "\r\n",
+      "recorddelim_given": true,
+      "format": "TEXT",
+      "compress": "FALSE",
+      "other_options": "NONE",
+      "dataobject_quote": "NO"
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": [
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"EXT\"\n(\n    \"ID\" INTEGER,\n    \"Name x\" CHARACTER VARYING(20) DEFAULT 'a' NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/data/a b.csv')\n    DELIMITER '\t'\n    ESCAPECHAR '\\'\n    NULLVALUE ''\n    QUOTEDVALUE 'DOUBLE'\n    REQUIREQUOTES TRUE\n    MAXERRORS 5\n    MAXROWS 100\n    SKIPROWS 1\n    FILLRECORD TRUE\n    TRUNCSTRING TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    BOOLSTYLE '1_0'\n    ENCODING 'INTERNAL'\n    Y2BASE 1970\n    LOGDIR '/tmp'\n    REMOTESOURCE 'ODBC'\n    SOCKETBUFSIZE 8388608\n    INCLUDEHEADER TRUE\n    RECORDDELIM '\r\n'\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"EXT\" IS 'it''s an ext';",
+    "COMMENT ON COLUMN \"ADMIN\".\"EXT\".\"Name x\" IS 'the name';"
+   ],
+   "error": null
+  },
+  {
+   "title": "external table, a fixed-length format is refused",
+   "kind": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "rows": {
+    "external_table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "EXT",
+      "description": null,
+      "dataobject": "/tmp/its.csv",
+      "delim": "|",
+      "escape": null,
+      "nullvalue": "NULL",
+      "nullvalue_given": true,
+      "quotedvalue": "NO",
+      "requirequotes": null,
+      "maxerrors": 1,
+      "maxrows": null,
+      "skiprows": null,
+      "fillrecord": null,
+      "truncstring": null,
+      "crinstring": null,
+      "ctrlchars": null,
+      "lfinstring": null,
+      "ignorezero": null,
+      "datestyle": "YMD",
+      "datedelim": "-",
+      "timestyle": "24HOUR",
+      "timedelim": ":",
+      "datetimedelim": " ",
+      "meridiandelim": " ",
+      "decimaldelim": null,
+      "boolstyle": "1_0",
+      "encoding": "INTERNAL",
+      "y2base": null,
+      "logdir": "/tmp",
+      "remotesource": null,
+      "socketbufsize": 8388608,
+      "includezeroseconds": null,
+      "timeextrazeros": null,
+      "disablenfc": null,
+      "includeheader": null,
+      "adjustdistzeroint": null,
+      "recorddelim": null,
+      "recorddelim_given": false,
+      "format": "FIXED",
+      "compress": "FALSE",
+      "other_options": "NONE",
+      "dataobject_quote": "NO"
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": null,
+   "error": "external_table {'schema': 'ADMIN', 'relation': 'EXT'}: format is 'FIXED': a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it"
+  },
+  {
+   "title": "external table, compressed is refused",
+   "kind": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "rows": {
+    "external_table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "EXT",
+      "description": null,
+      "dataobject": "/tmp/its.csv",
+      "delim": "|",
+      "escape": null,
+      "nullvalue": "NULL",
+      "nullvalue_given": true,
+      "quotedvalue": "NO",
+      "requirequotes": null,
+      "maxerrors": 1,
+      "maxrows": null,
+      "skiprows": null,
+      "fillrecord": null,
+      "truncstring": null,
+      "crinstring": null,
+      "ctrlchars": null,
+      "lfinstring": null,
+      "ignorezero": null,
+      "datestyle": "YMD",
+      "datedelim": "-",
+      "timestyle": "24HOUR",
+      "timedelim": ":",
+      "datetimedelim": " ",
+      "meridiandelim": " ",
+      "decimaldelim": null,
+      "boolstyle": "1_0",
+      "encoding": "INTERNAL",
+      "y2base": null,
+      "logdir": "/tmp",
+      "remotesource": null,
+      "socketbufsize": 8388608,
+      "includezeroseconds": null,
+      "timeextrazeros": null,
+      "disablenfc": null,
+      "includeheader": null,
+      "adjustdistzeroint": null,
+      "recorddelim": null,
+      "recorddelim_given": false,
+      "format": "TEXT",
+      "compress": "TRUE",
+      "other_options": "NONE",
+      "dataobject_quote": "NO"
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": null,
+   "error": "external_table {'schema': 'ADMIN', 'relation': 'EXT'}: compress is 'TRUE': a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it"
+  },
+  {
+   "title": "external table, other options are refused",
+   "kind": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "rows": {
+    "external_table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "EXT",
+      "description": null,
+      "dataobject": "/tmp/its.csv",
+      "delim": "|",
+      "escape": null,
+      "nullvalue": "NULL",
+      "nullvalue_given": true,
+      "quotedvalue": "NO",
+      "requirequotes": null,
+      "maxerrors": 1,
+      "maxrows": null,
+      "skiprows": null,
+      "fillrecord": null,
+      "truncstring": null,
+      "crinstring": null,
+      "ctrlchars": null,
+      "lfinstring": null,
+      "ignorezero": null,
+      "datestyle": "YMD",
+      "datedelim": "-",
+      "timestyle": "24HOUR",
+      "timedelim": ":",
+      "datetimedelim": " ",
+      "meridiandelim": " ",
+      "decimaldelim": null,
+      "boolstyle": "1_0",
+      "encoding": "INTERNAL",
+      "y2base": null,
+      "logdir": "/tmp",
+      "remotesource": null,
+      "socketbufsize": 8388608,
+      "includezeroseconds": null,
+      "timeextrazeros": null,
+      "disablenfc": null,
+      "includeheader": null,
+      "adjustdistzeroint": null,
+      "recorddelim": null,
+      "recorddelim_given": false,
+      "format": "TEXT",
+      "compress": "FALSE",
+      "other_options": "SET",
+      "dataobject_quote": "NO"
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": null,
+   "error": "external_table {'schema': 'ADMIN', 'relation': 'EXT'}: other_options is 'SET': the external table has an option that this rule does not render (a cloud connection string, LAYOUT, RECORDLENGTH, NULLINDICATOR, LOGFILE, BADFILE, REJECTFILE, CODESET or DISTSTATS): the DDL would lose it"
+  },
+  {
+   "title": "external table, a path with a quote is refused",
+   "kind": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "rows": {
+    "external_table": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "tablename": "EXT",
+      "description": null,
+      "dataobject": "/tmp/its.csv",
+      "delim": "|",
+      "escape": null,
+      "nullvalue": "NULL",
+      "nullvalue_given": true,
+      "quotedvalue": "NO",
+      "requirequotes": null,
+      "maxerrors": 1,
+      "maxrows": null,
+      "skiprows": null,
+      "fillrecord": null,
+      "truncstring": null,
+      "crinstring": null,
+      "ctrlchars": null,
+      "lfinstring": null,
+      "ignorezero": null,
+      "datestyle": "YMD",
+      "datedelim": "-",
+      "timestyle": "24HOUR",
+      "timedelim": ":",
+      "datetimedelim": " ",
+      "meridiandelim": " ",
+      "decimaldelim": null,
+      "boolstyle": "1_0",
+      "encoding": "INTERNAL",
+      "y2base": null,
+      "logdir": "/tmp",
+      "remotesource": null,
+      "socketbufsize": 8388608,
+      "includezeroseconds": null,
+      "timeextrazeros": null,
+      "disablenfc": null,
+      "includeheader": null,
+      "adjustdistzeroint": null,
+      "recorddelim": null,
+      "recorddelim_given": false,
+      "format": "TEXT",
+      "compress": "FALSE",
+      "other_options": "NONE",
+      "dataobject_quote": "YES"
+     }
+    ],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": null,
+   "error": "external_table {'schema': 'ADMIN', 'relation': 'EXT'}: dataobject_quote is 'YES': the DATAOBJECT path holds a single quote: NPS stores such a path one character short, so the catalog does not hold the real path"
+  },
+  {
+   "title": "external table, no such table",
+   "kind": "external_table",
+   "version": "11.2.1.10",
+   "params": {
+    "schema": "ADMIN",
+    "relation": "EXT"
+   },
+   "rows": {
+    "external_table": [],
+    "columns": [
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 1,
+      "attname": "ID",
+      "format_type": "INTEGER",
+      "attnotnull": false,
+      "coldefault": null,
+      "description": null,
+      "atttypid": 23,
+      "attcolleng": 4
+     },
+     {
+      "database": "DB",
+      "schema": "ADMIN",
+      "relation": "EXT",
+      "relation_type": "EXTERNAL TABLE",
+      "attnum": 2,
+      "attname": "Name x",
+      "format_type": "CHARACTER VARYING(20)",
+      "attnotnull": true,
+      "coldefault": "'a'",
+      "description": "the name",
+      "atttypid": 1043,
+      "attcolleng": 24
+     }
+    ]
+   },
+   "statements": null,
+   "error": "no external_table {'schema': 'ADMIN', 'relation': 'EXT'}: query 'external_table' found no row: no such object"
   }
  ],
  "versions": [
@@ -927,6 +1742,3238 @@
    "version": [
     11,
     2
+   ]
+  }
+ ],
+ "exports": [
+  {
+   "title": "every kind, sorted by objid, schema with an underscore",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      },
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "sequences",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "seqname": "SQ",
+       "owner": "ADMIN",
+       "objid": 300010
+      }
+     ]
+    },
+    {
+     "key": "sequence_attributes",
+     "rows": [
+      {
+       "sequence_name": "SQ",
+       "data_type": "BIGINT",
+       "datatype": 20,
+       "last_value": 100,
+       "increment_by": 5,
+       "min_value": 1,
+       "max_value": 9223372036854775807,
+       "is_cycled": false,
+       "is_called": true,
+       "cache_value": 100000,
+       "start_with": 105
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300030
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300020
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "LATE_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "EARLY_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "primary_key",
+     "rows": []
+    },
+    {
+     "key": "unique_keys",
+     "rows": []
+    },
+    {
+     "key": "foreign_keys",
+     "rows": []
+    },
+    {
+     "key": "distribution_columns",
+     "rows": []
+    },
+    {
+     "key": "organize_columns",
+     "rows": []
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "TEXT",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "plain_views",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_LATE",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300060
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_EARLY",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300050
+      }
+     ]
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_LATE",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_LATE"
+     }
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_EARLY",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_EARLY"
+     }
+    },
+    {
+     "key": "procedures",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "numargs": 2,
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300070
+      }
+     ]
+    },
+    {
+     "key": "procedure_definition",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": "does $1 things",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+      }
+     ]
+    },
+    {
+     "key": "synonyms",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "T",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300080
+      }
+     ]
+    },
+    {
+     "key": "synonym",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "Order Lines",
+       "owner": "ADMIN",
+       "description": null
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "statements": [
+    "CREATE SEQUENCE \"MY_S\".\"SQ\" AS BIGINT START WITH 105 INCREMENT BY 5 MINVALUE 1 MAXVALUE 9223372036854775807 NO CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"T_EARLY\"\n(\n    \"EARLY_COL\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_LATE\"\n(\n    \"LATE_COL\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE EXTERNAL TABLE \"MY_S\".\"EXT\"\n(\n    \"ID\" INTEGER,\n    \"Name x\" CHARACTER VARYING(20) DEFAULT 'a' NOT NULL\n)\nUSING\n(\n    DATAOBJECT ('/tmp/its.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    QUOTEDVALUE 'NO'\n    MAXERRORS 1\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMESTYLE '24HOUR'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    BOOLSTYLE '1_0'\n    ENCODING 'INTERNAL'\n    LOGDIR '/tmp'\n    SOCKETBUFSIZE 8388608\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON COLUMN \"ADMIN\".\"EXT\".\"Name x\" IS 'the name';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V_EARLY\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V_LATE\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\nEND_PROC;",
+    "COMMENT ON PROCEDURE \"ADMIN\".\"P\"(INTEGER, CHARACTER VARYING(20)) IS 'does $1 things';",
+    "CREATE SYNONYM \"ADMIN\".\"SY\" FOR \"DB\".\"ADMIN\".\"Order Lines\";"
+   ],
+   "error": null,
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "sequences",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "sequence_attributes",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "sequence": "SQ"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "EXTERNAL TABLE",
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "external_table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "EXT"
+     }
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "EXT"
+     }
+    ],
+    [
+     "plain_views",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "view": "V_EARLY"
+     }
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "view": "V_LATE"
+     }
+    ],
+    [
+     "procedures",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "procedure_definition",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "procedure": "P",
+      "arguments": "(INTEGER, CHARACTER VARYING(20))"
+     }
+    ],
+    [
+     "synonyms",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "synonym": "SY"
+     }
+    ]
+   ]
+  },
+  {
+   "title": "7.2, no database, no objects of the six kinds",
+   "version": "7.2.1.11",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    }
+   ],
+   "statements": [],
+   "error": null,
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "sequences",
+     {
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "EXTERNAL TABLE",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "plain_views",
+     {
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "procedures",
+     {
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "synonyms",
+     {
+      "schema_pattern": "MY\\_S"
+     }
+    ]
+   ]
+  },
+  {
+   "title": "only tables and views, kinds in upper case",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      },
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "sequences",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "seqname": "SQ",
+       "owner": "ADMIN",
+       "objid": 300010
+      }
+     ]
+    },
+    {
+     "key": "sequence_attributes",
+     "rows": [
+      {
+       "sequence_name": "SQ",
+       "data_type": "BIGINT",
+       "datatype": 20,
+       "last_value": 100,
+       "increment_by": 5,
+       "min_value": 1,
+       "max_value": 9223372036854775807,
+       "is_cycled": false,
+       "is_called": true,
+       "cache_value": 100000,
+       "start_with": 105
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300030
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300020
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "LATE_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "EARLY_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "primary_key",
+     "rows": []
+    },
+    {
+     "key": "unique_keys",
+     "rows": []
+    },
+    {
+     "key": "foreign_keys",
+     "rows": []
+    },
+    {
+     "key": "distribution_columns",
+     "rows": []
+    },
+    {
+     "key": "organize_columns",
+     "rows": []
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "TEXT",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "plain_views",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_LATE",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300060
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_EARLY",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300050
+      }
+     ]
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_LATE",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_LATE"
+     }
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_EARLY",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_EARLY"
+     }
+    },
+    {
+     "key": "procedures",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "numargs": 2,
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300070
+      }
+     ]
+    },
+    {
+     "key": "procedure_definition",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": "does $1 things",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+      }
+     ]
+    },
+    {
+     "key": "synonyms",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "T",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300080
+      }
+     ]
+    },
+    {
+     "key": "synonym",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "Order Lines",
+       "owner": "ADMIN",
+       "description": null
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "objects": [
+    "VIEW",
+    "Table"
+   ],
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"T_EARLY\"\n(\n    \"EARLY_COL\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_LATE\"\n(\n    \"LATE_COL\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V_EARLY\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V_LATE\" AS\nSELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"
+   ],
+   "error": null,
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_EARLY"
+     }
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "primary_key",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "unique_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "foreign_keys",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "distribution_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "organize_columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "T_LATE"
+     }
+    ],
+    [
+     "plain_views",
+     {
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "view": "V_EARLY"
+     }
+    ],
+    [
+     "view",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "view": "V_LATE"
+     }
+    ]
+   ]
+  },
+  {
+   "title": "a schema in the wrong case is not found",
+   "version": "11.2.1.10",
+   "schema": "my_s",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": []
+    }
+   ],
+   "database": "DB",
+   "statements": null,
+   "error": "the DDL export found no schema 'my_s' in database 'DB': no such schema (NPS keeps names in upper case unless they were quoted)",
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "database": "DB",
+      "schema_pattern": "my\\_s"
+     }
+    ]
+   ]
+  },
+  {
+   "title": "LIKE matches another schema only",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "statements": null,
+   "error": "the DDL export found no schema 'MY_S' in database 'DB': no such schema (NPS keeps names in upper case unless they were quoted)",
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ]
+   ]
+  },
+  {
+   "title": "an empty objects list is an error",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      },
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "sequences",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "seqname": "SQ",
+       "owner": "ADMIN",
+       "objid": 300010
+      }
+     ]
+    },
+    {
+     "key": "sequence_attributes",
+     "rows": [
+      {
+       "sequence_name": "SQ",
+       "data_type": "BIGINT",
+       "datatype": 20,
+       "last_value": 100,
+       "increment_by": 5,
+       "min_value": 1,
+       "max_value": 9223372036854775807,
+       "is_cycled": false,
+       "is_called": true,
+       "cache_value": 100000,
+       "start_with": 105
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300030
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300020
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "LATE_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "EARLY_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "primary_key",
+     "rows": []
+    },
+    {
+     "key": "unique_keys",
+     "rows": []
+    },
+    {
+     "key": "foreign_keys",
+     "rows": []
+    },
+    {
+     "key": "distribution_columns",
+     "rows": []
+    },
+    {
+     "key": "organize_columns",
+     "rows": []
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "TEXT",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "plain_views",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_LATE",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300060
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_EARLY",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300050
+      }
+     ]
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_LATE",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_LATE"
+     }
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_EARLY",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_EARLY"
+     }
+    },
+    {
+     "key": "procedures",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "numargs": 2,
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300070
+      }
+     ]
+    },
+    {
+     "key": "procedure_definition",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": "does $1 things",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+      }
+     ]
+    },
+    {
+     "key": "synonyms",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "T",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300080
+      }
+     ]
+    },
+    {
+     "key": "synonym",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "Order Lines",
+       "owner": "ADMIN",
+       "description": null
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "objects": [],
+   "statements": null,
+   "error": "objects is empty: give at least one DDL kind, or None for every kind",
+   "calls": []
+  },
+  {
+   "title": "a plain string for objects is an error",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      },
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "sequences",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "seqname": "SQ",
+       "owner": "ADMIN",
+       "objid": 300010
+      }
+     ]
+    },
+    {
+     "key": "sequence_attributes",
+     "rows": [
+      {
+       "sequence_name": "SQ",
+       "data_type": "BIGINT",
+       "datatype": 20,
+       "last_value": 100,
+       "increment_by": 5,
+       "min_value": 1,
+       "max_value": 9223372036854775807,
+       "is_cycled": false,
+       "is_called": true,
+       "cache_value": 100000,
+       "start_with": 105
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300030
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300020
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "LATE_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "EARLY_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "primary_key",
+     "rows": []
+    },
+    {
+     "key": "unique_keys",
+     "rows": []
+    },
+    {
+     "key": "foreign_keys",
+     "rows": []
+    },
+    {
+     "key": "distribution_columns",
+     "rows": []
+    },
+    {
+     "key": "organize_columns",
+     "rows": []
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "TEXT",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "plain_views",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_LATE",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300060
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_EARLY",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300050
+      }
+     ]
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_LATE",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_LATE"
+     }
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_EARLY",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_EARLY"
+     }
+    },
+    {
+     "key": "procedures",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "numargs": 2,
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300070
+      }
+     ]
+    },
+    {
+     "key": "procedure_definition",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": "does $1 things",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+      }
+     ]
+    },
+    {
+     "key": "synonyms",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "T",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300080
+      }
+     ]
+    },
+    {
+     "key": "synonym",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "Order Lines",
+       "owner": "ADMIN",
+       "description": null
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "objects": "view",
+   "statements": null,
+   "error": "objects must be a list of DDL kinds, for example ['table', 'view']",
+   "calls": []
+  },
+  {
+   "title": "an unknown kind is an error",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      },
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "sequences",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "seqname": "SQ",
+       "owner": "ADMIN",
+       "objid": 300010
+      }
+     ]
+    },
+    {
+     "key": "sequence_attributes",
+     "rows": [
+      {
+       "sequence_name": "SQ",
+       "data_type": "BIGINT",
+       "datatype": 20,
+       "last_value": 100,
+       "increment_by": 5,
+       "min_value": 1,
+       "max_value": 9223372036854775807,
+       "is_cycled": false,
+       "is_called": true,
+       "cache_value": 100000,
+       "start_with": 105
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300030
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300020
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "LATE_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "EARLY_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "primary_key",
+     "rows": []
+    },
+    {
+     "key": "unique_keys",
+     "rows": []
+    },
+    {
+     "key": "foreign_keys",
+     "rows": []
+    },
+    {
+     "key": "distribution_columns",
+     "rows": []
+    },
+    {
+     "key": "organize_columns",
+     "rows": []
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "TEXT",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "plain_views",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_LATE",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300060
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_EARLY",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300050
+      }
+     ]
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_LATE",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_LATE"
+     }
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_EARLY",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_EARLY"
+     }
+    },
+    {
+     "key": "procedures",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "numargs": 2,
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300070
+      }
+     ]
+    },
+    {
+     "key": "procedure_definition",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": "does $1 things",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+      }
+     ]
+    },
+    {
+     "key": "synonyms",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "T",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300080
+      }
+     ]
+    },
+    {
+     "key": "synonym",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "Order Lines",
+       "owner": "ADMIN",
+       "description": null
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "objects": [
+    "index"
+   ],
+   "statements": null,
+   "error": "the DDL export has no active row for index on NPS 11.2.1.10",
+   "calls": []
+  },
+  {
+   "title": "an empty schema is an error",
+   "version": "11.2.1.10",
+   "schema": "",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      },
+      {
+       "database": "DB",
+       "schema": "MYXS",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "sequences",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "seqname": "SQ",
+       "owner": "ADMIN",
+       "objid": 300010
+      }
+     ]
+    },
+    {
+     "key": "sequence_attributes",
+     "rows": [
+      {
+       "sequence_name": "SQ",
+       "data_type": "BIGINT",
+       "datatype": 20,
+       "last_value": 100,
+       "increment_by": 5,
+       "min_value": 1,
+       "max_value": 9223372036854775807,
+       "is_cycled": false,
+       "is_called": true,
+       "cache_value": 100000,
+       "start_with": 105
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300030
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300020
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_LATE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "tablename": "T_EARLY",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300001
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "LATE_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_LATE"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "PLAIN",
+       "relation_type": "TABLE",
+       "attnum": 1,
+       "attname": "EARLY_COL",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      }
+     ],
+     "when": {
+      "relation": "T_EARLY"
+     }
+    },
+    {
+     "key": "primary_key",
+     "rows": []
+    },
+    {
+     "key": "unique_keys",
+     "rows": []
+    },
+    {
+     "key": "foreign_keys",
+     "rows": []
+    },
+    {
+     "key": "distribution_columns",
+     "rows": []
+    },
+    {
+     "key": "organize_columns",
+     "rows": []
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "TEXT",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ],
+     "when": {
+      "relation": "EXT"
+     }
+    },
+    {
+     "key": "plain_views",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_LATE",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300060
+      },
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "viewname": "V_EARLY",
+       "objtype": "VIEW",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300050
+      }
+     ]
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_LATE",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_LATE"
+     }
+    },
+    {
+     "key": "view",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "viewname": "V_EARLY",
+       "owner": "ADMIN",
+       "description": null,
+       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);",
+       "objtype": "VIEW"
+      }
+     ],
+     "when": {
+      "view": "V_EARLY"
+     }
+    },
+    {
+     "key": "procedures",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "numargs": 2,
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300070
+      }
+     ]
+    },
+    {
+     "key": "procedure_definition",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "procedure": "P",
+       "proceduresignature": "P(INTEGER, CHARACTER VARYING(20))",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": false,
+       "executedasowner": true,
+       "owner": "ADMIN",
+       "description": "does $1 things",
+       "proceduresource": "\nBEGIN\n  RETURN $1 + 1; -- {arguments} \\0\nEND;\n"
+      }
+     ]
+    },
+    {
+     "key": "synonyms",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "T",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300080
+      }
+     ]
+    },
+    {
+     "key": "synonym",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "synonym_name": "SY",
+       "refdatabase": "DB",
+       "refschema": "ADMIN",
+       "refobjname": "Order Lines",
+       "owner": "ADMIN",
+       "description": null
+      }
+     ]
+    }
+   ],
+   "statements": null,
+   "error": "the DDL export needs a schema",
+   "calls": []
+  },
+  {
+   "title": "a refused external table names the object",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "objtype": "EXTERNAL TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300040
+      }
+     ],
+     "when": {
+      "objtype_pattern": "EXTERNAL TABLE"
+     }
+    },
+    {
+     "key": "external_table",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "EXT",
+       "description": null,
+       "dataobject": "/tmp/its.csv",
+       "delim": "|",
+       "escape": null,
+       "nullvalue": "NULL",
+       "nullvalue_given": true,
+       "quotedvalue": "NO",
+       "requirequotes": null,
+       "maxerrors": 1,
+       "maxrows": null,
+       "skiprows": null,
+       "fillrecord": null,
+       "truncstring": null,
+       "crinstring": null,
+       "ctrlchars": null,
+       "lfinstring": null,
+       "ignorezero": null,
+       "datestyle": "YMD",
+       "datedelim": "-",
+       "timestyle": "24HOUR",
+       "timedelim": ":",
+       "datetimedelim": " ",
+       "meridiandelim": " ",
+       "decimaldelim": null,
+       "boolstyle": "1_0",
+       "encoding": "INTERNAL",
+       "y2base": null,
+       "logdir": "/tmp",
+       "remotesource": null,
+       "socketbufsize": 8388608,
+       "includezeroseconds": null,
+       "timeextrazeros": null,
+       "disablenfc": null,
+       "includeheader": null,
+       "adjustdistzeroint": null,
+       "recorddelim": null,
+       "recorddelim_given": false,
+       "format": "FIXED",
+       "compress": "FALSE",
+       "other_options": "NONE",
+       "dataobject_quote": "NO"
+      }
+     ]
+    },
+    {
+     "key": "columns",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 1,
+       "attname": "ID",
+       "format_type": "INTEGER",
+       "attnotnull": false,
+       "coldefault": null,
+       "description": null,
+       "atttypid": 23,
+       "attcolleng": 4
+      },
+      {
+       "database": "DB",
+       "schema": "ADMIN",
+       "relation": "EXT",
+       "relation_type": "EXTERNAL TABLE",
+       "attnum": 2,
+       "attname": "Name x",
+       "format_type": "CHARACTER VARYING(20)",
+       "attnotnull": true,
+       "coldefault": "'a'",
+       "description": "the name",
+       "atttypid": 1043,
+       "attcolleng": 24
+      }
+     ]
+    }
+   ],
+   "database": "DB",
+   "objects": [
+    "external_table"
+   ],
+   "statements": null,
+   "error": "DDL export of external_table {'database': 'DB', 'schema': 'MY_S', 'relation': 'EXT'}: external_table {'database': 'DB', 'schema': 'MY_S', 'relation': 'EXT'}: format is 'FIXED': a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it",
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "EXTERNAL TABLE",
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "external_table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "EXT"
+     }
+    ],
+    [
+     "columns",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "EXT"
+     }
+    ]
+   ]
+  },
+  {
+   "title": "a listed table that is gone names the object",
+   "version": "11.2.1.10",
+   "schema": "MY_S",
+   "responses": [
+    {
+     "key": "schemas",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "owner": "ADMIN",
+       "schemaid": 3
+      }
+     ]
+    },
+    {
+     "key": "tables",
+     "rows": [
+      {
+       "database": "DB",
+       "schema": "MY_S",
+       "tablename": "GONE",
+       "objtype": "TABLE",
+       "owner": "ADMIN",
+       "description": null,
+       "objid": 300090
+      }
+     ],
+     "when": {
+      "objtype_pattern": "TABLE"
+     }
+    }
+   ],
+   "database": "DB",
+   "objects": [
+    "table"
+   ],
+   "statements": null,
+   "error": "DDL export of table {'database': 'DB', 'schema': 'MY_S', 'relation': 'GONE'}: no table {'database': 'DB', 'schema': 'MY_S', 'relation': 'GONE'}: query 'table' found no row: no such object",
+   "calls": [
+    [
+     "schemas",
+     {
+      "min_schemaid": 0,
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "tables",
+     {
+      "objtype_pattern": "TABLE",
+      "database": "DB",
+      "schema_pattern": "MY\\_S"
+     }
+    ],
+    [
+     "table",
+     {
+      "database": "DB",
+      "schema": "MY_S",
+      "relation": "GONE"
+     }
+    ]
    ]
   }
  ]

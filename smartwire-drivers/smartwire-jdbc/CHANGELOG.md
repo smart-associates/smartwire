@@ -1,5 +1,94 @@
 # smartwire-jdbc changelog
 
+## 0.2.15 (December 2026)
+
+- **Added: the batch fast path is automatic.** A `PreparedStatement` batch of
+  a plain `INSERT ... VALUES (?, ...)` with 1000 rows or more loads through one
+  external table. New properties: `batchLoad` (default `true`) and
+  `batchLoadThreshold` (default 1000). `batchExternalTable=true` stays as the
+  old name for a threshold of 1. Every value the fast path cannot store exactly
+  still runs the row-by-row loop. Measured, 5000 rows in one transaction on
+  NPS 11.2: 62 s loop, 1.4 s fast path.
+
+- **Fixed: bulk load rules 8, 11, 14, 16, 18 and 19 of CATALOG-AND-LOAD.md
+  7.5.** An exception message of a load holds no part of a field value (no
+  year, no character, no server reason). The reader of `bulk-load.json`
+  refuses an unknown `type_rules` stat or template name and an unknown
+  `using_options` placeholder, on active rows only. The drain after an error
+  frame reads an `e` log file, an `x` parser abort and a late `l` file request
+  by their own layouts to `Z` (the late request gets the error frame). A load
+  that the driver fails after the INSERT ran, in the caller's open
+  transaction, marks the transaction failed: COMMIT throws and ROLLBACK works.
+- **Added: bulk load, `SmartWireLoad.loadRows` and `loadCsv`
+  (CATALOG-AND-LOAD.md section 7).** `conn.unwrap(SmartWireLoad.class)`
+  loads rows or a CSV file through one external-table INSERT from a private
+  temporary file. The count comes from the command tag. `maxErrors` sets the
+  number of bad rows that the load may leave out, and a load never drops a
+  row in silence. The rules come from `bulk-load.json` in the jar. Example:
+  `load.loadCsv("orders", Path.of("/data/orders.csv"))`. See the README
+  section "Bulk load".
+- **Fixed: a CR did not end a `--` comment in the SQL scanners
+  (CATALOG-AND-LOAD.md 5.1 rule 9).** NPS ends a `--` comment at the first
+  CR or LF. The driver scanners stopped only at LF. So a `?` or a `'` after
+  `--c\r` was read wrong: the placeholder count, the JDBC escapes, the
+  transaction keywords, the DATESTYLE check, the row limit and the
+  REMOTESOURCE rewrite. Now every scanner stops at CR or LF.
+- **Changed: a log file of the server that the driver cannot write is
+  discarded with a WARNING, also when the write fails after the open.**
+  Before, a failed write stopped the read of the answer.
+
+- **Changed: catalog names follow SQL (CATALOG-AND-LOAD.md 5.1).** Each named
+  method of `SmartWireCatalog` (the lists, `getExternalTable`, `getDdl`,
+  `getDdlStatements` and `exportDdl`) folds a plain name and a plain LIKE
+  pattern to the identifier case of the server. Example:
+  `cat.exportDdl("admin", null, null)` exports ADMIN, and
+  `cat.exportDdl("\"admin\"", null, null)` is 42704. A name in double
+  quotes keeps its case. Before, a lower-case name found nothing. New:
+  `getIdentifierCase()` and `foldName(name)`. `catalogQuery` and
+  `DatabaseMetaData` do not fold.
+- **Fixed: unsafe catalog text in DDL (#944).** A column default, a view
+  definition or a procedure body with a `;` outside a literal, text that
+  does not end, a final `--` comment, or `END_PROC` in a body is refused
+  with 0A000. A NULL in a field that the DDL needs as a name or a literal is
+  an error. Before, a NULL gave the name `"null"`.
+- **Added: `SmartWireSession.transaction(work)`, `SmartWireDataSource.setOnConnect`
+  and `SmartWireStatus.getStatusMessage()` (CATALOG-AND-LOAD.md section 6).**
+  See the README section "Transactions, onConnect and the command tag".
+- **Faster: SELECT * over many column types is 2.0 times faster.** On a real
+  appliance (1,500,160 rows of int, bigint, numeric, double, varchar,
+  nvarchar, date, timestamp and boolean) the read took 6.0 s, not 12.2 s, and
+  used 5.3 s of CPU, not 15.3 s. The cost was per-value work: `String.format`
+  for each date, time and timestamp, a regex and two new calendars for each
+  `getDate` and `getTimestamp`, and a `BigInteger` for each NUMERIC. A
+  narrow `SELECT id` was already at 3.1 s (the appliance rate) and does not
+  change. No returned value, type or error changed.
+- **Added: catalog lists, external-table DDL and the DDL export
+  (CATALOG-AND-LOAD.md sections 3 to 5).** `SmartWireCatalog` (from
+  `conn.unwrap(SmartWireCatalog.class)`) has new methods. Each list is an
+  in-memory `ResultSet` with the lower-case column names of
+  `catalog-queries.json`:
+  `getTableSizes`, `getSessions`, `getRunningQueries`, `getQueryHistory`,
+  `getUsers`, `getGroups`, `getGroupMembers`, `getFunctions`,
+  `getAggregates`, `getObjects`, `getPlainViews` and `getExternalTable`,
+  plus the generic
+  `catalogQuery(key, params)`. Example:
+  `cat.getQueryHistory("ETL%", null)`.
+- `getDdl("external_table", schema, name)` gives `CREATE EXTERNAL TABLE`
+  with every option of the catalog. A fixed-length or compressed external
+  table is 0A000.
+- `exportDdl(schema, database, objects)` gives the DDL of a whole schema in
+  the order of the file: sequences, tables, external tables, views,
+  procedures, synonyms. Functions, aggregates, libraries and materialized
+  views are not exported. A schema that does not exist is 42704. An
+  object that a rule refuses stops the export, and the error names it.
+  Example: `cat.exportDdl("ADMIN", null, List.of("table", "view"))`.
+- **Fixed: the close of a pooled handle gave HYT00 or no error at random
+  when `abort()` came during a failed cleanup.** Both sent the one
+  `connectionErrorOccurred` event, and `close()` threw only when its own
+  event went out first. Now `close()` always throws the error of its own
+  failed cleanup. It does not throw only when the connection was broken
+  before the close started. The event stays once only.
+
 ## 0.2.14 (December 2026)
 
 - No change of the driver code. The jar no longer holds a copy of `pom.xml` and `pom.properties` (`META-INF/maven`), so a change of a build plug-in version does not change the jar.

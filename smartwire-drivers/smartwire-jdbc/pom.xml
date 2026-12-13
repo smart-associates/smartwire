@@ -11,7 +11,7 @@
        Maven Central under the biz.smart-associates group. -->
   <groupId>biz.smart-associates</groupId>
   <artifactId>smartwire-jdbc</artifactId>
-  <version>0.2.14</version>
+  <version>0.2.15</version>
   <packaging>jar</packaging>
 
   <name>SmartWire JDBC driver for IBM Netezza and PureData System for Analytics</name>
@@ -302,6 +302,8 @@
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Batch184Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <java classname="biz.smartassociates.smartwire.jdbc.BatchLoadThresholdTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Commit249Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Float268Test"
@@ -351,10 +353,25 @@
                 <!-- #956: the reader of catalog-queries.json and the DDL reconstruction -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Ddl956Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md sections 3 to 5: catalog lists, external-table DDL, exportDdl -->
+                <java classname="biz.smartassociates.smartwire.jdbc.CatalogExtTest"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md batch B1: #944 raw catalog text, NULL placeholders, the name fold (5.1) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.CatalogB1Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md section 6: transaction(work), onConnect, getStatusMessage -->
+                <java classname="biz.smartassociates.smartwire.jdbc.SmallApiB1Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <!-- #1063: JSON, JSONB and JSONPATH read as UTF-8, else LATIN9 (9.11) -->
                 <java classname="biz.smartassociates.smartwire.jdbc.Json1063Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
                 <java classname="biz.smartassociates.smartwire.jdbc.Json1044Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md batch B2: a CR ends a '-' '-' comment in every SQL scanner (5.1 rule 9) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.CrLineEndB2Test"
+                      classpathref="maven.test.classpath" fork="true" failonerror="true"/>
+                <!-- CATALOG-AND-LOAD.md batch B2: bulk load loadRows / loadCsv against the fake server LoadNps (section 7) -->
+                <java classname="biz.smartassociates.smartwire.jdbc.BulkLoadB2Test"
                       classpathref="maven.test.classpath" fork="true" failonerror="true"/>
               </target>
             </configuration>

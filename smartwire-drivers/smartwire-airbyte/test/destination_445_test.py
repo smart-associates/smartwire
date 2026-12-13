@@ -12,12 +12,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "..", "smartwire-python-async"))
 sys.path.insert(0, HERE)
-from _fake_load import read_rows  # noqa: E402  (#992: the load file)
+import _fake_bulk  # noqa: E402  (the bulk load of smartwire_async, faked)
 from smartwire_airbyte import connector  # noqa: E402
 
 LOG = []
-LOADS = []
+_fake_bulk.install()
 EXISTING = set()
+COLUMNS = {}
 
 
 class _Res:
@@ -26,19 +27,20 @@ class _Res:
 
 
 class _Conn:
+    transaction_failed = False
+
     async def execute(self, sql):
         LOG.append(sql)
 
     async def query(self, sql):
         LOG.append(sql)
-        if " FROM EXTERNAL " in sql:
-            # #992: the rows of the load file, as NPS reads them.
-            LOADS.append(read_rows(sql))
-            return _Res([], len(LOADS[-1]))
-        return _Res([])
+        # INSERT ... SELECT from a stage: the row count of the last load.
+        return _Res([], len(_fake_bulk.LOADS[-1][1]) if _fake_bulk.LOADS else 0)
 
     async def query_params(self, sql, params):
         LOG.append((sql, params))
+        if "_v_relation_column" in sql:
+            return _Res([[c] for c in COLUMNS.get(params[0].upper(), ["a"])])
         if "_v_table" in sql:
             return _Res([["1"]] if params[0].upper() in EXISTING else [])
         return _Res([])
@@ -56,7 +58,7 @@ connector._connect = _fake_connect
 
 def write(props, records, mode="overwrite"):
     LOG.clear()
-    LOADS.clear()
+    _fake_bulk.reset()
     cat = {"streams": [{"stream": {"name": "s1", "json_schema": {"properties": props}},
                         "destination_sync_mode": mode}]}
     lines = io.StringIO("\n".join(json.dumps(r) if isinstance(r, dict) else r
@@ -72,8 +74,8 @@ def rec(data, stream="s1"):
 
 
 def inserts():
-    # #992: the rows that reached the table through the load files.
-    return [r for rows in LOADS for r in rows]
+    # The rows that reached load_rows, as text.
+    return [r for _, rows in _fake_bulk.LOADS for r in rows]
 
 
 S = {"type": ["null", "string"]}
@@ -115,7 +117,7 @@ assert rc == 0 and LOG[-1] == "COMMIT" and msgs[-1]["type"] == "STATE", (LOG, ms
 EXISTING.add("S1")
 rc, _ = write({"a": S}, [rec({"a": "x"})], mode="append")
 assert rc == 0 and not any(isinstance(x, str) and x.startswith(("DROP", "CREATE")) for x in LOG), LOG
-assert any(isinstance(x, str) and x.startswith('SELECT "a" FROM s1 LIMIT 0') for x in LOG), LOG
+assert any(isinstance(x, tuple) and "_v_relation_column" in x[0] for x in LOG), LOG
 rc, _ = write({"a": S}, [rec({"a": "x"})], mode="overwrite")
 assert any(isinstance(x, str) and x == "DROP TABLE s1" for x in LOG)
 rc, msgs = write({"a": S}, [rec({"a": "x"})], mode="append_dedup")

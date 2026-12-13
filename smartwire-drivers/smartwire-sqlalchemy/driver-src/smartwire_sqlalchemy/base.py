@@ -75,6 +75,18 @@ from sqlalchemy.types import TEXT
 # connector alike.
 from smartwire import catalog as _catalog
 
+# The dialect puts every stored name in double quotes before it calls a
+# named catalog function (see get_ddl_statements). Only a smartwire that
+# folds a plain name and keeps a quoted one (fold_name, from 0.2.14) reads
+# such a name right. An older smartwire reads the quotes as part of the
+# name, finds no object and reports "no such table" for a table that is
+# there. The pin in setup.py stops pip; this check stops a manual mix.
+if not hasattr(_catalog, "fold_name"):
+    raise ImportError(
+        "smartwire_sqlalchemy needs smartwire 0.2.14 or later (the "
+        "installed smartwire does not fold a plain catalog name): run "
+        "'pip install --upgrade \"smartwire>=0.2.14\"'")
+
 # Logging (Smart Associates fork): the upstream module called
 # logging.basicConfig(filename='smartwire_sqlalchemy.log') AT IMPORT TIME, writing to the
 # process CWD. Two processes importing smartwire_sqlalchemy then contend on the same file
@@ -1319,8 +1331,15 @@ class NetezzaDialect(default.DefaultDialect):
                 raise exc.NoSuchTableError(name)
             more["database"] = rows[0]["database"]
         adapter = _CatalogConnection(connection)
+        # The names above are as NPS stores them. A named catalog function
+        # folds a plain name, so double quotes keep the stored case.
+        quote = _catalog.quote_identifier
+        more = dict(more)
+        if more.get("database") is not None:
+            more["database"] = quote(more["database"])
         try:
-            return _catalog.ddl_statements(adapter, kind, name, schema, **more)
+            return _catalog.ddl_statements(
+                adapter, kind, quote(name), quote(schema), **more)
         except _catalog.ObjectNotFoundError:
             raise exc.NoSuchTableError(name) from None
         finally:

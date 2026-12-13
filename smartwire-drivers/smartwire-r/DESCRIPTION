@@ -1,7 +1,7 @@
 Package: smartwire
 Type: Package
 Title: Native Driver and 'DBI' Backend for 'IBM Netezza' Appliances
-Version: 0.2.13
+Version: 0.2.15
 Authors@R: c(
     person("Adam", "Matusewicz", email = "smartwire-support@smart.associates",
            role = c("aut", "cre")),

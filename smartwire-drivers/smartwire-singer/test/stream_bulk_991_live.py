@@ -190,7 +190,7 @@ def run(label, host):
             run_target(host, bad)
             check(label, "bad value fails the load", False, "no error")
         except RuntimeError as e:
-            check(label, "bad value fails the load", "external representation" in str(e), str(e))
+            check(label, "bad value fails the load", "refused 1 of 2 rows" in str(e), str(e))
             check(label, "error text has no row value (#991)", "abc" not in str(e), str(e))
         n = asyncio.run(rows_of(host, "SELECT count(*) FROM %s" % DST))[0][0]
         s1 = asyncio.run(rows_of(host, "SELECT s FROM %s WHERE id = 1" % DST))

@@ -43,6 +43,8 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     private final ExtBatch.Shape fastShape;
     /** #184: a snapshot of the parameters of each addBatch, for the fast path. */
     private final java.util.List<Object[]> fastRows = new java.util.ArrayList<>();
+    /** The loop text of a fast-path row that holds a value ExtBatch cannot copy, by row number. */
+    private final java.util.Map<Integer, String> fastTexts = new java.util.HashMap<>();
     private final SmartWireConnection conn;
     private final WireConnection wireRef;
 
@@ -80,7 +82,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
      * The placeholder lexer (GH #80). It must agree with the server lexer
      * about what is outside SQL text, or a bound value can become SQL. It
      * skips {@code '...'} literals and {@code "..."} identifiers (a doubled
-     * quote is an escape), {@code --} comments to end of line and
+     * quote is an escape), {@code --} comments to the first CR or LF and
      * block comments, which nest as on the server (#185). An unterminated literal, identifier or block comment
      * throws, because a guess there is unsafe.
      */
@@ -103,7 +105,10 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
                     i++;
                 }
             } else if (ch == '-' && i + 1 < n && s.charAt(i + 1) == '-') {
-                while (i < n && s.charAt(i) != '\n') i++;
+                // NPS ends the comment at a CR too (5.1 rule 9). With LF alone,
+                // "SELECT 1 --'" CR ", '" LF "?" read the literal as comment and
+                // put the bound value into SQL code; now the open literal throws.
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(s, i);
             } else if (ch == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
                 // #185: NPS nests block comments; the shared lexer follows it.
                 i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(s, i);
@@ -530,11 +535,15 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     }
 
     /** Substitute bound parameters for real '?' placeholders (see {@link #scanPlaceholders}). */
-    String render() throws SQLException {
-        // #183: JDBC requires an error for a parameter that is not set; it was sent as NULL.
+    private void checkBound() throws SQLException {
         for (int k = 0; k < bound.length; k++)
             if (!bound[k]) throw new SQLException("parameter " + callerIndex(k + 1) + " is not set; set it"
                 + " (setNull for NULL) before the statement runs; nothing was sent to the server", "07001");
+    }
+
+    String render() throws SQLException {
+        // #183: JDBC requires an error for a parameter that is not set; it was sent as NULL.
+        checkBound();
         StringBuilder out = new StringBuilder(sql.length() + 32);
         final int[] st = {0, 0};   // [0] = next parameter, [1] = start of pending verbatim text
         scanPlaceholders(sql, i -> {
@@ -577,24 +586,76 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
     /** #138: add the current parameter set; it is rendered now, so a missing parameter fails here. */
     @Override public void addBatch() throws SQLException {
         checkOpen();
-        addRenderedBatch(rendered());   // also with the fast path: the same checks, and the loop texts for a fallback
-        if (fastShape != null) {
-            // #184: copy now, as the loop renders now; a caller may reuse one Timestamp for every row.
-            Object[] row = new Object[params.length];
-            for (int k = 0; k < row.length; k++) row[k] = ExtBatch.snapshot(params[k]);
-            fastRows.add(row);
+        if (fastShape == null) { addRenderedBatch(rendered()); return; }
+        // A batch of N rows kept the SQL text of every row AND a copy of every row
+        // AND later the load data: 3 copies. The SQL texts are only needed when the
+        // batch ends below the threshold, or when the load cannot be used. So they
+        // are kept for the first rows only, dropped at the threshold, and made again
+        // from the row copies if the loop must run (see rerender).
+        int n = fastRows.size() + 1, threshold = conn.batchLoadThreshold;
+        if (n < threshold) addRenderedBatch(rendered());   // also checks the parameters, and gives the loop texts
+        else {
+            checkBound();
+            validateValues();
+            if (n == threshold) discardRenderedBatch();
         }
+        // #184: copy now, as the loop renders now; a caller may reuse one Timestamp for every row.
+        Object[] row = new Object[params.length];
+        for (int k = 0; k < row.length; k++) row[k] = ExtBatch.snapshot(params[k]);
+        // A value that cannot be copied (ExtBatch.NOT_FAST) cannot be rendered again later
+        // either, so the loop text of that row is kept now.
+        for (Object o : row)
+            if (o == ExtBatch.NOT_FAST) { fastTexts.put(fastRows.size(), rendered()); break; }
+        fastRows.add(row);
+    }
+
+    /**
+     * The same value checks as render(), without keeping the text. A value that the
+     * loop refuses (NaN, infinity, a NUL byte, ...) must fail in addBatch also for a
+     * row past the threshold, else it would go into the load instead of failing.
+     */
+    private void validateValues() throws SQLException {
+        try { for (Object o : params) literal(o); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
+    }
+
+    /** The loop texts of the rows again, for a batch whose texts addBatch dropped. */
+    private void rerender(java.util.List<Object[]> rows) throws SQLException {
+        Object[] keepParams = params; boolean[] keepBound = bound;
+        discardRenderedBatch();
+        try {
+            int idx = 0;
+            for (Object[] row : rows) {
+                String kept = fastTexts.get(idx++);
+                if (kept != null) { addRenderedBatch(kept); continue; }
+                params = row.clone();
+                bound = new boolean[row.length];
+                java.util.Arrays.fill(bound, true);
+                addRenderedBatch(rendered());
+            }
+        } catch (SQLException | RuntimeException e) {
+            discardRenderedBatch();   // nothing ran: the batch ends empty, with the error
+            throw e;
+        } finally { params = keepParams; bound = keepBound; }
+    }
+
+    /** The #138 loop for the rows of a fast-path batch. */
+    private int[] loop(java.util.List<Object[]> rows) throws SQLException {
+        if (rows.size() >= conn.batchLoadThreshold) rerender(rows);
+        return super.executeBatch();
     }
 
     @Override public void clearBatch() throws SQLException {
         super.clearBatch();
         fastRows.clear();
+        fastTexts.clear();
     }
 
     @Override public int[] executeBatch() throws SQLException {
         if (fastShape == null) return super.executeBatch();   // #138 loop, unchanged
         try { return executeBatchFast(); }
         catch (RuntimeException | LinkageError | OutOfMemoryError e) { fastRows.clear(); discardRenderedBatch(); throw internal(e); }
+        finally { clearStatusMessage(); }   // section 6: a batch has no one status
     }
 
     /**
@@ -609,23 +670,30 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         checkOpen();
         java.util.List<Object[]> rows = new java.util.ArrayList<>(fastRows);
         fastRows.clear();
-        if (rows.isEmpty() || wireRef == null || conn.transactionFailed()) return super.executeBatch();
+        try { return executeBatchRows(rows); } finally { fastTexts.clear(); }
+    }
+
+    private int[] executeBatchRows(java.util.List<Object[]> rows) throws SQLException {
+        if (rows.isEmpty() || wireRef == null || conn.transactionFailed()) return loop(rows);
+        // A small batch is not worth a catalog read and a load; the loop stays the
+        // path there, so its behaviour does not change for ordinary callers.
+        if (rows.size() < conn.batchLoadThreshold) return super.executeBatch();
         java.util.List<ExtBatch.Col> cols;
         try {
             cols = ExtBatch.targets(conn, fastShape);
         } catch (java.io.IOException | SQLException e) {
             SmartWireConnection.LOG.warning("batchExternalTable: the catalog read for " + fastShape.table
                 + " failed, so the batch runs one INSERT per row: " + e.getMessage());
-            return super.executeBatch();
+            return loop(rows);
         }
         if (cols == null) {
             SmartWireConnection.LOG.fine("batchExternalTable: " + fastShape.table + " is not a table with proven column types; one INSERT per row");
-            return super.executeBatch();
+            return loop(rows);
         }
         ExtBatch.Encoded enc = ExtBatch.encode(cols, rows);
         if (enc.data == null) {
             SmartWireConnection.LOG.fine("batchExternalTable: one INSERT per row, because " + enc.reason);
-            return super.executeBatch();
+            return loop(rows);
         }
         discardRenderedBatch();
         int n = rows.size();

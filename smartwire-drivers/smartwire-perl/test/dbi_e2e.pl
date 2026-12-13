@@ -6,24 +6,28 @@ use DBI;
 binmode STDOUT, ':utf8';
 
 my $fail = 0;
-# Hosts come from the environment so no lab address is committed.
-#   SMARTWIRE_TEST_HOSTS="hostA,hostB" perl dbi_e2e.pl
+# Hosts and the login come from the environment so no lab name is committed.
+#   SMARTWIRE_TEST_HOSTS="hostA,hostB" SMARTWIRE_TEST_DB=.. SMARTWIRE_TEST_USER=.. \
+#   SMARTWIRE_TEST_PASSWORD=.. perl dbi_e2e.pl
 my @hosts = split /,/, ($ENV{SMARTWIRE_TEST_HOSTS} // '');
-unless (@hosts) {
-    print "set SMARTWIRE_TEST_HOSTS to a comma-separated list of appliances\n";
+my ($db, $user, $pass) = @ENV{qw(SMARTWIRE_TEST_DB SMARTWIRE_TEST_USER SMARTWIRE_TEST_PASSWORD)};
+unless (@hosts && defined $db && defined $user && defined $pass) {
+    print "set SMARTWIRE_TEST_HOSTS, SMARTWIRE_TEST_DB, SMARTWIRE_TEST_USER and SMARTWIRE_TEST_PASSWORD\n";
     exit 2;
 }
 for my $host (@hosts) {
     eval {
-        my $dbh = DBI->connect("dbi:SmartWire:host=$host;database=DEVELOPMENT",
-                               'admin', 'password', { RaiseError => 1, PrintError => 0 });
-        eval { $dbh->do('DROP TABLE perl_dbi_t') };
-        $dbh->do('CREATE TABLE perl_dbi_t (id int, name nvarchar(30))');
-        my $n = $dbh->do(q{INSERT INTO perl_dbi_t VALUES (1, 'café €')});
+        my $dbh = DBI->connect("dbi:SmartWire:host=$host;database=$db",
+                               $user, $pass, { RaiseError => 1, PrintError => 0 });
+        eval { $dbh->do('DROP TABLE icx_perl_dbi_e2e') };
+        $dbh->do('CREATE TABLE icx_perl_dbi_e2e (id int, name nvarchar(30))');
+        my $n = $dbh->do(q{INSERT INTO icx_perl_dbi_e2e VALUES (1, 'café €')});
         die "do() count $n != 1\n" unless $n == 1;
 
-        my $sth = $dbh->prepare('SELECT id, name FROM perl_dbi_t WHERE name = ?');
+        my $sth = $dbh->prepare('SELECT id, name FROM icx_perl_dbi_e2e WHERE name = ?');
         $sth->execute("café €");
+        # The caller takes the one row and does not fetch past it. The next
+        # statement must run (batch B2: it was "busy: a streamed result is open").
         my @row = $sth->fetchrow_array;
         die "fetch: @{[$row[0]//'u']} @{[$row[1]//'u']}\n"
             unless $row[0] eq '1' && $row[1] eq 'café €';
@@ -37,10 +41,10 @@ for my $host (@hosts) {
         die "injection: $v\n" unless $v eq "o'brien; DROP TABLE x--";
 
         # selectall convenience path
-        my $all = $dbh->selectall_arrayref('SELECT count(*) FROM perl_dbi_t');
+        my $all = $dbh->selectall_arrayref('SELECT count(*) FROM icx_perl_dbi_e2e');
         die "selectall\n" unless $all->[0][0] eq '1';
 
-        $dbh->do('DROP TABLE perl_dbi_t');
+        $dbh->do('DROP TABLE icx_perl_dbi_e2e');
         $dbh->disconnect;
         print "[$host] [OK] DBI\n"; 1;
     } or do { (my $e = $@) =~ s/ at .*//s; print "[$host] [FAIL] $e\n"; $fail = 1; };

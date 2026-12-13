@@ -33,6 +33,7 @@ v112 <- function() answer("version", list("Release 11.2.1.10 [Build 300]"))
 fake_v <- function(version = c(11L, 2L, 1L, 10L)) {
   f <- fake_open()
   f$con$nps_version <- version
+  f$con$identifier_case <- "UPPERCASE"      # (section 5.1) a plain name folds with no extra query
   # A call that sends a statement with no queued answer must fail fast,
   # not wait: so a removed guard shows as a failure, not as a hang.
   f$con$query_timeout <- 5
@@ -108,6 +109,8 @@ local({
 
 VERSIONED <- '{"_about": "test", "version": 1,
  "parameter_contract": {"identifier_case": "stored", "like_escape": "\\\\", "empty_means": ["not_found", "empty"]},
+ "identifier_folds": {"query": "identifier_case", "name_params": ["schema", "relation"], "pattern_params": [], "rows": [
+  {"rule_order": 10, "is_active": true, "identifier_case": "UPPERCASE", "fold": "upper"}]},
  "queries": [
   {"key": "nps_version", "rule_order": 10, "is_active": true, "min_nps": "7.2", "max_nps": null, "view": null,
    "empty_means": "not_found", "sql": "SELECT version() AS version", "params": [], "columns": ["version"]},
@@ -244,7 +247,7 @@ local({
   # The same through the public functions: the SQL that reaches the server.
   f <- fake_v(); on.exit(fake_close(f))
   fake_serve(f, ans("tables"))
-  sw_tables(f$con, "x'; DROP TABLE t; --", schema_pattern = "$1\\1")
+  sw_tables(f$con, "\"x'; DROP TABLE t; --\"", schema_pattern = "\"$1\\1\"")
   stopifnot(identical(sent_n(f, 1),
     "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE '$1\\1' AND tablename LIKE 'x''; DROP TABLE t; --' AND objtype LIKE '%' AND objid > 200000 ORDER BY database, schema, tablename"))
   fake_serve(f, ans("views"))
@@ -425,7 +428,7 @@ REC <- list(
   list(key = "foreign_keys", rows = list()),
   list(key = "distribution_columns", rows = list()),
   list(key = "organize_columns", rows = list()),
-  list(key = "view", rows = list(c("TESTDB", "ADMIN", "I1018_V", "OWNER", "issue 1018 view", "SELECT I1018_T.\"ID\", I1018_T.CUST FROM ADMIN.I1018_T WHERE (I1018_T.AMT > '0'::NUMERIC);"))),
+  list(key = "view", rows = list(c("TESTDB", "ADMIN", "I1018_V", "OWNER", "issue 1018 view", "SELECT I1018_T.\"ID\", I1018_T.CUST FROM ADMIN.I1018_T WHERE (I1018_T.AMT > '0'::NUMERIC);", "VIEW"))),
   list(key = "procedure_definition", rows = list(c("TESTDB", "ADMIN", "I1018_P", "I1018_P(INTEGER, CHARACTER VARYING(20))", "(INTEGER, CHARACTER VARYING(20))", "INTEGER", "false", "false", "OWNER", NA, "\nBEGIN\n  RETURN $1 + 1;\nEND;\n"))),
   list(key = "sequence_attributes", rows = list(c("I1018_SEQ", "BIGINT", "20", "5", "3", "1", "1000", "true", "false", "1", "5"))),
   list(key = "synonym", rows = list(c("TESTDB", "ADMIN", "I1018_S", "TESTDB", "ADMIN", "I1018_T", "OWNER", NA)))

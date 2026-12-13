@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.13`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.15`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -74,8 +74,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ```bash
 pip install smartwire-sqlalchemy        # from PyPI, from 0.2.12; installs smartwire too
 # or the wheel files: the driver first
-pip install smartwire-0.2.13-py3-none-any.whl
-pip install smartwire_sqlalchemy-0.2.13-py3-none-any.whl
+pip install smartwire-0.2.15-py3-none-any.whl
+pip install smartwire_sqlalchemy-0.2.15-py3-none-any.whl
 ```
 
 ```python
@@ -192,9 +192,21 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   with a louder WARNING, because it no longer keeps uniqueness. NPS does not
   enforce `UNIQUE` in any case.
 
+## 0.2.15 (December 2026) - the unified SmartWire release
+
+- The version is 0.2.15, the version of every SmartWire driver in this release.
+  No change of the dialect after 0.2.14.
+
+## 0.2.14 (December 2026) - the dialect needs the name fold of smartwire 0.2.14
+
+- The dialect quotes every stored name that it passes to `smartwire.catalog.ddl_statements`, so a mixed-case name stays exact. That needs the fold of smartwire 0.2.14 (a plain name folds, a quoted name keeps its case). The dependency is now `smartwire>=0.2.14`. smartwire 0.2.13 is on PyPI with no fold: it reads the quotes as part of the name and reports a table that is there as missing.
+- The import of `smartwire_sqlalchemy` fails with a clear error when the installed smartwire has no `fold_name`.
+- The version follows the SmartWire release: the four SmartWire Python packages have one version, and the driver 0.2.14 adds the bulk load.
+- No other change of the dialect.
+
 ## 0.2.13 (December 2026) - the catalog queries come from the shared catalog file (#1019)
 
-- #1019: every reflection method of the dialect reads the catalog through `smartwire.catalog`, which takes each query from the file `catalog-queries.json` that all SmartWire drivers share. Before, each method held its own SQL text. The dependency is now `smartwire>=0.2.13`.
+- #1019: every reflection method of the dialect reads the catalog through `smartwire.catalog`, which takes each query from the file `catalog-queries.json` that all SmartWire drivers share. Before, each method held its own SQL text. The dependency is now `smartwire>=0.2.14`.
 - New: `Inspector.get_sequence_names()`, and on the SmartWire inspector `get_procedure_names()`, `get_procedures()`, `get_ddl(kind, name, schema=None, **more)` and `get_ddl_statements(...)` for a table, a view, a procedure, a sequence or a synonym.
 - `get_view_definition()` of a view that is not there raises `NoSuchTableError`. Before, it returned `None`.
 - `has_table()` is also true for a view, as SQLAlchemy 2.0 defines it.

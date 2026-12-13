@@ -205,6 +205,13 @@ struct smartwire_conn {
     int ext_load_failed;
     char ext_load_local[512];
     char ext_load_srv[256];
+    /* (B2) The load guard (smartwire_load_guard_begin). While guard_file is
+     * set, the server may read only that one file (same device and inode),
+     * may not unload, and its log files go only into guard_dir. */
+    char *guard_file, *guard_dir;
+    dev_t guard_dev;
+    ino_t guard_ino;
+    int guard_served;          /* the server read the guard file to its end */
     /* (#29) Set when the server ended the session after our load ERROR
      * frame; every later call fails at once instead of hanging or reading
      * a dead socket. */
@@ -216,6 +223,7 @@ struct smartwire_conn {
      * tag "*ABORT STATE*" and no error, and COMMIT with the tag "COMMIT" while
      * it rolls back. Only the client can know that the transaction failed. */
     int in_tx;
+    int in_tx_block;   /* (B1) inside smartwire_transaction(): the caller may not end the transaction */
     int tx_failed;
 
     /* (#153) One result per statement of the last call, in order. A multi-
@@ -304,6 +312,10 @@ struct smartwire_conn {
      * by the first catalog call; nps_nver = 0 means not read yet. */
     int nps_ver[8];
     int nps_nver;
+    /* The identifier_case of the server ("UPPERCASE" on NPS), read once by
+     * the first named catalog call that gets a plain name; "" = not read
+     * yet. A plain name folds with it (CATALOG-AND-LOAD.md section 5.1). */
+    char ident_case[24];
 };
 #define SW_MAX_NOTICES 100
 
@@ -344,6 +356,10 @@ typedef struct {
      * that comes next ends the late answer, not the answer of this
      * statement. */
     int late_first, seen_msg, late_skip_z;
+    /* (B2) An 'x' parser abort was read. The server ends the statement
+     * itself ('e', 'E', 'Z'): the reader goes on to 'Z' and keeps the
+     * connection; no cancel goes out for it. */
+    int parser_abort;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -2866,7 +2882,14 @@ static FILE *ext_unload_init(smartwire_conn *c)
     path[fn_len] = 0;                                   /* NUL may be counted in len */
     clean_path(path);
     FILE *f;
-    if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
+    if (c->guard_file) {
+        /* (B2) A load never unloads: refuse, discard the bytes. */
+        nz_set_err(c, "load guard: the server asked to write a data file during "
+                      "a load; nothing was written");
+        ext_refuse(c);
+        f = fopen("/dev/null", "ab");
+        if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
+    } else if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
         /* Refused. Keep speaking the protocol -- ack and stream as usual -- but
          * send the bytes to /dev/null so nothing lands outside the allowlist.
          * The statement fails at 'Z'. POSIX-only, like the rest of this file. */
@@ -3010,6 +3033,45 @@ static int ext_read_cname(smartwire_conn *c, nz_buf *name, const char *what)
     }
 }
 
+/* (B2) The server asks for a file while the answer is being drained (after a
+ * cancel or an error). Read the whole request and answer with the ERROR frame,
+ * so the server ends the statement and the drain reads on to 'Z'. No file is
+ * opened. Returns 0, or -1 on an I/O error. */
+static int ext_late_file_request(smartwire_conn *c)
+{
+    unsigned char pad[4];
+    if (read_n(c, pad, 4)) return -1;
+    nz_buf name = {0};
+    if (ext_read_cname(c, &name, "load file")) { free(name.p); return -1; }
+    free(name.p);
+    if (read_n(c, pad, 4)) return -1;                   /* host version */
+    unsigned char one[4]; put_i32(one, 1);
+    if (raw_write(c, one, 4)) return -1;
+    if (read_n(c, pad, 4)) return -1;                   /* format */
+    if (read_n(c, pad, 4)) return -1;                   /* block size */
+    return raw_write(c, EXT_ERROR_FRAME, sizeof EXT_ERROR_FRAME);
+}
+
+/* (B2) Open the file that the server names while the load guard is set. The
+ * name must lead to the guard file itself: it is opened with no symlink
+ * follow and compared by device and inode. Any other file is refused with
+ * a fixed text that holds no path. Returns the stream or NULL (c->err set). */
+static FILE *ext_guard_open(smartwire_conn *c, const char *name)
+{
+    int fd = open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != c->guard_dev || st.st_ino != c->guard_ino) {
+        if (fd >= 0) close(fd);
+        nz_set_err(c, "load guard: the server asked for a file that is not the "
+                      "file of this load; nothing was served");
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); nz_set_err(c, "load guard: cannot read the load file"); }
+    return f;
+}
+
 static int ext_load_file(smartwire_conn *c)
 {
     unsigned char pad[4];
@@ -3022,6 +3084,41 @@ static int ext_load_file(smartwire_conn *c)
     if (read_n(c, pad, 4)) { free(name.p); return -1; } /* format (unused) */
     int32_t block;
     if (read_i32(c, &block)) { free(name.p); return -1; }
+    if (c->guard_file) {
+        /* (B2) A load with a guard: only the load's own file may go out. */
+        FILE *gf = ext_guard_open(c, name.p ? name.p : "");
+        free(name.p);
+        if (!gf) return ext_load_error(c);
+        /* The server must get the ERROR frame, or it waits for ever (#29). */
+        if (block <= 0 || block > (1 << 24)) { fclose(gf); nz_set_err(c, "load: bad block size %d", block); return ext_load_error(c); }
+        unsigned char *gb = malloc((size_t)block);
+        if (!gb) { fclose(gf); nz_set_err(c, "out of memory"); return ext_load_error(c); }
+        sw_set_ext_loading(c, 1);
+        for (;;) {
+            size_t got = fread(gb, 1, (size_t)block, gf);
+            if (got > 0) {
+                unsigned char hdr[8];
+                put_i32(hdr, EXTAB_DATA); put_i32(hdr + 4, (uint32_t)got);
+                if (raw_write(c, hdr, 8) || raw_write(c, gb, got)) {
+                    sw_set_ext_loading(c, 0); free(gb); fclose(gf); return -1;
+                }
+            }
+            if (got < (size_t)block) {
+                if (ferror(gf)) {
+                    nz_set_err(c, "load: read error on the load file");
+                    sw_set_ext_loading(c, 0); free(gb); fclose(gf);
+                    return ext_load_error(c);
+                }
+                break;
+            }
+        }
+        free(gb); fclose(gf);
+        unsigned char gdone[4]; put_i32(gdone, EXTAB_DONE);
+        int grc = raw_write(c, gdone, 4);
+        sw_set_ext_loading(c, 0);
+        if (grc == 0) c->guard_served = 1;
+        return grc;
+    }
     if (ext_path_allowed(c, name.p ? name.p : "") != 0) {   /* GH #5 */
         /* Refused. Answer with the 12-byte EXTAB error frame, never DONE: DONE reads as
          * an empty file and an autocommit load would commit 0 rows. The frame
@@ -3151,7 +3248,38 @@ static int ext_receive_log(smartwire_conn *c)
                        : type == 3 ? ".nzstats" : ".log";
     char path[PATH_MAX + 64];
     FILE *f = NULL;
-    if (c->local_data_dir) {
+    if (c->guard_file) {
+        /* (B2) A load with a guard: the log goes into the load's own work
+         * directory, with mode 0600, exclusive, no link followed. A log
+         * that cannot be written is skipped with a warning; a log problem
+         * never fails the load (#513, #516). */
+        const char *base = name.p ? name.p : "";
+        const char *sl = strrchr(base, '/');
+        if (sl) base = sl + 1;
+        char why[256] = "";
+        for (int n = 1; n <= 100 && !f; n++) {
+            int w = n == 1 ? snprintf(path, sizeof path, "%s/%s%s", c->guard_dir, base, suffix)
+                           : snprintf(path, sizeof path, "%s/%s%s.%d", c->guard_dir, base, suffix, n);
+            if (!*base || w < 0 || w >= (int)sizeof path) {
+                snprintf(why, sizeof why, "the log file name is empty or too long");
+                break;
+            }
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                if (errno == EEXIST) continue;
+                snprintf(why, sizeof why, "%s", strerror(errno));
+                break;
+            }
+            if (!(f = fdopen(fd, "wb"))) { snprintf(why, sizeof why, "%s", strerror(errno)); close(fd); }
+        }
+        if (!f) {
+            char msg[384];
+            snprintf(msg, sizeof msg, "load log file skipped: %s", why[0] ? why : "too many log files");
+            notice_add(c, msg);
+            fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+        }
+        free(dir); free(name.p);
+    } else if (c->local_data_dir) {
         /* #516: the server names its own log directory (default /tmp), which
          * is never inside local_data_dir. Refusing it failed a load that the
          * server had already committed, and a caller that retried loaded the
@@ -3223,13 +3351,56 @@ static int ext_receive_log(smartwire_conn *c)
         int32_t n;
         if (read_i32(c, &n)) { if (f) fclose(f); return -1; }
         if (n == 0) break;                              /* zero length = end */
-        unsigned char *blk = malloc((size_t)n);
-        if (!blk || read_n(c, blk, (size_t)n)) { free(blk); if (f) fclose(f); return -1; }
-        if (f) fwrite(blk, 1, (size_t)n, f);
-        free(blk);
+        /* The block length is the server's word: cap it, and read through
+         * one fixed buffer, never a malloc of that length. */
+        if (n < 0 || n > (1 << 24)) {
+            if (f) fclose(f);
+            nz_set_err(c, "external table: bad log block length %d", n);
+            return -1;
+        }
+        unsigned char blk[4096];
+        for (int left = n; left > 0; ) {
+            int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+            if (read_n(c, blk, (size_t)take)) { if (f) fclose(f); return -1; }
+            if (f) fwrite(blk, 1, (size_t)take, f);
+            left -= take;
+        }
     }
     if (f) fclose(f);
     return 0;                  /* refusal reported at 'Z', not here */
+}
+
+/* (B2) Read one 'e' log message of the server and throw it away: nothing is
+ * opened, nothing is written. The drain after a cancel or an error uses it,
+ * because a log that the server names there (any directory) must never be
+ * written. Same layout and caps as ext_receive_log. Returns 0, or -1. */
+static int ext_skip_log(smartwire_conn *c)
+{
+    int32_t dl;
+    if (read_i32(c, &dl)) return -1;
+    if (dl < 0 || dl > 65536) { nz_set_err(c, "external table: bad log-dir length %d", dl); return -1; }
+    unsigned char blk[4096];
+    for (int left = dl; left > 0; ) {
+        int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+        if (read_n(c, blk, (size_t)take)) return -1;
+        left -= take;
+    }
+    nz_buf name = {0};
+    if (ext_read_cname(c, &name, "log file")) { free(name.p); return -1; }
+    free(name.p);
+    int32_t type;
+    if (read_i32(c, &type)) return -1;
+    for (;;) {
+        int32_t n;
+        if (read_i32(c, &n)) return -1;
+        if (n == 0) return 0;
+        if (n < 0 || n > (1 << 24)) { nz_set_err(c, "external table: bad log block length %d", n); return -1; }
+        for (int left = n; left > 0; ) {
+            int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+            if (read_n(c, blk, (size_t)take)) return -1;
+            left -= take;
+        }
+    }
 }
 
 /* ---- query channel ------------------------------------------------------------ */
@@ -3436,6 +3607,23 @@ static int sw_recover(smartwire_conn *c)
         if (r < 0) break;
         unsigned char marker[4];
         if (read_n(c, marker, 4)) break;
+        /* (B2) The frames of a load that the server may still send: 'x' parser
+         * abort, 'e' log file (read and thrown away, never written), 'l' a late
+         * file request (answered with the ERROR frame). Read each to its
+         * end: a close in the middle of an answer restarts NPS 7.2 (#188). */
+        if (r == 'x') {
+            unsigned char sk[4];
+            if (read_n(c, sk, 4)) break;
+            continue;
+        }
+        if (r == 'e') {
+            if (ext_skip_log(c)) break;
+            continue;
+        }
+        if (r == 'l') {
+            if (ext_late_file_request(c)) break;
+            continue;
+        }
         if (!sw_is_framed_type(r)) {
             nz_set_err(c, "unexpected message type 0x%02x while draining", r);
             break;
@@ -3502,6 +3690,24 @@ static int results_push(smartwire_conn *c, smartwire_result *r)
     return 0;
 }
 
+/* NPS block comments NEST (proven live 2026-12-13 on 7.2 and 11.2): the first
+ * comment end does not close a comment that holds another comment. A scanner that stops at the first
+ * end reads the rest of the comment as SQL, and a bound value or a keyword
+ * check then differs from what the server runs. s points at the opening
+ * slash-star. Returns the pointer after the matching end, or NULL when the
+ * comment has no end. */
+static const char *sw_block_comment_end(const char *s)
+{
+    int depth = 0;
+    do {
+        if (!*s) return NULL;
+        if (s[0] == '/' && s[1] == '*') { s += 2; depth++; }
+        else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
+        else s++;
+    } while (depth > 0);
+    return s;
+}
+
 /* (#153) The first keyword of the SQL text, after blanks, ';', -- comments and
  * slash-star comments, matched without regard to case. Used only to let
  * ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
@@ -3512,11 +3718,15 @@ static int sw_first_keyword_is(const char *s, const char *kw)
         /* ';' too: "; ROLLBACK" is an empty statement and then ROLLBACK. */
         while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v' ||
                *s == ';') s++;
-        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n') s++; continue; }
+        /* NPS ends a "--" comment at the first CR or LF (proven live on 7.2
+         * and 11.2: "SELECT 1 AS a --x<CR>, 2 AS b" gives two columns). A
+         * scanner that waits for LF only reads text as a comment that the
+         * server reads as SQL. */
+        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n' && *s != '\r') s++; continue; }
         if (s[0] == '/' && s[1] == '*') {
-            const char *e = strstr(s + 2, "*/");
+            const char *e = sw_block_comment_end(s);
             if (!e) return 0;
-            s = e + 2;
+            s = e;
             continue;
         }
         break;
@@ -3979,6 +4189,13 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 load_failed_now = rd->have_err = 1;
                 if (c->in_tx) c->tx_failed = 1;
             }
+            /* (B2) An 'x' with no 'E': the statement was stopped and must not
+             * read as success. */
+            if (rd->parser_abort && !rd->have_err) {
+                nz_set_err(c, "external table: cancelled by server (parser abort)");
+                rd->have_err = 1;
+                if (c->in_tx) c->tx_failed = 1;
+            }
             /* (#816) The row set of a stream stays with the stream. */
             if (rd->res && rd->res == rd->sres) rd->res = NULL;
             /* A statement with rows but no tag still counts (not seen live). */
@@ -3995,7 +4212,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
              * the statement's failure. */
             if (c->ext_refused) {
                 c->ext_refused = 0;
-                if (load_failed_now) {
+                if (load_failed_now || rd->parser_abort) {
                     char ref[256];
                     snprintf(ref, sizeof ref, "%.250s", c->ext_refused_err);
                     sw_err_append(c, "; also: %s", ref);
@@ -4533,9 +4750,14 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             /* (#292) The answer to our load ERROR frame is 'x', 'e', 'E',
              * 'Z': read on, the session stays open. */
             if (c->ext_load_failed) continue;
-            nz_set_err(c, "external table: cancelled by server (parser abort)");
-            rd->at_boundary = 1;           /* (#264) the abort was read whole */
-            goto fail;
+            /* (B2) The server ends the statement itself: 'e' (logs), 'E' (the
+             * reason), 'Z'. Read on to 'Z', keep the server's error and the
+             * connection. No cancel: a cancel after the end of the answer
+             * would hit the next statement (#1065). A silent server still
+             * gets the drain deadline (cancel at half, close at the end). */
+            rd->parser_abort = 1;
+            if (c->q && !c->q->drain_at) c->q->drain_at = sw_now_ms() + sw_drain_ms;
+            continue;
         } else if (r == 'e') {
             if (ext_receive_log(c)) goto fail;
         } else if (sw_is_framed_type(r)) {
@@ -4602,8 +4824,8 @@ static size_t sw_skip_blank(const char *q, size_t i, size_t n)
 {
     while (i < n) {
         if (isspace((unsigned char)q[i]) || q[i] == ';') i++;
-        else if (q[i] == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
-        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else if (q[i] == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
+        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = sw_block_comment_end(q + i); i = e ? (size_t)(e - q) : n; }
         else break;
     }
     return i;
@@ -4621,24 +4843,41 @@ static size_t sw_word(const char *q, size_t i, size_t n, char *w, size_t wl)
     return i;
 }
 
-/* 1 when a statement of q is SET [SESSION | LOCAL] DATESTYLE. Statements
- * split at a ';' outside literals, quoted identifiers and comments. */
-static int sw_sets_datestyle(const char *q)
+/* The parameter name after SET: a plain word, or a double-quoted name read by
+ * its content ("" is one quote). NPS accepts SET "DATESTYLE" and SET
+ * "datestyle" (live, 7.2 and 11.2), so the guard reads the content, not the
+ * spelling. w is upper case. */
+static size_t sw_word_q(const char *q, size_t i, size_t n, char *w, size_t wl)
+{
+    i = sw_skip_blank(q, i, n);
+    if (i < n && q[i] == '"') {
+        size_t k = 0;
+        i++;
+        while (i < n) {
+            if (q[i] == '"') { if (i + 1 < n && q[i + 1] == '"') { i++; } else { i++; break; } }
+            if (k + 1 < wl) w[k++] = (char)toupper((unsigned char)q[i]);
+            i++;
+        }
+        w[k] = 0;
+        return i;
+    }
+    return sw_word(q, i, n, w, wl);
+}
+
+/* Runs test(q, i, n) at the start of each statement of q. Statements split
+ * at a ';' outside literals, quoted identifiers and comments. Returns 1 when
+ * test returns 1 for a statement. */
+typedef int (*sw_stmt_test)(const char *q, size_t i, size_t n);
+static int sw_any_statement(const char *q, sw_stmt_test test)
 {
     size_t n = strlen(q), i = 0;
     int start = 1;
-    char w[16];
     while (i < n) {
         if (start) {
             i = sw_skip_blank(q, i, n);
             if (i >= n) return 0;
             start = 0;
-            size_t j = sw_word(q, i, n, w, sizeof w);
-            if (strcmp(w, "SET") == 0) {
-                j = sw_word(q, j, n, w, sizeof w);
-                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word(q, j, n, w, sizeof w);
-                if (strcmp(w, "DATESTYLE") == 0) return 1;
-            }
+            if (test(q, i, n)) return 1;
         }
         char ch = q[i];
         if (ch == '\'' || ch == '"') {
@@ -4649,12 +4888,36 @@ static int sw_sets_datestyle(const char *q)
             }
             i = j + 1;
         } else if (ch == ';') { start = 1; i++; }
-        else if (ch == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
-        else if (ch == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else if (ch == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
+        else if (ch == '/' && q[i + 1] == '*') { const char *e = sw_block_comment_end(q + i); i = e ? (size_t)(e - q) : n; }
         else i++;
     }
     return 0;
 }
+
+/* The statement at q[i] is SET [SESSION | LOCAL] DATESTYLE. */
+static int sw_test_datestyle(const char *q, size_t i, size_t n)
+{
+    char w[16];
+    size_t j = sw_word(q, i, n, w, sizeof w);
+    if (strcmp(w, "SET") == 0) {
+        j = sw_word_q(q, j, n, w, sizeof w);
+        if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word_q(q, j, n, w, sizeof w);
+        if (strcmp(w, "DATESTYLE") == 0) return 1;
+    }
+    return 0;
+}
+static int sw_sets_datestyle(const char *q) { return sw_any_statement(q, sw_test_datestyle); }
+
+/* The statement at q[i] ends the transaction: COMMIT, END, ROLLBACK, ABORT. */
+static int sw_test_tx_end(const char *q, size_t i, size_t n)
+{
+    char w[16];
+    sw_word(q, i, n, w, sizeof w);
+    return strcmp(w, "COMMIT") == 0 || strcmp(w, "END") == 0 ||
+           strcmp(w, "ROLLBACK") == 0 || strcmp(w, "ABORT") == 0;
+}
+static int sw_ends_transaction(const char *q) { return sw_any_statement(q, sw_test_tx_end); }
 
 #define SW_STREAM_BUSY "a stream is open on this connection: read it to the end " \
                        "or call smartwire_stream_close() first; nothing was sent"
@@ -4670,6 +4933,14 @@ static int sw_begin_call(smartwire_conn *c, const char *sql)
     results_clear(c);
     notices_clear(c);
     if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    /* (B1) Inside smartwire_transaction() only the library ends the transaction.
+     * A COMMIT or ROLLBACK of the caller would end it under the block, and
+     * the block would then report a commit that never happened. */
+    if (c->in_tx_block && sw_ends_transaction(sql)) {
+        nz_set_err(c, "the transaction of smartwire_transaction() ends only when the block "
+                      "returns: COMMIT, ROLLBACK, END and ABORT are refused inside it; nothing was sent");
+        return -1;
+    }
     if (sql != SW_ISO_DATESTYLE && sw_sets_datestyle(sql)) {
         nz_set_err(c, "SET DATESTYLE is refused: the library reads DATE and TIMESTAMP text in "
                    "the ISO style only, and another DateStyle makes it decode dates wrongly "
@@ -4845,6 +5116,106 @@ static int sw_tx_call(smartwire_conn *c, const char *sql)
 int smartwire_begin(smartwire_conn *c) { return sw_tx_call(c, "BEGIN"); }
 int smartwire_commit(smartwire_conn *c) { return sw_tx_call(c, "COMMIT"); }
 int smartwire_rollback(smartwire_conn *c) { return sw_tx_call(c, "ROLLBACK"); }
+
+/* (CATALOG-AND-LOAD.md section 6) A transaction block. BEGIN, run fn, then
+ * COMMIT when fn returned 0 and the transaction is not failed; else ROLLBACK.
+ * BEGIN refuses an open transaction with 25001, so the block cannot nest and
+ * cannot start inside a transaction of the caller (NPS has no savepoints).
+ * While fn runs, in_tx_block makes sw_begin_call() refuse every statement that
+ * ends the transaction, so the commit that the block reports is its own. */
+int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg)
+{
+    if (!c) return -1;
+    if (!fn) { nz_set_err(c, "smartwire_transaction: the block function is NULL; nothing was sent"); return -1; }
+    if (c->in_tx_block) {
+        nz_set_err(c, "smartwire_transaction: nested block refused (SQLSTATE 25001); nothing was sent");
+        return -1;
+    }
+    if (smartwire_begin(c)) return -1;
+    c->in_tx_block = 1;
+    int frc = fn(c, arg);
+    c->in_tx_block = 0;
+    /* A stream that fn left open would make COMMIT and ROLLBACK fail with
+     * SW_STREAM_BUSY and leave the server transaction open. Close it first
+     * (this reads and drops the rest of its rows). A failed drain fails the
+     * block, so the transaction is rolled back. */
+    int stream_failed = 0;
+    if (c->stream) {
+        if (smartwire_stream_close(c->stream) != 0) stream_failed = 1;
+        c->stream = NULL;   /* no-op when the close cleared it; guards a failed drain */
+    }
+    if (frc == 0 && stream_failed) {
+        const char *why = "smartwire_transaction: a stream left open by the block failed while it was closed, "
+                          "the transaction is rolled back";
+        int had = smartwire_rollback(c);
+        nz_set_err(c, "%s%s", why, had ? "; the ROLLBACK also failed" : "");
+        return -1;
+    }
+    if (frc != 0) {
+        char why[256];
+        snprintf(why, sizeof why, "smartwire_transaction: the block returned %d, the transaction is rolled back", frc);
+        if (smartwire_rollback(c)) {
+            /* The block failed first; say that, and say that ROLLBACK failed too. */
+            fprintf(stderr, "smartwire WARNING: ROLLBACK after a failed transaction block failed: %s\n",
+                    smartwire_error(c));
+            nz_set_err(c, "%s; the ROLLBACK also failed", why);
+        } else nz_set_err(c, "%s", why);
+        return -1;
+    }
+    if (c->tx_failed) {
+        /* The block caught a statement error and went on. NPS rolls such a
+         * transaction back; a COMMIT of it would read as success. */
+        int had = smartwire_rollback(c);
+        nz_set_err(c, "smartwire_transaction: a statement of the block failed, the transaction is "
+                      "rolled back, not committed (SQLSTATE 40000)%s", had ? "; the ROLLBACK also failed" : "");
+        return -1;
+    }
+    return smartwire_commit(c);
+}
+
+/* (section 6) CALL name(?, ...) with bound values. The name goes into the SQL
+ * text, so it must be a name and nothing more: NAME or SCHEMA.NAME, each part
+ * a plain name or a double-quoted name ("" is one quote, no NUL). */
+static const char *sw_proc_part(const char *s)
+{
+    if (*s == '"') {
+        const char *p = s + 1;
+        int len = 0;
+        for (;;) {
+            if (!*p) return NULL;
+            if (*p == '"') { if (p[1] == '"') { p += 2; len++; continue; } break; }
+            p++; len++;
+        }
+        return len ? p + 1 : NULL;
+    }
+    if (!(isalpha((unsigned char)*s) || *s == '_')) return NULL;
+    while (isalnum((unsigned char)*s) || *s == '_' || *s == '$') s++;
+    return s;
+}
+
+smartwire_result *smartwire_callproc(smartwire_conn *c, const char *name, int nparams,
+                                     const char *const *params)
+{
+    if (!c) return NULL;
+    const char *e = name ? sw_proc_part(name) : NULL;
+    if (e && *e == '.') e = sw_proc_part(e + 1);
+    if (!e || *e || nparams < 0 || (nparams > 0 && !params)) {
+        nz_set_err(c, "smartwire_callproc: %s; nothing was sent",
+                   (!e || *e) ? "the procedure name is not NAME or SCHEMA.NAME (a quoted part may hold "
+                                "any character except NUL)"
+                              : "the parameter count or the parameter array is wrong");
+        return NULL;
+    }
+    size_t cap = strlen(name) + 8 + (size_t)nparams * 3 + 2;
+    char *sql = malloc(cap);
+    if (!sql) { nz_set_err(c, "out of memory"); return NULL; }
+    int k = snprintf(sql, cap, "CALL %s(", name);
+    for (int i = 0; i < nparams; i++) { if (i) sql[k++] = ','; sql[k++] = '?'; }
+    sql[k++] = ')'; sql[k] = 0;
+    smartwire_result *r = smartwire_query_params(c, sql, nparams, params);
+    free(sql);
+    return r;
+}
 
 /* ---- streams (#816) -------------------------------------------------------
  *
@@ -5063,22 +5434,11 @@ static int sw_scan_sql(smartwire_conn *c, const char *sql, sw_scan *sc)
                 s++;
             }
         } else if (s[0] == '-' && s[1] == '-') {
-            while (*s && *s != '\n') s++;
+            while (*s && *s != '\n' && *s != '\r') s++;     /* CR or LF ends it */
         } else if (s[0] == '/' && s[1] == '*') {
-            int depth = 0;
-            do {
-                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
-                if (s[0] == '/' && s[1] == '*') {
-                    if (depth > 0) {
-                        nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
-                        sw_scan_free(sc);
-                        return -1;
-                    }
-                    s += 2; depth++;
-                }
-                else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
-                else s++;
-            } while (depth > 0);
+            const char *e = sw_block_comment_end(s);
+            if (!e) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
+            s = e;
         } else if (*s == '?') {
             if (sc->n == sc->cap) {
                 int cap = sc->cap ? sc->cap * 2 : 8;
@@ -8895,6 +9255,8 @@ void smartwire_close(smartwire_conn *c)
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
     ext_unl_forget(c);
+    free(c->guard_file);
+    free(c->guard_dir);
     free(c->local_data_dir);
     free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
@@ -9023,7 +9385,7 @@ static const char sw_catalog_queries_json[] =
     "  \"parameter_contract\": {\012"
     "    \"_about\": \"How a driver passes parameters. Read it as data; a driver must not guess.\",\012"
     "    \"identifier_case\": \"stored\",\012"
-    "    \"identifier_case_about\": \"A 'value' or 'identifier' parameter is the name exactly as NPS stores it: an unquoted name is upper case, a quoted name keeps its case, spaces and hyphens. The driver must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\\\"invalid character\\\", live 7.2 and 11.2); the reader still doubles one.\",\012"
+    "    \"identifier_case_about\": \"This is the rule of a query row (a generic query call): a 'value' or 'identifier' parameter is the name exactly as NPS stores it. The named functions of a driver (a list, columns, keys, ddl, export_ddl) fold a plain name first: see identifier_folds. An unquoted name is stored in upper case on an UPPERCASE system, a quoted name keeps its case, spaces and hyphens. A generic query call must not fold the case and must not add quotes: the reader quotes an 'identifier' itself and binds a 'value' as text. An empty identifier is an error. NPS refuses a double quote inside a name (\\\"invalid character\\\", live 7.2 and 11.2); the reader still doubles one.\",\012"
     "    \"null_means_default\": true,\012"
     "    \"null_means_default_about\": \"A parameter that is absent or NULL takes its 'default' (for a 'like' pattern '%', which matches every name). A required parameter with no value is an error, never a NULL bind.\",\012"
     "    \"like_escape\": \"\\\\\",\012"
@@ -9034,6 +9396,59 @@ static const char sw_catalog_queries_json[] =
     "    ],\012"
     "    \"empty_means_about\": \"Per query: 'not_found' means no row is an error (no such object); 'empty' means no row is a valid answer (no keys, RANDOM distribution).\",\012"
     "    \"xdb_view_about\": \"Only a query with no 'value' parameter may have an xdb_view. An exact lookup reads the view of one database: the _xdb view would give the rows of every database with the same schema and name.\"\012"
+    "  },\012"
+    "  \"identifier_folds\": {\012"
+    "    \"_about\": \"How a driver reads a name that its caller gives to a named catalog function (a list function, columns, keys, external_table, ddl, ddl_statements and export_ddl). Run the query 'query' once for each connection and read its column 'identifier_case'. Take the first active row of 'rows' in rule_order with that identifier_case; none is an error, never a guess. A plain name folds with the 'fold' of the row: 'upper' on an UPPERCASE system, 'lower' on a LOWERCASE system. The fold works on each character on its own and keeps a character that has no single-character form (NPS stores icx_stra\303\237e as ICX_STRA\303\237E, and a language fold of the whole text would give ICX_STRASSE). A name in double quotes keeps its exact case: the quotes go away and a doubled quote inside is one quote. A name that starts with a double quote must end with one and hold no lone double quote inside (a doubled quote is one quote, and a single quote is a normal character); else it is an error. This holds for each parameter in 'name_params' and, for a LIKE pattern, in 'pattern_params'; a plain pattern folds and a quoted pattern keeps its case. Any other parameter (a number, an object type, the arguments of a procedure) is not changed. A generic query call (query) does not fold: it takes the name as NPS stores it. The bulk load uses this section too.\",\012"
+    "    \"query\": \"identifier_case\",\012"
+    "    \"name_params\": [\012"
+    "      \"database\",\012"
+    "      \"schema\",\012"
+    "      \"relation\",\012"
+    "      \"view\",\012"
+    "      \"procedure\",\012"
+    "      \"synonym\",\012"
+    "      \"sequence\"\012"
+    "    ],\012"
+    "    \"pattern_params\": [\012"
+    "      \"aggregate_pattern\",\012"
+    "      \"database_pattern\",\012"
+    "      \"function_pattern\",\012"
+    "      \"group_pattern\",\012"
+    "      \"object_pattern\",\012"
+    "      \"procedure_pattern\",\012"
+    "      \"schema_pattern\",\012"
+    "      \"sequence_pattern\",\012"
+    "      \"synonym_pattern\",\012"
+    "      \"table_pattern\",\012"
+    "      \"user_pattern\",\012"
+    "      \"view_pattern\"\012"
+    "    ],\012"
+    "    \"rows\": [\012"
+    "      {\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"identifier_case\": \"UPPERCASE\",\012"
+    "        \"fold\": \"upper\",\012"
+    "        \"source\": \"live run 2026-12-13 on NPS 7.2.1.11-P2 and 11.2.1.10: identifier_case is UPPERCASE\",\012"
+    "        \"first_seen\": \"2026-12-13\",\012"
+    "        \"last_confirmed\": \"2026-12-13\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"An unquoted name is stored in upper case.\"\012"
+    "      },\012"
+    "      {\012"
+    "        \"rule_order\": 20,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"identifier_case\": \"LOWERCASE\",\012"
+    "        \"fold\": \"lower\",\012"
+    "        \"source\": \"the SQL rule for a system with lower case identifiers; no lab appliance has it\",\012"
+    "        \"first_seen\": \"2026-12-13\",\012"
+    "        \"last_confirmed\": null,\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"Not seen live: only a scripted server tests this row.\"\012"
+    "      }\012"
+    "    ]\012"
     "  },\012"
     "  \"queries\": [\012"
     "    {\012"
@@ -9326,7 +9741,7 @@ static const char sw_catalog_queries_json[] =
     "      \"view\": \"_v_view\",\012"
     "      \"xdb_view\": null,\012"
     "      \"empty_means\": \"not_found\",\012"
-    "      \"sql\": \"SELECT database, schema, viewname, owner, description, definition FROM {FROM} WHERE schema = :schema AND viewname = :view\",\012"
+    "      \"sql\": \"SELECT database, schema, viewname, owner, description, definition, objtype FROM {FROM} WHERE schema = :schema AND viewname = :view\",\012"
     "      \"params\": [\012"
     "        {\012"
     "          \"name\": \"database\",\012"
@@ -9353,16 +9768,17 @@ static const char sw_catalog_queries_json[] =
     "        \"viewname\",\012"
     "        \"owner\",\012"
     "        \"description\",\012"
-    "        \"definition\"\012"
+    "        \"definition\",\012"
+    "        \"objtype\"\012"
     "      ],\012"
     "      \"used_by\": [\012"
     "        \"sqlalchemy get_view_definition\"\012"
     "      ],\012"
     "      \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
     "      \"first_seen\": \"2026-12-11\",\012"
-    "      \"last_confirmed\": \"2026-12-11\",\012"
+    "      \"last_confirmed\": \"2026-12-13\",\012"
     "      \"reason_excluded\": null,\012"
-    "      \"notes\": \"DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\\\"ID\\\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2.\"\012"
+    "      \"notes\": \"DEFINITION is the text that NPS keeps after it rewrites the view, with a ';' at the end, for example: SELECT T.\\\"ID\\\", T.CUST FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC); The same on 7.2 and 11.2. OBJTYPE is VIEW for a plain view; _v_view also lists MATERIALIZED VIEW, SYSTEM VIEW and MANAGEMENT VIEW rows for an ADMIN user (live 2026-12-13, NPS 11), so the DDL rule guards on it.\"\012"
     "    },\012"
     "    {\012"
     "      \"key\": \"columns\",\012"
@@ -10046,6 +10462,754 @@ static const char sw_catalog_queries_json[] =
     "      \"last_confirmed\": \"2026-12-11\",\012"
     "      \"reason_excluded\": null,\012"
     "      \"notes\": \"A sequence reads as a one-row relation. The lab users get 'Permission denied' on _vt_sequence. DATATYPE is the type OID: 20 BIGINT, 23 INTEGER, 21 SMALLINT, 2500 BYTEINT (live, 7.2 and 11.2); another OID gives a NULL DATA_TYPE, and the sequence DDL rule refuses it. START_WITH is LAST_VALUE before the first NEXT VALUE, else the next value; NPS hands out values from a cache, so a new sequence that starts there gives no value twice. Version difference: CACHE_VALUE of a default INTEGER sequence is 10000 on 7.2 and 100000 on 11.2. CREATE SEQUENCE has no CACHE clause, so the DDL omits it.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"table_sizes\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_table_storage_stat\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND tablename LIKE :table_pattern AND objid > :min_objid ORDER BY schema, tablename\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"table_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"objtype\",\012"
+    "        \"owner\",\012"
+    "        \"reldistmethod\",\012"
+    "        \"allocated_bytes\",\012"
+    "        \"used_bytes\",\012"
+    "        \"skew\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"The storage of each table of the database: tables and external tables (OBJTYPE 'TABLE' or 'EXTERNAL TABLE'). ALLOCATED_BYTES, USED_BYTES and SKEW are NUMERIC, and NULL for a table with no data on disk and for an external table: NULL is 'no storage', never 0. RELDISTMETHOD is a number (6004 for a table, 6005 for an external table, live). The view has no DATABASE column; \\\"DB\\\".._v_table_storage_stat gives the rows of that database (live). There is no _xdb view (live 7.2 and 11.2).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"sessions\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_session\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT id, pid, username, dbname, type, conntime, status, command, priority, ipaddr, client_os_username FROM {FROM} WHERE COALESCE(username, '') LIKE :user_pattern AND COALESCE(dbname, '') LIKE :database_pattern ORDER BY id\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"user_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"database_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"id\",\012"
+    "        \"pid\",\012"
+    "        \"username\",\012"
+    "        \"dbname\",\012"
+    "        \"type\",\012"
+    "        \"conntime\",\012"
+    "        \"status\",\012"
+    "        \"command\",\012"
+    "        \"priority\",\012"
+    "        \"ipaddr\",\012"
+    "        \"client_os_username\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees only its own sessions (live: 1 row on 7.2, 2 on 11.2, all of that user). COALESCE in the WHERE clause keeps a row with a NULL name when the pattern is '%'. IPADDR is the client address; CONNTIME is the connect time.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"running_queries\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_qrystat\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT qs_sessionid, qs_planid, qs_clientid, qs_cliipaddr, qs_sql, qs_state, qs_tsubmit, qs_tstart, qs_priority, qs_estcost, qs_snippets, qs_cursnipt, qs_resrows, qs_resbytes FROM {FROM} ORDER BY qs_tsubmit, qs_sessionid, qs_planid\",\012"
+    "      \"params\": [],\012"
+    "      \"columns\": [\012"
+    "        \"qs_sessionid\",\012"
+    "        \"qs_planid\",\012"
+    "        \"qs_clientid\",\012"
+    "        \"qs_cliipaddr\",\012"
+    "        \"qs_sql\",\012"
+    "        \"qs_state\",\012"
+    "        \"qs_tsubmit\",\012"
+    "        \"qs_tstart\",\012"
+    "        \"qs_priority\",\012"
+    "        \"qs_estcost\",\012"
+    "        \"qs_snippets\",\012"
+    "        \"qs_cursnipt\",\012"
+    "        \"qs_resrows\",\012"
+    "        \"qs_resbytes\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The view holds only the queries that run now; the system bounds its size. The lab user without ADMIN saw 0 rows with no other query running (live 7.2 and 11.2): an empty list is a valid answer.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"query_history\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_qryhist\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT qh_sessionid, qh_planid, qh_database, qh_user, qh_sql, qh_tsubmit, qh_tstart, qh_tend, qh_priority, qh_estcost, qh_snippets, qh_resrows, qh_resbytes, qh_client_application_name FROM {FROM} WHERE COALESCE(qh_user, '') LIKE :user_pattern AND COALESCE(qh_database, '') LIKE :database_pattern ORDER BY qh_tsubmit DESC, qh_sessionid, qh_planid\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"user_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"database_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"qh_sessionid\",\012"
+    "        \"qh_planid\",\012"
+    "        \"qh_database\",\012"
+    "        \"qh_user\",\012"
+    "        \"qh_sql\",\012"
+    "        \"qh_tsubmit\",\012"
+    "        \"qh_tstart\",\012"
+    "        \"qh_tend\",\012"
+    "        \"qh_priority\",\012"
+    "        \"qh_estcost\",\012"
+    "        \"qh_snippets\",\012"
+    "        \"qh_resrows\",\012"
+    "        \"qh_resbytes\",\012"
+    "        \"qh_client_application_name\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The view holds only the recent queries (2000 rows on both lab systems); the system bounds its size. For a user without ADMIN, NPS gives the rows of other users with QH_USER, QH_DATABASE and QH_SQL NULL (live, the lab user without ADMIN: 2000 rows, about 1900 of them with these columns NULL). COALESCE in the WHERE clause keeps these rows when the pattern is '%'; a user or database pattern skips them. Newest first.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"users\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_user\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT username, owner, createdate, validuntil, rowlimit, acct_locked, sessiontimeout, querytimeout, def_priority, max_priority, useresourcegrpname, useauth, objid FROM {FROM} WHERE username LIKE :user_pattern ORDER BY username\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"user_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"username\",\012"
+    "        \"owner\",\012"
+    "        \"createdate\",\012"
+    "        \"validuntil\",\012"
+    "        \"rowlimit\",\012"
+    "        \"acct_locked\",\012"
+    "        \"sessiontimeout\",\012"
+    "        \"querytimeout\",\012"
+    "        \"def_priority\",\012"
+    "        \"max_priority\",\012"
+    "        \"useresourcegrpname\",\012"
+    "        \"useauth\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees only its own user row (live 7.2 and 11.2). ACCT_LOCKED is BOOLEAN; USEAUTH is 'LOCAL' or the external authentication; VALIDUNTIL is NULL for no limit.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"groups\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_group\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT groupname, owner, createdate, rowlimit, sessiontimeout, querytimeout, def_priority, max_priority, grorsgpercent, rsgmaxpercent, collecthistory, concurrentsess, objid FROM {FROM} WHERE groupname LIKE :group_pattern ORDER BY groupname\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"group_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"groupname\",\012"
+    "        \"owner\",\012"
+    "        \"createdate\",\012"
+    "        \"rowlimit\",\012"
+    "        \"sessiontimeout\",\012"
+    "        \"querytimeout\",\012"
+    "        \"def_priority\",\012"
+    "        \"max_priority\",\012"
+    "        \"grorsgpercent\",\012"
+    "        \"rsgmaxpercent\",\012"
+    "        \"collecthistory\",\012"
+    "        \"concurrentsess\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees no group row, not even PUBLIC (live 7.2 and 11.2), although group_members lists PUBLIC for it.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"group_members\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_groupusers\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT groupname, username FROM {FROM} WHERE groupname LIKE :group_pattern AND username LIKE :user_pattern ORDER BY groupname, username\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"group_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"user_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"groupname\",\012"
+    "        \"username\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A user without the ADMIN privilege sees only some rows; that is a valid answer, not an error. The lab user without ADMIN sees one row: PUBLIC and its own name (live 7.2 and 11.2).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"functions\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_function\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, function, owner, createdate, description, returns, arguments, functionsignature, deterministic, fenced, externalname, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND function LIKE :function_pattern AND objid > :min_objid ORDER BY database, schema, function, functionsignature\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"function_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"function\",\012"
+    "        \"owner\",\012"
+    "        \"createdate\",\012"
+    "        \"description\",\012"
+    "        \"returns\",\012"
+    "        \"arguments\",\012"
+    "        \"functionsignature\",\012"
+    "        \"deterministic\",\012"
+    "        \"fenced\",\012"
+    "        \"externalname\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"The user-defined functions (UDX) of the database, one row for each signature. min_objid 0 lists the built-in functions too. DETERMINISTIC and FENCED are BOOLEAN; EXTERNALNAME is the entry point of the object file. There is no _xdb view (live 7.2 and 11.2).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"aggregates\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_aggregate\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, aggregate, owner, createdate, description, returns, arguments, aggregatesignature, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND aggregate LIKE :aggregate_pattern AND objid > :min_objid ORDER BY database, schema, aggregate, aggregatesignature\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"aggregate_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"aggregate\",\012"
+    "        \"owner\",\012"
+    "        \"createdate\",\012"
+    "        \"description\",\012"
+    "        \"returns\",\012"
+    "        \"arguments\",\012"
+    "        \"aggregatesignature\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"The user-defined aggregates (UDA) of the database, one row for each signature. min_objid 0 lists the built-in aggregates too. There is no _xdb view (live 7.2 and 11.2).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"objects\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_objects\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT schema, objname, objtype, objclass, owner, createdate, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND objname LIKE :object_pattern AND objtype LIKE :objtype_pattern AND objid > :min_objid ORDER BY schema, objname, objtype\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"object_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"objtype_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"schema\",\012"
+    "        \"objname\",\012"
+    "        \"objtype\",\012"
+    "        \"objclass\",\012"
+    "        \"owner\",\012"
+    "        \"createdate\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"A search across the object types of the database: OBJTYPE is for example 'TABLE', 'EXTERNAL TABLE', 'VIEW', 'SEQUENCE'. _v_objects lists no synonym and no procedure (live 7.2 and 11.2): use the 'synonyms' and 'procedures' queries for them. The view has no DATABASE column; \\\"DB\\\".._v_objects gives the objects of that database (live). There is no _xdb view (live 7.2 and 11.2).\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"plain_views\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_view\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"empty\",\012"
+    "      \"sql\": \"SELECT database, schema, viewname, objtype, owner, description, objid FROM {FROM} WHERE schema LIKE :schema_pattern AND viewname LIKE :view_pattern AND objtype = 'VIEW' AND objid > :min_objid ORDER BY database, schema, viewname\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"view_pattern\",\012"
+    "          \"kind\": \"like\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": \"%\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"min_objid\",\012"
+    "          \"kind\": \"int\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": 200000\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"viewname\",\012"
+    "        \"objtype\",\012"
+    "        \"owner\",\012"
+    "        \"description\",\012"
+    "        \"objid\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"catalog API\",\012"
+    "        \"DDL export\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md sections 3 and 5)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"The plain views of the database: OBJTYPE 'VIEW' only. _v_view also holds 'SYSTEM VIEW' and 'MANAGEMENT VIEW' rows (live 7.2 and 11.2: about 310, with objid < 200000), and this query keeps out any other OBJTYPE, so a materialized view never reaches the view DDL rule, which renders CREATE VIEW. The DDL export lists views with it. The 'views' query lists every OBJTYPE.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"external_table\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"11\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": \"_v_external\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, e.maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL AND e.cloud_connstring IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM {FROM} e JOIN {FROM:_v_extobject} o ON o.objid = e.relid JOIN {FROM:_v_table} t ON t.objid = e.relid WHERE e.schema = :schema AND e.tablename = :relation\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"description\",\012"
+    "        \"dataobject\",\012"
+    "        \"delim\",\012"
+    "        \"escape\",\012"
+    "        \"nullvalue\",\012"
+    "        \"nullvalue_given\",\012"
+    "        \"quotedvalue\",\012"
+    "        \"requirequotes\",\012"
+    "        \"maxerrors\",\012"
+    "        \"maxrows\",\012"
+    "        \"skiprows\",\012"
+    "        \"fillrecord\",\012"
+    "        \"truncstring\",\012"
+    "        \"crinstring\",\012"
+    "        \"ctrlchars\",\012"
+    "        \"lfinstring\",\012"
+    "        \"ignorezero\",\012"
+    "        \"datestyle\",\012"
+    "        \"datedelim\",\012"
+    "        \"timestyle\",\012"
+    "        \"timedelim\",\012"
+    "        \"datetimedelim\",\012"
+    "        \"meridiandelim\",\012"
+    "        \"decimaldelim\",\012"
+    "        \"boolstyle\",\012"
+    "        \"encoding\",\012"
+    "        \"y2base\",\012"
+    "        \"logdir\",\012"
+    "        \"remotesource\",\012"
+    "        \"socketbufsize\",\012"
+    "        \"includezeroseconds\",\012"
+    "        \"timeextrazeros\",\012"
+    "        \"disablenfc\",\012"
+    "        \"includeheader\",\012"
+    "        \"adjustdistzeroint\",\012"
+    "        \"recorddelim\",\012"
+    "        \"recorddelim_given\",\012"
+    "        \"format\",\012"
+    "        \"compress\",\012"
+    "        \"other_options\",\012"
+    "        \"dataobject_quote\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"DDL external_table\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"One external table: _v_external joined with _v_extobject (RELID = OBJID; EXTOBJNAME is the DATAOBJECT path) and _v_table (the comment). No row means no such external table. Live facts (7.2 and 11.2): NPS fills a default for an option that the CREATE does not give (DELIM '|', DATESTYLE 'YMD', NULLVALUE 'NULL', QUOTEDVALUE 'NO', BOOLSTYLE '1_0', TIMESTYLE '24HOUR', DATEDELIM '-', TIMEDELIM ':', DATETIMEDELIM ' ', MERIDIANDELIM ' ', LOGDIR '/tmp', MAXERRORS 1, SOCKETBUFSIZE 8388608, RECORDDELIM newline, FORMAT 'TEXT', COMPRESS 'FALSE', ENCODING 'INTERNAL'). A BOOLEAN option reads back true, or NULL for FALSE and for not given. REMOTESOURCE reads back upper case ('ODBC') or NULL. DELIMITER '\\\\t' and DELIMITER 9 both store a TAB character; RECORDDELIM '\\\\r\\\\n' stores the 4 characters as typed. Normalisations: DATEDELIM '', TIMEDELIM '', DATETIMEDELIM '' and MERIDIANDELIM '' read back as NULL, so COALESCE gives '' (NULL here means 'empty', not 'default'); NULLVALUE '' and RECORDDELIM '' read back as '', so the rule tests NULLVALUE_GIVEN and RECORDDELIM_GIVEN and not the text; the default RECORDDELIM (a newline) reads as NULL so that the DDL does not repeat a newline as text. TIMEROUNDNANOS TRUE reads back as TIMEEXTRAZEROS true: the catalog cannot tell the two options apart. OTHER_OPTIONS is 'SET' when an option that the DDL rule does not render has a value (REJECTFILE, CODESET, DISTSTATS, NULLINDICATOR, LAYOUT, LOGFILE, BADFILE, RECORDLENGTH and, on NPS 11, CLOUD_CONNSTRING); NPS refuses LOGFILE and BADFILE ('not yet supported') and RECORDLENGTH for the TEXT format (live). DATAOBJECT_QUOTE is 'YES' when the path holds a single quote: NPS stores such a path one character short ('/tmp/a''b''c.dat' reads back as /tmp/a'b'c.da, live 7.2 and 11.2), so the catalog does not hold the path and the DDL rule refuses the table. This row holds every NPS 11 release (11.0 to 11.3 are one version for this file). NPS 11 adds CLOUD_CONNSTRING (a cloud data source); the lab cannot create one (11.2 needs a cloud pod: 'Mandatory arg uniqueId or env variable POD_NAMESPACE not set'), so a cloud external table makes OTHER_OPTIONS 'SET' and the DDL rule refuses it.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"external_table\",\012"
+    "      \"rule_order\": 20,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": \"7.2\",\012"
+    "      \"view\": \"_v_external\",\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT e.database, e.schema, e.tablename, t.description, o.extobjname AS dataobject, e.delim, e.escape, e.nullvalue, e.nullvalue IS NOT NULL AS nullvalue_given, e.quotedvalue, e.requirequotes, COALESCE(e.maxerrors, 0) AS maxerrors, e.maxrows, e.skiprows, e.fillrecord, e.truncstring, e.crinstring, e.ctrlchars, e.lfinstring, e.ignorezero, e.datestyle, COALESCE(e.datedelim, '') AS datedelim, e.timestyle, COALESCE(e.timedelim, '') AS timedelim, COALESCE(e.datetimedelim, '') AS datetimedelim, COALESCE(e.meridiandelim, '') AS meridiandelim, e.decimaldelim, e.boolstyle, e.encoding, e.y2base, e.logdir, e.remotesource, e.socketbufsize, e.includezeroseconds, e.timeextrazeros, e.disablenfc, e.includeheader, e.adjustdistzeroint, CASE WHEN e.recorddelim = chr(10) THEN NULL ELSE e.recorddelim END AS recorddelim, e.recorddelim IS NOT NULL AND e.recorddelim <> chr(10) AS recorddelim_given, e.format, e.compress, CASE WHEN e.rejectfile IS NULL AND e.codeset IS NULL AND e.diststats IS NULL AND e.nullindicator IS NULL AND e.layout IS NULL AND e.logfile IS NULL AND e.badfile IS NULL AND e.recordlength IS NULL THEN 'NONE' ELSE 'SET' END AS other_options, CASE WHEN o.extobjname LIKE '%''%' THEN 'YES' ELSE 'NO' END AS dataobject_quote FROM {FROM} e JOIN {FROM:_v_extobject} o ON o.objid = e.relid JOIN {FROM:_v_table} t ON t.objid = e.relid WHERE e.schema = :schema AND e.tablename = :relation\",\012"
+    "      \"params\": [\012"
+    "        {\012"
+    "          \"name\": \"database\",\012"
+    "          \"kind\": \"identifier\",\012"
+    "          \"required\": false,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"schema\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        },\012"
+    "        {\012"
+    "          \"name\": \"relation\",\012"
+    "          \"kind\": \"value\",\012"
+    "          \"required\": true,\012"
+    "          \"default\": null\012"
+    "        }\012"
+    "      ],\012"
+    "      \"columns\": [\012"
+    "        \"database\",\012"
+    "        \"schema\",\012"
+    "        \"tablename\",\012"
+    "        \"description\",\012"
+    "        \"dataobject\",\012"
+    "        \"delim\",\012"
+    "        \"escape\",\012"
+    "        \"nullvalue\",\012"
+    "        \"nullvalue_given\",\012"
+    "        \"quotedvalue\",\012"
+    "        \"requirequotes\",\012"
+    "        \"maxerrors\",\012"
+    "        \"maxrows\",\012"
+    "        \"skiprows\",\012"
+    "        \"fillrecord\",\012"
+    "        \"truncstring\",\012"
+    "        \"crinstring\",\012"
+    "        \"ctrlchars\",\012"
+    "        \"lfinstring\",\012"
+    "        \"ignorezero\",\012"
+    "        \"datestyle\",\012"
+    "        \"datedelim\",\012"
+    "        \"timestyle\",\012"
+    "        \"timedelim\",\012"
+    "        \"datetimedelim\",\012"
+    "        \"meridiandelim\",\012"
+    "        \"decimaldelim\",\012"
+    "        \"boolstyle\",\012"
+    "        \"encoding\",\012"
+    "        \"y2base\",\012"
+    "        \"logdir\",\012"
+    "        \"remotesource\",\012"
+    "        \"socketbufsize\",\012"
+    "        \"includezeroseconds\",\012"
+    "        \"timeextrazeros\",\012"
+    "        \"disablenfc\",\012"
+    "        \"includeheader\",\012"
+    "        \"adjustdistzeroint\",\012"
+    "        \"recorddelim\",\012"
+    "        \"recorddelim_given\",\012"
+    "        \"format\",\012"
+    "        \"compress\",\012"
+    "        \"other_options\",\012"
+    "        \"dataobject_quote\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"DDL external_table\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 3)\",\012"
+    "      \"first_seen\": \"2026-12-12\",\012"
+    "      \"last_confirmed\": \"2026-12-12\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"One external table: _v_external joined with _v_extobject (RELID = OBJID; EXTOBJNAME is the DATAOBJECT path) and _v_table (the comment). No row means no such external table. Live facts (7.2 and 11.2): NPS fills a default for an option that the CREATE does not give (DELIM '|', DATESTYLE 'YMD', NULLVALUE 'NULL', QUOTEDVALUE 'NO', BOOLSTYLE '1_0', TIMESTYLE '24HOUR', DATEDELIM '-', TIMEDELIM ':', DATETIMEDELIM ' ', MERIDIANDELIM ' ', LOGDIR '/tmp', MAXERRORS 1, SOCKETBUFSIZE 8388608, RECORDDELIM newline, FORMAT 'TEXT', COMPRESS 'FALSE', ENCODING 'INTERNAL'). A BOOLEAN option reads back true, or NULL for FALSE and for not given. REMOTESOURCE reads back upper case ('ODBC') or NULL. DELIMITER '\\\\t' and DELIMITER 9 both store a TAB character; RECORDDELIM '\\\\r\\\\n' stores the 4 characters as typed. Normalisations: DATEDELIM '', TIMEDELIM '', DATETIMEDELIM '' and MERIDIANDELIM '' read back as NULL, so COALESCE gives '' (NULL here means 'empty', not 'default'); NULLVALUE '' and RECORDDELIM '' read back as '', so the rule tests NULLVALUE_GIVEN and RECORDDELIM_GIVEN and not the text; the default RECORDDELIM (a newline) reads as NULL so that the DDL does not repeat a newline as text. TIMEROUNDNANOS TRUE reads back as TIMEEXTRAZEROS true: the catalog cannot tell the two options apart. OTHER_OPTIONS is 'SET' when an option that the DDL rule does not render has a value (REJECTFILE, CODESET, DISTSTATS, NULLINDICATOR, LAYOUT, LOGFILE, BADFILE, RECORDLENGTH and, on NPS 11, CLOUD_CONNSTRING); NPS refuses LOGFILE and BADFILE ('not yet supported') and RECORDLENGTH for the TEXT format (live). DATAOBJECT_QUOTE is 'YES' when the path holds a single quote: NPS stores such a path one character short ('/tmp/a''b''c.dat' reads back as /tmp/a'b'c.da, live 7.2 and 11.2), so the catalog does not hold the path and the DDL rule refuses the table. NPS 7.2 has no CLOUD_CONNSTRING column, and it reads MAXERRORS 0 back as NULL (NPS 11 reads 0, live 11.2; both fill 1 when the option is not given, live), so COALESCE gives 0.\"\012"
+    "    },\012"
+    "    {\012"
+    "      \"key\": \"identifier_case\",\012"
+    "      \"rule_order\": 10,\012"
+    "      \"is_active\": true,\012"
+    "      \"status\": \"enabled\",\012"
+    "      \"min_nps\": \"7.2\",\012"
+    "      \"max_nps\": null,\012"
+    "      \"view\": null,\012"
+    "      \"xdb_view\": null,\012"
+    "      \"empty_means\": \"not_found\",\012"
+    "      \"sql\": \"SELECT identifier_case\",\012"
+    "      \"params\": [],\012"
+    "      \"columns\": [\012"
+    "        \"identifier_case\"\012"
+    "      ],\012"
+    "      \"used_by\": [\012"
+    "        \"identifier_folds\"\012"
+    "      ],\012"
+    "      \"source\": \"live run 2026-12-13 on NPS 7.2.1.11-P2 and 11.2.1.10\",\012"
+    "      \"first_seen\": \"2026-12-13\",\012"
+    "      \"last_confirmed\": \"2026-12-13\",\012"
+    "      \"reason_excluded\": null,\012"
+    "      \"notes\": \"Gives 'UPPERCASE' on both lab appliances. The column is IDENTIFIER_CASE; an alias 'AS identifier_case' is a syntax error on NPS (a keyword). The section identifier_folds says what a driver does with the value.\"\012"
     "    }\012"
     "  ],\012"
     "  \"ddl\": {\012"
@@ -10226,7 +11390,15 @@ static const char sw_catalog_queries_json[] =
     "          \"view\": \"view\"\012"
     "        },\012"
     "        \"object_source\": \"view\",\012"
-    "        \"guards\": [],\012"
+    "        \"guards\": [\012"
+    "          {\012"
+    "            \"field\": \"objtype\",\012"
+    "            \"in\": [\012"
+    "              \"VIEW\"\012"
+    "            ],\012"
+    "            \"reason\": \"a materialized view, system view or management view is not rendered as CREATE VIEW\"\012"
+    "          }\012"
+    "        ],\012"
     "        \"clause_order\": [\012"
     "          \"create\",\012"
     "          \"comment\"\012"
@@ -10244,9 +11416,9 @@ static const char sw_catalog_queries_json[] =
     "        },\012"
     "        \"source\": \"live run 2026-12-11 on NPS 7.2.1.11-P2 and 11.2.1.10 (#943)\",\012"
     "        \"first_seen\": \"2026-12-11\",\012"
-    "        \"last_confirmed\": \"2026-12-11\",\012"
+    "        \"last_confirmed\": \"2026-12-13\",\012"
     "        \"reason_excluded\": null,\012"
-    "        \"notes\": \"DEFINITION already ends with ';', so the renderer adds no second terminator.\"\012"
+    "        \"notes\": \"DEFINITION already ends with ';', so the renderer adds no second terminator. The guard on OBJTYPE refuses a materialized, system or management view (live 2026-12-13).\"\012"
     "      },\012"
     "      {\012"
     "        \"object\": \"procedure\",\012"
@@ -10425,8 +11597,449 @@ static const char sw_catalog_queries_json[] =
     "        \"last_confirmed\": \"2026-12-11\",\012"
     "        \"reason_excluded\": null,\012"
     "        \"notes\": \"CREATE SEQUENCE on NPS has no CACHE clause; NPS sets the cache itself, and the default differs by version (see 'sequence_attributes').\"\012"
+    "      },\012"
+    "      {\012"
+    "        \"object\": \"external_table\",\012"
+    "        \"rule_order\": 10,\012"
+    "        \"is_active\": true,\012"
+    "        \"status\": \"enabled\",\012"
+    "        \"min_nps\": \"7.2\",\012"
+    "        \"max_nps\": null,\012"
+    "        \"params\": [\012"
+    "          {\012"
+    "            \"name\": \"database\",\012"
+    "            \"kind\": \"identifier\",\012"
+    "            \"required\": false,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"schema\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          },\012"
+    "          {\012"
+    "            \"name\": \"relation\",\012"
+    "            \"kind\": \"value\",\012"
+    "            \"required\": true,\012"
+    "            \"default\": null\012"
+    "          }\012"
+    "        ],\012"
+    "        \"sources\": {\012"
+    "          \"external_table\": \"external_table\",\012"
+    "          \"columns\": \"columns\"\012"
+    "        },\012"
+    "        \"object_source\": \"external_table\",\012"
+    "        \"guards\": [\012"
+    "          {\012"
+    "            \"field\": \"format\",\012"
+    "            \"in\": [\012"
+    "              \"TEXT\"\012"
+    "            ],\012"
+    "            \"reason\": \"a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it\"\012"
+    "          },\012"
+    "          {\012"
+    "            \"field\": \"compress\",\012"
+    "            \"in\": [\012"
+    "              \"FALSE\"\012"
+    "            ],\012"
+    "            \"reason\": \"a fixed-length or compressed external table needs LAYOUT or the internal format; the file does not reconstruct it\"\012"
+    "          },\012"
+    "          {\012"
+    "            \"field\": \"other_options\",\012"
+    "            \"in\": [\012"
+    "              \"NONE\"\012"
+    "            ],\012"
+    "            \"reason\": \"the external table has an option that this rule does not render (a cloud connection string, LAYOUT, RECORDLENGTH, NULLINDICATOR, LOGFILE, BADFILE, REJECTFILE, CODESET or DISTSTATS): the DDL would lose it\"\012"
+    "          },\012"
+    "          {\012"
+    "            \"field\": \"dataobject_quote\",\012"
+    "            \"in\": [\012"
+    "              \"NO\"\012"
+    "            ],\012"
+    "            \"reason\": \"the DATAOBJECT path holds a single quote: NPS stores such a path one character short, so the catalog does not hold the real path\"\012"
+    "          }\012"
+    "        ],\012"
+    "        \"clause_order\": [\012"
+    "          \"create\",\012"
+    "          \"columns\",\012"
+    "          \"using\",\012"
+    "          \"table_comment\",\012"
+    "          \"column_comments\"\012"
+    "        ],\012"
+    "        \"clauses\": {\012"
+    "          \"create\": {\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"CREATE EXTERNAL TABLE {schema:ident}.{tablename:ident}\\n(\\n\"\012"
+    "          },\012"
+    "          \"columns\": {\012"
+    "            \"source\": \"columns\",\012"
+    "            \"template\": \"    {attname:ident} {format_type}{default}{not_null}\",\012"
+    "            \"separator\": \",\\n\",\012"
+    "            \"parts\": {\012"
+    "              \"default\": {\012"
+    "                \"if_set\": \"coldefault\",\012"
+    "                \"then\": \" DEFAULT {coldefault}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"not_null\": {\012"
+    "                \"if\": \"attnotnull\",\012"
+    "                \"then\": \" NOT NULL\",\012"
+    "                \"else\": \"\"\012"
+    "              }\012"
+    "            }\012"
+    "          },\012"
+    "          \"using\": {\012"
+    "            \"template\": \"\\n)\\nUSING\\n(\\n    DATAOBJECT ({dataobject:literal}){o_delimiter}{o_escapechar}{o_nullvalue}{o_quotedvalue}{o_requirequotes}{o_maxerrors}{o_maxrows}{o_skiprows}{o_fillrecord}{o_truncstring}{o_crinstring}{o_ctrlchars}{o_lfinstring}{o_ignorezero}{o_datestyle}\\n    DATEDELIM {datedelim:literal}{o_timestyle}\\n    TIMEDELIM {timedelim:literal}\\n    DATETIMEDELIM {datetimedelim:literal}\\n    MERIDIANDELIM {meridiandelim:literal}{o_decimaldelim}{o_boolstyle}{o_encoding}{o_y2base}{o_logdir}{o_remotesource}{o_socketbufsize}{o_includezeroseconds}{o_timeextrazeros}{o_disablenfc}{o_includeheader}{o_adjustdistzeroint}{o_recorddelim}{o_format}{o_compress}\\n)\",\012"
+    "            \"parts\": {\012"
+    "              \"o_delimiter\": {\012"
+    "                \"if_set\": \"delim\",\012"
+    "                \"then\": \"\\n    DELIMITER {delim:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_escapechar\": {\012"
+    "                \"if_set\": \"escape\",\012"
+    "                \"then\": \"\\n    ESCAPECHAR {escape:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_nullvalue\": {\012"
+    "                \"if\": \"nullvalue_given\",\012"
+    "                \"then\": \"\\n    NULLVALUE {nullvalue:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_quotedvalue\": {\012"
+    "                \"if_set\": \"quotedvalue\",\012"
+    "                \"then\": \"\\n    QUOTEDVALUE {quotedvalue:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_requirequotes\": {\012"
+    "                \"if\": \"requirequotes\",\012"
+    "                \"then\": \"\\n    REQUIREQUOTES TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_maxerrors\": {\012"
+    "                \"if_set\": \"maxerrors\",\012"
+    "                \"then\": \"\\n    MAXERRORS {maxerrors}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_maxrows\": {\012"
+    "                \"if_set\": \"maxrows\",\012"
+    "                \"then\": \"\\n    MAXROWS {maxrows}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_skiprows\": {\012"
+    "                \"if_set\": \"skiprows\",\012"
+    "                \"then\": \"\\n    SKIPROWS {skiprows}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_fillrecord\": {\012"
+    "                \"if\": \"fillrecord\",\012"
+    "                \"then\": \"\\n    FILLRECORD TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_truncstring\": {\012"
+    "                \"if\": \"truncstring\",\012"
+    "                \"then\": \"\\n    TRUNCSTRING TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_crinstring\": {\012"
+    "                \"if\": \"crinstring\",\012"
+    "                \"then\": \"\\n    CRINSTRING TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_ctrlchars\": {\012"
+    "                \"if\": \"ctrlchars\",\012"
+    "                \"then\": \"\\n    CTRLCHARS TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_lfinstring\": {\012"
+    "                \"if\": \"lfinstring\",\012"
+    "                \"then\": \"\\n    LFINSTRING TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_ignorezero\": {\012"
+    "                \"if\": \"ignorezero\",\012"
+    "                \"then\": \"\\n    IGNOREZERO TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_datestyle\": {\012"
+    "                \"if_set\": \"datestyle\",\012"
+    "                \"then\": \"\\n    DATESTYLE {datestyle:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_timestyle\": {\012"
+    "                \"if_set\": \"timestyle\",\012"
+    "                \"then\": \"\\n    TIMESTYLE {timestyle:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_decimaldelim\": {\012"
+    "                \"if_set\": \"decimaldelim\",\012"
+    "                \"then\": \"\\n    DECIMALDELIM {decimaldelim:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_boolstyle\": {\012"
+    "                \"if_set\": \"boolstyle\",\012"
+    "                \"then\": \"\\n    BOOLSTYLE {boolstyle:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_encoding\": {\012"
+    "                \"if_set\": \"encoding\",\012"
+    "                \"then\": \"\\n    ENCODING {encoding:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_y2base\": {\012"
+    "                \"if_set\": \"y2base\",\012"
+    "                \"then\": \"\\n    Y2BASE {y2base}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_logdir\": {\012"
+    "                \"if_set\": \"logdir\",\012"
+    "                \"then\": \"\\n    LOGDIR {logdir:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_remotesource\": {\012"
+    "                \"if_set\": \"remotesource\",\012"
+    "                \"then\": \"\\n    REMOTESOURCE {remotesource:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_socketbufsize\": {\012"
+    "                \"if_set\": \"socketbufsize\",\012"
+    "                \"then\": \"\\n    SOCKETBUFSIZE {socketbufsize}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_includezeroseconds\": {\012"
+    "                \"if\": \"includezeroseconds\",\012"
+    "                \"then\": \"\\n    INCLUDEZEROSECONDS TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_timeextrazeros\": {\012"
+    "                \"if\": \"timeextrazeros\",\012"
+    "                \"then\": \"\\n    TIMEEXTRAZEROS TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_disablenfc\": {\012"
+    "                \"if\": \"disablenfc\",\012"
+    "                \"then\": \"\\n    DISABLENFC TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_includeheader\": {\012"
+    "                \"if\": \"includeheader\",\012"
+    "                \"then\": \"\\n    INCLUDEHEADER TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_adjustdistzeroint\": {\012"
+    "                \"if\": \"adjustdistzeroint\",\012"
+    "                \"then\": \"\\n    ADJUSTDISTZEROINT TRUE\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_recorddelim\": {\012"
+    "                \"if\": \"recorddelim_given\",\012"
+    "                \"then\": \"\\n    RECORDDELIM {recorddelim:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_format\": {\012"
+    "                \"if_set\": \"format\",\012"
+    "                \"then\": \"\\n    FORMAT {format:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              },\012"
+    "              \"o_compress\": {\012"
+    "                \"if_set\": \"compress\",\012"
+    "                \"then\": \"\\n    COMPRESS {compress:literal}\",\012"
+    "                \"else\": \"\"\012"
+    "              }\012"
+    "            }\012"
+    "          },\012"
+    "          \"table_comment\": {\012"
+    "            \"if_set\": \"description\",\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"COMMENT ON TABLE {schema:ident}.{tablename:ident} IS {description:literal}\"\012"
+    "          },\012"
+    "          \"column_comments\": {\012"
+    "            \"source\": \"columns\",\012"
+    "            \"if_set\": \"description\",\012"
+    "            \"new_statement\": true,\012"
+    "            \"template\": \"COMMENT ON COLUMN {schema:ident}.{tablename:ident}.{attname:ident} IS {description:literal}\"\012"
+    "          }\012"
+    "        },\012"
+    "        \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 4)\",\012"
+    "        \"first_seen\": \"2026-12-12\",\012"
+    "        \"last_confirmed\": \"2026-12-12\",\012"
+    "        \"reason_excluded\": null,\012"
+    "        \"notes\": \"CREATE EXTERNAL TABLE with the columns and USING (DATAOBJECT ... options). Every option that the catalog holds is rendered, the defaults too, so the round trip gives the same _v_external row. Text values are literals (NPS accepts a quoted value for every text option, live, and a TAB or a newline inside the literal). A BOOLEAN option renders as '<OPTION> TRUE' only when it is true: FALSE reads back NULL, the same as not given. Numbers (MAXERRORS, MAXROWS, SKIPROWS, Y2BASE, SOCKETBUFSIZE) are raw. TIMEROUNDNANOS renders as TIMEEXTRAZEROS (the catalog holds the two in one column). The live round trip renders two ICX_CAT_* external tables with many options, drops them, runs the DDL and compares the external_table and columns rows.\"\012"
     "      }\012"
-    "    ]\012"
+    "    ],\012"
+    "    \"export\": {\012"
+    "      \"_about\": \"The order of a DDL export of one schema (CATALOG-AND-LOAD.md section 5). The export holds six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries, materialized views or other kinds, and it does not refuse a schema that holds them. First the reader runs 'schema_check': it runs that 'list_query' with its 'list_args' and 'list_values' (as below) and needs a row whose 'match_field' equals the schema exactly; no such row is a not-found error (a schema that does not exist; the reader has folded a plain name first, see identifier_folds, so 'admin' finds ADMIN and the quoted name '\\\"admin\\\"' finds no schema on an UPPERCASE system). An empty or missing schema name is an error. Then the reader takes the rows of 'order' in rule_order that are active and whose version range holds the server version. An 'objects' filter is a list of kinds; the reader folds each kind to lower case. A filter that is a plain string, holds a value that is not text, or is empty is an error, and a kind in the filter with no such row is an error. For each row it runs 'list_query' with these parameters: each 'list_args' entry {param: argument} gives the export argument 'schema' or 'database' (an argument that goes to a 'like' parameter is escaped with parameter_contract.like_escape, so it matches the name exactly; an argument that is None is not given); each 'list_values' entry {param: value} gives the value as it is. With 'sort_field', the rows are sorted by that column, ascending, and rows with the same value keep the list order; without it they keep the order of the list query. For each listed row it renders the DDL object 'object' with the parameters 'ddl_params' {DDL param: list column}. The statements of the objects follow one another in that order. A DDL rule that refuses a listed object (a guard) or does not find it is an error that names the object; the export never skips a listed object and never returns a partial list. An existing schema with no object of the six kinds gives an empty list. Each object is at most once in the list.\",\012"
+    "      \"schema_check\": {\012"
+    "        \"list_query\": \"schemas\",\012"
+    "        \"list_args\": {\012"
+    "          \"database\": \"database\",\012"
+    "          \"schema_pattern\": \"schema\"\012"
+    "        },\012"
+    "        \"list_values\": {\012"
+    "          \"min_schemaid\": 0\012"
+    "        },\012"
+    "        \"match_field\": \"schema\",\012"
+    "        \"notes\": \"NPS compares schema names with LIKE case by case: a name that reaches this query as 'admin' does not find ADMIN (live 7.2 and 11.2). The named export_ddl function folds a plain name first (identifier_folds), so 'admin' finds ADMIN and '\\\"admin\\\"' does not. min_schemaid 0 lets the check find every schema that exists.\"\012"
+    "      },\012"
+    "      \"order\": [\012"
+    "        {\012"
+    "          \"rule_order\": 10,\012"
+    "          \"is_active\": true,\012"
+    "          \"status\": \"enabled\",\012"
+    "          \"min_nps\": \"7.2\",\012"
+    "          \"max_nps\": null,\012"
+    "          \"object\": \"sequence\",\012"
+    "          \"list_query\": \"sequences\",\012"
+    "          \"list_args\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema_pattern\": \"schema\"\012"
+    "          },\012"
+    "          \"list_values\": {},\012"
+    "          \"ddl_params\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema\": \"schema\",\012"
+    "            \"sequence\": \"seqname\"\012"
+    "          },\012"
+    "          \"sort_field\": null,\012"
+    "          \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)\",\012"
+    "          \"first_seen\": \"2026-12-12\",\012"
+    "          \"last_confirmed\": \"2026-12-12\",\012"
+    "          \"reason_excluded\": null,\012"
+    "          \"notes\": \"First: a table column DEFAULT can read a sequence. The sequence DDL needs the database: it comes from the DATABASE column of the list row.\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"rule_order\": 20,\012"
+    "          \"is_active\": true,\012"
+    "          \"status\": \"enabled\",\012"
+    "          \"min_nps\": \"7.2\",\012"
+    "          \"max_nps\": null,\012"
+    "          \"object\": \"table\",\012"
+    "          \"list_query\": \"tables\",\012"
+    "          \"list_args\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema_pattern\": \"schema\"\012"
+    "          },\012"
+    "          \"list_values\": {\012"
+    "            \"objtype_pattern\": \"TABLE\"\012"
+    "          },\012"
+    "          \"ddl_params\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema\": \"schema\",\012"
+    "            \"relation\": \"tablename\"\012"
+    "          },\012"
+    "          \"sort_field\": \"objid\",\012"
+    "          \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)\",\012"
+    "          \"first_seen\": \"2026-12-12\",\012"
+    "          \"last_confirmed\": \"2026-12-12\",\012"
+    "          \"reason_excluded\": null,\012"
+    "          \"notes\": \"Only OBJTYPE 'TABLE' (a TEMP TABLE is not exported). In creation order (OBJID), so that the table that a foreign key refers to comes first. A foreign key that ALTER TABLE added later can refer to a table with a higher OBJID: then the export fails when it runs.\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"rule_order\": 30,\012"
+    "          \"is_active\": true,\012"
+    "          \"status\": \"enabled\",\012"
+    "          \"min_nps\": \"7.2\",\012"
+    "          \"max_nps\": null,\012"
+    "          \"object\": \"external_table\",\012"
+    "          \"list_query\": \"tables\",\012"
+    "          \"list_args\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema_pattern\": \"schema\"\012"
+    "          },\012"
+    "          \"list_values\": {\012"
+    "            \"objtype_pattern\": \"EXTERNAL TABLE\"\012"
+    "          },\012"
+    "          \"ddl_params\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema\": \"schema\",\012"
+    "            \"relation\": \"tablename\"\012"
+    "          },\012"
+    "          \"sort_field\": null,\012"
+    "          \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)\",\012"
+    "          \"first_seen\": \"2026-12-12\",\012"
+    "          \"last_confirmed\": \"2026-12-12\",\012"
+    "          \"reason_excluded\": null,\012"
+    "          \"notes\": \"The external table rule refuses a fixed-length, compressed or cloud external table: the export then fails and names the table.\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"rule_order\": 40,\012"
+    "          \"is_active\": true,\012"
+    "          \"status\": \"enabled\",\012"
+    "          \"min_nps\": \"7.2\",\012"
+    "          \"max_nps\": null,\012"
+    "          \"object\": \"view\",\012"
+    "          \"list_query\": \"plain_views\",\012"
+    "          \"list_args\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema_pattern\": \"schema\"\012"
+    "          },\012"
+    "          \"list_values\": {},\012"
+    "          \"ddl_params\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema\": \"schema\",\012"
+    "            \"view\": \"viewname\"\012"
+    "          },\012"
+    "          \"sort_field\": \"objid\",\012"
+    "          \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)\",\012"
+    "          \"first_seen\": \"2026-12-12\",\012"
+    "          \"last_confirmed\": \"2026-12-12\",\012"
+    "          \"reason_excluded\": null,\012"
+    "          \"notes\": \"plain_views lists only OBJTYPE 'VIEW': a materialized view is not exported. In creation order (OBJID): a view that reads another view comes after it.\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"rule_order\": 50,\012"
+    "          \"is_active\": true,\012"
+    "          \"status\": \"enabled\",\012"
+    "          \"min_nps\": \"7.2\",\012"
+    "          \"max_nps\": null,\012"
+    "          \"object\": \"procedure\",\012"
+    "          \"list_query\": \"procedures\",\012"
+    "          \"list_args\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema_pattern\": \"schema\"\012"
+    "          },\012"
+    "          \"list_values\": {},\012"
+    "          \"ddl_params\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema\": \"schema\",\012"
+    "            \"procedure\": \"procedure\",\012"
+    "            \"arguments\": \"arguments\"\012"
+    "          },\012"
+    "          \"sort_field\": null,\012"
+    "          \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)\",\012"
+    "          \"first_seen\": \"2026-12-12\",\012"
+    "          \"last_confirmed\": \"2026-12-12\",\012"
+    "          \"reason_excluded\": null,\012"
+    "          \"notes\": \"One DDL for each overload (ARGUMENTS).\"\012"
+    "        },\012"
+    "        {\012"
+    "          \"rule_order\": 60,\012"
+    "          \"is_active\": true,\012"
+    "          \"status\": \"enabled\",\012"
+    "          \"min_nps\": \"7.2\",\012"
+    "          \"max_nps\": null,\012"
+    "          \"object\": \"synonym\",\012"
+    "          \"list_query\": \"synonyms\",\012"
+    "          \"list_args\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema_pattern\": \"schema\"\012"
+    "          },\012"
+    "          \"list_values\": {},\012"
+    "          \"ddl_params\": {\012"
+    "            \"database\": \"database\",\012"
+    "            \"schema\": \"schema\",\012"
+    "            \"synonym\": \"synonym_name\"\012"
+    "          },\012"
+    "          \"sort_field\": null,\012"
+    "          \"source\": \"live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10 (CATALOG-AND-LOAD.md section 5)\",\012"
+    "          \"first_seen\": \"2026-12-12\",\012"
+    "          \"last_confirmed\": \"2026-12-12\",\012"
+    "          \"reason_excluded\": null,\012"
+    "          \"notes\": \"Last: a synonym names an object that must exist.\"\012"
+    "        }\012"
+    "      ]\012"
+    "    }\012"
     "  }\012"
     "}\012";
 /* END GENERATED catalog queries */
@@ -10487,6 +12100,18 @@ static int sw_ver_cmp(const int *ver, int nver, const char *bound)
     return 0;
 }
 
+/* A row of the catalog file is in use when it is active, has a rule_order
+ * and its version range holds ver (nver = 0 takes no range). */
+static int sw_row_applies(const sw_json *row, const int *ver, int nver)
+{
+    const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+    if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) return 0;
+    const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
+    if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) return 0;
+    if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) return 0;
+    return 1;
+}
+
 /* The first active row of rows[] whose field `kf` is `key` and whose version
  * range holds ver, in rule_order. nver = 0 takes no version range (only for
  * the version query itself). NULL with c->err when there is none. */
@@ -10501,11 +12126,8 @@ static const sw_json *sw_cq_pick(smartwire_conn *c, const sw_json *rows, const c
         const char *k = sw_cq_str(row, kf);
         if (!k || strcmp(k, key) != 0) continue;
         known = 1;
-        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
-        if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) continue;
-        const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
-        if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) continue;
-        if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) continue;
+        if (!sw_row_applies(row, ver, nver)) continue;
+        const sw_json *ord = swj_get(row, "rule_order");
         if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
     }
     if (!best) {
@@ -10806,6 +12428,184 @@ static int sw_cq_begin(smartwire_conn *c)
     return sw_begin_call(c, "catalog") ? -1 : 0;
 }
 
+/* ---- names (CATALOG-AND-LOAD.md section 5.1) ----
+ * A named catalog function reads a name the way an SQL statement reads it:
+ * a plain name folds to the case of the server, a name in double quotes
+ * keeps its case. The rows of the section identifier_folds hold the rule. */
+
+/* The fold ("upper" or "lower") of the first active row of identifier_folds
+ * for the identifier_case of the server. An unknown case is an error, never
+ * a guess. NULL with c->err on an error. */
+static const char *sw_fold_of(smartwire_conn *c, const sw_json *doc, const char *icase)
+{
+    const sw_json *rows = swj_get(swj_get(doc, "identifier_folds"), "rows");
+    const sw_json *best = NULL;
+    double best_order = 0;
+    for (int i = 0; rows && rows->t == SWJ_ARR && i < rows->n; i++) {
+        const sw_json *row = rows->items[i];
+        const char *k = sw_cq_str(row, "identifier_case");
+        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+        if (!k || strcmp(k, icase) != 0 || !act || act->t != SWJ_BOOL || !act->b ||
+            !ord || ord->t != SWJ_NUM) continue;
+        if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
+    }
+    char shown[64];
+    sw_utf8_cut(shown, sizeof shown, icase);
+    if (!best) {
+        nz_set_err(c, "catalog: no active identifier_folds row for identifier_case \"%s\"; "
+                      "nothing was sent", shown);
+        return NULL;
+    }
+    const char *fold = sw_cq_str(best, "fold");
+    if (!fold || (strcmp(fold, "upper") != 0 && strcmp(fold, "lower") != 0)) {
+        nz_set_err(c, "catalog: the identifier_folds row \"%s\" has an unknown fold", shown);
+        return NULL;
+    }
+    return fold;
+}
+
+/* The fold of the server. The query identifier_case runs once for each
+ * connection. NULL with c->err on an error. */
+static const char *sw_ident_fold(smartwire_conn *c, const sw_json *doc)
+{
+    if (c->ident_case[0]) return sw_fold_of(c, doc, c->ident_case);
+    const char *qkey = sw_cq_str(swj_get(doc, "identifier_folds"), "query");
+    if (!qkey) {
+        nz_set_err(c, "catalog: the catalog file has no identifier_folds section");
+        return NULL;
+    }
+    smartwire_result *r = sw_cq_run(c, qkey, NULL);
+    if (!r) return NULL;
+    const char *v = smartwire_nrows(r) == 1 && smartwire_ncols(r) >= 1 ? smartwire_value(r, 0, 0) : NULL;
+    if (!v) {
+        int n = smartwire_nrows(r);
+        smartwire_result_free(r);
+        nz_set_err(c, "catalog: the server gave %d identifier_case rows with a value, not 1", n);
+        return NULL;
+    }
+    const char *fold = sw_fold_of(c, doc, v);       /* an unknown case is an error now */
+    if (fold) {
+        if (strlen(v) >= sizeof c->ident_case) {
+            nz_set_err(c, "catalog: the identifier_case of the server is too long");
+            fold = NULL;
+        } else {
+            memcpy(c->ident_case, v, strlen(v) + 1);
+        }
+    }
+    smartwire_result_free(r);
+    return fold;
+}
+
+/* One name or LIKE pattern as an SQL statement reads it. *out is a new
+ * string. A plain name folds. A name in double quotes keeps its case: the
+ * quotes go and "" is one quote; it needs no identifier_case. A name that
+ * starts with a double quote must end with one, with every quote inside
+ * doubled. Returns 0, or -1 with c->err. */
+static int sw_fold_name(smartwire_conn *c, const sw_json *doc, const char *text, char **out)
+{
+    size_t n = strlen(text);
+    if (text[0] == '"') {
+        int ok = n >= 2 && text[n - 1] == '"';
+        char *o = ok ? malloc(n) : NULL;
+        if (ok && !o) { nz_set_err(c, "out of memory"); return -1; }
+        size_t k = 0;
+        for (size_t i = 1; ok && i + 1 < n; i++) {
+            if (text[i] != '"') o[k++] = text[i];
+            else if (i + 2 < n && text[i + 1] == '"') { o[k++] = '"'; i++; }   /* "" is one quote */
+            else ok = 0;                                                       /* a single quote inside */
+        }
+        if (!ok) {
+            free(o);
+            char shown[64];
+            sw_utf8_cut(shown, sizeof shown, text);
+            nz_set_err(c, "catalog: the quoted name %s is not complete: it must end with a double "
+                          "quote and every quote inside must be doubled; nothing was sent", shown);
+            return -1;
+        }
+        o[k] = 0;
+        *out = o;
+        return 0;
+    }
+    const char *fold = sw_ident_fold(c, doc);
+    if (!fold) return -1;
+    char *o = strdup(text);
+    if (!o) { nz_set_err(c, "out of memory"); return -1; }
+    int up = strcmp(fold, "upper") == 0;
+    for (char *q = o; *q; q++)
+        if (up ? (*q >= 'a' && *q <= 'z') : (*q >= 'A' && *q <= 'Z')) *q = (char)(*q ^ 0x20);
+    *out = o;
+    return 0;
+}
+
+static int sw_str_in(const sw_json *list, const char *s)
+{
+    for (int i = 0; list && list->t == SWJ_ARR && i < list->n; i++)
+        if (list->items[i]->t == SWJ_STR && strcmp(list->items[i]->s, s) == 0) return 1;
+    return 0;
+}
+
+static void sw_pairs_free(char **p)
+{
+    for (size_t i = 0; p && p[i]; i += 2) free(p[i + 1]);
+    free(p);
+}
+
+/* A copy of a NULL-ended list of name, value pairs. Each value of a name
+ * parameter and of a pattern parameter (the lists name_params and
+ * pattern_params of identifier_folds) is folded. A number, an object type,
+ * the arguments of a procedure and a NULL value stay as they are. The names
+ * are borrowed, the values are new strings: free with sw_pairs_free().
+ * NULL with c->err on an error. */
+static char **sw_fold_params(smartwire_conn *c, const sw_json *doc, const char *const *params)
+{
+    size_t np = 0;
+    while (params && params[np]) np += 2;
+    char **out = calloc(np + 1, sizeof *out);
+    if (!out) { nz_set_err(c, "out of memory"); return NULL; }
+    const sw_json *spec = swj_get(doc, "identifier_folds");
+    for (size_t i = 0; i < np; i += 2) {
+        out[i] = (char *)params[i];
+        const char *v = params[i + 1];
+        if (!v) continue;
+        int fold = sw_str_in(swj_get(spec, "name_params"), params[i]) ||
+                   sw_str_in(swj_get(spec, "pattern_params"), params[i]);
+        int bad = 0;
+        if (fold) bad = sw_fold_name(c, doc, v, &out[i + 1]);
+        else if (!(out[i + 1] = strdup(v))) { nz_set_err(c, "out of memory"); bad = -1; }
+        if (bad) {
+            /* the entries after this one are still NULL: the list ends here */
+            sw_pairs_free(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+
+/* The start of a catalog call that takes names: refuse like a query call,
+ * then fold the names. A plain name needs the identifier_case of the server
+ * (one query for each connection). Returns the folded pairs, or NULL with
+ * c->err. */
+static char **sw_named_begin(smartwire_conn *c, const sw_json **doc, const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    *doc = sw_cq(c);
+    if (!*doc) return NULL;
+    return sw_fold_params(c, *doc, params);
+}
+
+/* Run a catalog query for a named function: a plain name folds first. The
+ * generic smartwire_catalog_query() does not fold. */
+static smartwire_result *sw_cq_named(smartwire_conn *c, const char *key, const char *const *params)
+{
+    const sw_json *doc;
+    char **fp = sw_named_begin(c, &doc, params);
+    if (!fp) return NULL;
+    smartwire_result *r = sw_cq_run(c, key, (const char *const *)fp);
+    sw_pairs_free(fp);
+    return r;
+}
+
 smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
                                           const char *const *params)
 {
@@ -10817,7 +12617,7 @@ smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
 smartwire_result *smartwire_catalog_databases(smartwire_conn *c, const char *database_pattern)
 {
     const char *p[] = { "database_pattern", database_pattern, NULL };
-    return smartwire_catalog_query(c, "databases", p);
+    return sw_cq_named(c, "databases", p);
 }
 
 static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const char *database,
@@ -10827,7 +12627,7 @@ static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const ch
     /* name_param NULL (schemas) ends the list after the schema pattern */
     const char *p[] = { "database", database, "schema_pattern", schema_pattern,
                         name_param, name_pattern, NULL };
-    return smartwire_catalog_query(c, key, p);
+    return sw_cq_named(c, key, p);
 }
 
 smartwire_result *smartwire_catalog_schemas(smartwire_conn *c, const char *database,
@@ -10849,11 +12649,78 @@ smartwire_result *smartwire_catalog_sequences(smartwire_conn *c, const char *dat
                                               const char *schema_pattern, const char *sequence_pattern)
 { return sw_cq_list(c, "sequences", database, schema_pattern, "sequence_pattern", sequence_pattern); }
 
+/* (CATALOG-AND-LOAD.md section 3) The lists that the extension adds. */
+smartwire_result *smartwire_catalog_plain_views(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *view_pattern)
+{ return sw_cq_list(c, "plain_views", database, schema_pattern, "view_pattern", view_pattern); }
+smartwire_result *smartwire_catalog_table_sizes(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *table_pattern)
+{ return sw_cq_list(c, "table_sizes", database, schema_pattern, "table_pattern", table_pattern); }
+smartwire_result *smartwire_catalog_functions(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern, const char *function_pattern)
+{ return sw_cq_list(c, "functions", database, schema_pattern, "function_pattern", function_pattern); }
+smartwire_result *smartwire_catalog_aggregates(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern, const char *aggregate_pattern)
+{ return sw_cq_list(c, "aggregates", database, schema_pattern, "aggregate_pattern", aggregate_pattern); }
+
+smartwire_result *smartwire_catalog_objects(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern, const char *object_pattern,
+                                            const char *objtype_pattern)
+{
+    const char *p[] = { "database", database, "schema_pattern", schema_pattern,
+                        "object_pattern", object_pattern, "objtype_pattern", objtype_pattern, NULL };
+    return sw_cq_named(c, "objects", p);
+}
+
+smartwire_result *smartwire_catalog_sessions(smartwire_conn *c, const char *user_pattern,
+                                             const char *database_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, "database_pattern", database_pattern, NULL };
+    return sw_cq_named(c, "sessions", p);
+}
+
+smartwire_result *smartwire_catalog_running_queries(smartwire_conn *c)
+{ return sw_cq_named(c, "running_queries", NULL); }
+
+smartwire_result *smartwire_catalog_query_history(smartwire_conn *c, const char *user_pattern,
+                                                  const char *database_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, "database_pattern", database_pattern, NULL };
+    return sw_cq_named(c, "query_history", p);
+}
+
+smartwire_result *smartwire_catalog_users(smartwire_conn *c, const char *user_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, NULL };
+    return sw_cq_named(c, "users", p);
+}
+
+smartwire_result *smartwire_catalog_groups(smartwire_conn *c, const char *group_pattern)
+{
+    const char *p[] = { "group_pattern", group_pattern, NULL };
+    return sw_cq_named(c, "groups", p);
+}
+
+smartwire_result *smartwire_catalog_group_members(smartwire_conn *c, const char *group_pattern,
+                                                  const char *user_pattern)
+{
+    const char *p[] = { "group_pattern", group_pattern, "user_pattern", user_pattern, NULL };
+    return sw_cq_named(c, "group_members", p);
+}
+
 smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *database,
                                             const char *schema, const char *relation)
 {
     const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
-    return smartwire_catalog_query(c, "columns", p);
+    return sw_cq_named(c, "columns", p);
+}
+
+/* The options of ONE external table. No such external table is an error. */
+smartwire_result *smartwire_catalog_external_table(smartwire_conn *c, const char *database,
+                                                   const char *schema, const char *relation)
+{
+    const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
+    return sw_cq_named(c, "external_table", p);
 }
 
 smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, const char *database,
@@ -10865,7 +12732,7 @@ smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, co
     };
     const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
     for (size_t i = 0; kind && i < sizeof kinds / sizeof kinds[0]; i++)
-        if (strcmp(kind, kinds[i].kind) == 0) return smartwire_catalog_query(c, kinds[i].key, p);
+        if (strcmp(kind, kinds[i].kind) == 0) return sw_cq_named(c, kinds[i].key, p);
     if (sw_cq_begin(c)) return NULL;
     nz_set_err(c, "catalog: the key kind must be primary, unique, foreign or referencing; "
                   "nothing was sent");
@@ -11099,13 +12966,14 @@ static int sw_ddl_row_passes(const sw_json *clause, const smartwire_result *r, i
 }
 
 #define SW_DDL_MAX_SRC 16
-smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
-                                        const char *const *params)
+
+/* The DDL rule of one object kind, checked before anything is sent: the rule
+ * is complete, and every parameter in params is one that the rule knows (a
+ * wrong name would be dropped in silence and change the lookup). NULL with
+ * c->err on an error. */
+static const sw_json *sw_ddl_prepare(smartwire_conn *c, const sw_json *doc, const char *object,
+                                     const char *const *params)
 {
-    if (sw_cq_begin(c)) return NULL;
-    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
-    const sw_json *doc = sw_cq(c);
-    if (!doc || sw_cq_version(c)) return NULL;
     const sw_json *ddl = swj_get(doc, "ddl");
     const sw_json *obj = sw_cq_pick(c, swj_get(ddl, "objects"), "object", object,
                                     c->nps_ver, c->nps_nver, "DDL object");
@@ -11119,8 +12987,6 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
         nz_set_err(c, "catalog: the DDL rule of \"%s\" is not complete", object);
         return NULL;
     }
-    /* A parameter that the rule does not know is a mistake of the caller
-     * (a wrong name would be dropped in silence and change the lookup). */
     for (int i = 0; params && params[i]; i += 2)
         if (!sw_cq_def(obj, params[i], strlen(params[i]))) {
             char shown[64];
@@ -11129,6 +12995,44 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
                        object, shown);
             return NULL;
         }
+    return obj;
+}
+
+/* A result with the one column "DDL". NULL when out of memory. */
+static smartwire_result *sw_ddl_result_new(void)
+{
+    smartwire_result *out = result_new();
+    if (!out) return NULL;
+    out->names = calloc(1, sizeof(char *));
+    out->oids = calloc(1, sizeof(int32_t));
+    if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
+    if (out->ncols != 1) { smartwire_result_free(out); return NULL; }
+    return out;
+}
+
+/* Add a copy of one statement as the last row of a DDL result. 0, or -1 when out of memory. */
+static int sw_ddl_result_add(smartwire_result *out, const char *text, size_t len)
+{
+    char **row = calloc(1, sizeof(char *));
+    size_t *lens = calloc(1, sizeof(size_t));
+    char *copy = malloc(len + 1);
+    if (!row || !lens || !copy) { free(row); free(lens); free(copy); return -1; }
+    memcpy(copy, text, len); copy[len] = 0;
+    row[0] = copy; lens[0] = len;
+    if (result_add_row(out, row, lens)) { free(row); free(lens); free(copy); return -1; }
+    return 0;
+}
+
+/* The DDL of one object by its rule `obj` (from sw_ddl_prepare). The names in
+ * params are used as they are: the caller folds them. */
+static smartwire_result *sw_ddl_render(smartwire_conn *c, const sw_json *doc, const sw_json *obj,
+                                       const char *object, const char *const *params)
+{
+    const sw_json *ddl = swj_get(doc, "ddl");
+    const char *term = sw_cq_str(ddl, "statement_terminator");
+    const sw_json *sources = swj_get(obj, "sources"), *order = swj_get(obj, "clause_order");
+    const sw_json *clauses = swj_get(obj, "clauses");
+    const char *osrc = sw_cq_str(obj, "object_source");
 
     smartwire_result *res[SW_DDL_MAX_SRC] = {0};
     smartwire_result *out = NULL;
@@ -11305,13 +13209,8 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
     if (!nstmts) { nz_set_err(c, "no DDL of the %s: the rule rendered no statement", object); goto done; }
 
     /* One row for each statement, each with the terminator. */
-    out = result_new();
-    if (out) {
-        out->names = calloc(1, sizeof(char *));
-        out->oids = calloc(1, sizeof(int32_t));
-        if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
-    }
-    if (!out || out->ncols != 1) { nz_set_err(c, "out of memory"); goto done; }
+    out = sw_ddl_result_new();
+    if (!out) { nz_set_err(c, "out of memory"); goto done; }
     size_t tl = strlen(term);
     for (int i = 0; i < nstmts; i++) {
         nz_buf *b = &stmts[i];
@@ -11339,6 +13238,381 @@ done:
     return out;
 }
 
+smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
+                                        const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    /* The kind of the file is lower case; the case of the call does not matter. */
+    char kind[48];
+    size_t kl = strlen(object);
+    if (kl >= sizeof kind) kl = sizeof kind - 1;    /* a longer text is no kind: the pick refuses it */
+    for (size_t i = 0; i < kl; i++)
+        kind[i] = object[i] >= 'A' && object[i] <= 'Z' ? (char)(object[i] ^ 0x20) : object[i];
+    kind[kl] = 0;
+    const sw_json *obj = sw_ddl_prepare(c, doc, kind, params);
+    if (!obj) return NULL;
+    /* The names fold like an SQL statement reads them (section 5.1). The
+     * parameter check came first: a refused call sends nothing. */
+    char **fp = sw_fold_params(c, doc, params);
+    if (!fp) return NULL;
+    smartwire_result *r = sw_ddl_render(c, doc, obj, kind, (const char *const *)fp);
+    sw_pairs_free(fp);
+    return r;
+}
+
+/* ---- DDL export of one schema (CATALOG-AND-LOAD.md section 5) ---- */
+
+#define SW_EXP_MAX 16
+/* The parameters of one catalog query of the export, as name, value pairs. */
+typedef struct {
+    const char *kv[2 * SW_EXP_MAX + 1];
+    int n;                              /* the pairs */
+    char *own[SW_EXP_MAX];              /* the escaped patterns */
+    int nown;
+    char num[SW_EXP_MAX][24];           /* the numbers of list_values */
+} sw_exp_args;
+
+static void sw_exp_args_free(sw_exp_args *a)
+{
+    for (int i = 0; i < a->nown; i++) free(a->own[i]);
+    a->nown = 0;
+}
+
+/* The parameters of the list query of an export row, or of the schema_check:
+ * the fixed list_values, then the arguments of list_args. An argument that
+ * is NULL is not given. A schema that goes to a LIKE parameter is escaped
+ * (parameter_contract.like_escape), so that MY_S does not also list the
+ * objects of MYXS. Returns 0, or -1 with c->err. */
+static int sw_exp_list_params(smartwire_conn *c, const sw_json *doc, const sw_json *row,
+                              const char *schema, const char *database, sw_exp_args *a)
+{
+    memset(a, 0, sizeof *a);
+    const char *lq = sw_cq_str(row, "list_query");
+    const sw_json *qrow = lq ? sw_cq_pick(c, swj_get(doc, "queries"), "key", lq, c->nps_ver,
+                                          c->nps_nver, "query") : NULL;
+    if (!qrow) {
+        if (!lq) nz_set_err(c, "catalog: a DDL export row has no list_query");
+        return -1;
+    }
+    const sw_json *vals = swj_get(row, "list_values"), *args = swj_get(row, "list_args");
+    for (int i = 0; vals && vals->t == SWJ_OBJ && i < vals->n; i++) {
+        const sw_json *v = vals->items[i];
+        if (a->n >= SW_EXP_MAX) goto toomany;
+        if (v->t == SWJ_STR) a->kv[2 * a->n + 1] = v->s;
+        else if (v->t == SWJ_NUM) {
+            snprintf(a->num[a->n], sizeof a->num[0], "%.0f", v->num);
+            a->kv[2 * a->n + 1] = a->num[a->n];
+        } else {
+            nz_set_err(c, "catalog: list_values \"%s\" of the DDL export is not text or a number",
+                       vals->keys[i]);
+            return -1;
+        }
+        a->kv[2 * a->n] = vals->keys[i];
+        a->n++;
+    }
+    const char *esc = sw_cq_str(swj_get(doc, "parameter_contract"), "like_escape");
+    for (int i = 0; args && args->t == SWJ_OBJ && i < args->n; i++) {
+        const char *arg = args->items[i]->t == SWJ_STR ? args->items[i]->s : "";
+        const char *v = strcmp(arg, "schema") == 0 ? schema : strcmp(arg, "database") == 0 ? database : NULL;
+        if (strcmp(arg, "schema") && strcmp(arg, "database")) {
+            nz_set_err(c, "catalog: list_args \"%s\" of the DDL export names the unknown argument "
+                          "\"%s\"", args->keys[i], arg);
+            return -1;
+        }
+        if (!v) continue;
+        if (a->n >= SW_EXP_MAX) goto toomany;
+        const sw_json *def = sw_cq_def(qrow, args->keys[i], strlen(args->keys[i]));
+        const char *dk = def ? sw_cq_str(def, "kind") : NULL;
+        if (!dk) {
+            nz_set_err(c, "catalog: list_args \"%s\" of the DDL export is not a parameter of the "
+                          "query \"%s\"", args->keys[i], lq);
+            return -1;
+        }
+        if (strcmp(dk, "like") == 0) {
+            if (!esc || strlen(esc) != 1) {
+                nz_set_err(c, "catalog: parameter_contract.like_escape is not one character");
+                return -1;
+            }
+            size_t n = strlen(v);
+            char *e = malloc(2 * n + 1), *w = e;
+            if (!e) { nz_set_err(c, "out of memory"); return -1; }
+            for (const char *q = v; *q; q++) {
+                if (*q == '_' || *q == '%' || *q == esc[0]) *w++ = esc[0];
+                *w++ = *q;
+            }
+            *w = 0;
+            a->own[a->nown++] = e;
+            v = e;
+        }
+        a->kv[2 * a->n] = args->keys[i];
+        a->kv[2 * a->n + 1] = v;
+        a->n++;
+    }
+    a->kv[2 * a->n] = NULL;
+    return 0;
+toomany:
+    nz_set_err(c, "catalog: the DDL export row for \"%s\" has too many parameters", lq);
+    return -1;
+}
+
+/* Two values of a sort_field: numbers by value (OBJID), else by text. NULL first. */
+static int sw_exp_cmp(const char *a, const char *b)
+{
+    if (!a || !b) return a ? 1 : b ? -1 : 0;
+    char *ea, *eb;
+    long long x = strtoll(a, &ea, 10), y = strtoll(b, &eb, 10);
+    if (*a && !*ea && *b && !*eb) return x < y ? -1 : x > y;
+    return strcmp(a, b);
+}
+
+/* The rows of ddl.export.order that apply on the server version, in
+ * rule_order, limited to the kinds in `objects` (a NULL-ended list, or NULL
+ * for every kind). An empty list is a caller error, not an empty schema. A
+ * kind with no row is an error: the export must not leave a kind out in
+ * silence. On success *sel is a new array of *nsel rows. */
+static int sw_exp_rows(smartwire_conn *c, const sw_json *order, const char *const *objects,
+                       const sw_json ***sel, int *nsel)
+{
+    if (objects && !objects[0]) {
+        nz_set_err(c, "catalog: objects is empty: give at least one DDL kind, or NULL for every "
+                      "kind; nothing was sent");
+        return -1;
+    }
+    const sw_json **rows = calloc((size_t)(order->n ? order->n : 1), sizeof *rows);
+    if (!rows) { nz_set_err(c, "out of memory"); return -1; }
+    int n = 0;
+    for (int i = 0; i < order->n; i++)
+        if (sw_row_applies(order->items[i], c->nps_ver, c->nps_nver)) {
+            /* an insertion sort by rule_order: stable, and the list is short */
+            const sw_json *row = order->items[i];
+            int k = n++;
+            while (k > 0 && swj_get(rows[k - 1], "rule_order")->num > swj_get(row, "rule_order")->num) {
+                rows[k] = rows[k - 1];
+                k--;
+            }
+            rows[k] = row;
+        }
+    if (objects) {
+        char missing[200] = "";
+        for (int o = 0; objects[o]; o++) {
+            int found = 0;
+            for (int i = 0; i < n && !found; i++) {
+                const char *kind = sw_cq_str(rows[i], "object");
+                found = kind && sw_ascii_ieq(kind, objects[o]);
+            }
+            if (!found) {
+                char shown[48];
+                sw_utf8_cut(shown, sizeof shown, objects[o]);
+                size_t l = strlen(missing);
+                snprintf(missing + l, sizeof missing - l, "%s%s", l ? ", " : "", shown);
+            }
+        }
+        if (missing[0]) {
+            free(rows);
+            nz_set_err(c, "catalog: the DDL export has no active row for %s on this NPS version; "
+                          "nothing was sent", missing);
+            return -1;
+        }
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const char *kind = sw_cq_str(rows[i], "object");
+            for (int o = 0; kind && objects[o]; o++)
+                if (sw_ascii_ieq(kind, objects[o])) { rows[m++] = rows[i]; break; }
+        }
+        n = m;
+    }
+    *sel = rows;
+    *nsel = n;
+    return 0;
+}
+
+smartwire_result *smartwire_catalog_export_ddl(smartwire_conn *c, const char *database,
+                                               const char *schema, const char *const *objects)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!schema || !*schema) {
+        nz_set_err(c, "catalog: the DDL export needs a schema name; nothing was sent");
+        return NULL;
+    }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    const sw_json *exp_sec = swj_get(swj_get(doc, "ddl"), "export");
+    const sw_json *order = swj_get(exp_sec, "order"), *check = swj_get(exp_sec, "schema_check");
+    if (!order || order->t != SWJ_ARR) { nz_set_err(c, "catalog: the catalog file has no ddl.export order"); return NULL; }
+    if (!check || check->t != SWJ_OBJ) { nz_set_err(c, "catalog: the catalog file has no ddl.export schema_check"); return NULL; }
+    const sw_json **sel = NULL;
+    int nsel = 0;
+    if (sw_exp_rows(c, order, objects, &sel, &nsel)) return NULL;
+
+    smartwire_result *out = NULL, *found = NULL, *listed = NULL;
+    char **names = NULL;
+    sw_exp_args a = {0};
+    int ok = 0;
+    const char *const pn[] = { "database", database, "schema", schema, NULL };
+    names = sw_fold_params(c, doc, pn);         /* names[1] database, names[3] schema */
+    if (!names) goto done;
+    const char *dbname = names[1], *scname = names[3];
+
+    out = sw_ddl_result_new();
+    if (!out) { nz_set_err(c, "out of memory"); goto done; }
+
+    /* The list query matches with LIKE, and the check needs the exact name,
+     * so that an empty export never stands for a schema that is not there. */
+    if (sw_exp_list_params(c, doc, check, scname, dbname, &a)) goto done;
+    found = sw_cq_run(c, sw_cq_str(check, "list_query"), a.kv);
+    sw_exp_args_free(&a);
+    if (!found) goto done;
+    const char *mf = sw_cq_str(check, "match_field");
+    int mcol = mf ? sw_res_col(found, mf) : -1;
+    if (mcol < 0) { nz_set_err(c, "catalog: the DDL export schema_check has no match_field in the list"); goto done; }
+    int hit = 0;
+    for (int i = 0; i < smartwire_nrows(found) && !hit; i++) {
+        const char *v = smartwire_value(found, i, mcol);
+        hit = v && strcmp(v, scname) == 0;
+    }
+    if (!hit) {
+        char shown[64], shown_db[64];
+        sw_utf8_cut(shown, sizeof shown, scname);
+        sw_utf8_cut(shown_db, sizeof shown_db, dbname ? dbname : "");
+        nz_set_err(c, "catalog: the DDL export found no schema \"%s\"%s%s%s: no such schema (NPS keeps "
+                      "names in upper case unless they were quoted)", shown,
+                   dbname ? " in database \"" : "", shown_db, dbname ? "\"" : "");
+        goto done;
+    }
+    smartwire_result_free(found); found = NULL;
+
+    for (int s = 0; s < nsel; s++) {
+        const sw_json *row = sel[s];
+        const char *kind = sw_cq_str(row, "object"), *sort = sw_cq_str(row, "sort_field");
+        const sw_json *dp = swj_get(row, "ddl_params");
+        if (!kind || !dp || dp->t != SWJ_OBJ || dp->n > SW_EXP_MAX) {
+            nz_set_err(c, "catalog: a DDL export row has no object or no ddl_params");
+            goto done;
+        }
+        if (sw_exp_list_params(c, doc, row, scname, dbname, &a)) goto done;
+        listed = sw_cq_run(c, sw_cq_str(row, "list_query"), a.kv);
+        sw_exp_args_free(&a);
+        if (!listed) goto done;
+        int nr = smartwire_nrows(listed);
+        int *idx = malloc(sizeof(int) * (size_t)(nr ? nr : 1));
+        if (!idx) { nz_set_err(c, "out of memory"); goto done; }
+        int scol = sort ? sw_res_col(listed, sort) : -1;
+        if (sort && scol < 0) {
+            free(idx);
+            nz_set_err(c, "catalog: the DDL export sort_field \"%s\" is not a column of the list", sort);
+            goto done;
+        }
+        for (int i = 0; i < nr; i++) {
+            /* a stable insertion sort: equal values keep the order of the list */
+            int k = i;
+            while (scol >= 0 && k > 0 &&
+                   sw_exp_cmp(smartwire_value(listed, idx[k - 1], scol), smartwire_value(listed, i, scol)) > 0) {
+                idx[k] = idx[k - 1];
+                k--;
+            }
+            idx[k] = i;
+        }
+        for (int q = 0; q < nr; q++) {
+            const char *kv[2 * SW_EXP_MAX + 1];
+            int nk = 0;
+            for (int d = 0; d < dp->n; d++) {
+                int col = dp->items[d]->t == SWJ_STR ? sw_res_col(listed, dp->items[d]->s) : -1;
+                if (col < 0) {
+                    free(idx);
+                    nz_set_err(c, "catalog: the DDL export row for \"%s\" names a column that the "
+                                  "list does not hold", kind);
+                    goto done;
+                }
+                kv[nk++] = dp->keys[d];
+                kv[nk++] = smartwire_value(listed, idx[q], col);
+            }
+            kv[nk] = NULL;
+            smartwire_result *one = NULL;
+            const sw_json *obj = sw_ddl_prepare(c, doc, kind, kv);
+            if (obj) one = sw_ddl_render(c, doc, obj, kind, kv);
+            if (!one) {
+                /* A refused or vanished object stops the export and names the
+                 * object: a skip would give a schema with a hole. */
+                char was[400], what[200] = "";
+                sw_utf8_cut(was, sizeof was, c->err);
+                for (int d = 0; d < nk; d += 2) {
+                    size_t l = strlen(what);
+                    if (l + 2 >= sizeof what) break;
+                    snprintf(what + l, sizeof what - l, "%s%s=%s", l ? ", " : "", kv[d], kv[d + 1] ? kv[d + 1] : "NULL");
+                }
+                free(idx);
+                nz_set_err(c, "DDL export of %s (%s): %s", kind, what, was);
+                goto done;
+            }
+            for (int i = 0; i < smartwire_nrows(one); i++)
+                if (sw_ddl_result_add(out, smartwire_value(one, i, 0), (size_t)smartwire_value_len(one, i, 0))) {
+                    smartwire_result_free(one);
+                    free(idx);
+                    nz_set_err(c, "out of memory");
+                    goto done;
+                }
+            smartwire_result_free(one);
+        }
+        free(idx);
+        smartwire_result_free(listed); listed = NULL;
+    }
+    c->err[0] = 0;
+    ok = 1;
+done:
+    sw_exp_args_free(&a);
+    smartwire_result_free(found);
+    smartwire_result_free(listed);
+    sw_pairs_free(names);
+    free(sel);
+    if (!ok) { smartwire_result_free(out); out = NULL; }
+    return out;
+}
+
 /* See smartwire.h — deliberately a function, not a macro, so it survives into
  * the built library and can be probed after installation. */
 const char *smartwire_libversion(void) { return SMARTWIRE_VERSION; }
+
+/* ---- (B2) load guard ----------------------------------------------------- */
+
+int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir)
+{
+    if (!c) return -1;
+    if (!file || !*file || !workdir || !*workdir) {
+        nz_set_err(c, "load guard: file and work directory are required");
+        return -1;
+    }
+    if (c->guard_file) {
+        nz_set_err(c, "load guard: a guard is set already");
+        return -1;
+    }
+    struct stat st, sd;
+    if (lstat(file, &st) != 0 || !S_ISREG(st.st_mode)) {
+        nz_set_err(c, "load guard: the load file is not a regular file");
+        return -1;
+    }
+    if (stat(workdir, &sd) != 0 || !S_ISDIR(sd.st_mode)) {
+        nz_set_err(c, "load guard: the work directory is not a directory");
+        return -1;
+    }
+    char *f = strdup(file), *d = strdup(workdir);
+    if (!f || !d) { free(f); free(d); nz_set_err(c, "out of memory"); return -1; }
+    c->guard_file = f;
+    c->guard_dir = d;
+    c->guard_dev = st.st_dev;
+    c->guard_ino = st.st_ino;
+    c->guard_served = 0;
+    return 0;
+}
+
+int smartwire_load_guard_end(smartwire_conn *c)
+{
+    if (!c || !c->guard_file) return -1;
+    int served = c->guard_served;
+    free(c->guard_file); free(c->guard_dir);
+    c->guard_file = c->guard_dir = NULL;
+    c->guard_served = 0;
+    return served;
+}

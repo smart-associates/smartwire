@@ -98,7 +98,7 @@ PLAIN_TABLE = {"table": [dict(TABLE, description=None)], "columns": [col(1, "ID"
                "primary_key": [], "unique_keys": [], "foreign_keys": [], "distribution_columns": [],
                "organize_columns": []}
 VIEW = {"database": "DB", "schema": "ADMIN", "viewname": "I1020_V", "owner": "ADMIN", "description": None,
-        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);"}
+        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);", "objtype": "VIEW"}
 PROC = {"database": "DB", "schema": "ADMIN", "procedure": "I1020_P", "proceduresignature": "I1020_P(INTEGER)",
         "arguments": "(INTEGER)", "returns": "INTEGER", "varargs": "false", "executedasowner": "true",
         "owner": "ADMIN", "description": "a proc; with 'quotes'",
@@ -108,6 +108,31 @@ SYN = {"database": "DB", "schema": "ADMIN", "synonym_name": "I1020_S", "refdatab
 SEQ = {"sequence_name": "I1020_SEQ", "data_type": "BIGINT", "datatype": "20", "last_value": "100",
        "increment_by": "5", "min_value": "1", "max_value": "9223372036854775807", "is_cycled": "false",
        "is_called": "true", "cache_value": "100000", "start_with": "105"}
+
+EXT_COLUMNS = ["database", "schema", "tablename", "description", "dataobject", "delim", "escape", "nullvalue",
+               "nullvalue_given", "quotedvalue", "requirequotes", "maxerrors", "maxrows", "skiprows", "fillrecord",
+               "truncstring", "crinstring", "ctrlchars", "lfinstring", "ignorezero", "datestyle", "datedelim",
+               "timestyle", "timedelim", "datetimedelim", "meridiandelim", "decimaldelim", "boolstyle", "encoding",
+               "y2base", "logdir", "remotesource", "socketbufsize", "includezeroseconds", "timeextrazeros",
+               "disablenfc", "includeheader", "adjustdistzeroint", "recorddelim", "recorddelim_given", "format",
+               "compress", "other_options", "dataobject_quote"]
+
+
+def ext(name="I1020_E", **more):
+    row = dict.fromkeys(EXT_COLUMNS)
+    row.update(database="DB", schema="ADMIN", tablename=name, description="it's external",
+               dataobject="/tmp/i1020 it's.csv", delim=",", nullvalue="NULL", nullvalue_given="true",
+               quotedvalue="DOUBLE", requirequotes="true", maxerrors="5", skiprows="1", fillrecord="true",
+               datestyle="YMD", datedelim="-", timestyle="24HOUR", timedelim=":", datetimedelim=" ",
+               meridiandelim=" ", encoding="INTERNAL", includeheader="false", recorddelim_given="false",
+               format="TEXT", compress="FALSE", other_options="NONE", dataobject_quote="NO")
+    row.update(more)
+    return row
+
+
+EXT_ROWS = {"external_table": [ext()],
+            "columns": [dict(col(1, "ID", "INTEGER", "true"), relation="I1020_E"),
+                        dict(col(2, "NAME", "CHARACTER VARYING(20)"), relation="I1020_E")]}
 
 TP = {"schema": "ADMIN", "relation": "I1020_T"}
 DDL_CASES = [
@@ -129,7 +154,108 @@ DDL_CASES = [
      {"sequence_attributes": [dict(SEQ, is_cycled="true", increment_by="-1")]}),
     ("sequence", {"database": "DB", "schema": "ADMIN", "sequence": "I1020_SEQ"},
      {"sequence_attributes": [dict(SEQ, data_type=None)]}),                              # error: the guard
+    ("external_table", {"schema": "ADMIN", "relation": "I1020_E"}, EXT_ROWS),
+    ("external_table", {"database": "DB", "schema": "ADMIN", "relation": "I1020_E"},
+     dict(EXT_ROWS, external_table=[ext(description=None, delim=None, nullvalue_given="false", requirequotes="false",
+                                        fillrecord="false", skiprows=None, maxerrors=None, quotedvalue=None,
+                                        includeheader="true")])),
+    ("external_table", {"schema": "ADMIN", "relation": "I1020_E"},
+     dict(EXT_ROWS, external_table=[ext(format="FIXED")])),                              # error: the format guard
+    ("external_table", {"schema": "ADMIN", "relation": "I1020_E"},
+     dict(EXT_ROWS, external_table=[ext(compress="TRUE")])),                             # error: the compress guard
+    ("external_table", {"schema": "ADMIN", "relation": "I1020_E"},
+     dict(EXT_ROWS, external_table=[ext(other_options="LAYOUT")])),                      # error: the options guard
+    ("external_table", {"schema": "ADMIN", "relation": "I1020_E"},
+     dict(EXT_ROWS, external_table=[ext(dataobject_quote="YES")])),                      # error: the path guard
+    ("external_table", {"schema": "ADMIN", "relation": "I1020_E"}, dict(EXT_ROWS, external_table=[])),   # error: not found
     ("no_such_kind", {}, {}),                                                           # error
+]
+
+
+# ---- the DDL export (CATALOG-AND-LOAD.md section 5) ----
+
+def _store(*specs):
+    """specs: (name, objtype) -> the rows of the objects of a schema."""
+    return {n: t for n, t in specs}
+
+
+EXPORT_STORE = {
+    "sequences": [{"database": "DB", "schema": "ADMIN", "seqname": "I1020_SEQ", "owner": "ADMIN", "objid": "300000"}],
+    # Not in creation order on purpose: the export sorts tables and views by OBJID.
+    "tables": [
+        {"name": "I1020_T2", "objtype": "TABLE", "objid": "300020"},
+        {"name": "I1020_T1", "objtype": "TABLE", "objid": "300010"},
+        {"name": "I1020_T10", "objtype": "TABLE", "objid": "300100"},
+        {"name": "I1020_E", "objtype": "EXTERNAL TABLE", "objid": "300030"},
+        {"name": "I1020_X", "objtype": "TEMP TABLE", "objid": "300031"},
+    ],
+    "plain_views": [{"viewname": "I1020_V2", "objid": "300060"}, {"viewname": "I1020_V1", "objid": "300050"}],
+    "procedures": [{"procedure": "I1020_P", "arguments": "(INTEGER)"}, {"procedure": "I1020_P", "arguments": "()"}],
+    "synonyms": [{"synonym_name": "I1020_S"}],
+}
+
+
+def export_fetch(store, calls, schema="ADMIN", bad=None):
+    """A fetch for export_ddl that answers from `store`, and logs each call as [key, params, rows]."""
+    def fetch(key, params):
+        rows = _answer(store, key, params, schema, bad or {})
+        calls.append([key, params, rows])
+        return rows
+    return fetch
+
+
+def _answer(store, key, params, schema, bad):
+    if key == "schemas":
+        return [{"database": "DB", "schema": n, "owner": "ADMIN", "schemaid": "200001"}
+                for n in store.get("schemas", [schema])]
+    if key == "sequences":
+        return store["sequences"]
+    if key == "tables":
+        want = params.get("objtype_pattern", "%")
+        return [dict(TABLE, tablename=t["name"], objtype=t["objtype"], objid=t["objid"])
+                for t in store["tables"] if want == "%" or t["objtype"] == want]
+    if key == "plain_views":
+        return [dict(VIEW, viewname=v["viewname"], objtype="VIEW", objid=v["objid"]) for v in store["plain_views"]]
+    if key == "procedures":
+        return [dict(PROC, procedure=p["procedure"], arguments=p["arguments"]) for p in store["procedures"]]
+    if key == "synonyms":
+        return [dict(SYN, synonym_name=s["synonym_name"]) for s in store["synonyms"]]
+    if key == "sequence_attributes":
+        return [SEQ]
+    if key == "table":
+        name = params["relation"]
+        kind = [t["objtype"] for t in store["tables"] if t["name"] == name]
+        return [dict(TABLE, tablename=name, objtype=kind[0])] if kind else []
+    if key == "external_table":
+        return [ext(params["relation"], **bad.get("external_table", {}))]
+    if key == "columns":
+        return [dict(col(1, "ID", "INTEGER", "true"), relation=params["relation"])]
+    if key in ("primary_key", "unique_keys", "foreign_keys", "distribution_columns", "organize_columns"):
+        return []
+    if key == "view":
+        return [dict(VIEW, viewname=params["view"])]
+    if key == "procedure_definition":
+        return [dict(PROC, procedure=params["procedure"], arguments=params["arguments"])]
+    if key == "synonym":
+        return [dict(SYN, synonym_name=params["synonym"])]
+    raise AssertionError("the export fixture has no answer for " + key)
+
+
+EXPORT_CASES = [
+    # (version, schema, database, objects, store, bad external-table fields)
+    ("11.2.1.10", "ADMIN", None, None, EXPORT_STORE, None),
+    ("7.2.1.11", "ADMIN", "DB", None, EXPORT_STORE, None),
+    ("11.2.1.10", "ADMIN", None, ["TABLE", "View"], EXPORT_STORE, None),            # kinds fold to lower case
+    ("11.2.1.10", "ADMIN", None, ["external_table", "sequence"], EXPORT_STORE, None),
+    ("11.2.1.10", "MY_S%", "DB", None, dict(EXPORT_STORE, schemas=["MY_S%"], sequences=[], tables=[],
+                                           plain_views=[], procedures=[], synonyms=[]), None),   # the schema goes escaped; an empty schema gives []
+    ("11.2.1.10", "admin", None, None, EXPORT_STORE, None),                         # error: the schema check (ADMIN only)
+    ("11.2.1.10", "ADMIN", None, [], EXPORT_STORE, None),                           # error: an empty filter
+    ("11.2.1.10", "ADMIN", None, "table", EXPORT_STORE, None),                      # error: a plain string
+    ("11.2.1.10", "ADMIN", None, [1], EXPORT_STORE, None),                          # error: not text
+    ("11.2.1.10", "ADMIN", None, ["function"], EXPORT_STORE, None),                 # error: no row for the kind
+    ("11.2.1.10", "", None, None, EXPORT_STORE, None),                              # error: no schema
+    ("11.2.1.10", "ADMIN", None, None, EXPORT_STORE, {"external_table": {"format": "FIXED"}}),   # error: the guard names the table
 ]
 
 
@@ -154,6 +280,21 @@ def main():
             except cq.CatalogError:
                 case["error"] = True
             out["ddl"].append(case)
+    out["export"] = []
+    for version, schema, database, objects, store, bad in EXPORT_CASES:
+        calls = []
+        # The "admin" case: the schema list holds ADMIN only, as LIKE is case by case.
+        st = dict(store)
+        if schema == "admin":
+            st["schemas"] = ["ADMIN"]
+        case = {"version": version, "schema": schema, "database": database, "objects": objects}
+        try:
+            case["statements"] = cq.export_ddl(doc, version, schema, export_fetch(st, calls, "ADMIN" if schema == "admin" else schema, bad),
+                                               database=database, objects=objects)
+        except cq.CatalogError:
+            case["error"] = True
+        case["calls"] = calls
+        out["export"].append(case)
     text = json.dumps(out, indent=1, sort_keys=True, ensure_ascii=True) + "\n"
     if "--print" in sys.argv:
         sys.stdout.write(text)

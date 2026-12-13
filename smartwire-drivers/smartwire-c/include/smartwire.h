@@ -44,7 +44,7 @@ extern "C" {
 
 #include <stddef.h>
 
-#define SMARTWIRE_VERSION "0.2.12"
+#define SMARTWIRE_VERSION "0.2.15"
 
 /*
  * The version compiled INTO the shared library. Package verification needs a
@@ -447,6 +447,34 @@ int smartwire_tls_forward_secret(const smartwire_conn *c);
 void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
 
 /*
+ * (B2) Load guard. A bulk load runs "INSERT ... FROM EXTERNAL '<file>' ...
+ * USING (REMOTESOURCE ...)": the server asks the client for the file. Call
+ * smartwire_load_guard_begin() before that statement, with the load file
+ * (it must exist, a regular file) and the load's own private work
+ * directory. Until smartwire_load_guard_end() the library:
+ *   - serves only that file (same device and inode; a link or another file
+ *     is refused, nothing is read, and the statement fails),
+ *   - refuses every unload (the bytes go to a null sink; the statement fails),
+ *   - writes the server's log files (.nzlog, .nzbad) only into the work
+ *     directory, with mode 0600, never overwriting; local_data_dir is not
+ *     used for them. A log that cannot be written is skipped with a warning.
+ * The guard replaces the local_data_dir check for the guarded statement.
+ * The guard stays set until smartwire_load_guard_end() (it fails closed): a
+ * statement that fails, or a caller that forgets the end call, leaves it on, and
+ * every later file request or unload on the connection is refused.
+ * Returns 0, or -1 with smartwire_error() set.
+ */
+int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir);
+
+/*
+ * (B2) End the guard. Returns 1 when the server read the load file to its
+ * end, 0 when it never did (the caller must treat a load whose count comes
+ * from a file that the server never read as an error), -1 when no guard was
+ * set.
+ */
+int smartwire_load_guard_end(smartwire_conn *c);
+
+/*
  * (#188) Cancel the statement that runs on c. Thread-safe: call it from
  * ANOTHER thread while the query thread waits. It does not touch the
  * connection's socket and never waits for the query thread: it takes only a
@@ -835,6 +863,38 @@ int smartwire_begin(smartwire_conn *c);
 int smartwire_commit(smartwire_conn *c);
 int smartwire_rollback(smartwire_conn *c);
 
+/*
+ * (CATALOG-AND-LOAD.md section 6) Transaction block and procedure call.
+ *
+ * smartwire_transaction() sends BEGIN, calls fn(c, arg), and then sends COMMIT
+ * when fn returned 0 and no statement of the block failed. Else it sends
+ * ROLLBACK and returns -1 with smartwire_error(). It returns 0 only after a
+ * COMMIT that the server confirmed. Rules:
+ *   - NPS has no savepoints. The block refuses to start when a transaction is
+ *     open or failed, and a nested block fails (25001); nothing is sent.
+ *   - Inside fn, smartwire_begin(), smartwire_commit(), smartwire_rollback()
+ *     and SQL text that starts COMMIT, END, ROLLBACK or ABORT fail and send
+ *     nothing. Only the block ends its own transaction.
+ *   - A statement of the block that fails and that fn ignores fails the
+ *     transaction on NPS. The block then rolls back and returns -1 with
+ *     SQLSTATE 40000; it never reports a commit.
+ *   - fn must not call smartwire_close() on c: the block still uses c after fn
+ *     returns (use after free).
+ *   - A stream that fn leaves open is closed by the block before COMMIT or
+ *     ROLLBACK (the rest of its rows is read and dropped). The stream pointer
+ *     is invalid after the block. A failed close rolls the transaction back.
+ *   - A failed ROLLBACK after a failed block is a WARNING on stderr. The error
+ *     text is the one of the block.
+ * smartwire_callproc() runs CALL name(?, ...) with the params bound as for
+ * smartwire_query_params(). name is NAME or SCHEMA.NAME; each part is a plain
+ * name or a double-quoted name. Any other text fails and sends nothing. The
+ * result set of the procedure is the result.
+ */
+typedef int (*smartwire_tx_fn)(smartwire_conn *c, void *arg);
+int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg);
+smartwire_result *smartwire_callproc(smartwire_conn *c, const char *name, int nparams,
+                                     const char *const *params);
+
 /* ---- typed accessors (0.2.12, #981) -------------------------------------------
  *
  * Read a value of a result (also the current row of a stream, row 0) as a
@@ -963,11 +1023,23 @@ void smartwire_stmt_free(smartwire_stmt *st);
  *   const char *p[] = { "schema", "ADMIN", "relation", "T1", NULL };
  * or NULL for no parameter. A value NULL means "not given": the parameter
  * takes the default of its row (a pattern takes '%'). The parameter names
- * and kinds of each key are in the file. A name is the name exactly as NPS
- * stores it: an unquoted name is upper case. Do not add quotes. The library
- * quotes an identifier parameter and binds every other value as a literal.
- * A pattern is a LIKE pattern; a backslash before '_' or '%' matches that
- * character as such.
+ * and kinds of each key are in the file. The library quotes an identifier
+ * parameter and binds every other value as a literal. A pattern is a LIKE
+ * pattern; a backslash before '_' or '%' matches that character as such.
+ *
+ * Names. The named functions (the lists, columns, keys, external_table,
+ * smartwire_catalog_ddl() and smartwire_catalog_export_ddl()) read a name the
+ * way an SQL statement reads it. A plain name, and a plain LIKE pattern,
+ * folds to the identifier_case of the server (upper case on NPS): "admin"
+ * finds ADMIN. A name in double quotes keeps its exact case: the quotes go
+ * away and "" is one quote, so "\"MixedCase\"" finds MixedCase. A name that
+ * starts with a double quote must end with one and double every quote inside;
+ * else the call returns NULL and sends nothing. The library reads the
+ * identifier_case once for each connection (one query, and only for a plain
+ * name). A number, an object type, the ARGUMENTS text of a procedure and a
+ * kind of the DDL export are not names and stay as they are. The generic
+ * smartwire_catalog_query() does NOT fold: it takes a name as NPS stores it.
+ * To use a name that a list returned, put it in double quotes.
  *
  * `database` (or the parameter "database") names another database of the
  * same appliance; NULL is the current database.
@@ -1013,11 +1085,59 @@ smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *datab
 smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
                                          const char *database, const char *schema,
                                          const char *relation);
+
+/*
+ * (CATALOG-AND-LOAD.md sections 3 and 4) More lists. Each returns the rows of
+ * its catalog query, or NULL with smartwire_error(). A pattern NULL matches
+ * every name. A list with no row is a result with 0 rows. The user-defined
+ * objects only (system objects are hidden: use smartwire_catalog_query() with
+ * "min_objid" "0" to list them too). A user without the ADMIN privilege sees
+ * only some rows of sessions, users and query history: a short list is a
+ * valid answer, not an error.
+ */
+/* The plain views only (OBJTYPE 'VIEW'), never a materialized, system or management view. */
+smartwire_result *smartwire_catalog_plain_views(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *view_pattern);
+/* The storage of each table: ALLOCATED_BYTES, USED_BYTES and SKEW are NULL for a table with no data. */
+smartwire_result *smartwire_catalog_table_sizes(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *table_pattern);
+smartwire_result *smartwire_catalog_sessions(smartwire_conn *c, const char *user_pattern,
+                                             const char *database_pattern);
+/* The queries that run now. 0 rows is a valid answer. */
+smartwire_result *smartwire_catalog_running_queries(smartwire_conn *c);
+/* The recent queries, newest first. */
+smartwire_result *smartwire_catalog_query_history(smartwire_conn *c, const char *user_pattern,
+                                                  const char *database_pattern);
+smartwire_result *smartwire_catalog_users(smartwire_conn *c, const char *user_pattern);
+smartwire_result *smartwire_catalog_groups(smartwire_conn *c, const char *group_pattern);
+/* The (GROUPNAME, USERNAME) pairs. */
+smartwire_result *smartwire_catalog_group_members(smartwire_conn *c, const char *group_pattern,
+                                                  const char *user_pattern);
+/* The user-defined functions and aggregates, one row for each signature. */
+smartwire_result *smartwire_catalog_functions(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern, const char *function_pattern);
+smartwire_result *smartwire_catalog_aggregates(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern, const char *aggregate_pattern);
+/* A search across the object types (OBJTYPE): tables, external tables, views,
+ * sequences, synonyms, procedures and more. objtype_pattern is a LIKE
+ * pattern of the object type, for example "EXTERNAL TABLE"; it does not fold. */
+smartwire_result *smartwire_catalog_objects(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern, const char *object_pattern,
+                                            const char *objtype_pattern);
+/* The options of ONE external table: one row with DATAOBJECT and each option
+ * of the USING clause. No such external table is an error. */
+smartwire_result *smartwire_catalog_external_table(smartwire_conn *c, const char *database,
+                                                   const char *schema, const char *relation);
 /*
  * The DDL of one object, built from the catalog rows. object is "table",
- * "view", "procedure", "synonym" or "sequence". The parameters:
+ * "view", "external_table", "procedure", "synonym" or "sequence" (the case
+ * does not matter). The names fold as the "Names" paragraph above says. The
+ * parameters:
  *   table      schema, relation            (database optional)
  *   view       schema, view                (database optional)
+ *   external_table  schema, relation       (database optional; a fixed-length or
+ *              compressed external table, and one with an option that the
+ *              rule does not render, is refused with the reason)
  *   procedure  schema, procedure, arguments (the text of the ARGUMENTS
  *              column of smartwire_catalog_procedures(); database optional)
  *   synonym    schema, synonym             (database optional)
@@ -1041,6 +1161,36 @@ smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind,
  */
 smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
                                         const char *const *params);
+
+/*
+ * (CATALOG-AND-LOAD.md section 5) The DDL of the objects of ONE schema, as
+ * one result with the column "DDL" and one row for each statement, in the
+ * order in which they must run. The order is data: the section ddl.export of
+ * the catalog file (sequences, tables, external tables, views, procedures,
+ * synonyms). Each statement ends with ';'. Functions, aggregates, libraries
+ * and materialized views are not exported, and a schema that holds them is
+ * not an error. database NULL is the current database. schema and database
+ * are names as the "Names" paragraph above says.
+ *
+ * objects is NULL for every kind, or a NULL-ended list of kinds, for example
+ *   const char *k[] = { "table", "view", NULL };
+ * The case of a kind does not matter. An empty list ({ NULL }) and a kind
+ * that the export does not hold are errors.
+ *
+ * Returns NULL with smartwire_error() when:
+ *   - schema is NULL or empty; objects is an empty list; a kind has no row;
+ *   - the schema does not exist (NPS keeps a name in upper case unless it
+ *     was quoted: "admin" finds ADMIN, "\"admin\"" finds no schema);
+ *   - a rule refuses a listed object, or a listed object is gone: the error
+ *     names the object ("DDL export of table (...)"). The call never skips
+ *     an object and never returns a partial export.
+ * An existing schema with no object of the six kinds gives 0 rows.
+ *
+ * WARNING: see smartwire_catalog_ddl(). The DDL holds text that the owner of
+ * an object wrote.
+ */
+smartwire_result *smartwire_catalog_export_ddl(smartwire_conn *c, const char *database,
+                                               const char *schema, const char *const *objects);
 
 #ifdef __cplusplus
 }

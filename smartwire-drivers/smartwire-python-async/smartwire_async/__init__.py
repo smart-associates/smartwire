@@ -38,6 +38,7 @@ import base64
 import codecs as _codecs
 import contextlib
 import hashlib
+import inspect
 import itertools
 import math
 import json as _json
@@ -53,10 +54,11 @@ import ssl as _ssl
 import sys as _sys
 import struct
 import datetime as _dt
+import decimal as _decimal
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
 # #978: the session-settings resolver. _session.py is a byte copy of
@@ -133,8 +135,9 @@ def _is_cancel_answer(text: str) -> bool:
     return any(t in text for t in _CANCEL_ANSWERS)
 
 
-__version__ = "0.3.29"
-__all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
+__version__ = "0.3.30"
+__all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError",
+           "TransactionRolledBackError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -339,6 +342,19 @@ class CommitOutcomeUnknownError(SmartWireError):
         super().__init__(message, results=results, sqlstate="08007")
 
 
+class TransactionRolledBackError(SmartWireError):
+    """The server rolled the transaction back, so it was not committed: a
+    statement in it failed, or the server answered COMMIT with ROLLBACK
+    (sqlstate 40000). commit() and the end of `async with
+    conn.transaction()` raise it. It is a SmartWireError, so code that
+    catches SmartWireError and reads `sqlstate` still works. The same name
+    as smartwire-python."""
+
+    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None,
+                 sqlstate: Optional[str] = "40000"):
+        super().__init__(message, results=results, sqlstate=sqlstate)
+
+
 def _link_lost(exc: BaseException) -> bool:
     """#246: True for an exception that means the link to the server is
     lost: EOF (IncompleteReadError is an EOFError) or a socket error."""
@@ -417,6 +433,77 @@ class Result:
     column_info: List[Column] = field(default_factory=list)
 
 
+_MISS = object()      # #1112: a fast reader leaves this value to the text path
+_DATE_ORD_2000 = _dt.date(2000, 1, 1).toordinal()
+_TS_EPOCH = _dt.datetime(2000, 1, 1)
+# #1112: a context that never rounds a NUMERIC: 4 words hold 39 digits.
+_EXACT = _decimal.Context(prec=100)
+
+
+def _fast_reader(t: int, fsize: int, off: int):
+    """#1112: a function rec -> typed value for one fixed-offset column, or
+    None when the column has no fast reader. See _Dbos._build_plan."""
+    if t in (_T_INT1, _T_INT2, _T_INT, _T_INT8, _T_DOUBLE):
+        u = struct.Struct({_T_INT1: "<b", _T_INT2: "<h", _T_INT: "<i",
+                           _T_INT8: "<q", _T_DOUBLE: "<d"}[t]).unpack_from
+        return lambda rec: u(rec, off)[0]
+    if t == _T_BOOL:
+        return lambda rec: rec[off] != 0
+    if t == _T_DATE:
+        u = struct.Struct("<i").unpack_from
+        fromordinal = _dt.date.fromordinal
+
+        def date_reader(rec):
+            try:
+                return fromordinal(_DATE_ORD_2000 + u(rec, off)[0])
+            except (ValueError, OverflowError):
+                return _MISS              # BC or after 9999: the text path decides
+        return date_reader
+    if t == _T_TIMESTAMP:
+        u = struct.Struct("<q").unpack_from
+        td = _dt.timedelta
+
+        def timestamp_reader(rec):
+            try:
+                return _TS_EPOCH + td(microseconds=u(rec, off)[0])
+            except OverflowError:
+                return _MISS
+        return timestamp_reader
+    if t == _T_TIME:
+        u = struct.Struct("<q").unpack_from
+        time = _dt.time
+
+        def time_reader(rec):
+            us = u(rec, off)[0]
+            if not 0 <= us < 86_400_000_000:
+                return _MISS
+            s, frac = divmod(us, 1_000_000)
+            return time(s // 3600, s % 3600 // 60, s % 60, frac)
+        return time_reader
+    if t == _T_NUMERIC:
+        prec = (fsize >> 8) & 0x7F
+        scale = fsize & 0xFF
+        words = 1 if prec <= 9 else 2 if prec <= 18 else 4
+        # The value is 1, 2 or 4 LE 32-bit words, most significant first,
+        # two's complement (see _Dbos._value).
+        u = struct.Struct("<" + "I" * words).unpack_from
+        bits = 32 * words
+        half, full = 1 << (bits - 1), 1 << bits
+        scaleb = _EXACT.scaleb
+        dec = Decimal
+
+        def numeric_reader(rec):
+            acc = 0
+            for word in u(rec, off):
+                acc = (acc << 32) | word
+            if acc >= half:
+                acc -= full
+            # The coefficient and the exponent are those of Decimal(text).
+            return scaleb(dec(acc), -scale) if scale else dec(acc)
+        return numeric_reader
+    return None
+
+
 class _Dbos:
     """Per-statement dbos tuple descriptor ('X' message) + row decoder.
 
@@ -473,6 +560,23 @@ class _Dbos:
             self.ffixed.append(f[7] != 0)
         # trailing DateStyle/EuroDates/DBcharset/EnableTime24 — skipped
 
+    def _vpos(self, rec: bytes, idx: int, found: list) -> int:
+        """#1112: the record offset of varying field `idx`. `found` holds the
+        offsets that earlier fields of the same row found, so a row walks
+        its length words once, not once for each field. The checks are
+        those of _pos."""
+        if not 0 <= idx <= self.num_fields:
+            raise SmartWireError(f"malformed row descriptor: varying index {idx}")
+        while len(found) <= idx:
+            p = found[-1]
+            if p < 0 or p + 2 > len(rec):
+                raise SmartWireError("malformed dbos tuple: varying field past record end")
+            ln = rec[p] | (rec[p + 1] << 8)
+            if ln < 2:
+                raise SmartWireError(f"malformed dbos tuple: varying length {ln}")
+            found.append(p + (ln if ln % 2 == 0 else ln + 1))
+        return found[idx]
+
     def _pos(self, rec: bytes, i: int) -> int:
         if self.ffixed[i]:
             return self.foffset[i]
@@ -493,16 +597,69 @@ class _Dbos:
             p += ln if ln % 2 == 0 else ln + 1   # records pad to even
         return p
 
+    # #1112: the typed fast path. Row decoding took 40 microseconds for each
+    # row of 9 columns, because every value went through text: a number was
+    # printed, then parsed again; a date went through the Julian-day
+    # arithmetic and a regular expression. The plan holds, for each column,
+    # the null-bitmap byte and mask, and a function that reads a typed value
+    # straight from the record. A function gives _MISS for a value that it
+    # must not decide (a BC date, a year after 9999, a time of 24 hours or
+    # more); the old text path then decides, so no value and no error
+    # changes. The plan is built at the first row, from the attributes.
+    _plan: Optional[list] = None
+
+    def _build_plan(self) -> list:
+        plan = []
+        fast = not self.text_values
+        for i in range(self.num_fields):
+            ph = self.fphys[i]
+            fn = None
+            vkind = 0
+            if fast and self.ffixed[i]:
+                fn = _fast_reader(self.ftype[i], self.fsize[i], self.foffset[i])
+            elif not self.ffixed[i]:
+                # A VARCHAR or NVARCHAR value is a slice of the record that
+                # the codec decodes. Both modes use this: the value is text.
+                vkind = {_T_VARCHAR: 1, _T_NVARCHAR: 2}.get(self.ftype[i], 0)
+            plan.append((2 + ph // 8, 1 << (ph % 8), fn, vkind, self.foffset[i]))
+        self._plan = plan
+        return plan
+
     def decode(self, body: bytes, cols: int) -> List[Optional[str]]:
         rec_len = struct.unpack(">i", body[:4])[0]
         rec = body[4:4 + rec_len]
         row: List[Optional[str]] = [None] * cols
+        plan = self._plan
+        if plan is None or len(plan) != self.num_fields:
+            plan = self._build_plan()
+        nulls_allowed = self.nulls_allowed
+        text_values = self.text_values
+        varying = [self.fixed_fields_size]   # the record offset of each varying field found so far
         for i in range(min(cols, self.num_fields)):
-            ph = self.fphys[i]
-            if self.nulls_allowed and (rec[2 + ph // 8] >> (ph % 8)) & 1:
+            byte_index, mask, fn, vkind, vidx = plan[i]
+            if nulls_allowed and rec[byte_index] & mask:
                 continue                      # stays None = SQL NULL
+            if fn is not None:
+                v = fn(rec)
+                if v is not _MISS:
+                    row[i] = v
+                    continue
+            elif vkind:
+                p = self._vpos(rec, vidx, varying)
+                raw = rec[p + 2:p + (rec[p] | (rec[p + 1] << 8))]   # the length includes its own 2 bytes
+                if vkind == 1:
+                    try:
+                        row[i] = str(raw, self.encoding)
+                    except UnicodeDecodeError:
+                        row[i] = self._char(raw, i)   # records char_error
+                else:
+                    try:
+                        row[i] = str(raw, "utf-8")
+                    except UnicodeDecodeError:
+                        row[i] = self._utf8(raw, i)   # records utf8_error
+                continue
             v = self._field(rec, i)
-            if not self.text_values and isinstance(v, str):
+            if not text_values and isinstance(v, str):
                 conv = _TYPED_DBOS.get(self.ftype[i])
                 if conv is not None:
                     try:
@@ -552,7 +709,9 @@ class _Dbos:
         return rec[p + 2:p + 2 + ln]
 
     def _field(self, rec: bytes, i: int):
-        p = self._pos(rec, i)
+        return self._value(rec, i, self._pos(rec, i))
+
+    def _value(self, rec: bytes, i: int, p: int):
         flen = self.fsize[i]
         t = self.ftype[i]
         if t == _T_INT1:
@@ -640,6 +799,44 @@ _DBOS_TYPE_NAMES = {_T_NCHAR: "NCHAR", _T_NVARCHAR: "NVARCHAR", _T_JSON: "JSON",
                     _T_JSONB: "JSONB", _T_JSONPATH: "JSONPATH"}
 
 
+def _block_comment_end(text: str, i: int) -> int:
+    """The index after the end of the block comment that starts at text[i]
+    ('/*'), or -1 when it does not end. NPS nests block comments, as
+    PostgreSQL does (live on NPS 7.2 and 11.2): 'SELECT 1 /* a /* b */ c */'
+    gives one row, and 'SELECT 2 /* a /* b */' gives "Unterminated /*
+    comment". Every statement scanner of the driver uses this function, so
+    that none of them reads the text of a comment as code (a ';', a COMMIT,
+    a SET or a '?' that the server never sees)."""
+    depth, j, n = 1, i + 2, len(text)
+    while j < n:
+        if text.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif text.startswith("*/", j):
+            depth -= 1
+            j += 2
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
+def _line_comment_end(text: str, i: int) -> int:
+    """The index of the character that ends the '--' comment that starts at
+    text[i]: the first CR or LF after it, or len(text). NPS ends a '--'
+    comment at a bare CR as well as at LF (live on NPS 7.2 and 11.2:
+    'SELECT 1 AS a --x' CR ', 2 AS b' gives two columns). A scanner that
+    waits for LF alone reads the code after the CR as comment: it misses a
+    ';', a COMMIT or a SET, and it binds no '?' where the server sees one.
+    Every statement scanner of the driver uses this function."""
+    m = _LINE_END_RE.search(text, i + 2)
+    return m.start() if m else len(text)
+
+
+_LINE_END_RE = re.compile(r"[\r\n]")
+
+
 def _first_keyword(sql: str) -> str:
     """#156: the first SQL word, upper case, after blanks and comments."""
     i, n = 0, len(sql)
@@ -647,13 +844,12 @@ def _first_keyword(sql: str) -> str:
         if sql[i].isspace():
             i += 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
-            i = n if e < 0 else e + 1
+            i = _line_comment_end(sql, i)
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
+            e = _block_comment_end(sql, i)
             if e < 0:
                 return ""
-            i = e + 2
+            i = e
         else:
             break
     j = i
@@ -692,16 +888,14 @@ def _code_only(sql: str) -> str:
             out.append(" ")
             i = k + 1
         elif sql.startswith("--", i):
-            e = sql.find("\n", i)
             out.append(" ")
-            i = n if e < 0 else e
+            i = _line_comment_end(sql, i)
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
-            if e < 0 or sql.find("/*", i + 2, e) >= 0:
-                # NPS nests comments and this scanner does not: not understood.
-                raise SmartWireError(f"unterminated or nested comment at offset {i}")
+            e = _block_comment_end(sql, i)
+            if e < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
             out.append(" ")
-            i = e + 2
+            i = e
         else:
             out.append(c)
             i += 1
@@ -1376,6 +1570,7 @@ class RowStream:
 
     def __init__(self, conn: "Connection", sql: str, fetch_size: int, timeout: Optional[float]):
         self._core = core = _StreamCore(conn, sql, fetch_size, timeout)
+        self._rows_read = 0
         # The finalizer holds the core, never this object (review: a dropped
         # stream must drain, or the connection stays busy for ever).
         weakref.finalize(self, core._dropped)
@@ -1391,6 +1586,14 @@ class RowStream:
     @property
     def result(self) -> Optional[Result]:
         return self._core.result
+
+    @property
+    def rownumber(self) -> Optional[int]:
+        """The 0-based index of the next row that the caller will read
+        (CATALOG-AND-LOAD.md section 6): the number of rows read so far.
+        None while the result set is not known: before the first row or the
+        end arrives, and for a statement that failed or gave no result set."""
+        return self._rows_read if self._core.columns else None
 
     def _buffered(self) -> int:
         return self._core._buffered()
@@ -1415,7 +1618,9 @@ class RowStream:
         return self
 
     async def __anext__(self) -> List[Any]:
-        return await self._core.__anext__()
+        row = await self._core.__anext__()
+        self._rows_read += 1
+        return row
 
     async def aclose(self) -> None:
         """End the stream. Before its end: read the rest of the answer and
@@ -1428,6 +1633,16 @@ class RowStream:
 def _unload_unlink(path, **kw):
     """#862: a test replaces this to make the removal fail."""
     _os.unlink(path, **kw)
+
+
+def _same_file(a, b):
+    """WINDOWS SAME FILE (7.5 rule 13): True only when two stat results
+    name one file. The device of the two names is always compared. An inode
+    (file index) of 0 proves nothing, so it never counts as the same file:
+    the caller then refuses the file instead of trusting it."""
+    if a.st_ino == 0 or b.st_ino == 0:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
 def _created_unload(name, f, st):
@@ -1443,7 +1658,7 @@ def _created_unload(name, f, st):
             dfd = _os.open(_os.path.dirname(name) or ".", _os.O_RDONLY
                            | getattr(_os, "O_DIRECTORY", 0) | getattr(_os, "O_CLOEXEC", 0))
             now = _os.stat(_os.path.basename(name), dir_fd=dfd, follow_symlinks=False)
-            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            if not _same_file(now, st):
                 _os.close(dfd)
                 dfd = None
         except OSError:
@@ -1574,6 +1789,14 @@ class Connection:
     _hold_bytes = 0
     _ext_sending = False
     _late_cancel_text: Optional[str] = None
+    # CATALOG-AND-LOAD.md section 7: during a statement of the load helper
+    # (smartwire_async.load), the server may read only the helper's own
+    # temporary file and write its log files only into the directory of
+    # that file. _ext_expect() sets these; _ext_expect_end() clears them.
+    _ext_expected_load: Optional[str] = None
+    _ext_expected_dir: Optional[str] = None
+    _ext_expected_served = False
+    _ext_expected_token: Optional[object] = None
     # _late_unread: a cancel request went out and nothing has waited for its
     #   late answer yet (see _absorb_late_cancel).
     _late_unread = False
@@ -1582,6 +1805,9 @@ class Connection:
     # mark_session_dirty() was called), so release() closes the connection.
     _pooled = False
     _session_dirty = False
+    # True inside `async with conn.transaction()`: only the end of the block
+    # commits or rolls back.
+    _tx_block = False
     # _cap_timer: the timer of the wall-clock cap; _cap_send: the task of
     # the cancel that the cap sent; _cap_fired: the cap sent the cancel of
     # the current statement (a stream then raises 57014).
@@ -2073,8 +2299,11 @@ class Connection:
             timeout = self._query_timeout
         return RowStream(self, sql, fetch_size, timeout)
 
-    async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None) -> List[Result]:
-        """The transaction gate and one simple query. The caller holds _busy."""
+    async def _exec(self, sql: str, stream: Optional["_StreamCore"] = None,
+                    own_tx_end: bool = False) -> List[Result]:
+        """The transaction gate and one simple query. The caller holds _busy.
+        own_tx_end=True: the driver's own ROLLBACK (after a cancel), never
+        a statement of the caller."""
         # #1051: a cancel of the last statement can have reached the idle
         # session after its 'Z'. Read that late answer first: it aborted an
         # open transaction, so the gate below must see the failed state
@@ -2083,6 +2312,18 @@ class Connection:
             # Before the send: the statement can change the session also
             # when the call is cancelled or its answer fails.
             self._session_dirty = True
+        if self._tx_block and not own_tx_end and _ends_transaction(sql):
+            # TRANSACTION GUARD RULE (review of go #1113): the guard is for
+            # the caller's SQL only. The driver's own COMMIT and ROLLBACK
+            # (block end, commit(), rollback(), the ROLLBACK after a cancel
+            # or a timeout) never pass through it; a refused own ROLLBACK
+            # left the transaction open and the connection was lost.
+            # Only the end of conn.transaction() ends its transaction. A
+            # COMMIT or ROLLBACK in the text would end it in the middle, and
+            # the rest of the block would run in a transaction that the
+            # caller did not ask for. Nothing is sent.
+            raise SmartWireError("COMMIT or ROLLBACK in the SQL text inside conn.transaction():"
+                                 " the block commits or rolls back at its end", sqlstate="25001")
         await self._absorb_late_cancel()
         self._stmt_cancel_sent = self._stmt_sent = self._cap_fired = False
         self._hold_spent, self._hold_bytes = 0.0, 0
@@ -2098,7 +2339,7 @@ class Connection:
             kw = _first_keyword(sql)
             if kw == "COMMIT":
                 await self._run("ROLLBACK")
-                raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
+                raise TransactionRolledBackError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
             if kw != "ROLLBACK":
                 raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
         commits, rollbacks = _tx_end_statements(sql)
@@ -2142,7 +2383,7 @@ class Connection:
                 # Review B1: the notice "COMMIT ignored" came with the tag
                 # COMMIT, then the link failed before 'Z'. The server rolled
                 # back; the tag COMMIT must not read as committed.
-                raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT), then the"
+                raise TransactionRolledBackError(_TX_ROLLED_BACK + " (the server ignored COMMIT), then the"
                                      f" answer failed ({e})", sqlstate="40000", results=done) from e
             if (commits == 1 and rollbacks == 0 and tags["COMMIT"] == 1 and tags["ROLLBACK"] == 0
                     and _statement_count(sql) == 1):
@@ -2150,7 +2391,7 @@ class Connection:
                              " answer failed: %r", e)
                 return done or [Result(command_tag="COMMIT")]
             if tags["ROLLBACK"] > rollbacks:
-                raise SmartWireError(f"COMMIT was answered with ROLLBACK, then the statement failed"
+                raise TransactionRolledBackError(f"COMMIT was answered with ROLLBACK, then the statement failed"
                                      f" ({e}): the transaction is rolled back, not committed",
                                      sqlstate="40000", results=done) from e
             if (self._closed or _link_lost(e)) and tags["COMMIT"] + tags["ROLLBACK"] < commits + rollbacks:
@@ -2161,7 +2402,7 @@ class Connection:
                 raise CommitOutcomeUnknownError(_COMMIT_UNKNOWN.format(e), results=done) from e
             raise
         if self._tx_end_tags["ROLLBACK"] > rollbacks:
-            raise SmartWireError("COMMIT was answered with ROLLBACK: the transaction is rolled back,"
+            raise TransactionRolledBackError("COMMIT was answered with ROLLBACK: the transaction is rolled back,"
                                  " not committed", sqlstate="40000", results=results)
         return results
 
@@ -2526,7 +2767,7 @@ class Connection:
                 # The transaction() block was cancelled. A ROLLBACK that does
                 # not end in time closes the connection (the server rolls back).
                 try:
-                    await asyncio.wait_for(self._exec("ROLLBACK"), _DRAIN_SECONDS)
+                    await asyncio.wait_for(self._exec("ROLLBACK", own_tx_end=True), _DRAIN_SECONDS)
                 except asyncio.TimeoutError:
                     _log.warning("smartwire_async: ROLLBACK after the cancel did not end within"
                                  " %.0f s; closing the connection", _DRAIN_SECONDS)
@@ -2581,7 +2822,12 @@ class Connection:
             try:
                 now = _os.stat(base, follow_symlinks=False, **kw)
                 if not _stat.S_ISREG(now.st_mode) or \
-                        (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                        not _same_file(now, st):
+                    if now.st_ino == 0 or st.st_ino == 0:
+                        _log.warning("smartwire_async: unload failed: cannot prove"
+                                     " same file: inode 0 for %r; the driver does"
+                                     " not remove it (#862)", name)
+                        continue
                     _log.warning("smartwire_async: unload failed: the name %r now"
                                  " points at another file; the driver does not"
                                  " remove it (#862)", name)
@@ -2670,10 +2916,12 @@ class Connection:
         unload = None
         try:
             while True:
-                r = await self._read_byte()
+                # #1112: one read for the control byte and the 4-byte marker
+                # that follows it (two reads for each row before).
+                head = await self._read_n(5)
                 if stream is not None:
                     stream._progress += 1   # #816: any message keeps a drain alive
-                await self._read_n(4)  # 4-byte marker follows every control byte
+                r = head[0]
                 ch = chr(r)
                 if ch == "Z":          # ReadyForQuery: len (always 0) + body
                     await self._read_body()
@@ -2714,7 +2962,7 @@ class Connection:
                         else:                      # no statement result at all
                             results.append(res)
                     if commit_ignored:
-                        raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                        raise TransactionRolledBackError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
                                              sqlstate="40000", results=results)
                     if abort_state:
                         raise SmartWireError("the server ignored the statement: " + _TX_ABORTED,
@@ -2980,7 +3228,11 @@ class Connection:
         "COMMIT ignored", #282) or with an error: raise sqlstate 40000. The
         connection is lost before the answer's tag arrived: raise
         CommitOutcomeUnknownError (sqlstate 08007), because the server may
-        have committed. The driver never sends ROLLBACK on a dead socket."""
+        have committed. The driver never sends ROLLBACK on a dead socket.
+
+        Inside `async with conn.transaction()` commit() raises: the block
+        commits at its end."""
+        self._refuse_in_tx_block("commit()")
         if self._closed:
             # #246: a lost link already ended the transaction state. Without
             # this check commit() returned as if it committed. A retry after
@@ -2990,7 +3242,7 @@ class Connection:
             return
         if self._tx_failed:
             await self.query_all("ROLLBACK")
-            raise SmartWireError(_TX_ROLLED_BACK, sqlstate="40000")
+            raise TransactionRolledBackError(_TX_ROLLED_BACK, sqlstate="40000")
         seq = self._exec_seq
         try:
             await self.query_all("COMMIT")
@@ -3009,7 +3261,7 @@ class Connection:
                 # closed). The tags belong to an earlier call; raise as is.
                 raise
             if self._commit_ignored:
-                raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                raise TransactionRolledBackError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
                                      sqlstate="40000") from e
             if self._tx_end_tags["COMMIT"]:
                 # The tag COMMIT arrived, then the link failed: the server
@@ -3020,58 +3272,103 @@ class Connection:
                 raise   # review S4: never 40000 for a closed connection
             if self._in_tx:
                 await self.query_all("ROLLBACK")
-            raise SmartWireError("COMMIT failed, the transaction is rolled back: " + str(e),
+            raise TransactionRolledBackError("COMMIT failed, the transaction is rolled back: " + str(e),
                                  sqlstate="40000") from e
         if self._in_tx:
             raise SmartWireError("COMMIT did not end the transaction", sqlstate="40000")
 
     async def rollback(self) -> None:
-        """Roll back the open transaction. With none open, do nothing."""
+        """Roll back the open transaction. With none open, do nothing.
+        Inside `async with conn.transaction()` it raises: the block rolls
+        back at its end."""
+        self._refuse_in_tx_block("rollback()")
         if not self._in_tx:
             return
         await self.query_all("ROLLBACK")
+
+    def _refuse_in_tx_block(self, what: str) -> None:
+        # Inside conn.transaction() only the end of the block commits or
+        # rolls back. An early commit() would make the rest of the block a
+        # second transaction, and an error after it could no longer undo the
+        # part that was already committed.
+        if self._tx_block:
+            raise SmartWireError(f"{what} inside conn.transaction(): the block commits or rolls"
+                                 " back at its end", sqlstate="25001")
 
     @contextlib.asynccontextmanager
     async def transaction(self):
         """`async with conn.transaction():` runs the block in a transaction.
         It commits when the block ends normally, and rolls back when the
-        block raises. A block that swallowed a failed statement does not
-        commit: commit() rolls back and raises (sqlstate 40000)."""
+        block raises; the error of the block propagates. A block that
+        swallowed a failed statement does not commit: the end of the block
+        rolls back and raises TransactionRolledBackError (sqlstate 40000).
+
+        NPS has no savepoints, so a nested block raises, and so does a block
+        that starts while a transaction is open or failed (its COMMIT would
+        commit the work of the caller too). Inside the block, commit(),
+        rollback() and SQL text with a COMMIT, END, ROLLBACK or ABORT
+        statement raise: only the end of the block ends the transaction.
+        A ROLLBACK that fails after an error of the block is logged as a
+        WARNING; the error of the block is the one that the caller gets.
+        On a pooled connection the block gives the pooled connection."""
+        if self._closed:
+            raise SmartWireError("connection closed: conn.transaction() sent nothing")
+        if self._tx_block:
+            raise SmartWireError("nested conn.transaction(): NPS has no savepoints, so a block"
+                                 " cannot hold another block", sqlstate="25001")
+        if self._in_tx or self._tx_failed:
+            raise SmartWireError("conn.transaction(): a transaction is already open; call commit()"
+                                 " or rollback() before the block", sqlstate="25001")
+        self._tx_block = True
         try:
-            await self.begin()
-        except asyncio.CancelledError:
-            # #188: BEGIN may still complete while the driver drains it. If
-            # the cancel came in the same step as BEGIN's 'Z', no drain runs
-            # and the transaction is already open: roll it back here.
-            if self._recovery is not None and not self._recovery.done():
+            try:
+                await self.begin()
+            except asyncio.CancelledError:
+                # #188: BEGIN may still complete while the driver drains it. If
+                # the cancel came in the same step as BEGIN's 'Z', no drain runs
+                # and the transaction is already open: roll it back here.
+                self._tx_block = False
+                if self._recovery is not None and not self._recovery.done():
+                    self._rollback_after_drain()
+                elif self._in_tx and not self._closed:
+                    await self.rollback()
+                raise
+            try:
+                yield self
+            except asyncio.CancelledError:
+                # #188: the caller must get the cancel at once. A statement of the
+                # block may still drain; roll back after it, in the drain task.
+                self._tx_block = False
+                if self._recovery is not None and not self._recovery.done():
+                    self._rollback_after_drain()
+                elif self._in_tx and not self._closed:
+                    await self.rollback()
+                raise
+            except BaseException as exc:
+                # An error in the middle of a statement has already closed the
+                # connection (class F), and the server rolls back. Otherwise the
+                # stream is in step: roll back here. The error of the block is the
+                # one that the caller needs: a failed ROLLBACK is a WARNING.
+                self._tx_block = False
+                if self._in_tx and not self._closed:
+                    try:
+                        await self.rollback()
+                    except Exception as rb_exc:
+                        _log.warning("smartwire_async: conn.transaction(): the ROLLBACK after %s failed: %s",
+                                     type(exc).__name__, rb_exc)
+                raise
+            self._tx_block = False
+            try:
+                # commit() rolls back a failed transaction and raises
+                # TransactionRolledBackError: never a false success.
+                await self.commit()
+            except asyncio.CancelledError:
+                # #188: COMMIT may still complete while the driver drains it.
+                # If the transaction is still open after the drain, roll it back.
                 self._rollback_after_drain()
-            elif self._in_tx and not self._closed:
-                await self.rollback()
-            raise
-        try:
-            yield self
-        except asyncio.CancelledError:
-            # #188: the caller must get the cancel at once. A statement of the
-            # block may still drain; roll back after it, in the drain task.
-            if self._recovery is not None and not self._recovery.done():
-                self._rollback_after_drain()
-            elif self._in_tx and not self._closed:
-                await self.rollback()
-            raise
-        except BaseException:
-            # An error in the middle of a statement has already closed the
-            # connection (class F), and the server rolls back. Otherwise the
-            # stream is in step: roll back here.
-            if self._in_tx and not self._closed:
-                await self.rollback()   # a failure here raises, chained to the original
-            raise
-        try:
-            await self.commit()
-        except asyncio.CancelledError:
-            # #188: COMMIT may still complete while the driver drains it.
-            # If the transaction is still open after the drain, roll it back.
-            self._rollback_after_drain()
-            raise
+                raise
+        finally:
+            self._tx_block = False
 
     def _rollback_after_drain(self) -> None:
         if self._recovery is not None and not self._recovery.done():
@@ -3273,6 +3570,26 @@ class Connection:
             raise SmartWireError("mark_session_dirty(): the connection is closed")
         self._session_dirty = True
 
+    async def callproc(self, name: str, params: Optional[Sequence] = None) -> Result:
+        """Run the stored procedure `name` as `CALL name(?, ...)` with the
+        params as bound values (CATALOG-AND-LOAD.md section 6; the values go
+        through query_params()). `name` is an identifier with an optional
+        schema: NAME, SCHEMA.NAME, or a quoted part such as "My Proc". The
+        name goes into the SQL text, so it is checked: anything else
+        ("p(); DROP TABLE t") raises before anything is sent. NPS has no OUT
+        parameters. The Result holds what the procedure returns (its rows)
+        and the tag CALL."""
+        if not isinstance(name, str) or not _PROC_NAME_RE.match(name):
+            raise SmartWireError(f"callproc: {name!r} is not a procedure name (NAME or SCHEMA.NAME;"
+                                 " a quoted part may hold any character except NUL); nothing was sent")
+        if params is None:
+            params = ()
+        if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, (list, tuple)):
+            raise SmartWireError("callproc: the params must be a list or a tuple, not"
+                                 f" {type(params).__name__}; nothing was sent")
+        sql = f"CALL {name}({', '.join('?' * len(params))})"
+        return await (self.query_params(sql, params) if params else self.query(sql))
+
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
         simple-query channel has no server-side binds). Strings are
@@ -3319,9 +3636,38 @@ class Connection:
     # After a server error: consume the stream up to ReadyForQuery so the
     # connection stays usable for the next statement.
     async def _drain_to_ready(self, res: Optional[Result] = None) -> None:
+        """Read to 'Z' after a server error, for at most drain_timeout
+        seconds (the limit of every other drain of this driver). A server
+        that sends no 'Z' must not hold the call without end: the driver
+        closes the connection and raises."""
+        limit = self._drain_timeout
+        try:
+            await asyncio.wait_for(self._drain_to_ready_body(res), limit)
+        except asyncio.TimeoutError:
+            _log.warning("smartwire_async: the server sent an error and no ReadyForQuery within"
+                         " %g s (drain_timeout); closing the connection", limit)
+            self._abandon()    # out of step: no later call reads the rest of the answer
+            raise SmartWireError(
+                f"the server sent an error and no ReadyForQuery within {limit:g} s"
+                " (drain_timeout): the connection is closed", sqlstate="08006") from None
+
+    async def _drain_to_ready_body(self, res: Optional[Result] = None) -> None:
         while True:
             r = await self._read_byte()
             await self._read_n(4)
+            if r == ord("x"):
+                # DRAIN TYPES (CATALOG-AND-LOAD.md 7.5 rule 14): the parser
+                # abort of an external table has one 4-byte field. A drain
+                # that stopped here closed the socket under the answer, and
+                # NPS 7.2 restarts (#188).
+                await self._read_n(4)
+                continue
+            if r == ord("e"):
+                await self._drain_log_frame()
+                continue
+            if r == ord("l"):
+                await self._ext_late_file_request()
+                continue
             # #156: 'I' (EmptyQueryResponse) has a length field too, as every
             # message except the external-table channel; read its body.
             body = await self._read_body()
@@ -3333,6 +3679,41 @@ class Connection:
             if r == ord("Z"):
                 self._in_step = True   # #156: back in step
                 return
+
+    async def _drain_log_frame(self) -> None:
+        """An 'e' frame (a log file of an external table) in a drain: read
+        it with its real layout and write it to nowhere. The statement
+        already failed or was cancelled; the log must not make the drain
+        stop before 'Z' (7.5 rule 16)."""
+        n = await self._read_i32()
+        if not 0 <= n <= _MAX_EXT_NAME:
+            await self._malformed(f"external table log directory length {n} outside 0..{_MAX_EXT_NAME}")
+        if n:
+            await self._read_n(n)         # the log directory and its NUL (0: none)
+        await self._read_ext_cname()      # the file name
+        await self._read_n(4)             # the log type
+        while True:
+            n = await self._read_i32()
+            if n == 0:
+                return
+            if n < 0:
+                await self._malformed(f"external table log block length {n}")
+            await self._read_n(n)
+
+    async def _ext_late_file_request(self) -> None:
+        """An 'l' frame (the server asks for the load file) after the
+        statement failed or was cancelled (7.5 rule 19). The driver answers
+        with the error frame, never with data, and reads on to 'Z'. The
+        exchange is the one of the load up to the answer."""
+        await self._read_n(4)                     # fixed pad
+        await self._read_ext_cname()
+        await self._read_n(4)                     # host version
+        self._w.write(struct.pack(">i", 1))       # client version = 1
+        await self._drain()
+        await self._read_n(4)                     # format
+        await self._read_n(4)                     # block size
+        self._w.write(_EXTAB_ERROR_FRAME)
+        await self._drain()
 
     # ---- external tables ----------------------------------------------------
     # The appliance streams table data over THIS socket; the client
@@ -3367,8 +3748,11 @@ class Connection:
         root_cfg = getattr(self, "_local_data_dir", None)
         if not root_cfg:
             return candidate                     # unset: behaviour unchanged
+        # WINDOWS CONTAINMENT: a server-sent path is checked only in its
+        # normalised form (no \\?\ prefix; _realpath below resolves '..').
+        candidate = _no_verbatim(candidate)
         try:
-            root = _os.path.realpath(root_cfg)
+            root = _realpath(root_cfg)
         except OSError as e:
             self._ext_refuse(f"external-table containment: local_data_dir "
                              f"{root_cfg!r} cannot be resolved: {e}")
@@ -3384,7 +3768,7 @@ class Connection:
             candidate = _os.path.join(root, candidate)
         parent = _os.path.dirname(candidate) or "."
         try:
-            resolved = _os.path.join(_os.path.realpath(parent), base)
+            resolved = _os.path.join(_realpath(parent), base)
         except OSError as e:
             self._ext_refuse(f"external-table path refused: the server asked for "
                              f"{candidate!r}, whose directory cannot be resolved: {e}")
@@ -3399,8 +3783,49 @@ class Connection:
             return None
         return resolved
 
+    def _ext_expect(self, path: str) -> object:
+        """Before the INSERT of the load helper: the server may read only
+        the file `path` and write its log files only into the directory of
+        that file. Any other file request and any unload is refused, and
+        the statement fails after 'Z'. Returns a token for
+        _ext_expect_end(), which ends the rule."""
+        real = _realpath(path)
+        token = object()
+        self._ext_expected_token = token
+        self._ext_expected_load = real
+        self._ext_expected_dir = _os.path.dirname(real)
+        self._ext_expected_served = False
+        return token
+
+    def _ext_expect_end(self, token: object = None) -> bool:
+        """End _ext_expect(). True when the server read the file to its end
+        (the driver sent DONE). A count from a file that the driver did not
+        send is no proof of a load. With a token, only the rule of that
+        token ends: a late end of an earlier load (after its cancel and
+        drain) never ends the rule of a later load."""
+        if token is not None and token is not self._ext_expected_token:
+            return False
+        served = bool(self._ext_expected_served)
+        self._ext_expected_token = None
+        self._ext_expected_load = None
+        self._ext_expected_dir = None
+        self._ext_expected_served = False
+        return served
+
+    def _in_expected_dir(self, path: str) -> bool:
+        """True when the file `path` is directly in the work directory of
+        _ext_expect(), after the directory part is resolved."""
+        base = _os.path.basename(path)
+        if not base or base in (".", ".."):
+            return False
+        try:
+            parent = _realpath(_os.path.dirname(path) or ".")
+        except OSError:
+            return False
+        return parent == self._ext_expected_dir
+
     def _inside_root(self, resolved: str) -> bool:
-        root = _os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         return resolved == root or resolved.startswith(root.rstrip(_os.sep) + _os.sep)
 
     @staticmethod
@@ -3481,7 +3906,7 @@ class Connection:
             # reader gives ENXIO at once, not a hang.
             flags = _os.O_WRONLY | getattr(_os, "O_NONBLOCK", 0)
         flags |= nofollow | getattr(_os, "O_CLOEXEC", 0)
-        root = _os.path.realpath(self._local_data_dir)
+        root = _realpath(self._local_data_dir)
         before = None
         walk = bool(nofollow) and _os.open in _os.supports_dir_fd
         if walk:
@@ -3513,11 +3938,14 @@ class Connection:
         why = None
         real = self._fd_real_path(fd)
         if real is None and not walk:
-            real = _os.path.realpath(target)
+            real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = f"the opened file is {real!r}, outside local_data_dir"
-        elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
-            why = "the file changed between the check and the open"
+        elif before is not None and not _same_file(st, before):
+            if st.st_ino == 0 or before.st_ino == 0:
+                why = "cannot prove same file: inode 0"
+            else:
+                why = "the file changed between the check and the open"
         elif _stat.S_ISFIFO(st.st_mode):
             pass
         elif fifo:
@@ -3552,6 +3980,19 @@ class Connection:
                 _add_notices(res.notices, [note])
             _add_notices(self.notices, [note])
 
+        if self._ext_expected_dir is not None and not self._in_expected_dir(asked):
+            # CATALOG-AND-LOAD.md section 7: during a load of the helper the
+            # server writes its log files only into the private work
+            # directory of the load (the LOGDIR of the statement). Another
+            # path is refused: the stream is read to nowhere, and the
+            # statement fails after 'Z', so the load fails and its own
+            # transaction rolls back. The #513 rule (a log problem is never
+            # an error) does not apply: the helper chose the directory.
+            self._ext_refuse(f"external table: the server asked to write the log file {asked!r}"
+                             f" outside the work directory {self._ext_expected_dir!r} of the"
+                             " load; the driver refuses it")
+            return open(_os.devnull, "ab")
+
         if not getattr(self, "_local_data_dir", None):
             # #656 (owner decision): the server names this file. Open it
             # exclusively and never follow a link. When the name exists,
@@ -3560,8 +4001,16 @@ class Connection:
             flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_EXCL
                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
                      | getattr(_os, "O_BINARY", 0))
-            f, name = _open_unique(
-                asked, lambda n: _os.fdopen(_os.open(n, flags, 0o666), "ab"))
+            try:
+                f, name = _open_unique(
+                    asked, lambda n: _os.fdopen(_os.open(n, flags, 0o666), "ab"))
+            except OSError as exc:
+                # #513: a log problem is never an error. A missing or
+                # read-only directory raised here, mid-answer, and the
+                # driver closed the socket before 'Z' (a close mid-query
+                # can restart NPS 7.2). Read the log to nowhere and go on.
+                _notify(f"the external-table log file {asked!r} was not written: {exc}")
+                return open(_os.devnull, "ab")
             if name != asked:
                 _notify(f"the external-table log file {asked!r} exists; the driver"
                         f" wrote the new log to {name!r} (#656)")
@@ -3573,7 +4022,7 @@ class Connection:
             target = self._checked_ext_path(asked)
             if target is None:
                 self._ext_refused = before
-                root = _os.path.realpath(self._local_data_dir)
+                root = _realpath(self._local_data_dir)
                 target = self._checked_ext_path(_os.path.join(root, _os.path.basename(asked)))
                 if target is not None:
                     note = (f"the server asked for the external-table log file {asked!r},"
@@ -3690,6 +4139,16 @@ class Connection:
         raw = await self._read_n(await self._read_i32())
         # path may arrive NUL-terminated with the NUL counted — strip it
         path = raw.split(b"\0")[0].decode().strip()
+        if self._ext_expected_load is not None:
+            # CATALOG-AND-LOAD.md section 7: the statement of the load helper
+            # writes no client file. A server that asks for an unload in it
+            # gets nothing written: ack, discard, and fail after 'Z'.
+            self._ext_refuse(f"unload refused: the server asked to write {path!r} during a"
+                             " load from the driver's own temporary file; that statement"
+                             " writes no client file")
+            self._w.write(b"\0\0\0\0")
+            await self._drain()
+            return open(_os.devnull, "ab")
         # Refused: keep speaking the protocol -- ack and stream as usual -- but
         # send the bytes to os.devnull so nothing lands outside the allowlist and
         # no temp litter is left. The statement fails at 'Z'.
@@ -3768,6 +4227,11 @@ class Connection:
             self._ext_sending = False
 
     async def _ext_load_file_send(self) -> None:
+        if self._stmt_cancel_sent:
+            # LATE FILE REQUEST (7.5 rule 19): a cancel went out for this
+            # statement. The driver never sends data for it.
+            await self._ext_late_file_request()
+            return
         await self._read_n(4)                     # fixed pad
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
@@ -3775,7 +4239,18 @@ class Connection:
         await self._drain()
         await self._read_n(4)                     # format (unused)
         block = await self._read_i32()
-        load_from = self._checked_ext_path(bytes(name).decode())
+        asked = bytes(name).decode()
+        expected = self._ext_expected_load
+        if expected is not None and _realpath(asked) != expected:
+            # CATALOG-AND-LOAD.md section 7: the load helper wrote exactly one
+            # file for this statement. Any other file that the server names
+            # is refused, also when local_data_dir is not set: a server must
+            # not read other client files through the helper.
+            self._ext_refuse(f"external-table path refused: the load helper sent the file"
+                             f" {expected!r}, and the server asked for {asked!r}")
+            await self._ext_send_load_error()
+            return
+        load_from = self._checked_ext_path(asked)
         if load_from is not None and not 1 <= block <= _MAX_EXT_BLOCK:
             # #71: a block size of 0 or less never gives a short read, so the
             # loop below never ended and never awaited: it froze the event
@@ -3787,7 +4262,7 @@ class Connection:
             # The parent check does not follow a symlink at the final
             # component. A load reads an existing file, so resolve the full
             # path too: a link inside the root that points out is refused.
-            real = _os.path.realpath(load_from)
+            real = _realpath(load_from)
             if not self._inside_root(real):
                 self._ext_refuse(f"external-table path refused: the server asked "
                                  f"for {load_from!r}, a symlink that resolves to "
@@ -3835,8 +4310,15 @@ class Connection:
                 await self._drain()
                 if len(data) < block:
                     break                         # short block = EOF
+                # drain() does not yield while the socket takes the bytes at
+                # once, so a large file held the event loop for the whole
+                # send. Give the other tasks a turn after each block.
+                await asyncio.sleep(0)
         self._w.write(struct.pack(">i", _EXTAB_DONE))
         await self._drain()
+        if expected is not None:
+            # The load helper checks that the server read its file.
+            self._ext_expected_served = True
 
     async def _ext_load_failed(self, e: OSError, load_from: str) -> None:
         # (#29, #292) The server waits for an answer: the 12-byte ERROR frame,
@@ -3956,12 +4438,39 @@ class Connection:
         # and abandoning it mid-message desyncs the connection. Drain to the
         # terminator either way and write nothing.
         asked = _os.path.join(directory, bytes(name).decode() + suffix)
-        with self._open_log_file(asked, res) as f:
+        f = self._open_log_file(asked, res)
+        # CANCEL CLEANUP RULE (review of python-async #1112) and #513: a log
+        # file that cannot be written or closed (a full disk, an I/O error)
+        # is never an error. Before, the OSError left the answer half read:
+        # the driver closed the socket mid-answer (that can restart NPS 7.2),
+        # and a good load failed. Now the rest of the log is discarded, the
+        # read goes on to the end of the stream and to 'Z', and a WARNING
+        # and a notice say so.
+        failed = None
+        try:
             while True:
                 n = await self._read_i32()
                 if n == 0:
                     break                         # zero length = end of stream
-                f.write(await self._read_n(n))
+                block = await self._read_n(n)
+                if failed is None:
+                    try:
+                        f.write(block)
+                    except OSError as exc:
+                        failed = exc
+        finally:
+            try:
+                f.close()
+            except OSError as exc:
+                if failed is None:
+                    failed = exc
+        if failed is not None:
+            note = (f"the driver cannot write the external-table log file {asked!r}:"
+                    f" {failed}; the rest of the log is discarded")
+            _log.warning("smartwire_async: %s", note)
+            if res is not None:
+                _add_notices(res.notices, [note])
+            _add_notices(self.notices, [note])
 
 
 def _literal(v) -> str:
@@ -4031,8 +4540,9 @@ _TLS_WARNED = False
 def _placeholder_positions(sql: str) -> list:
     """Indexes of each '?' outside '...' literals, "..." identifiers (both
     with doubled-quote escapes), -- comments and /* */ comments (#80).
-    An unterminated literal, identifier or block comment, or a nested
-    /*, raises SmartWireError: the server lexer decides, never a guess."""
+    A block comment nests, as on NPS. An unterminated literal, identifier or
+    block comment raises SmartWireError: the server lexer decides, never a
+    guess."""
     return _code_positions(sql, "?")
 
 
@@ -4084,8 +4594,8 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     try:
         cuts = _code_positions(sql, ";")
     except SmartWireError:
-        # The text cannot be split (for example a nested comment, which NPS
-        # accepts and the splitter refuses). The count may only miss a case,
+        # The text cannot be split (for example an unterminated literal or
+        # block comment). The count may only miss a case,
         # never invent a 40000 (review S2, as smartwire-python): the COMMIT
         # count is the first keyword only, and the ROLLBACK count is every
         # ROLLBACK or ABORT word, also in comments and literals.
@@ -4095,6 +4605,139 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     commits = sum(1 for k in keywords if k in ("COMMIT", "END"))
     rollbacks = sum(1 for k in keywords if k in ("ROLLBACK", "ABORT"))
     return (commits, rollbacks)
+
+
+# A procedure name: NAME or SCHEMA.NAME. A part is an unquoted identifier or a
+# quoted one with each " doubled. Nothing else may reach the SQL text.
+_PROC_NAME_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00]|"")+")'
+_PROC_NAME_RE = re.compile(r"\A" + _PROC_NAME_PART + r"(?:\." + _PROC_NAME_PART + r")?\Z")
+_TX_ANY_END_WORD_RE = re.compile(r"\b(commit|end|rollback|abort)\b", re.IGNORECASE)
+
+
+# The statement heads after which "AS BEGIN_PROC" opens a procedure body.
+_PROC_HEADS = (("CREATE", "PROCEDURE"), ("CREATE", "OR", "REPLACE", "PROCEDURE"),
+               ("ALTER", "PROCEDURE"))
+_PROC_BODY_END_RE = re.compile(r"end_proc", re.IGNORECASE)
+
+
+def _mask_proc_bodies(sql: str) -> str:
+    """The SQL text with each procedure body (BEGIN_PROC ... END_PROC,
+    both words included) replaced by blanks of the same length. The rest of
+    the text stays as it is, so that every statement before and after a
+    body is still checked.
+
+    A body opens only at the word BEGIN_PROC outside literals, quoted
+    identifiers and comments, right after the word AS, in a statement that
+    starts CREATE [OR REPLACE] PROCEDURE or ALTER PROCEDURE. The body ends
+    at the first END_PROC text in any letter case, also inside a literal or
+    a comment of the body: the server does not lex the body (see
+    catalog._check_body). The earliest end masks the least text, so the
+    mask can hide too little, never too much. A body with no END_PROC
+    raises SmartWireError, as other unterminated text does."""
+    out, i, n = None, 0, len(sql)
+    head, prev = [], ""
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    kind = "string literal" if c == "'" else "quoted identifier"
+                    raise SmartWireError(f"unterminated {kind} at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                break
+            # A literal or a quoted name is no keyword: "AS" "BEGIN_PROC"
+            # opens no body.
+            if len(head) < 4:
+                head.append("")
+            prev, i = "", k + 1
+        elif sql.startswith("--", i):
+            i = _line_comment_end(sql, i)
+        elif sql.startswith("/*", i):
+            k = _block_comment_end(sql, i)
+            if k < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
+            i = k
+        elif c == ";":
+            head, prev, i = [], "", i + 1
+        elif c.isalnum() or c == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+                j += 1
+            word = sql[i:j].upper()
+            if (word == "BEGIN_PROC" and prev == "AS"
+                    and any(tuple(head[:len(h)]) == h for h in _PROC_HEADS)):
+                m = _PROC_BODY_END_RE.search(sql, j)
+                if m is None:
+                    raise SmartWireError(f"procedure body without END_PROC at offset {i}")
+                if out is None:
+                    out = list(sql)
+                out[i:m.end()] = " " * (m.end() - i)
+                if len(head) < 4:
+                    head.append("")
+                prev, i = "", m.end()
+                continue
+            if len(head) < 4:
+                head.append(word)
+            prev, i = word, j
+        else:
+            if not c.isspace():
+                if len(head) < 4:
+                    head.append(c)
+                prev = ""
+            i += 1
+    return sql if out is None else "".join(out)
+
+
+def _ends_transaction(sql: str) -> bool:
+    """True when a statement of the SQL text starts with COMMIT, END,
+    ROLLBACK or ABORT, or when the text cannot be split and holds one of the
+    words. Used inside conn.transaction(): the check may refuse too much,
+    never too little.
+
+    The body of a procedure (CREATE PROCEDURE ... AS BEGIN_PROC ...
+    END_PROC) is raw text with its own END: only that body region is
+    exempt. Review B1 of PR #1112: an exemption of the whole text let
+    "CREATE TABLE begin_proc_log(a int); COMMIT" end the block in the
+    middle. Every statement around a body is still checked."""
+    if not _TX_ANY_END_WORD_RE.search(sql):
+        return False
+    try:
+        code = _mask_proc_bodies(sql)
+        starts = [0] + [k + 1 for k in _code_positions(code, ";")]
+    except SmartWireError:
+        return True
+    return any(_first_keyword(code[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT") for k in starts)
+
+
+def _no_verbatim(p: str) -> str:
+    """A Windows path without the verbatim prefix \\\\?\\ (or \\\\?\\UNC\\).
+    The prefix is for the Win32 API only. The driver puts paths into SQL,
+    NPS sends them back in its file requests, and the driver compares the
+    two: both sides must have one form (review of the Rust port #1118). A
+    POSIX path never starts with a backslash, so this changes nothing
+    there."""
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _realpath(p: str) -> str:
+    """WINDOWS CONTAINMENT (review of #1126): realpath with the verbatim
+    prefix stripped BEFORE and AFTER the resolve. Windows does not normalise
+    a \\\\?\\ path, so '..' stays in it: \\\\?\\C:\\root\\..\\..\\evil
+    resolved to itself, the strip after it gave C:\\root\\..\\..\\evil, and
+    that text starts with C:\\root\\ and passed the inside-root check. With
+    the strip first, the resolve removes the '..' (C:\\evil). The strip
+    after the resolve removes a prefix that realpath adds (a long path).
+    Every containment and file check of the driver resolves here, so every
+    compare has one normalised form."""
+    return _no_verbatim(_os.path.realpath(_no_verbatim(p)))
 
 
 _LOG_NAME_TRIES = 1000
@@ -4123,27 +4766,96 @@ def _truncate_regular(f):
     return f
 
 
-_SET_DATESTYLE_RE = re.compile(
-    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b",
-    re.IGNORECASE | re.DOTALL)
+# The text of a SET DATESTYLE statement can hide in no other way than in
+# these words: SET, then DATESTYLE or SESSION/LOCAL DATESTYLE.
+_SET_SCOPE_WORDS = ("SESSION", "LOCAL")
 _DATESTYLE_REFUSED = (
     "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
     "the ISO style only, and another DateStyle makes it decode dates wrongly "
     "(#488); nothing was sent. Format a date in SQL with TO_CHAR.")
 
 
+def _statement_heads(sql: str, count: int) -> list:
+    """The first `count` tokens of each statement of the SQL text, with the
+    lexer rules of _code_positions: a ';' outside literals, quoted
+    identifiers and comments ends a statement; a comment (a '--' comment
+    ends at CR or LF, a block comment nests) is a separator and no token.
+    A word is upper case; a quoted identifier is its name, upper case (the
+    check may refuse too much, never too little); a literal is the token
+    "'"; another character is itself. An unterminated literal, quoted
+    identifier or block comment raises SmartWireError."""
+    heads, cur, i, n = [], [], 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    kind = "string literal" if c == "'" else "quoted identifier"
+                    raise SmartWireError(f"unterminated {kind} at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                break
+            tok = "'" if c == "'" else sql[i + 1:k].replace('""', '"').upper()
+            i = k + 1
+        elif sql.startswith("--", i):
+            i = _line_comment_end(sql, i)
+            continue
+        elif sql.startswith("/*", i):
+            k = _block_comment_end(sql, i)
+            if k < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
+            i = k
+            continue
+        elif c == ";":
+            heads.append(cur)
+            cur = []
+            i += 1
+            continue
+        elif c.isspace():
+            i += 1
+            continue
+        elif c.isalnum() or c == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+                j += 1
+            tok = sql[i:j].upper()
+            i = j
+        else:
+            tok = c
+            i += 1
+        if len(cur) < count:
+            cur.append(tok)
+    heads.append(cur)
+    return heads
+
+
 def _sets_datestyle(sql: str) -> bool:
-    """#488: True when a statement of the SQL text is SET DATESTYLE.
-    Statements split at a ';' outside literals, quoted identifiers and
-    comments. Text that cannot be split counts as a SET DATESTYLE when the
-    words occur anywhere: the check may refuse too much, never too little."""
-    if not _SET_DATESTYLE_RE.search(sql):
+    """#488: True when a statement of the SQL text is SET DATESTYLE (also
+    SET SESSION or SET LOCAL DATESTYLE). The check reads the statements
+    with the code scanner of the driver, so a comment between the words
+    ('SET /* c */ DATESTYLE', 'SET --c' CR 'DATESTYLE') does not hide the
+    statement: the server reads a comment as a blank. The old regular
+    expression allowed comments only before SET, and ended a '--' comment
+    at LF only. Text that cannot be split counts as a SET DATESTYLE when
+    the words SET and DATESTYLE occur anywhere: the check may refuse too
+    much, never too little."""
+    upper = sql.upper()
+    if "DATESTYLE" not in upper:
         return False
     try:
-        starts = [0] + [p + 1 for p in _code_positions(sql, ";")]
+        heads = _statement_heads(sql, 3)
     except SmartWireError:
-        return True
-    return any(_SET_DATESTYLE_RE.match(sql, i) for i in starts)
+        return re.search(r"\bSET\b", upper) is not None
+    for h in heads:
+        if h[:1] != ["SET"]:
+            continue
+        if h[1:2] == ["DATESTYLE"] or (h[1:2] and h[1] in _SET_SCOPE_WORDS
+                                       and h[2:3] == ["DATESTYLE"]):
+            return True
+    return False
 
 
 def _code_positions(sql: str, chars: str) -> list:
@@ -4165,15 +4877,12 @@ def _code_positions(sql: str, chars: str) -> list:
                 i = k + 1
                 break
         elif sql.startswith("--", i):
-            k = sql.find("\n", i)
-            i = n if k < 0 else k + 1
+            i = _line_comment_end(sql, i)
         elif sql.startswith("/*", i):
-            k = sql.find("*/", i + 2)
+            k = _block_comment_end(sql, i)
             if k < 0:
                 raise SmartWireError(f"unterminated /* comment at offset {i}")
-            if sql.find("/*", i + 2, k) >= 0:
-                raise SmartWireError(f"nested /* comment at offset {i}")
-            i = k + 2
+            i = k
         else:
             if c in chars:
                 pos.append(i)
@@ -4487,7 +5196,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
                   unload_timestamp: bool = False,
-                  session: Optional[dict] = None) -> Connection:
+                  session: Optional[dict] = None,
+                  on_connect: Optional[Callable] = None) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -4600,7 +5310,20 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     SMARTWIRE_SESSION_* environment variables apply too; this argument wins.
     A bad name, value or file raises SmartWireError before any network
     I/O. The driver runs each SET after login; a failed SET fails connect()
-    and closes the socket. query_timeout becomes Connection.query_timeout."""
+    and closes the socket. query_timeout becomes Connection.query_timeout.
+
+    on_connect (CATALOG-AND-LOAD.md section 6): a callable that gets the
+    new connection after the login (and after the session settings) and
+    before connect() returns, for example to set the session up. It may be
+    a plain function or an async function; the driver awaits an awaitable
+    result. A value that is not callable raises SmartWireError before any
+    network I/O. When the callable raises, the driver closes the connection
+    and the error goes to the caller. It must not leave a transaction open:
+    commit() or rollback() in it, or connect() closes the connection and
+    raises. In a pool, the statements of on_connect belong to the base
+    state of each new connection: the pool does not count them as a session
+    change."""
+    _check_on_connect(on_connect)
     # #233: a security option must fail closed, before any network I/O.
     # Unchecked, 9 hung for ever, -1 gave a CLEARTEXT session and "2" a
     # struct.error. Only the integers 0 to 3 pass. bool is an int subclass
@@ -4709,6 +5432,17 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                      ssl_verify=ssl_verify, ssl_root_cert=ssl_root_cert,
                      require_forward_secrecy=require_forward_secrecy)
         await _apply_session_settings(c, settings)    # #978: after the bootstrap SETs
+        if on_connect is not None:
+            # Section 6: the setup of the caller. A failure takes the
+            # except branches below: the socket closes, the error goes on.
+            done = on_connect(c)
+            if inspect.isawaitable(done):
+                await done
+            if c._in_tx or c._tx_failed:
+                # The first statement of the caller would join this
+                # transaction, and a pool would roll back the setup.
+                raise SmartWireError("on_connect left a transaction open: call commit() or"
+                                     " rollback() in on_connect", sqlstate="25001")
     except ConnectionError as e:
         # #447: a TCP reset in the login phase escaped as a raw OSError.
         # The caller catches SmartWireError, so wrap it (and still close).
@@ -4722,6 +5456,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         _close_failed_connect(c, writer)
         raise
     return c
+
+
+def _check_on_connect(on_connect) -> None:
+    """Section 6: a wrong on_connect fails before any network I/O."""
+    if on_connect is not None and not callable(on_connect):
+        raise SmartWireError("on_connect must be a callable that takes the connection (got"
+                             f" {on_connect!r}); no connection was opened")
 
 
 def _close_failed_connect(c: Optional[Connection], writer: asyncio.StreamWriter) -> None:
@@ -5057,7 +5798,14 @@ class Pool:
         self._health_after = _pool_seconds("health_check_after", health_check_after, True)
         self._health_timeout = _pool_seconds("health_check_timeout", health_check_timeout, False) or 10.0
         self._reset_timeout = _pool_seconds("reset_timeout", reset_timeout, False) or 10.0
+        _check_on_connect(connect_kwargs.get("on_connect"))
         self._connect_kwargs = connect_kwargs
+        # Section 6: acquire() calls that waited for a connection, acquire()
+        # calls that ended with the pool timeout, and connections that
+        # release() closed instead of keeping.
+        self._waits = 0
+        self._timeouts = 0
+        self._discarded = 0
         self._idle: "deque" = deque()          # (connection, loop time of the release)
         self._in_use: set = set()
         self._size = 0                         # idle + in use + opening + resetting
@@ -5083,6 +5831,19 @@ class Pool:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def stats(self) -> dict:
+        """The state of the pool as one dict (CATALOG-AND-LOAD.md section
+        6): size (connections idle, in use and opening), idle, in_use,
+        min_size, max_size, waits (acquire() calls that had to wait for a
+        connection), timeouts (acquire() calls that raised the pool
+        timeout), discarded (connections that release() closed instead of
+        keeping) and closed. The counts only grow; read them twice to see a
+        rate."""
+        return {"size": self._size, "idle": len(self._idle), "in_use": len(self._in_use),
+                "min_size": self._min, "max_size": self._max, "waits": self._waits,
+                "timeouts": self._timeouts, "discarded": self._discarded,
+                "closed": self._closed}
 
     # -- open and close --
     async def open(self) -> "Pool":
@@ -5147,6 +5908,7 @@ class Pool:
     async def _acquire(self, timeout: Optional[float]) -> Connection:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
+        waited = False
         while True:
             self._check_open()
             if self._idle:
@@ -5180,6 +5942,9 @@ class Pool:
                 return conn
             fut = loop.create_future()
             self._waiters.append(fut)
+            if not waited:
+                waited = True
+                self._waits += 1            # one wait for each acquire() call
             try:
                 if deadline is None:
                     await fut
@@ -5192,6 +5957,7 @@ class Pool:
                 # while a connection is idle.
                 if fut.done() and not fut.cancelled():
                     self._wake()
+                self._timeouts += 1
                 raise SmartWireError(
                     f"the pool has no connection free within {timeout:g} s (max_size {self._max},"
                     f" {len(self._in_use)} in use); release connections or raise max_size") from None
@@ -5228,6 +5994,7 @@ class Pool:
         try:
             ok = await self._reset(conn)
         except BaseException:
+            self._discarded += 1
             self._drop(conn)
             raise
         if ok and not self._closed:
@@ -5238,6 +6005,7 @@ class Pool:
             # close: after release() returns, the connection is closed.
             await asyncio.shield(self._drop(conn))
         else:
+            self._discarded += 1        # the reset found a reason to close it
             self._drop(conn)
 
     async def _reset(self, conn: Connection) -> bool:
