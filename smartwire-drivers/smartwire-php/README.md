@@ -722,6 +722,8 @@ Details: [Multi-statement results, notices and transactions](#multi-statement-re
 
 ### SmartWire: catalog and DDL (#952)
 
+Unreleased: the catalog lists `tableSizes()` to `plainViews()`, `externalTable()`, the DDL kind `external_table` and `exportDdl()` are new. No C function changed.
+
 Every method returns `list<array<string, string|int|float|bool|null>>` unless the table says otherwise, and throws `SmartWireException` when the read fails. See [Catalog and DDL](#catalog-and-ddl-952).
 
 | Method | Purpose |
