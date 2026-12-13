@@ -34,7 +34,12 @@ from one process at a time (wrap in your own GenServer/pool for sharing).
   `session:`. `query_timeout` cancels at its moment. A result has `notices`.
 - (#1039) `SmartWire.Catalog` reads every catalog query and DDL rule from
   `priv/catalog-queries.json` (a copy of the shared file). No catalog SQL
-  in code. A failed read raises.
+  in code. A failed read raises. Also the lists `table_sizes`, `sessions`,
+  `running_queries`, `query_history`, `users`, `groups`, `group_members`,
+  `functions`, `aggregates`, `objects`, `plain_views`, `external_table/2`,
+  `ddl(conn, :external_table, ...)` and `export_ddl(conn, "SCHEMA",
+  database: nil, objects: nil)` (the DDL of a schema in file order; a missing
+  schema or a refused object raises and names it).
 - Ported from the fully-debugged reference drivers — passed the full live
   E2E on the first run.
 - **hex.pm publication is GATED** — nothing outside our GitHub until the

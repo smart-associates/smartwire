@@ -622,7 +622,44 @@ Catalog.ddl_text(conn, :view, schema: "ADMIN", view: "V1")
 Catalog.ddl(conn, :procedure, schema: "ADMIN", procedure: "P1", arguments: "(INTEGER)")
 Catalog.ddl(conn, :sequence, database: "DEV", schema: "ADMIN", sequence: "SEQ1")
 Catalog.ddl(conn, :synonym, schema: "ADMIN", synonym: "S1")
+Catalog.ddl(conn, :external_table, schema: "ADMIN", relation: "EXT1")
 ```
+
+More lists, each with one example:
+
+```elixir
+Catalog.table_sizes(conn, schema_pattern: "ADMIN")       # allocated_bytes, used_bytes, skew; nil = no storage
+Catalog.sessions(conn)                                    # a user without ADMIN sees only its own sessions
+Catalog.running_queries(conn)                             # [] is a valid answer
+Catalog.query_history(conn, user_pattern: "ADMIN")        # newest first
+Catalog.users(conn); Catalog.groups(conn)
+Catalog.group_members(conn, group_pattern: "ANALYSTS")
+Catalog.functions(conn, schema_pattern: "ADMIN")          # user-defined; min_objid: 0 adds built-in
+Catalog.aggregates(conn, schema_pattern: "ADMIN")
+Catalog.objects(conn, object_pattern: "ORD%", objtype_pattern: "VIEW")
+Catalog.plain_views(conn, schema_pattern: "ADMIN")        # no materialized or system view
+Catalog.external_table(conn, schema: "ADMIN", relation: "EXT1")   # one row: dataobject and each option
+```
+
+`Catalog.export_ddl/3` gives the DDL of a whole schema as a list of
+statements, in the order in which they must run. The order is data: the
+`ddl.export` section of the file.
+
+```elixir
+Catalog.export_ddl(conn, "ADMIN")
+Catalog.export_ddl(conn, "ADMIN", database: "SALES", objects: [:table, :view])
+```
+
+- The export holds six kinds: sequence, table, external_table, view,
+  procedure and synonym. It does not export functions, aggregates,
+  libraries or materialized views. A schema that holds them is not an error.
+- A schema that does not exist raises `SmartWire.Error`. The name is the
+  text that NPS stores, so `"admin"` does not find `ADMIN`.
+- `objects:` is a list of kinds. A plain text, an empty list and an unknown
+  kind raise.
+- A rule that refuses an object (for example a fixed-length external table)
+  stops the export with an error that names the object. The call never
+  returns a partial list.
 
 - A row is a map from the column name in lower case to the text of the
   value; `nil` is SQL NULL.
@@ -637,7 +674,9 @@ Catalog.ddl(conn, :synonym, schema: "ADMIN", synonym: "S1")
   names each database that the server refused to this user.
 - The table DDL has the columns, the types, NOT NULL, DEFAULT, the
   constraints, DISTRIBUTE ON, ORGANIZE ON and the comments. It covers a
-  permanent table; an external table raises.
+  permanent table. The `:external_table` DDL has the columns and the USING
+  options. A fixed-length, compressed or cloud external table raises, because
+  the file does not rebuild it.
 
 ## Kerberos
 

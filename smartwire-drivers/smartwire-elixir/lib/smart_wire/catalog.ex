@@ -118,6 +118,42 @@ defmodule SmartWire.Catalog do
   @doc "The sequences. Parameters: `database`, `schema_pattern`, `sequence_pattern`, `min_objid`."
   def sequences(conn, params \\ []), do: fetch(conn, "sequences", params)
 
+  @doc "The storage of each table and external table: `allocated_bytes`, `used_bytes` and `skew`. They are `nil` for a table with no data on disk: `nil` means no storage, never 0. Parameters: `database`, `schema_pattern`, `table_pattern`, `min_objid`."
+  def table_sizes(conn, params \\ []), do: fetch(conn, "table_sizes", params)
+
+  @doc "The sessions. Parameters: `user_pattern`, `database_pattern`. A user without the ADMIN privilege sees only its own sessions: a short list is a valid answer, not an error."
+  def sessions(conn, params \\ []), do: fetch(conn, "sessions", params)
+
+  @doc "The queries that run now. No parameter. An empty list is a valid answer."
+  def running_queries(conn, params \\ []), do: fetch(conn, "running_queries", params)
+
+  @doc "The recent queries, newest first. Parameters: `user_pattern`, `database_pattern`. For a user without the ADMIN privilege, NPS gives the rows of other users with the user, database and SQL columns `nil`; a pattern skips them."
+  def query_history(conn, params \\ []), do: fetch(conn, "query_history", params)
+
+  @doc "The users. Parameter: `user_pattern`. Without the ADMIN privilege: only the own user."
+  def users(conn, params \\ []), do: fetch(conn, "users", params)
+
+  @doc "The groups that the user may see. Parameter: `group_pattern`."
+  def groups(conn, params \\ []), do: fetch(conn, "groups", params)
+
+  @doc "The group and user pairs of the groups. Parameters: `group_pattern`, `user_pattern`."
+  def group_members(conn, params \\ []), do: fetch(conn, "group_members", params)
+
+  @doc "The user-defined functions, one row for each signature. Parameters: `database`, `schema_pattern`, `function_pattern`, `min_objid` (0 also lists the built-in functions)."
+  def functions(conn, params \\ []), do: fetch(conn, "functions", params)
+
+  @doc "The user-defined aggregates, one row for each signature. Parameters: `database`, `schema_pattern`, `aggregate_pattern`, `min_objid` (0 also lists the built-in aggregates)."
+  def aggregates(conn, params \\ []), do: fetch(conn, "aggregates", params)
+
+  @doc "A search across the object types of a database (the `objtype` column). Parameters: `database`, `schema_pattern`, `object_pattern`, `objtype_pattern`, `min_objid`."
+  def objects(conn, params \\ []), do: fetch(conn, "objects", params)
+
+  @doc "The plain views only (`objtype` VIEW): never a materialized, system or management view. The DDL export lists views with it. Parameters: `database`, `schema_pattern`, `view_pattern`."
+  def plain_views(conn, params \\ []), do: fetch(conn, "plain_views", params)
+
+  @doc "The options of one external table: a list with one row (`dataobject` and each option of the USING clause). Parameters: `schema` and `relation` (required), `database`. No such external table raises."
+  def external_table(conn, params), do: fetch(conn, "external_table", params)
+
   @doc "The primary key columns of a table. Parameters: `schema` and `relation` (required), `database`."
   def primary_key(conn, params), do: fetch(conn, "primary_key", params)
 
@@ -262,6 +298,7 @@ defmodule SmartWire.Catalog do
   `object` of the file).
 
       ddl(conn, :table, schema: "ADMIN", relation: "ORDERS")
+      ddl(conn, :external_table, schema: "ADMIN", relation: "EXT1")
       ddl(conn, :view, schema: "ADMIN", view: "V1")
       ddl(conn, :procedure, schema: "ADMIN", procedure: "P1", arguments: "(INTEGER)")
       ddl(conn, :synonym, schema: "ADMIN", synonym: "S1")
@@ -278,6 +315,157 @@ defmodule SmartWire.Catalog do
       row = query_row(key, version)
       {sql, cols} = build(row, p)
       rows_as_maps(run(conn, sql), cols, row)
+    end)
+  end
+
+  @doc """
+  The DDL of the objects of one schema: a list of statements, in the order
+  in which they must run (the `ddl.export` order of the file).
+
+      SmartWire.Catalog.export_ddl(conn, "ADMIN")
+      SmartWire.Catalog.export_ddl(conn, "ADMIN", objects: [:table, :view], database: "SALES")
+
+  The export holds six kinds: sequence, table, external_table, view,
+  procedure and synonym, in the order of the file. It does not export
+  functions, aggregates, libraries or materialized views, and a schema that
+  holds them is not an error.
+
+  `schema` is the name as NPS stores it (upper case unless it was quoted).
+  A schema that does not exist, or a name in the wrong case, raises
+  `SmartWire.Error`. `:database` nil is the current database. `:objects`
+  limits the kinds (atoms or texts, case does not matter). A plain text, an
+  empty list and an unknown kind raise. A rule that refuses a listed object
+  (a guard), or a listed object that is gone, raises an error that names the
+  object: the call never returns a partial export. An existing schema with
+  no object of the six kinds gives `[]`.
+  """
+  def export_ddl(conn, schema, opts \\ []) do
+    if not Keyword.keyword?(opts), do: fail("export_ddl/3 options must be a keyword list, got #{inspect(opts)}")
+
+    case Keyword.keys(opts) -- [:database, :objects] do
+      [] -> :ok
+      other -> fail("export_ddl/3 has no option #{Enum.join(other, ", ")} (it has: database, objects)")
+    end
+
+    version = server_version(conn)
+
+    export(doc(), version, schema, opts[:database], opts[:objects], fn key, p ->
+      row = query_row(key, version)
+      {sql, cols} = build(row, p)
+      rows_as_maps(run(conn, sql), cols, row)
+    end)
+  end
+
+  @doc false
+  # fetch.(key, params) runs a catalog query and returns its rows as maps.
+  def export(d, version, schema, database, objects, fetch) do
+    if not (is_binary(schema) and schema != ""), do: fail("the DDL export needs a schema name")
+    rows = export_rows(d, version, objects)
+    export = d["ddl"]["export"]
+    check = (is_map(export) && export["schema_check"]) || fail("the catalog file has no ddl.export schema_check")
+    args = %{"schema" => schema, "database" => database}
+
+    found = fetch.(check["list_query"], list_params(d, version, check, args))
+
+    # The list query matches with LIKE; the check needs the exact name, so an
+    # empty export never stands for a schema that is not there.
+    if not Enum.any?(found, &(&1[check["match_field"]] == schema)) do
+      fail(
+        "the DDL export found no schema #{inspect(schema)}#{if database, do: " in database " <> inspect(database), else: ""}: " <>
+          "no such schema (NPS keeps names in upper case unless they were quoted)"
+      )
+    end
+
+    Enum.flat_map(rows, fn row ->
+      listed = fetch.(row["list_query"], list_params(d, version, row, args))
+
+      listed =
+        case row["sort_field"] do
+          f when f in [nil, ""] -> listed
+          f -> sort_listed(row, listed, f)
+        end
+
+      Enum.flat_map(listed, fn item ->
+        ddl_params = Map.new(row["ddl_params"], fn {p, f} -> {p, Map.fetch!(item, f)} end)
+
+        try do
+          render(d, row["object"], version, ddl_params, fetch)
+        rescue
+          # A refused or vanished object stops the export and names the
+          # object: a skip would give a schema with a hole.
+          e in Error -> fail("DDL export of #{row["object"]} #{inspect(ddl_params)}: #{e.message}")
+        end
+      end)
+    end)
+  end
+
+  # The driver reads every column as text, so "99" would sort after
+  # "300001". A sort column that holds whole numbers sorts as numbers (OBJID,
+  # the creation order). Enum.sort_by/2 is stable: equal values keep the order
+  # of the list query.
+  defp sort_listed(row, listed, field) do
+    Enum.sort_by(listed, fn r ->
+      case r[field] do
+        n when is_integer(n) ->
+          n
+
+        t when is_binary(t) ->
+          case Integer.parse(t) do
+            {n, ""} -> n
+            _ -> fail("the sort column #{inspect(field)} of the export row #{inspect(row["object"])} holds #{inspect(t)}, not a number")
+          end
+
+        other ->
+          fail("the sort column #{inspect(field)} of the export row #{inspect(row["object"])} holds #{inspect(other)}, not a number")
+      end
+    end)
+  end
+
+  defp export_rows(d, version, objects) do
+    export = d["ddl"]["export"]
+
+    if not (is_map(export) and is_list(export["order"])), do: fail("the catalog file has no ddl.export order")
+
+    rows =
+      export["order"]
+      |> Enum.sort_by(& &1["rule_order"])
+      |> Enum.filter(&(&1["is_active"] and in_range?(&1, version)))
+
+    cond do
+      objects == nil ->
+        rows
+
+      not is_list(objects) or not Enum.all?(objects, &(is_binary(&1) or is_atom(&1))) or Enum.any?(objects, &(&1 in [nil, true, false])) ->
+        fail("objects must be a list of DDL kinds, for example [:table, :view]")
+
+      objects == [] ->
+        # An empty filter exports nothing: a caller error, not an empty schema.
+        fail("objects is empty: give at least one DDL kind, or nil for every kind")
+
+      true ->
+        wanted = Enum.map(objects, &(&1 |> to_string() |> String.downcase()))
+
+        case Enum.sort(Enum.uniq(wanted -- Enum.map(rows, & &1["object"]))) do
+          [] -> Enum.filter(rows, &(&1["object"] in wanted))
+          missing -> fail("the DDL export has no active row for #{Enum.join(missing, ", ")} on NPS #{Enum.join(version, ".")}")
+        end
+    end
+  end
+
+  # The parameters of the list query of an export row or of the schema_check.
+  defp list_params(d, version, row, args) do
+    kinds = Map.new(query_row(row["list_query"], version, d)["params"], &{&1["name"], &1["kind"]})
+
+    Enum.reduce(row["list_args"] || %{}, row["list_values"] || %{}, fn {pname, arg}, acc ->
+      case args[arg] do
+        nil ->
+          acc
+
+        v ->
+          # A like parameter gets the schema escaped, so MY_S does not also
+          # list the objects of MYXS.
+          Map.put(acc, pname, if(kinds[pname] == "like", do: like_escape(v), else: v))
+      end
     end)
   end
 
