@@ -73,6 +73,28 @@ Small API: `$c->transaction(sub {...})`, `$dbh->func(sub {...}, 'sw_transaction'
 `$dbh->{sw_statusmessage}`, `$sth->{sw_statusmessage}`, `$sth->{sw_rownumber}`.
 Tests: `test/catalog_names_b1_test.pl`, `test/api_b1_test.pl`.
 
+## Bulk load (`Smart::Wire::Load`, batch B2)
+One `INSERT ... SELECT * FROM EXTERNAL '<file>'` from a private client file
+(directory 0700, file 0600, inside `local_data_dir` when it is set, deleted
+in every case). Every rule is a row of `lib/Smart/Wire/bulk-load.json`, a
+byte copy of `smartwire-drivers/bulk-load.json`: never edit the copy.
+```perl
+my $res = Smart::Wire::Load::load_rows($c, 'orders', [[1, 'a'], [2, 'b']], columns => ['id', 'name']);
+my $csv = Smart::Wire::Load::load_csv($c, 'orders', '/data/orders.csv', max_errors => 10);
+printf "%d inserted, %d rejected\n", $csv->inserted, $csv->rejected;
+```
+DBI: `$dbh->func('orders', \@rows, 'sw_load_rows')`, `$dbh->func('orders', $path, 'sw_load_csv')`.
+`inserted` comes from the INSERT tag; `MAXERRORS` is `max_errors + 1`. More
+bad rows than `max_errors` raise `Smart::Wire::Load::BadRowsError`. The load
+never commits a caller transaction (open transaction, `transaction()`, DBI
+AutoCommit off). Names go through `Catalog::fold_name`. The client guard
+(`_load_expect` in `Client.pm`) serves only the load file (same device and
+inode), refuses every unload and any log outside the work directory, and keeps
+the `.nzlog` in memory. A parser abort (`x`) is read on to `Z`, so the
+connection stays usable. Error texts never hold a field value.
+Tests: `test/bulk_load_b2_test.pl` (offline, fake server
+`test/fake_nps_b2.pl`), `test/bulk_load_b2_e2e.pl` (live, both appliances).
+
 ## Test
 ```bash
 perl test/live_e2e.pl   # full live matrix (Smart::Wire::Client), both gens

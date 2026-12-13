@@ -449,6 +449,53 @@ $dbh->func(sub { my ($dbh) = @_; $dbh->do('insert ...'); $dbh->do('update ...') 
 
 Not added, because DBI or the language already has them: `callproc` (use `$dbh->prepare('CALL name(?, ?)')` with placeholders) and `pool.stats()` (the driver has no pool; DBI has `connect_cached`).
 
+## Bulk load (batch B2)
+
+`Smart::Wire::Load` loads many rows with one statement. It writes the rows to a private temporary file and sends `INSERT INTO t SELECT * FROM EXTERNAL '<file>' ... USING (REMOTESOURCE 'odbc' ...)`. The driver serves the file from the client, so the load works on NPS 7.2 and NPS 11.2 with no file on the appliance.
+
+Load rows from Perl:
+
+```perl
+use Smart::Wire::Load;
+my $res = Smart::Wire::Load::load_rows($c, 'orders',
+    [[1, 'Widget', 9.5], [2, "Caf\x{e9}", undef]],
+    columns => ['id', 'name', 'price']);
+printf "%d sent, %d inserted, %d rejected\n", $res->sent, $res->inserted, $res->rejected;
+```
+
+Load a CSV file with a header line:
+
+```perl
+my $res = Smart::Wire::Load::load_csv($c, 'orders', '/data/orders.csv', max_errors => 10);
+for my $bad (@{ $res->bad_rows }) { printf "line %d, column %s: %s\n", @$bad{qw(line column reason)} }
+```
+
+`$c` is a `Smart::Wire::Client` connection or a DBI handle of DBD::SmartWire. With DBI you can also use `$dbh->func('orders', \@rows, columns => [...], 'sw_load_rows')` and `$dbh->func('orders', $path, 'sw_load_csv')`. These return the result, or undef with the DBI error set. The error object with its `bad_rows` is then in `$dbh->{sw_load_error}`.
+
+Options:
+
+| Option | Function | Default | Purpose |
+|---|---|---|---|
+| `columns` | both | the table columns; for a hash row, its sorted keys | The column names, in the order of the values. An item can be `[name, type]` to give the type of a new column. |
+| `schema` | both | the current schema | The schema of the table. |
+| `create` | both | `if_missing` | `if_missing` creates a missing table. `never` refuses a missing table. |
+| `max_errors` | both | `0` | The number of bad rows that the server may leave out. `0` means that one bad row fails the load and nothing is loaded. |
+| `header` | `load_csv` | `1` | The first line holds the column names. |
+| `delimiter` | `load_csv` | `,` | The field delimiter: one character. |
+| `quote` | `load_csv` | `"` | The quote character, or undef for no quotes. |
+
+Rules:
+
+- **Names.** A plain table, schema or column name folds to the `identifier_case` of the server, the same as in SQL and in `Smart::Wire::Catalog`. `'orders'` loads `ORDERS`. A name in double quotes keeps its case. The load refuses an empty quoted name, a plain name with a double quote, a quoted name with no end quote, and a plain name with a dot. Give the schema in `schema`, or quote the name. Two columns with the same name are refused before the file is written.
+- **Counts.** `inserted` comes from the command tag of the INSERT. `rejected` is `sent - inserted`. `bad_rows` lists each bad row that the server logged: a hash with `row`, `line` (CSV only), `column`, `type` and `reason`.
+- **Bad rows.** With more bad rows than `max_errors`, the load fails with `Smart::Wire::Load::BadRowsError`, and nothing is loaded. With fewer, the result counts and names them, and the driver writes a WARNING. A row is never left out in silence.
+- **Transactions.** With no open transaction, the load runs `CREATE TABLE` (for a new table) and the INSERT in one transaction of its own. In an open transaction, in `transaction()`, or with DBI `AutoCommit` off, the load never commits. A table that the load created does not stay after a failed load.
+- **New tables.** The column types come from the values (`type_rules` of `bulk-load.json`). Perl gives a kind through the value: a number with no string form is an integer or a float; a string is text; `JSON::PP::true` and `JSON::PP::false` are BOOLEAN; `Math::BigInt` is an integer and `Math::BigFloat` a decimal; `Time::Piece` and `DateTime` are a timestamp. For another kind give a hash: `{ type => 'date', value => '2024-01-02' }`. The kinds are `integer`, `float`, `decimal`, `boolean`, `date`, `time`, `timestamp`, `text` and `bytes` (`value_kinds` of `bulk-load.json`). A new table with no rows and a column of unknown type is an error.
+- **Values.** The load writes NULL, the empty string, a backslash, the delimiter, CR and LF so that each reads back the same. A VARCHAR or CHAR column gets LATIN9, an NVARCHAR column UTF-8. A character that LATIN9 cannot hold fails the load before any statement. The error names the row and the column.
+- **Files.** The temporary directory has mode 0700 and the file mode 0600. They are inside `local_data_dir` when it is set. The load deletes them in every case, and a failed delete is a WARNING. During the load, the driver sends only its own file and keeps the server's `.nzlog` in memory. A request for another file, an unload, or a log file outside the work directory fails the load.
+- **Privacy.** Error texts and WARNING lines name the row, the line, the column and the column type, never a field value. The server reason can quote the field, so it is only in `bad_rows`.
+- **Rules as data.** Every SQL text, USING option, type rule and CSV rule comes from `lib/Smart/Wire/bulk-load.json`, a copy of `smartwire-drivers/bulk-load.json`. A key that the driver does not know is an error.
+
 ## A failed unload (#862)
 
 When an unload fails, the driver removes the file that it created in that
@@ -479,6 +526,12 @@ this. Use a `local_data_dir` that only the driver user can write.
 - **New: names (batch B1).** Every named catalog function (`databases` to `export_ddl`) reads a plain name and a plain `LIKE` pattern the way an SQL statement does: it folds to the `identifier_case` of the server. `export_ddl($c, 'admin')` exports `ADMIN`. A name in double quotes keeps its case. The DBI standard methods and `query()` do not fold. **Behaviour change:** a lower-case or mixed-case name that you passed as the stored name now folds. Put it in double quotes (`'"MixedCase"'`).
 - **Fix (#944): raw catalog text in DDL.** A `;`, an open literal or comment, a trailing `--` comment, a NUL, or `END_PROC` in a procedure body now raises an error instead of giving DDL that runs a second statement. A NULL in a literal or identifier place of a DDL rule is an error. Block comments nest in every SQL scanner of the driver (`?` placeholders, `SET DATESTYLE`, the first keyword, the statement heads).
 - **New: small API (batch B1).** `transaction` and `sw_transaction`, the `on_connect` option, `status_message`, `sw_statusmessage` and `sw_rownumber`. See "Transactions, connection setup and the command tag".
+- **New: bulk load (batch B2).** `Smart::Wire::Load::load_rows` and `load_csv`, and the DBI methods `sw_load_rows` and `sw_load_csv`. See "Bulk load (batch B2)" above.
+- **Fix (batch B2): a `--` comment ends at CR.** NPS ends a `--` comment at the first CR or LF. Every SQL scanner of the driver now does the same. Before, a value bound after `--x` and a CR could go into the text as SQL.
+- **Fix (batch B2): the parser abort of a load.** When the bad rows of a load reach MAXERRORS, NPS sends a parser abort. The driver now reads the answer to its end, raises the server error and keeps the connection. Before, it cancelled and closed the connection. On NPS 7.2 a close in the middle of a statement can restart the appliance.
+- **Fix (batch B2): `SET "DATESTYLE"`.** The refusal of `SET DATESTYLE` also reads a parameter name in double quotes, in any case.
+- **Fix (batch B2): "busy: a streamed result is open".** A caller that read the last row of a stream and did not fetch past it got this error on the next statement. The driver now ends a stream whose complete answer is already received.
+- **Fix (batch B2): white space around a catalog name.** The name fold removes white space at the start and the end of a name, before the quote check.
 - **Faster row decode.** `SELECT *` over 1.5 million rows of 10 columns (NUMERIC, DOUBLE, DATE, TIMESTAMP, text) took 252 s before and takes 53 s now (median of 3 runs, with a per-row checksum in the test client); `SELECT id` took 21 s and takes 16 s. NUMERIC up to 18 digits no longer builds a `Math::BigInt` object, and the LATIN9 and UTF-8 text decode has fast paths for text with no special bytes. Values are unchanged.
 - **Fix: external-table DDL.** A DDL text with a nested `{name:literal}` part no longer quotes the value twice.
 - **ST_GEOMETRY with no FROM** now gives the raw bytes, as a table row does. Before, it gave the text `X'<hex>'`.
@@ -549,6 +602,7 @@ my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
 | `$sth->{TYPE}`, `{PRECISION}`, `{SCALE}`, `{NULLABLE}` | array reference | DBI SQL type, declared size and scale (`undef` when not known), and 2 (not known) for each column. See [Column types](#column-types-984). |
 | `$sth->more_results` | `1` or `''` | Move to the next result set of a text with several statements. |
 | `$sth->{sw_notices}` / `$dbh->{sw_notices}` | array reference | The NOTICE texts of the last execute of the handle, or of the last statement of the connection. |
+| `$dbh->func($table, \@rows, %opt, 'sw_load_rows')` / `$dbh->func($table, $path, %opt, 'sw_load_csv')` | `Smart::Wire::Load::Result`, or undef on error | Bulk load. See [Bulk load](#bulk-load-batch-b2). The error object is in `$dbh->{sw_load_error}`. |
 | `$dbh->func($code, 'sw_transaction')` | what the code returns | Run the code in one transaction: commit at the end, rollback and the same error on a `die`. See [Transactions](#transactions-connection-setup-and-the-command-tag). |
 | `$dbh->{sw_statusmessage}` / `$sth->{sw_statusmessage}` | text or `undef` | The command tag (`INSERT 0 5`) of the last statement of the connection, or of the last `execute` of the handle. |
 | `$sth->{sw_rownumber}` | integer or `undef` | The 0-based index of the next row of the current result set. |
