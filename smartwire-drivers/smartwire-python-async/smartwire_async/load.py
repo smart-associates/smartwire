@@ -483,7 +483,9 @@ class _TextRules(object):
                 except (ValueError, ArithmeticError, KeyError):
                     continue
                 return kind
-        raise LoadRulesError("text_rules: no rule reads the value %r" % text)
+        # EXCEPTION PRIVACY: the length, not the value.
+        raise LoadRulesError("text_rules: no rule reads a value of %d "
+                             "characters" % len(text))
 
 
 # ---------------------------------------------------------------- columns
@@ -637,18 +639,20 @@ class _Writer(object):
                                  "server refuses it)" % ord(c))
         for pattern, reason in col.refusals:
             if pattern.fullmatch(value):
-                raise ValueError("%r cannot load into %s: %s"
-                                 % (value, col.sql_type, reason))
+                # EXCEPTION PRIVACY: the rule's reason, not the value.
+                raise ValueError("the value cannot load into %s: %s"
+                                 % (col.sql_type, reason))
         text = self.text_sub(value)
         try:
             return text.encode(_CODECS[col.encoding])
         except UnicodeEncodeError as exc:
             # Never replace a character: the caller must see the value.
-            bad = exc.object[exc.start:exc.end]
+            # EXCEPTION PRIVACY: the code point and the position name it;
+            # the text of the value stays out of the message.
             raise ValueError(
-                "%s cannot hold the character %s (U+%04X)"
-                % (col.encoding.upper(), bad[:1], ord(bad[:1])
-                   if bad else 0)) from None
+                "%s cannot hold the character U+%04X at character %d of the "
+                "value" % (col.encoding.upper(), ord(exc.object[exc.start]),
+                           exc.start + 1)) from None
 
 
 # ---------------------------------------------------------------- CSV reader
@@ -707,8 +711,8 @@ def _csv_records(path, delimiter, quote, rules):
                         continue
                     if state == after_quote:
                         raise ProgrammingError(
-                            "load_csv: line %d: the character %r follows a "
-                            "closing quote" % (line_no, ch))
+                            "load_csv: line %d: the character U+%04X follows "
+                            "a closing quote" % (line_no, ord(ch)))
                     if state == start_field and ch == quote:
                         state, was_quoted = quoted, True
                         continue
@@ -866,11 +870,27 @@ def _bad_rows(work, cols, line_of):
     return bad
 
 
-def _describe_bad(bad):
-    shown = "; ".join(
-        "row %d%s (column %s, %s): %s" % (
+def _error_class(reason):
+    """The error class of an NPS bad-row reason: the text before the quoted
+    field content ('month greater than 12, "2024-13-45"' gives 'month
+    greater than 12')."""
+    cut = min([k for k in (reason.find(q) for q in "\"'[") if k >= 0],
+              default=len(reason))
+    return reason[:cut].rstrip(" ,:")
+
+
+def _describe_bad(bad, reasons=False):
+    """The first 10 bad rows as text: row, CSV line, column, type and the
+    error class. LOG PRIVACY and EXCEPTION PRIVACY (security review of jdbc
+    #1117): the server reason can quote the field content, so a WARNING or
+    INFO line and an exception text never hold it. reasons=True gives the
+    full reason, for DEBUG only; the caller has it in bad_rows."""
+    def one(b):
+        why = b["reason"] if reasons else _error_class(b["reason"])
+        return "row %d%s (column %s, %s)%s" % (
             b["row"], " line %d" % b["line"] if "line" in b else "",
-            b["column"], b["type"], b["reason"]) for b in bad[:10])
+            b["column"], b["type"], ": " + why if why else "")
+    shown = "; ".join(one(b) for b in bad[:10])
     return shown + ("; and %d more" % (len(bad) - 10) if len(bad) > 10 else "")
 
 
@@ -1126,9 +1146,14 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
     _log.info("%s: %s: %d rows sent, %d inserted, %d rejected", label,
               qualified, sent, inserted, result.rejected)
     if result.rejected:
+        # LOG PRIVACY: the row, the column, the type and the error class at
+        # WARNING; the server reason (it can quote the field) at DEBUG.
         _log.warning("%s: %s: %d rows rejected (max_errors %d): %s",
                      label, qualified, result.rejected, max_errors,
                      _describe_bad(bad) or "no bad row is logged")
+        if bad:
+            _log.debug("%s: %s: the server reasons: %s", label, qualified,
+                       _describe_bad(bad, reasons=True))
     return result
 
 

@@ -302,7 +302,7 @@ class LoadNps:
             for c, ((_name, t), raw) in enumerate(zip(defs, rec), 1):
                 v, why = check_value(t, raw)
                 if why:
-                    bad.append((k, c, t, why))
+                    bad.append((k, c, t, why, raw))
                     break
                 row.append(v)
             if not why:
@@ -310,8 +310,11 @@ class LoadNps:
         out = b""
         if bad:
             log = "Found bad records\n\nbad #: input row #(byte offset)\n----\n"
-            for n, (k, c, t, why) in enumerate(bad, 1):
-                log += '%d: %d(1) [%d, %s] %s, "x"[|]\n' % (n, k, c, t, why)
+            for n, (k, c, t, why, raw) in enumerate(bad, 1):
+                # NPS quotes the field content in the reason: 'month greater
+                # than 12, "2024-13-45"'. The privacy tests rely on it.
+                log += '%d: %d(1) [%d, %s] %s, "%s"[|]\n' % (
+                    n, k, c, t, why, (raw or b"").decode("utf-8", "replace"))
             d = (self.log_dir_override or logdir).encode() + b"\0"
             body = log.encode()
             out += (b"e" + MARK + i32(len(d)) + d + b"T.ADMIN.DB1.nzlog\0"
@@ -1324,6 +1327,67 @@ async def test_windows_containment_strips_the_prefix_before_resolve(env):
         c._ext_refused = None
     print("ok   Windows containment: \\\\?\\ is stripped before and after the "
           "resolve; '..' in a \\\\?\\ path cannot leave local_data_dir")
+
+
+async def test_no_field_value_in_warnings_or_exception_texts(env):
+    # LOG PRIVACY and EXCEPTION PRIVACY (security review of jdbc #1117): a
+    # WARNING or INFO line and an exception text name the row, the line,
+    # the column, the type and the error class, never a field value. The
+    # NPS reason quotes the field ('value too long, "SECRET-1"'): the full
+    # reason stays in bad_rows and in DEBUG.
+    secret = "SECRET-1"
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_P", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+    with _Logs() as logs:
+        exc = await _raises(load.BadRowsError, load.load_rows(
+            c, "ICX_P", [(1, "a"), (2, secret)]))
+    text = str(exc)
+    assert secret not in text, text
+    assert "row 2" in text and "column T" in text and "value too long" in text, text
+    assert secret in exc.bad_rows[0]["reason"], exc.bad_rows
+    assert not [m for m in logs.texts() if secret in m], logs.texts()
+    with _Logs() as logs:
+        res = await load.load_rows(c, "ICX_P", [(1, "a"), (2, secret)], max_errors=1)
+    assert res.rejected == 1 and secret in res.bad_rows[0]["reason"], res.bad_rows
+    loud = [m for r in logs.records if r.levelno >= logging.INFO
+            for m in [r.getMessage()]]
+    assert any("row 2" in m and "column T" in m for m in loud), loud
+    assert not [m for m in loud if secret in m], loud
+    assert [m for m in logs.texts(logging.DEBUG) if secret in m], logs.texts()
+    # The server ignores MAXERRORS: the client check names no value either.
+    nps.honour_maxerrors = False
+    exc = await _raises(load.BadRowsError, load.load_rows(c, "ICX_P", [(2, secret)]))
+    assert secret not in str(exc) and "row 1" in str(exc), exc
+    nps.honour_maxerrors = True
+    # Client-side refusals: the code point and the position, not the text.
+    nps.add_table("ADMIN", "ICX_Q", [("V", "VARCHAR(20)"), ("R", "REAL")])
+    exc = await _raises(load.DataError, load.load_rows(c, "ICX_Q", [("ab\u4f60", 1.0)]))
+    assert "\u4f60" not in str(exc) and "U+4F60" in str(exc), exc
+    assert "row 1" in str(exc) and "column V" in str(exc), exc
+    tmp, path = _csv("V,R\nok,Infinity\n")
+    try:
+        exc = await _raises(load.DataError, load.load_csv(c, "ICX_Q", path))
+        assert "Infinity" not in str(exc) and "column R" in str(exc), exc
+        assert "0.0" in str(exc), exc        # the reason of the rule row
+    finally:
+        shutil.rmtree(tmp)
+    tmp, path = _csv('V,R\n"a"Z-SECRET,1\n')
+    try:
+        exc = await _raises(load.ProgrammingError, load.load_csv(c, "ICX_Q", path))
+        assert "Z-SECRET" not in str(exc) and "'Z'" not in str(exc), exc
+        assert "line 2" in str(exc) and "U+005A" in str(exc), exc
+    finally:
+        shutil.rmtree(tmp)
+    reader = load._TextRules({"text_rules": [
+        {"rule_order": 1, "is_active": True, "kind": "integer",
+         "pattern": "^[0-9]+$"}]}, (11, 2))
+    try:
+        reader.kind(secret)
+        raise AssertionError("no text rule must raise")
+    except load.LoadRulesError as e:
+        assert secret not in str(e) and "8 characters" in str(e), e
+    print("ok   no field value in a WARNING or INFO line or an exception text; "
+          "the full reason is in bad_rows and DEBUG")
 
 
 async def test_duplicate_column_names_are_refused_before_the_file(env):
