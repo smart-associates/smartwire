@@ -41,6 +41,7 @@ fn table(cols: usize, rows: &[Vec<Option<&str>>]) -> Vec<u8> {
 fn cat_conn(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
     let (s, mut c) = scripted(input);
     c.nps_version = Some(V112.to_vec());
+    c.identifier_case = Some("UPPERCASE".into());
     (s, c)
 }
 fn columns_of(key: &str) -> Vec<String> {
@@ -365,4 +366,135 @@ fn export_ddl_names_a_vanished_object() {
     let e = c.catalog().export_ddl("S", None, Some(&["view"])).unwrap_err();
     assert!(e.message().contains("DDL export of view") && e.message().contains("V1") && e.message().contains("no such object"),
             "{}", e.message());
+}
+
+// ---- names (CATALOG-AND-LOAD.md 5.1) and the NULL literal ---------------------
+
+/// A connection that has NOT read identifier_case: the first plain name does.
+fn fresh_conn(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
+    let (s, mut c) = scripted(input);
+    c.nps_version = Some(V112.to_vec());
+    (s, c)
+}
+fn case_answer(case: &str) -> Vec<u8> { table(1, &[vec![Some(case)]]) }
+
+/// The rule: a plain name folds per character, a quoted name keeps its case.
+#[test]
+fn fold_name_rules() {
+    assert_eq!(catalog::fold_name("UPPERCASE", "admin").unwrap(), "ADMIN");
+    assert_eq!(catalog::fold_name("LOWERCASE", "AdMin").unwrap(), "admin");
+    // A character with no single-character form stays: ICX_STRAßE, never STRASSE.
+    assert_eq!(catalog::fold_name("UPPERCASE", "icx_straße").unwrap(), "ICX_STRAßE");
+    assert_eq!(catalog::fold_name("LOWERCASE", "İX").unwrap(), "İx");
+    // A quoted name keeps its case; "" is one quote; a single quote is fine.
+    assert_eq!(catalog::fold_name("UPPERCASE", "\"admin\"").unwrap(), "admin");
+    assert_eq!(catalog::fold_name("UPPERCASE", "\"a\"\"b\"").unwrap(), "a\"b");
+    assert_eq!(catalog::fold_name("UPPERCASE", "\"O'Brien\"").unwrap(), "O'Brien");
+    // A quoted name needs no identifier_case, even an unknown one.
+    assert_eq!(catalog::fold_name("NONSENSE", "\"x\"").unwrap(), "x");
+    for bad in ["\"abc", "\"a\"b\"", "\"", "\"a\"\""] {
+        assert!(catalog::fold_name("UPPERCASE", bad).is_err(), "{bad:?}");
+    }
+    // An unknown identifier_case is an error for a plain name, never a guess.
+    let e = catalog::fold_name("MIXEDCASE", "admin").unwrap_err();
+    assert!(e.message().contains("no active identifier_folds row"), "{}", e.message());
+}
+
+/// A plain name reads identifier_case ONCE and folds; the quoted form of
+/// the same name sends no identifier_case query and keeps its case.
+#[test]
+fn named_functions_fold_a_plain_name() {
+    let mut input = case_answer("UPPERCASE");
+    input.extend(empty("tables"));
+    input.extend(empty("tables"));
+    input.extend(empty("tables"));
+    let (s, mut c) = fresh_conn(&input);
+    {
+        let mut cat = c.catalog();
+        cat.tables(Some("swtest"), Some("my_s%"), Some("icx_straße")).unwrap();
+        cat.tables(None, Some("a"), None).unwrap();
+        cat.tables(Some("\"swtest\""), Some("\"my_s%\""), None).unwrap();
+    }
+    let sent = sent_queries(s, c);
+    assert_eq!(sent.len(), 4, "identifier_case once, then three lists: {sent:?}");
+    assert!(sent[0].to_ascii_lowercase().contains("identifier_case"), "{}", sent[0]);
+    assert!(sent[1].contains("\"SWTEST\"..") && sent[1].contains("'MY_S%'") && sent[1].contains("'ICX_STRAßE'"), "{}", sent[1]);
+    assert!(sent[2].contains("'A'"), "{}", sent[2]);
+    assert!(sent[3].contains("\"swtest\"..") && sent[3].contains("'my_s%'"), "{}", sent[3]);
+}
+
+/// A fully quoted call sends no identifier_case query.
+#[test]
+fn a_fully_quoted_call_reads_no_identifier_case() {
+    let (s, mut c) = fresh_conn(&empty("tables"));
+    c.catalog().tables(None, Some("\"s\""), Some("\"t\"")).unwrap();
+    let sent = sent_queries(s, c);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("'s'") && sent[0].contains("'t'"), "{}", sent[0]);
+}
+
+/// An unknown identifier_case is an error before any list is sent.
+#[test]
+fn unknown_identifier_case_is_an_error() {
+    let (s, mut c) = fresh_conn(&case_answer("MIXEDCASE"));
+    let e = c.catalog().tables(None, Some("s"), None).unwrap_err();
+    assert!(e.message().contains("no active identifier_folds row"), "{}", e.message());
+    assert_eq!(sent_queries(s, c).len(), 1, "only the identifier_case read");
+}
+
+/// The generic query() does not fold: it takes the name as stored.
+#[test]
+fn the_generic_query_does_not_fold() {
+    let (s, mut c) = fresh_conn(&empty("tables"));
+    c.catalog().query("tables", &[("schema_pattern", "my_s")]).unwrap();
+    let sent = sent_queries(s, c);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("'my_s'"), "{}", sent[0]);
+}
+
+/// Names that the export reads from the server's own lists are not folded
+/// again: a stored lower-case view name keeps its case.
+#[test]
+fn export_does_not_fold_listed_names() {
+    let mut input = case_answer("UPPERCASE");
+    input.extend(schema_found("S"));
+    input.extend(view_list(&[("v9", "9")]));
+    input.extend(view_source("v9", "SELECT 9;"));
+    let (s, mut c) = fresh_conn(&input);
+    let got = c.catalog().export_ddl("s", Some("db"), Some(&["VIEW"])).unwrap();
+    assert_eq!(got, ["CREATE OR REPLACE VIEW \"S\".\"v9\" AS\nSELECT 9;"]);
+    let sent = sent_queries(s, c);
+    assert!(sent[1].contains("\"DB\"..") && sent[1].contains("'S'"), "{}", sent[1]);
+    assert!(sent[3].contains("'v9'") && sent[3].contains("'S'"), "{}", sent[3]);
+}
+
+/// keys() of a table that does not exist is a not-found error, not four
+/// empty lists; a table with no key gives empty lists.
+#[test]
+fn keys_of_a_missing_table_is_an_error() {
+    let (s, mut c) = cat_conn(&empty("table"));
+    let e = c.catalog().keys(None, "S", "NOPE").unwrap_err();
+    assert!(e.message().contains("no such object"), "{}", e.message());
+    let sent = sent_queries(s, c);
+    assert_eq!(sent.len(), 1, "only the table query ran: {sent:?}");
+    let mut input = table(columns_of("table").len(), &[row_of("table", &[("tablename", "T")])]);
+    for k in ["primary_key", "unique_keys", "foreign_keys", "referencing_keys"] { input.extend(empty(k)); }
+    let (_s, mut c) = cat_conn(&input);
+    let k = c.catalog().keys(None, "S", "T").unwrap();
+    assert!(k.primary.is_empty() && k.unique.is_empty() && k.foreign.is_empty() && k.referencing.is_empty());
+}
+
+/// A NULL in an {f:literal} or {f:ident} placeholder is an error, never an
+/// empty literal or a quoted empty name.
+#[test]
+fn a_null_literal_or_ident_is_an_error() {
+    use crate::sqlstate::Json;
+    let doc = Json::parse(r#"{"ddl":{"statement_terminator":";"}}"#).unwrap();
+    let obj = Json::parse(r#"{"object_source":"o","clause_order":["c"],"clauses":{"c":{"template":"COMMENT IS {descr:literal} ON {nm:ident}"}}}"#).unwrap();
+    for (descr, nm, want) in [(None, Some("N"), "DDL field \"descr\" is NULL and cannot be a literal"),
+                              (Some("d"), None, "DDL field \"nm\" is NULL and cannot be an identifier")] {
+        let src = vec![("o".to_string(), CatalogRows { columns: vec!["descr".into(), "nm".into()], rows: vec![vec![descr.map(str::to_string), nm.map(str::to_string)]] })];
+        let e = catalog::render(&doc, &obj, "x", &[], &src).unwrap_err();
+        assert!(e.message().contains(want), "{}", e.message());
+    }
 }

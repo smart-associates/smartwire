@@ -40,6 +40,7 @@ fn table(cols: usize, rows: &[Vec<Option<&str>>]) -> Vec<u8> {
 fn cat_conn(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
     let (s, mut c) = scripted(input);
     c.nps_version = Some(V112.to_vec());
+    c.identifier_case = Some("UPPERCASE".into());
     (s, c)
 }
 fn rows(columns: &[&str], rows: &[Vec<Option<&str>>]) -> CatalogRows {
@@ -170,6 +171,7 @@ fn version_is_read_once() {
     input.extend(table(5, &[]));
     input.extend(table(5, &[]));
     let (s, mut c) = scripted(&input);
+    c.identifier_case = Some("UPPERCASE".into());
     assert_eq!(c.catalog().nps_version().unwrap(), V112);
     assert!(c.catalog().databases(None).unwrap().is_empty());
     assert!(c.catalog().databases(Some("X%")).unwrap().is_empty());
