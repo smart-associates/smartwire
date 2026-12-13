@@ -4931,15 +4931,16 @@ func scanSQLOutside(query string, want byte, fn func(i int) error) error {
 				i++
 			}
 		case ch == '/' && i+1 < n && query[i+1] == '*':
+			// NPS block comments nest (proved live on NPS 7.2 and 11.2):
+			// "/* a /* b */ ; */" is one comment. Count the depth, so a '?'
+			// or a ';' inside a nested comment is not a placeholder or a
+			// statement end, and a '?' after the outer end is one.
 			depth := 0
 			for {
 				if i >= n {
 					return fmt.Errorf("unterminated block comment in SQL text")
 				}
 				if query[i] == '/' && i+1 < n && query[i+1] == '*' {
-					if depth > 0 {
-						return fmt.Errorf("nested block comment in SQL text (refused: the server's nesting rule is not assumed)")
-					}
 					depth++
 					i += 2
 				} else if query[i] == '*' && i+1 < n && query[i+1] == '/' {

@@ -161,6 +161,43 @@ func firstKeyword(q string) string {
 	return w
 }
 
+// skipComment returns the index after the comment that starts at q[i]. An
+// unterminated comment runs to the end of q. q[i] must start a comment
+// ("--" or "/*"); for any other text it returns i.
+//
+// NPS ends a -- comment at '\r' too (see scanSQLOutside), and its block
+// comments nest: "/* a /* b */ c */" is one comment.
+func skipComment(q string, i int) int {
+	switch {
+	case strings.HasPrefix(q[i:], "--"):
+		j := strings.IndexAny(q[i:], "\r\n")
+		if j < 0 {
+			return len(q)
+		}
+		return i + j + 1
+	case strings.HasPrefix(q[i:], "/*"):
+		depth := 0
+		for {
+			if i >= len(q) {
+				return len(q)
+			}
+			if strings.HasPrefix(q[i:], "/*") {
+				depth++
+				i += 2
+			} else if strings.HasPrefix(q[i:], "*/") {
+				depth--
+				i += 2
+				if depth == 0 {
+					return i
+				}
+			} else {
+				i++
+			}
+		}
+	}
+	return i
+}
+
 // skipSpace returns the index of the first character at or after i that is
 // not white space, a semicolon or part of a comment. An unterminated
 // comment runs to the end of q.
@@ -169,18 +206,8 @@ func skipSpace(q string, i int) int {
 		switch c := q[i]; {
 		case c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == ';':
 			i++
-		case strings.HasPrefix(q[i:], "--"):
-			j := strings.IndexByte(q[i:], '\n')
-			if j < 0 {
-				return len(q)
-			}
-			i += j + 1
-		case strings.HasPrefix(q[i:], "/*"):
-			j := strings.Index(q[i+2:], "*/")
-			if j < 0 {
-				return len(q)
-			}
-			i += j + 4
+		case strings.HasPrefix(q[i:], "--"), strings.HasPrefix(q[i:], "/*"):
+			i = skipComment(q, i)
 		default:
 			return i
 		}
