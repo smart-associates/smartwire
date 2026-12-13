@@ -4069,7 +4069,11 @@ public sealed class WireProtocol : IDisposable
         }
         if (skipped is not null)
         {
-            string w = $"WARNING: the driver skipped the server load log \"{path}\": {skipped}. The load result does not change.";
+            // Review of PR #1122: a log that the load guard refuses fails the
+            // statement, so the usual "result does not change" would be false.
+            string w = loadRefusal is not null
+                ? $"WARNING: the driver refused the server load log \"{path}\": {skipped}. The load fails."
+                : $"WARNING: the driver skipped the server load log \"{path}\": {skipped}. The load result does not change.";
             Console.Error.WriteLine("smartwire: " + w);
             SessionSettings.Debug?.Invoke("smartwire: " + w);
             AddNotice(Encoding.UTF8.GetBytes(w));

@@ -45,3 +45,16 @@ public sealed class SmartWireException : DbException
     /// <summary>Batch B2: the number of rows that a failed load sent, else null.</summary>
     public long? RowsSent { get; init; }
 }
+
+/// <summary>Review of PR #1122 (S1): the cancellation token of an Async
+/// load cancelled the INSERT. It is an OperationCanceledException (the Task
+/// is Canceled), and it carries the bad rows that the server logged before
+/// the cancel and the number of rows sent, as SmartWireException does.</summary>
+public sealed class SmartWireLoadCanceledException : OperationCanceledException
+{
+    public SmartWireLoadCanceledException(string message, Exception inner, CancellationToken token) : base(message, inner, token) { }
+    /// <summary>The bad rows that the server logged before the cancel (may be empty).</summary>
+    public IReadOnlyList<SmartWireBadRow> BadRows { get; init; } = Array.Empty<SmartWireBadRow>();
+    /// <summary>The number of rows that the load sent.</summary>
+    public long? RowsSent { get; init; }
+}

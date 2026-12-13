@@ -868,6 +868,9 @@ internal static class BulkLoad
 
     /// <summary>The bad rows that the server logged in the .nzlog file of the
     /// load ("Found bad records"); Row is the 1-based record of the file.</summary>
+    /// <summary>Test seam: runs before the read of each server log file.</summary>
+    internal static Action<string>? BeforeReadLogHook;
+
     private static List<SmartWireBadRow> ReadBadRows(string work, List<LoadCol> cols, List<long>? lineOf)
     {
         var bad = new List<SmartWireBadRow>();
@@ -882,18 +885,41 @@ internal static class BulkLoad
         {
             string name = Path.GetFileName(f);
             if (!name.EndsWith(".nzlog", StringComparison.Ordinal) && !name.Contains(".nzlog.", StringComparison.Ordinal)) continue;
-            foreach (var line in File.ReadLines(f, new UTF8Encoding(false, false)))
+            // Review of PR #1122 (N3): a log that cannot be read (deleted,
+            // locked by an antivirus scan on Windows) is a WARNING. It must
+            // never replace the error or the result of the load.
+            var found = new List<SmartWireBadRow>();
+            try
             {
-                var m = BadRe.Match(line);
-                if (!m.Success) continue;
-                long row = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
-                int colNo = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
-                string column = colNo > 0 && colNo <= cols.Count ? cols[colNo - 1].Name : colNo.ToString(CultureInfo.InvariantCulture);
-                long? at = lineOf is not null && row > 0 && row <= lineOf.Count ? lineOf[(int)(row - 1)] : null;
-                bad.Add(new SmartWireBadRow(row, at, column, m.Groups[3].Value.Trim(), m.Groups[4].Value.Trim()));
+                BeforeReadLogHook?.Invoke(f);
+                foreach (var line in File.ReadLines(f, new UTF8Encoding(false, false)))
+                {
+                    var m = BadRe.Match(line);
+                    if (!m.Success) continue;
+                    long row = long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                    int colNo = int.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                    string column = colNo > 0 && colNo <= cols.Count ? cols[colNo - 1].Name : colNo.ToString(CultureInfo.InvariantCulture);
+                    long? at = lineOf is not null && row > 0 && row <= lineOf.Count ? lineOf[(int)(row - 1)] : null;
+                    found.Add(new SmartWireBadRow(row, at, column, m.Groups[3].Value.Trim(), m.Groups[4].Value.Trim()));
+                }
             }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Warn($"cannot read the server load log \"{f}\": {e.GetType().Name}: {e.Message}; the bad rows in it are not named");
+                continue;
+            }
+            bad.AddRange(found);
         }
         return bad;
+    }
+
+    /// <summary>The bad rows for a WARNING: row, line, column and type,
+    /// never the server reason (it can quote the field).</summary>
+    private static string DescribeBadPrivate(IReadOnlyList<SmartWireBadRow> bad)
+    {
+        string shown = string.Join("; ", bad.Take(10).Select(b =>
+            $"row {b.Row}{(b.Line is { } l ? $" line {l}" : "")} (column {b.Column}, {b.Type})"));
+        return bad.Count > 10 ? $"{shown}; and {bad.Count - 10} more" : shown;
     }
 
     private static string DescribeBad(IReadOnlyList<SmartWireBadRow> bad)
@@ -989,9 +1015,24 @@ internal static class BulkLoad
                         throw new SmartWireException(
                             $"{label}: the server refused {logged.Count} of {sent} rows, and max_errors is {maxErrors}, so nothing is loaded: {DescribeBad(logged)}{Kept(ownTx)}",
                             BadRowsState, e) { BadRows = logged, RowsSent = sent };
-                    if (logged.Count > 0)
-                        throw new SmartWireException($"{e.Message} (the server also logged bad rows: {DescribeBad(logged)})", e.SqlState, e) { BadRows = logged, RowsSent = sent };
-                    throw;
+                    // README: every load error carries RowsSent and the logged
+                    // bad rows (none here is an empty list), with the SQLSTATE
+                    // and the message of the server error.
+                    throw new SmartWireException(
+                        logged.Count > 0 ? $"{e.Message} (the server also logged bad rows: {DescribeBad(logged)})" : e.Message,
+                        e.SqlState, e) { BadRows = logged, RowsSent = sent, DecodeOnly = e.DecodeOnly };
+                }
+                catch (OperationCanceledException e) when (e is not SmartWireLoadCanceledException)
+                {
+                    // Review of PR #1122 (S1): a token cancel of an Async load
+                    // reaches here as an OperationCanceledException (the Task
+                    // is Canceled, as ADO.NET callers expect). It must carry
+                    // the bad rows that the server logged before the cancel,
+                    // and RowsSent, as the SmartWireException path does.
+                    var logged = ReadBadRows(work, cols, lineOf);
+                    throw new SmartWireLoadCanceledException(
+                        logged.Count > 0 ? $"{e.Message} (the server also logged bad rows: {DescribeBad(logged)})" : e.Message,
+                        e, e.CancellationToken) { BadRows = logged, RowsSent = sent };
                 }
                 finally { served = wire.LoadExpectEnd(); }
                 if (!served)
@@ -1032,7 +1073,13 @@ internal static class BulkLoad
         var result = new SmartWireLoadResult(qualified, sent, inserted, created, bad);
         SessionSettings.Debug?.Invoke($"smartwire: {label}: {qualified}: {sent} rows sent, {inserted} inserted, {result.Rejected} rejected");
         if (result.Rejected > 0)
-            Warn($"{label}: {qualified}: {result.Rejected} rows rejected (max_errors {maxErrors}): {(bad.Count > 0 ? DescribeBad(bad) : "no bad row is logged")}");
+        {
+            // LOG PRIVACY (review of jdbc #1117): the server reason can quote
+            // the field, so the WARNING names only the row, the column and
+            // the type. The full reason goes to DebugLog and to BadRows.
+            Warn($"{label}: {qualified}: {result.Rejected} rows rejected (max_errors {maxErrors}): {(bad.Count > 0 ? DescribeBadPrivate(bad) : "no bad row is logged")}");
+            if (bad.Count > 0) SessionSettings.Debug?.Invoke($"smartwire: {label}: {qualified}: bad rows: {DescribeBad(bad)}");
+        }
         return result;
     }
 

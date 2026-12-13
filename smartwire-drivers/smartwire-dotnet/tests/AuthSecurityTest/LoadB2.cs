@@ -64,6 +64,7 @@ internal static class LoadB2
         CancelCleanup();
         LogWriteFailure();
         PortableLog();
+        Review1122();
         Async();
     }
 
@@ -255,7 +256,15 @@ internal static class LoadB2
             {
                 f.LogDirOverride = secretDir;
                 using var c = f.Open();
-                var e = Catch(() => c.LoadRows("ICX_B2_FG", Rows(new object?[] { 1 }), new SmartWireLoadColumn[] { ("A", "INTEGER") }));
+                var err = new StringWriter();
+                var old = Console.Error;
+                Console.SetError(err);
+                Exception? e;
+                try { e = Catch(() => c.LoadRows("ICX_B2_FG", Rows(new object?[] { 1 }), new SmartWireLoadColumn[] { ("A", "INTEGER") })); }
+                finally { Console.SetError(old); }
+                // Review of PR #1122 (N1): the WARNING must not say that the result does not change.
+                T.Check(err.ToString().Contains("refused the server load log") && err.ToString().Contains("The load fails.")
+                        && !err.ToString().Contains("does not change"), $"B2 guard: the WARNING of a refused log says that the load fails: {err}");
                 T.Check(e is SmartWireException && e.Message.Contains("outside the work directory"), $"B2 guard: a log outside the work directory is refused: {Show(e)}");
                 T.Check(!File.Exists(Path.Combine(secretDir, "ICX_B2_FG.nzlog")), "B2 guard: no log file outside the work directory");
                 T.Check(!f.Tables.ContainsKey(("ADMIN", "ICX_B2_FG")), "B2 guard: the load with a refused log is rolled back");
@@ -632,6 +641,91 @@ internal static class LoadB2
             WireProtocol.ExtTestBeforeOpen = null;
             if (moved is not null && Directory.Exists(moved)) Directory.Delete(moved, true);
             Directory.Delete(root, true);
+        }
+    }
+
+    // Review of PR #1122: S1 (a token cancel keeps the bad rows), N3 (an
+    // unreadable log never hides the server error), and LOG PRIVACY (no row
+    // value in a WARNING).
+    static void Review1122()
+    {
+        // S1: the token fires after the server has checked the rows and
+        // logged row 2 as bad. The Task is Canceled, and its exception
+        // carries the bad row and RowsSent.
+        using (var f = new LoadNps { WaitCancel = true })
+        {
+            f.Tables[("ADMIN", "ICX_B2_TOK")] = T2(("A", "INTEGER"));
+            using var c = f.Open();
+            using var cts = new CancellationTokenSource();
+            f.BeforeLog = () => cts.Cancel();
+            var t = c.LoadRowsAsync("ICX_B2_TOK", Rows(new object?[] { 1 }, new object?[] { "x" }), maxErrors: 5, cancellationToken: cts.Token);
+            Exception? e = Catch(() => t.GetAwaiter().GetResult());
+            T.Check(t.IsCanceled && e is OperationCanceledException, $"B2 token cancel: the Task is Canceled: {t.Status} {Show(e)}");
+            T.Check(e is SmartWireLoadCanceledException { RowsSent: 2 } le && le.BadRows.Count == 1 && le.BadRows[0].Row == 2 && le.BadRows[0].Column == "A",
+                $"B2 token cancel: the exception carries the logged bad row and RowsSent: {Show(e)}");
+            T.Check(Wire155.Scalar(c, "SELECT version()").Contains("Release"), "B2 token cancel: the connection stays usable");
+        }
+        // A server error with no logged bad row still carries RowsSent.
+        using (var f = new LoadNps { ErrorAfterLoad = "ERROR:  disk full" })
+        {
+            f.Tables[("ADMIN", "ICX_B2_RS")] = T2(("A", "INTEGER"));
+            using var c = f.Open();
+            var e = Catch(() => c.LoadRows("ICX_B2_RS", Rows(new object?[] { 1 }, new object?[] { 2 }), maxErrors: 5));
+            T.Check(e is SmartWireException { RowsSent: 2 } se && se.BadRows.Count == 0 && se.Message.Contains("disk full"),
+                $"B2 server error: RowsSent is attached: {Show(e)}");
+        }
+        // N3: the log cannot be read. The server error stays the error, and
+        // a WARNING names the log.
+        try
+        {
+            BulkLoad.BeforeReadLogHook = File.Delete;
+            using (var f = new LoadNps { ErrorAfterLoad = "ERROR:  disk full" })
+            {
+                f.Tables[("ADMIN", "ICX_B2_RL")] = T2(("A", "INTEGER"));
+                using var c = f.Open();
+                var err = new StringWriter();
+                var old = Console.Error;
+                Console.SetError(err);
+                Exception? e;
+                try { e = Catch(() => c.LoadRows("ICX_B2_RL", Rows(new object?[] { 1 }, new object?[] { "x" }), maxErrors: 5)); }
+                finally { Console.SetError(old); }
+                T.Check(e is SmartWireException && e.Message.Contains("disk full"), $"B2 unreadable log: the server error stays the error: {Show(e)}");
+                T.Check(err.ToString().Contains("cannot read the server load log"), $"B2 unreadable log: a WARNING names the log: {err}");
+            }
+            using (var f = new LoadNps())
+            {
+                f.Tables[("ADMIN", "ICX_B2_RL")] = T2(("A", "INTEGER"));
+                using var c = f.Open();
+                var err = new StringWriter();
+                var old = Console.Error;
+                Console.SetError(err);
+                SmartWireLoadResult? r = null;
+                Exception? e;
+                try { e = Catch(() => r = c.LoadRows("ICX_B2_RL", Rows(new object?[] { 1 }, new object?[] { "x" }), maxErrors: 5)); }
+                finally { Console.SetError(old); }
+                T.Check(e is null && r is { Inserted: 1, Rejected: 1 }, $"B2 unreadable log: the load result stays: {Show(e)} {r}");
+            }
+        }
+        finally { BulkLoad.BeforeReadLogHook = null; }
+        // LOG PRIVACY: the WARNING names row, column and type, never the
+        // value; DebugLog and BadRows keep the full server reason.
+        using (var f = new LoadNps())
+        {
+            f.Tables[("ADMIN", "ICX_B2_PRIV")] = T2(("A", "INTEGER"));
+            using var c = f.Open();
+            var err = new StringWriter();
+            var old = Console.Error;
+            var debug = new List<string>();
+            var oldDebug = SmartWireConnection.DebugLog;
+            SmartWireConnection.DebugLog = l => { lock (debug) debug.Add(l); };
+            Console.SetError(err);
+            SmartWireLoadResult? r = null;
+            try { r = c.LoadRows("ICX_B2_PRIV", Rows(new object?[] { 1 }, new object?[] { "secret4711" }), maxErrors: 5); }
+            finally { Console.SetError(old); SmartWireConnection.DebugLog = oldDebug; }
+            T.Check(err.ToString().Contains("rows rejected") && err.ToString().Contains("row 2") && !err.ToString().Contains("secret4711"),
+                $"B2 log privacy: the WARNING has no row value: {err}");
+            T.Check(r is { Rejected: 1 } && r.BadRows[0].Reason.Contains("secret4711") && debug.Any(l => l.Contains("bad rows") && l.Contains("secret4711")),
+                "B2 log privacy: BadRows and DebugLog keep the full reason");
         }
     }
 

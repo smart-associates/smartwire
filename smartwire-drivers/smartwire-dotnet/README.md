@@ -811,7 +811,14 @@ foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}
   `Rejected` and `BadRows` count and name them. When the server refuses more
   rows than `maxErrors` allows, the error has SQLSTATE 22000 and
   `SmartWireException.BadRows`. Any other server error (a cancel: 57014)
-  keeps its own SQLSTATE, with the logged bad rows attached.
+  keeps its own SQLSTATE, with the logged bad rows attached. Every load
+  error also gives `RowsSent`. When the cancellation token of an Async load
+  fires, the Task is Canceled with a `SmartWireLoadCanceledException` (an
+  `OperationCanceledException`); it carries `BadRows` and `RowsSent` too.
+  A log file that the driver cannot read is a WARNING and never replaces
+  the error or the result. The WARNING about rejected rows names the row,
+  the column and the type only; the server reason, which can quote the
+  value, is in `BadRows` and in `DebugLog`.
 - **Transactions.** With no open transaction the load runs CREATE TABLE and
   the INSERT in one transaction of its own: a failure leaves neither the
   table nor rows. In your transaction (`BeginTransaction()`) the load never
