@@ -20,6 +20,27 @@ type Connector struct {
 	opts          values
 	dialer        Dialer
 	noticeHandler func(notice string)
+	onConnect     func(ctx context.Context, c driver.Conn) error
+}
+
+// SetOnConnect sets a function that the Connector calls on each new
+// connection, after the login and the session settings and before the
+// connection goes to database/sql. Use it to set up a session, for
+// example to run SET statements. The connection c implements
+// driver.ExecerContext and driver.QueryerContext.
+//
+//   - A nil function removes the hook. A hook set now does not change a
+//     connection that is already open.
+//   - When the function returns an error, or panics, the Connector closes
+//     the connection and returns the error (a panic goes on) to the caller
+//     of Connect. database/sql then reports it as the error of the call
+//     that needed the connection.
+//   - A transaction that the function leaves open is an error: the
+//     Connector rolls it back by the close and returns an error that says
+//     so. A pooled connection must never start with an open transaction.
+//   - The function must not keep c after it returns.
+func (c *Connector) SetOnConnect(fn func(ctx context.Context, c driver.Conn) error) {
+	c.onConnect = fn
 }
 
 // SetNoticeHandler sets a function that the driver calls for each server
