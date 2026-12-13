@@ -349,7 +349,10 @@ def test_no_extension_is_the_default_path():
                                  p for p in sys.path if p)))
     assert out.returncode == 0 and "forced-pure" in out.stdout, out
     # The module imports with no extension on the path at all.
-    code2 = code.replace("os.environ['SMARTWIRE_NO_NATIVE'] = '1'\n", "")
+    # None in sys.modules makes "import smartwire_speedups" fail as if it
+    # were not installed, also when the CI job has installed it.
+    code2 = code.replace("os.environ['SMARTWIRE_NO_NATIVE'] = '1'\n",
+                         "sys.modules['smartwire_speedups'] = None\n")
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
     out = subprocess.run([sys.executable, "-c", code2],
