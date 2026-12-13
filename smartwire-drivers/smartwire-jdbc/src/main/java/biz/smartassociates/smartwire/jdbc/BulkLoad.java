@@ -107,7 +107,78 @@ final class BulkLoad {
             if (!(doc.get(n) instanceof List)) throw new SQLException("bulk-load.json: '" + n + "' must be a list", RULES);
         for (String n : new String[]{"escape_rules", "csv_rules"})
             if (!(doc.get(n) instanceof Map)) throw new SQLException("bulk-load.json: '" + n + "' must be an object", RULES);
+        checkRuleKeys(doc);
         return doc;
+    }
+
+    /** The column encodings that the Writer implements. */
+    static final Set<String> ENCODINGS = Set.of("latin9", "utf-8", "ascii", "binary");
+    /** The float text forms that valueText implements. */
+    static final Set<String> FLOAT_FORMS = Set.of("positional", "shortest");
+    private static final Set<String> CSV_KEYS = Set.of("encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends",
+        "skip_empty_lines", "conflict_kind", "about");
+    private static final Set<String> ESCAPE_KEYS = Set.of("delimiter", "escape", "null_marker", "record_end", "escaped_characters",
+        "refused_characters", "about", "proof");
+
+    private static SQLException unknownRule(String what) {
+        return new SQLException("bulk-load.json: " + what + "; this driver does not implement it", RULES);
+    }
+
+    private static boolean ascii(Object v) {
+        return v instanceof String && !((String) v).isEmpty() && ((String) v).chars().allMatch(c -> c < 0x80);
+    }
+
+    /**
+     * RULE KEYS (review of #1117, N4): every key of csv_rules and
+     * escape_rules, and every encoding, form and kind value, is one that this
+     * reader implements. CsvReader reads an unquoted empty field as NULL, a
+     * quoted empty field as the empty string, and CR LF, LF and CR as record
+     * ends; a file that asks for another behaviour is refused, never read
+     * with the hard-coded one. An unknown encoding was read as ASCII.
+     */
+    @SuppressWarnings("unchecked")
+    static void checkRuleKeys(Map<String, Object> doc) throws SQLException {
+        Map<String, Object> csv = map(doc, "csv_rules");
+        for (String k : csv.keySet()) if (!CSV_KEYS.contains(k)) throw unknownRule("csv_rules has the key '" + k + "'");
+        if (!"utf-8".equals(csv.get("encoding"))) throw unknownRule("csv_rules.encoding is '" + csv.get("encoding") + "' (only utf-8 is known)");
+        if (!"null".equals(csv.get("unquoted_empty")))
+            throw unknownRule("csv_rules.unquoted_empty is '" + csv.get("unquoted_empty") + "' (only null is known)");
+        if (!"empty_string".equals(csv.get("quoted_empty")))
+            throw unknownRule("csv_rules.quoted_empty is '" + csv.get("quoted_empty") + "' (only empty_string is known)");
+        for (String k : new String[]{"strip_bom", "skip_empty_lines"})
+            if (!(csv.get(k) instanceof Boolean)) throw unknownRule("csv_rules." + k + " is not true or false");
+        Object ends = csv.get("record_ends");
+        if (!(ends instanceof List) || ((List<?>) ends).size() != 3 || !new HashSet<>((List<?>) ends).equals(Set.of("\r\n", "\n", "\r")))
+            throw unknownRule("csv_rules.record_ends is not [CR LF, LF, CR] (the only record ends that the reader knows)");
+        Set<Object> kinds = new HashSet<>();
+        if (doc.get("value_kinds") instanceof List)
+            for (Object r : (List<?>) doc.get("value_kinds")) if (r instanceof Map) kinds.add(((Map<?, ?>) r).get("kind"));
+        if (!kinds.contains(csv.get("conflict_kind")))
+            throw unknownRule("csv_rules.conflict_kind is '" + csv.get("conflict_kind") + "', not a value kind");
+
+        Map<String, Object> esc = map(doc, "escape_rules");
+        for (String k : esc.keySet()) if (!ESCAPE_KEYS.contains(k)) throw unknownRule("escape_rules has the key '" + k + "'");
+        for (String k : new String[]{"delimiter", "escape", "null_marker", "record_end"})
+            if (!ascii(esc.get(k))) throw unknownRule("escape_rules." + k + " is not an ASCII text");
+        if (((String) esc.get("escape")).length() != 1) throw unknownRule("escape_rules.escape is not one character");
+        for (String k : new String[]{"escaped_characters", "refused_characters"}) {
+            Object l = esc.get(k);
+            boolean ok = l instanceof List;
+            if (ok) for (Object c : (List<?>) l) ok &= c instanceof String && ((String) c).length() == 1;
+            if (!ok) throw unknownRule("escape_rules." + k + " is not a list of single characters");
+        }
+
+        for (Map<String, Object> r : list(doc, "column_encodings"))
+            if (!ENCODINGS.contains(r.get("encoding")))
+                throw unknownRule("column_encodings has the encoding '" + r.get("encoding") + "' (known: " + new TreeSet<>(ENCODINGS) + ")");
+        for (Map<String, Object> r : list(doc, "float_text_rules"))
+            if (!FLOAT_FORMS.contains(r.get("form")))
+                throw unknownRule("float_text_rules has the form '" + r.get("form") + "' (known: " + new TreeSet<>(FLOAT_FORMS) + ")");
+        for (Map<String, Object> r : list(doc, "text_rules"))
+            if (!TextRules.KNOWN.contains(r.get("kind")))
+                throw unknownRule("text_rules has the kind '" + r.get("kind") + "', which cannot come from CSV text");
+        for (Map<String, Object> r : list(doc, "value_refusals"))
+            if (!(r.get("ignore_case") instanceof Boolean)) throw unknownRule("value_refusals.ignore_case is not true or false");
     }
 
     @SuppressWarnings("unchecked")
@@ -366,7 +437,7 @@ final class BulkLoad {
     static final class TextRules {
         final List<Pattern> patterns = new ArrayList<>();
         final List<String> kinds = new ArrayList<>();
-        private static final Set<String> KNOWN = Set.of("integer", "decimal", "float", "boolean", "date", "timestamp", "time", "text");
+        static final Set<String> KNOWN = Set.of("integer", "decimal", "float", "boolean", "date", "timestamp", "time", "text");
 
         TextRules(Map<String, Object> doc, int[] version) throws SQLException {
             for (Map<String, Object> r : active(list(doc, "text_rules"), version)) {
@@ -446,6 +517,11 @@ final class BulkLoad {
             String t = sqlType.toUpperCase(Locale.ROOT);
             encoding = String.valueOf(firstMatch(list(doc, "column_encodings"), version, "format_type_pattern", t, "column_encodings").get("encoding"));
             floatForm = String.valueOf(firstMatch(list(doc, "float_text_rules"), version, "format_type_pattern", t, "float_text_rules").get("form"));
+            // RULE KEYS: a value that the Writer does not implement is an error
+            // here, before the CREATE and the INSERT, also for a document that
+            // did not pass check().
+            if (!ENCODINGS.contains(encoding)) throw unknownRule("column_encodings has the encoding '" + encoding + "' for " + t);
+            if (!FLOAT_FORMS.contains(floatForm)) throw unknownRule("float_text_rules has the form '" + floatForm + "' for " + t);
             for (Map<String, Object> r : active(list(doc, "value_refusals"), version)) {
                 if (!Pattern.compile(String.valueOf(r.get("format_type_pattern")), Pattern.DOTALL).matcher(t).lookingAt()) continue;
                 int flags = Pattern.DOTALL | (Boolean.TRUE.equals(r.get("ignore_case")) ? Pattern.CASE_INSENSITIVE : 0);
@@ -534,7 +610,9 @@ final class BulkLoad {
             switch (encoding) {
                 case "latin9": return Charset.forName("ISO-8859-15");
                 case "utf-8": return StandardCharsets.UTF_8;
-                default: return StandardCharsets.US_ASCII;
+                case "ascii": return StandardCharsets.US_ASCII;
+                // RULE KEYS: bindRules refuses an unknown encoding first; it is never read as ASCII.
+                default: throw new IllegalStateException("unknown column encoding '" + encoding + "'");
             }
         }
 

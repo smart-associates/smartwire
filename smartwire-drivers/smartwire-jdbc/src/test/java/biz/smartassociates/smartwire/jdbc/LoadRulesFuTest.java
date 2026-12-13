@@ -5,7 +5,11 @@ import biz.smartassociates.smartwire.jdbc.proto.WireConnection;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static biz.smartassociates.smartwire.jdbc.BulkLoadB2Test.captureWarnings;
 import static biz.smartassociates.smartwire.jdbc.BulkLoadB2Test.check;
@@ -26,6 +30,7 @@ public class LoadRulesFuTest {
         BulkLoad.workCreatedForTests = BulkLoadB2Test.WORK::add;
         localDataDirLogWithoutSecureWalk();
         sparseCsvLineMap();
+        ruleKeys();
         System.out.println("[OK] LoadRulesFuTest: " + BulkLoadB2Test.checks + " checks passed");
     }
 
@@ -94,6 +99,69 @@ public class LoadRulesFuTest {
                 "row 3 is on line 6: " + e.getBadRows());
         } finally {
             BulkLoad.removeTree(tmp, "test");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> shippedDoc() throws Exception {
+        String text;
+        try (var in = BulkLoad.class.getResourceAsStream(BulkLoad.RESOURCE)) { text = new String(in.readAllBytes(), StandardCharsets.UTF_8); }
+        return (Map<String, Object>) new SessionSettings.Json(text).parseDocument();
+    }
+
+    interface Edit { void apply(Map<String, Object> doc); }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> sec(Map<String, Object> doc, String k) { return (Map<String, Object>) doc.get(k); }
+
+    @SuppressWarnings("unchecked")
+    static Map<String, Object> first(Map<String, Object> doc, String k) { return ((List<Map<String, Object>>) doc.get(k)).get(0); }
+
+    /**
+     * RULE KEYS: every csv_rules and escape_rules key, and every encoding,
+     * form and kind value, is one that the reader implements. Any other key
+     * or value is an error (XX000) when the file is read, never a silent
+     * hard-coded behaviour (an unknown encoding was read as ASCII).
+     */
+    static void ruleKeys() throws Exception {
+        BulkLoad.check(shippedDoc());
+        check(true, "the shipped bulk-load.json passes the rule-key check");
+        Map<String, Edit> bad = new LinkedHashMap<>();
+        bad.put("unquoted_empty", d -> sec(d, "csv_rules").put("unquoted_empty", "empty_string"));
+        bad.put("quoted_empty", d -> sec(d, "csv_rules").put("quoted_empty", "null"));
+        bad.put("record_ends", d -> sec(d, "csv_rules").put("record_ends", new ArrayList<>(List.of("\n"))));
+        bad.put("csv_rules.encoding", d -> sec(d, "csv_rules").put("encoding", "latin1"));
+        bad.put("csv_rules has the key", d -> sec(d, "csv_rules").put("trim_fields", Boolean.TRUE));
+        bad.put("strip_bom", d -> sec(d, "csv_rules").put("strip_bom", "yes"));
+        bad.put("skip_empty_lines", d -> sec(d, "csv_rules").remove("skip_empty_lines"));
+        bad.put("conflict_kind", d -> sec(d, "csv_rules").put("conflict_kind", "blob"));
+        bad.put("escape_rules has the key", d -> sec(d, "escape_rules").put("quote", "\""));
+        bad.put("escape_rules.escape", d -> sec(d, "escape_rules").put("escape", "\\\\"));
+        bad.put("escape_rules.delimiter", d -> sec(d, "escape_rules").put("delimiter", "\u00a7"));
+        bad.put("escaped_characters", d -> sec(d, "escape_rules").put("escaped_characters", new ArrayList<>(List.of("ab"))));
+        bad.put("column_encodings", d -> first(d, "column_encodings").put("encoding", "utf-16"));
+        bad.put("float_text_rules", d -> first(d, "float_text_rules").put("form", "scientific"));
+        bad.put("text_rules", d -> first(d, "text_rules").put("kind", "bytes"));
+        bad.put("ignore_case", d -> first(d, "value_refusals").put("ignore_case", "yes"));
+        for (Map.Entry<String, Edit> e : bad.entrySet()) {
+            Map<String, Object> doc = shippedDoc();
+            e.getValue().apply(doc);
+            SQLException x = raises(SQLException.class, "bulk-load.json with a bad " + e.getKey(), () -> BulkLoad.check(doc));
+            check("XX000".equals(x.getSQLState()) && x.getMessage().contains(e.getKey()), "the refusal names " + e.getKey() + ": " + x.getMessage());
+        }
+        // Defence in depth: an unchecked document with an unknown column
+        // encoding fails the load before the CREATE or the INSERT.
+        Map<String, Object> doc = shippedDoc();
+        first(doc, "column_encodings").put("encoding", "utf-16");
+        BulkLoad.docForTests = doc;
+        try (LoadNps srv = new LoadNps()) {
+            SmartWireConnection c = srv.connection();
+            SQLException x = raises(SQLException.class, "an unknown column encoding at load time",
+                () -> c.loadRows("ICX_FU", rows(row("a")), new SmartWireLoad.Options().column("T", "NVARCHAR(5)")));
+            check("XX000".equals(x.getSQLState()) && x.getMessage().contains("utf-16"), "the load names the encoding: " + x.getMessage());
+            check(srv.createdSql.isEmpty() && !srv.words().contains("insert"), "no CREATE and no INSERT: " + srv.words());
+        } finally {
+            BulkLoad.docForTests = null;
         }
     }
 }
