@@ -20,7 +20,7 @@ appliance directly, so it needs no 'ODBC' or 'Java' layer.
 
 All three checks ran on the same tarball, built from commit b599f45b of
 https://github.com/smart-associates/smartwire. The later commits change
-only this file, which is not in the tarball.
+only this file and the developer tests in test/; neither is in the tarball.
 
 Windows and macOS: 0 errors | 0 warnings | 1 note.
 Linux: 0 errors | 0 warnings | 2 notes (the second note is explained below).
