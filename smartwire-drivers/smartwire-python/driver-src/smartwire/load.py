@@ -323,7 +323,9 @@ def _first_match(rows, version, field, text, what):
 # ---------------------------------------------------------------- names and SQL
 
 def _check_name(what, name):
-    if not isinstance(name, str) or not name or "\x00" in name:
+    # NAME TRIM: a name of blanks only is empty, as in SQL.
+    if not isinstance(name, str) or not catalog._trim_name(name) or \
+            "\x00" in name:
         raise core.ProgrammingError(
             "%s must be a non-empty name with no NUL character (got %r)"
             % (what, name))
@@ -357,6 +359,11 @@ def _resolve_name(what, name, fold):
     _ident()."""
     _check_name(what, name)
     _check_dotted(what, name)
+    # NAME TRIM (review of jdbc #1117): the three refusals below read the
+    # name as fold_name reads it, without the blanks around it. fold_name
+    # trims again; the fold gets the name as the caller gave it.
+    given = name
+    name = catalog._trim_name(name)
     if name.startswith('"'):
         inner = name[1:-1] if len(name) >= 2 and name.endswith('"') else None
         if inner is None or inner.replace('""', "").count('"'):
@@ -371,7 +378,7 @@ def _resolve_name(what, name, fold):
             "%s %r: a plain name must not hold a double quote; write the "
             "name in double quotes, with \"\" for a double quote inside"
             % (what, name))
-    return fold(name)
+    return fold(given)
 
 
 def _ident(name):
@@ -833,7 +840,8 @@ def _check_dotted(what, name):
     '.' is a programming error, before any statement (and before the
     temporary file). A quoted name ("price.usd") is one name and stays
     allowed. A name that is not a str is left to _check_name."""
-    if isinstance(name, str) and not name.startswith('"') and "." in name:
+    if isinstance(name, str) and not catalog._trim_name(name).startswith('"') \
+            and "." in name:
         raise core.ProgrammingError(
             "%s %r: a plain name must not hold '.'; write the name in double "
             "quotes if '.' is part of it (for a table, or pass the schema in "

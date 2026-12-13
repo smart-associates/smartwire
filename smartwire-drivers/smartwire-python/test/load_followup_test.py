@@ -763,6 +763,63 @@ def test_unknown_rule_key_or_value_is_refused():
           % len(cases))
 
 
+# ------------------------------------------------------- NAME TRIM
+
+def test_blanks_around_a_plain_name_are_not_part_of_it():
+    # NAME TRIM (review of jdbc #1117): as in SQL, blanks around a name are
+    # not part of it. The trim is in the one fold function, so the catalog
+    # and the load agree. A quoted name keeps the blanks inside its quotes.
+    cdoc = load.catalog.document()
+    fold = load.catalog.fold_name
+    assert fold(cdoc, "UPPERCASE", " admin ") == "ADMIN"
+    assert fold(cdoc, "UPPERCASE", "\tid\r\n") == "ID"
+    assert fold(cdoc, "UPPERCASE", ' "a b" ') == "a b"
+    assert fold(cdoc, "UPPERCASE", '" a "') == " a "
+    srv, c = _conn()
+    # The catalog API: a named parameter folds with the trim.
+    assert load.catalog._fold_params(c, {"schema": " admin ",
+                                         "relation": ' "Mixed" '}) == \
+        {"schema": "ADMIN", "relation": "Mixed"}
+    # The load: table, columns, mapping keys and a CSV header.
+    res = load.load_rows(c, " icx_t ", [(1, "a")], columns=["id ", " name"])
+    assert res.created and res.table == '"ADMIN"."ICX_T"', res
+    assert [n for n, _t in srv.tables[("ADMIN", "ICX_T")]] == ["ID", "NAME"]
+    res = load.load_rows(c, "ICX_T", [{" id": 2, "name ": "b"}])
+    assert res.inserted == 1 and not res.created, res
+    tmp, path = bl._csv("id, name\n3,c\n")
+    try:
+        res = load.load_csv(c, "icx_t", path)
+    finally:
+        bl.shutil.rmtree(tmp)
+    assert res.inserted == 1 and not res.created, res
+    assert sorted(srv.data[("ADMIN", "ICX_T")]) == [(1, "a"), (2, "b"),
+                                                    (3, "c")]
+    # A quoted name keeps its blanks; blanks outside the quotes go.
+    res = load.load_rows(c, ' "icx q" ', [(1,)], columns=['" a b "'])
+    assert res.table == '"ADMIN"."icx q"', res
+    assert [n for n, _t in srv.tables[("ADMIN", "icx q")]] == [" a b "]
+    # The refusals read the trimmed name: ' "a.b" ' is quoted, " a.b " is
+    # a plain dotted name, and a name of blanks only is empty.
+    sent = len(srv.sent)
+    exc = _raises(core.ProgrammingError, load.load_rows, c, " a.b ",
+                  [(1,)], columns=["id"])
+    assert "'.'" in str(exc), exc
+    for name in ("   ", "\t"):
+        _raises(core.ProgrammingError, load.load_rows, c, name, [(1,)],
+                columns=["id"])
+        _raises(core.ProgrammingError, load.load_rows, c, "T", [(1,)],
+                columns=[name])
+    exc = _raises(core.ProgrammingError, load.load_rows, c, "ICX_T",
+                  [(1, 2)], columns=["id", " id "])
+    assert "same name" in str(exc), exc
+    assert not [q for q in srv.sent[sent:] if "INSERT" in q.upper()
+                or "CREATE" in q.upper()], srv.sent[sent:]
+    res = load.load_rows(c, ' "icx.d" ', [(1,)], columns=["id"])
+    assert res.table == '"ADMIN"."icx.d"', res
+    print("ok   NAME TRIM: blanks around a plain name go, in the catalog "
+          "and the load")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -784,3 +841,4 @@ if __name__ == "__main__":
     test_local_data_dir_bad_rows_without_the_secure_walk()
     test_csv_line_map_is_sparse()
     test_unknown_rule_key_or_value_is_refused()
+    test_blanks_around_a_plain_name_are_not_part_of_it()
