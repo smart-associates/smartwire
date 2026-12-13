@@ -96,10 +96,20 @@ def _has_top_level_order_by(sql: str) -> bool:
             j = sql.find("\n", i)
             i = n if j < 0 else j + 1
         elif sql.startswith("/*", i):
-            j = sql.find("*/", i + 2)
-            if j < 0:
+            # NPS nests block comments (live on NPS 7.2 and 11.2): count the
+            # depth, or the text after the first */ of a nested comment
+            # would read as code.
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if sql.startswith("/*", j):
+                    depth, j = depth + 1, j + 2
+                elif sql.startswith("*/", j):
+                    depth, j = depth - 1, j + 2
+                else:
+                    j += 1
+            if depth:
                 return False
-            i = j + 2
+            i = j
         elif ch.isalnum() or ch == "_":
             j = i
             while j < n and (sql[j].isalnum() or sql[j] in "_$"):

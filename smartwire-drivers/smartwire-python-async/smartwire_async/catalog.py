@@ -767,9 +767,9 @@ def _passes(spec, get):
 def _all_code_positions(text):
     """The indexes of the code characters of the SQL text: every non-blank
     character outside comments. A literal or a quoted name counts once, at
-    its opening quote. An unterminated literal, name or block comment, and a
-    nested block comment, raise SmartWireError. The same rules as the sync
-    driver (smartwire.core._code_positions)."""
+    its opening quote. A block comment nests, as on NPS. An unterminated
+    literal, name or block comment raises SmartWireError. The same rules as
+    the sync driver (smartwire.core._code_positions)."""
     positions, i, n = [], 0, len(text)
     while i < n:
         c = text[i]
@@ -792,15 +792,12 @@ def _all_code_positions(text):
             k = text.find("\n", i)
             i = n if k < 0 else k + 1
         elif c == "/" and text.startswith("/*", i):
-            k = text.find("*/", i + 2)
+            # NPS nests block comments: the depth decides where one ends.
+            k = _sa._block_comment_end(text, i)
             if k < 0:
                 raise _sa.SmartWireError(
                     "unterminated /* comment at offset %d in statement" % i)
-            if text.find("/*", i + 2, k) >= 0:
-                # Nesting rules differ between lexers; refuse, never guess.
-                raise _sa.SmartWireError(
-                    "nested /* comment at offset %d in statement" % i)
-            i = k + 2
+            i = k
         else:
             if not c.isspace():
                 positions.append(i)

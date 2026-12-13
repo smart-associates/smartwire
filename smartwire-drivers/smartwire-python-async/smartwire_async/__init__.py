@@ -784,6 +784,29 @@ _DBOS_TYPE_NAMES = {_T_NCHAR: "NCHAR", _T_NVARCHAR: "NVARCHAR", _T_JSON: "JSON",
                     _T_JSONB: "JSONB", _T_JSONPATH: "JSONPATH"}
 
 
+def _block_comment_end(text: str, i: int) -> int:
+    """The index after the end of the block comment that starts at text[i]
+    ('/*'), or -1 when it does not end. NPS nests block comments, as
+    PostgreSQL does (live on NPS 7.2 and 11.2): 'SELECT 1 /* a /* b */ c */'
+    gives one row, and 'SELECT 2 /* a /* b */' gives "Unterminated /*
+    comment". Every statement scanner of the driver uses this function, so
+    that none of them reads the text of a comment as code (a ';', a COMMIT,
+    a SET or a '?' that the server never sees)."""
+    depth, j, n = 1, i + 2, len(text)
+    while j < n:
+        if text.startswith("/*", j):
+            depth += 1
+            j += 2
+        elif text.startswith("*/", j):
+            depth -= 1
+            j += 2
+            if depth == 0:
+                return j
+        else:
+            j += 1
+    return -1
+
+
 def _first_keyword(sql: str) -> str:
     """#156: the first SQL word, upper case, after blanks and comments."""
     i, n = 0, len(sql)
@@ -794,10 +817,10 @@ def _first_keyword(sql: str) -> str:
             e = sql.find("\n", i)
             i = n if e < 0 else e + 1
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
+            e = _block_comment_end(sql, i)
             if e < 0:
                 return ""
-            i = e + 2
+            i = e
         else:
             break
     j = i
@@ -840,12 +863,11 @@ def _code_only(sql: str) -> str:
             out.append(" ")
             i = n if e < 0 else e
         elif sql.startswith("/*", i):
-            e = sql.find("*/", i + 2)
-            if e < 0 or sql.find("/*", i + 2, e) >= 0:
-                # NPS nests comments and this scanner does not: not understood.
-                raise SmartWireError(f"unterminated or nested comment at offset {i}")
+            e = _block_comment_end(sql, i)
+            if e < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
             out.append(" ")
-            i = e + 2
+            i = e
         else:
             out.append(c)
             i += 1
@@ -4177,8 +4199,9 @@ _TLS_WARNED = False
 def _placeholder_positions(sql: str) -> list:
     """Indexes of each '?' outside '...' literals, "..." identifiers (both
     with doubled-quote escapes), -- comments and /* */ comments (#80).
-    An unterminated literal, identifier or block comment, or a nested
-    /*, raises SmartWireError: the server lexer decides, never a guess."""
+    A block comment nests, as on NPS. An unterminated literal, identifier or
+    block comment raises SmartWireError: the server lexer decides, never a
+    guess."""
     return _code_positions(sql, "?")
 
 
@@ -4230,8 +4253,8 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     try:
         cuts = _code_positions(sql, ";")
     except SmartWireError:
-        # The text cannot be split (for example a nested comment, which NPS
-        # accepts and the splitter refuses). The count may only miss a case,
+        # The text cannot be split (for example an unterminated literal or
+        # block comment). The count may only miss a case,
         # never invent a 40000 (review S2, as smartwire-python): the COMMIT
         # count is the first keyword only, and the ROLLBACK count is every
         # ROLLBACK or ABORT word, also in comments and literals.
@@ -4314,12 +4337,10 @@ def _code_positions(sql: str, chars: str) -> list:
             k = sql.find("\n", i)
             i = n if k < 0 else k + 1
         elif sql.startswith("/*", i):
-            k = sql.find("*/", i + 2)
+            k = _block_comment_end(sql, i)
             if k < 0:
                 raise SmartWireError(f"unterminated /* comment at offset {i}")
-            if sql.find("/*", i + 2, k) >= 0:
-                raise SmartWireError(f"nested /* comment at offset {i}")
-            i = k + 2
+            i = k
         else:
             if c in chars:
                 pos.append(i)

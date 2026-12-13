@@ -204,6 +204,17 @@ for sql in ("SELECT a FROM t ORDER BY a", "select a from t order\n  by 1;",
     e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_arrow(sql=sql, **CFG)))
     check("top-level ORDER BY refused: %r" % sql, isinstance(e, ValueError)
           and "sort_by" in str(e) and not conn.sql, repr(e))
+# NPS nests block comments: an ORDER BY inside a nested comment is no ORDER BY,
+# and one after a whole nested comment is a top-level ORDER BY.
+conn = FakeConn(COLS, FILE)
+e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_arrow(
+    sql="SELECT a FROM t /* x /* y */ ORDER BY a */", **CFG)))
+check("ORDER BY inside a nested comment accepted", e is None, repr(e))
+conn = FakeConn(COLS, FILE)
+e = raises(lambda: run_with(conn, lambda: smartwire_arrow.unload_arrow(
+    sql="SELECT a FROM t /* /* x */ */ ORDER BY a", **CFG)))
+check("ORDER BY after a nested comment refused", isinstance(e, ValueError) and "sort_by" in str(e)
+      and not conn.sql, repr(e))
 for sql in ("SELECT row_number() OVER (ORDER BY a) FROM t",
             "SELECT 'ORDER BY' FROM t", "SELECT a -- ORDER BY a\nFROM t",
             'SELECT "ORDER" BY_X FROM t'):
