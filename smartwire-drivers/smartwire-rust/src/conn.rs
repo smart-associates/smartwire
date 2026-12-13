@@ -1782,7 +1782,9 @@ impl Connection {
         let peer = tcp.peer_addr().ok();
         // A connection without the clone could not enforce a query timeout,
         // so the failure is an error, not a silent loss of the timeout.
-        #[cfg(unix)]
+        // Every platform but Windows (Unix, and a target that is neither)
+        // keeps the clone; Windows shares one handle below.
+        #[cfg(not(windows))]
         let ctl = tcp.try_clone()
             .map_err(|e| Error::new(format!("connect {}:{}: cannot clone the socket for the query timeout: {e}",
                                        opts.host, opts.port)))?;
@@ -1805,7 +1807,9 @@ impl Connection {
         // Windows: a timeout set on a try_clone handle does not reach reads
         // on the original handle, so the reader and the control share one
         // handle (see cancel::SharedTcp). Without this the query timeout and
-        // the handshake error deadline never fire on Windows.
+        // the handshake error deadline never fire on Windows. The shared
+        // control never sets SO_RCVTIMEO: it waits for readability, so no
+        // recv is ever cut off (a cut-off recv can lose data on Windows).
         #[cfg(windows)]
         let (tcp, ctl) = cancel::SharedTcp::pair(tcp);
         // (#273) A second clone sets the receive timeout of the handshake
@@ -4594,9 +4598,11 @@ mod tests {
     /// guessing. Uses a UnixStream pair so the real byte-reading code
     /// (read_byte/read_i32/read_body) is exercised — no appliance needed.
     #[cfg(unix)]
-    fn fake_conn(sock: std::os::unix::net::UnixStream) -> Connection {
+    fn fake_conn(sock: std::os::unix::net::UnixStream) -> Connection { fake_conn_on(Box::new(sock)) }
+    /// `fake_conn` over any stream (a loopback TCP socket on Windows).
+    fn fake_conn_on(s: Box<dyn Stream>) -> Connection {
         Connection {
-            s: Box::new(sock), fd: -1, last_update_count: 0, dbos: None,
+            s, fd: -1, last_update_count: 0, dbos: None,
             local_data_dir: None, unload_overwrite: false, unload_timestamp: false, unl_created: None, ext_refused: None,
             ext_load_error: None, ext_parser_abort: false, load_expect: None, char_enc: Default::default(), json_enc: Default::default(), nps_version: None, identifier_case: None, status_message: None, tx_guard: false, decode_error: None, closed: false, notices: Vec::new(), results: Vec::new(),
             in_tx: false, tx_failed: false, last_tx_tag: None, saw_abort_state: false,
@@ -7972,10 +7978,25 @@ mod tests {
         c.timer.as_ref().unwrap().borrow_mut().drain = std::time::Duration::from_secs(1);
         c
     }
+    /// (review of PR #1127, S2) `fake_timed` over a loopback TCP socket whose
+    /// reader and control share one handle: the transport of the product on
+    /// Windows (cancel::SharedTcp). Not gated on Unix, so the timeout path
+    /// runs offline on Windows too. Returns the server side and the client.
+    fn fake_timed_tcp(cancel_addr: std::net::SocketAddr) -> (std::net::TcpStream, Connection) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cli = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        cli.set_nodelay(true).unwrap();
+        srv.set_nodelay(true).unwrap();
+        let (reader, ctl) = crate::cancel::SharedTcp::pair(cli);
+        let mut c = fake_conn_on(Box::new(reader));
+        c.cancel_target = Some(crate::cancel::CancelTarget { addr: cancel_addr, pid: 77, key: 4242 });
+        c.install_timer(Some(Box::new(ctl)));
+        c.timer.as_ref().unwrap().borrow_mut().drain = std::time::Duration::from_secs(1);
+        (srv, c)
+    }
     /// Read one simple-query message from the client: 'P', marker, SQL, NUL.
-    #[cfg(unix)]
-    fn read_p(srv: &mut std::os::unix::net::UnixStream) -> String {
-        use std::io::Read;
+    fn read_p(srv: &mut impl std::io::Read) -> String {
         let mut head = [0u8; 5];
         srv.read_exact(&mut head).unwrap();
         assert_eq!(head[0], b'P');
@@ -8036,9 +8057,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn query_iter_server_stall_times_out_822() {
-        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let c = fake_timed(cli, l.local_addr().unwrap());
+        query_iter_server_stall_times_out_822_on(srv, c, l);
+    }
+    /// (review of PR #1127, S2) The same over the Windows transport.
+    #[test]
+    fn query_iter_server_stall_times_out_822_shared_tcp() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (srv, c) = fake_timed_tcp(l.local_addr().unwrap());
+        query_iter_server_stall_times_out_822_on(srv, c, l);
+    }
+    fn query_iter_server_stall_times_out_822_on<S: std::io::Read + std::io::Write + Send + 'static>(mut srv: S, mut c: Connection, l: std::net::TcpListener) {
         c.set_query_timeout(Some(std::time::Duration::from_millis(200)));
         let h = std::thread::spawn(move || {
             read_p(&mut srv);
@@ -8067,9 +8098,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn timeout_cancels_and_drains_mid_query() {
-        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let c = fake_timed(cli, l.local_addr().unwrap());
+        timeout_cancels_and_drains_mid_query_on(srv, c, l);
+    }
+    /// (review of PR #1127, S2) The same over the Windows transport.
+    #[test]
+    fn timeout_cancels_and_drains_mid_query_shared_tcp() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (srv, c) = fake_timed_tcp(l.local_addr().unwrap());
+        timeout_cancels_and_drains_mid_query_on(srv, c, l);
+    }
+    fn timeout_cancels_and_drains_mid_query_on<S: std::io::Read + std::io::Write + Send + 'static>(mut srv: S, mut c: Connection, l: std::net::TcpListener) {
         let h = std::thread::spawn(move || {
             let p1 = read_p(&mut srv);
             let (cs, req) = accept_cancel(&l);
@@ -8190,9 +8231,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cancel_after_begin_rolls_the_transaction_back() {
-        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let c = fake_timed(cli, l.local_addr().unwrap());
+        cancel_after_begin_rolls_the_transaction_back_on(srv, c, l);
+    }
+    /// (review of PR #1127, S2) The same over the Windows transport.
+    #[test]
+    fn cancel_after_begin_rolls_the_transaction_back_shared_tcp() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (srv, c) = fake_timed_tcp(l.local_addr().unwrap());
+        cancel_after_begin_rolls_the_transaction_back_on(srv, c, l);
+    }
+    fn cancel_after_begin_rolls_the_transaction_back_on<S: std::io::Read + std::io::Write + Send + 'static>(mut srv: S, mut c: Connection, l: std::net::TcpListener) {
         let h = std::thread::spawn(move || {
             read_p(&mut srv);
             srv.write_all(&tag("BEGIN")).unwrap();
@@ -8345,9 +8396,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rollback_after_cancel_fits_the_drain_deadline() {
-        let (mut srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        let c = fake_timed(cli, l.local_addr().unwrap());
+        rollback_after_cancel_fits_the_drain_deadline_on(srv, c, l);
+    }
+    /// (review of PR #1127, S2) The same over the Windows transport.
+    #[test]
+    fn rollback_after_cancel_fits_the_drain_deadline_shared_tcp() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (srv, c) = fake_timed_tcp(l.local_addr().unwrap());
+        rollback_after_cancel_fits_the_drain_deadline_on(srv, c, l);
+    }
+    fn rollback_after_cancel_fits_the_drain_deadline_on<S: std::io::Read + std::io::Write + Send + 'static>(mut srv: S, mut c: Connection, l: std::net::TcpListener) {
         let h = std::thread::spawn(move || {
             read_p(&mut srv);
             srv.write_all(&tag("BEGIN")).unwrap();
@@ -8357,7 +8418,6 @@ mod tests {
             let p2 = read_p(&mut srv);                         // ROLLBACK: no answer
             let _second = l.accept();                          // its cancel: never closed
             let mut b = [0u8; 64];
-            use std::io::Read;
             while srv.read(&mut b).map(|n| n > 0).unwrap_or(false) {}
             p2
         });
@@ -8370,6 +8430,57 @@ mod tests {
                 "timeout 0.3 s + one drain deadline of 1 s, got {took:?}");
         drop(c);
         assert_eq!(h.join().unwrap(), "ROLLBACK");
+    }
+
+    /// (review of PR #1127, S2) Stress over the Windows transport: a large
+    /// answer comes in bursts. The cuts fall in the middle of messages, and
+    /// the gaps (8 to 12 ms) fall near the end of the read slice (10 ms for
+    /// this test), over many statements. Each row must arrive byte-exact: a
+    /// lost or doubled byte breaks the frames or a value.
+    #[test]
+    fn bursts_near_slice_ends_keep_frames_exact_shared_tcp() {
+        const ITER: usize = 100;
+        const ROWS: usize = 3000;
+        crate::cancel::test_hook::SLICE.with(|h| h.set(Some(std::time::Duration::from_millis(10))));
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut srv, mut c) = fake_timed_tcp(l.local_addr().unwrap());
+        c.set_query_timeout(Some(std::time::Duration::from_secs(60)));
+        let h = std::thread::spawn(move || {
+            let mut f = one_int_column();
+            f.extend(int_rows(1, ROWS));
+            f.extend(tag("SELECT"));
+            f.extend(ready());
+            let mut bursts = 0usize;
+            for i in 0..ITER {
+                assert_eq!(read_p(&mut srv), format!("SELECT {i}"));
+                let (mut off, mut k) = (0usize, 0usize);
+                while off < f.len() {
+                    let step = 1 + (i * 7919 + k * 104_729) % (f.len() / 3);
+                    let end = (off + step).min(f.len());
+                    srv.write_all(&f[off..end]).unwrap();
+                    off = end;
+                    k += 1;
+                    if off < f.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(8 + ((i + k) % 5) as u64));
+                    }
+                }
+                bursts += k;
+            }
+            (srv, bursts)
+        });
+        for i in 0..ITER {
+            let rows = c.query(&format!("SELECT {i}")).unwrap().expect("rows");
+            assert_eq!(rows.rows.len(), ROWS, "statement {i}");
+            for (n, r) in rows.rows.iter().enumerate() {
+                assert_eq!(r[0].as_deref(), Some((n + 1).to_string().as_str()), "statement {i}, row {n}");
+            }
+        }
+        let (_srv, bursts) = h.join().unwrap();
+        crate::cancel::test_hook::SLICE.with(|h| h.set(None));
+        assert!(bursts >= 3 * ITER, "the answers must come in bursts: {bursts}");
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err(), "no cancel request may be sent");
+        assert!(!c.closed);
     }
 
     /// (#199 review) Dial, write and the EOF read of one cancel request share

@@ -29,10 +29,19 @@
 //! close can cut a running query; the only close under a query is the
 //! drain deadline of step 3.
 //!
-//! The deadlines work through `SO_RCVTIMEO` slices of at most 250 ms on the
-//! socket. A read that times out returned NO bytes, so the wrapper retries
-//! it and the stream position is never lost, also in the middle of a
-//! message and under TLS (SSL_read reports WANT_READ, see tls.rs).
+//! The deadlines work through read slices of at most 250 ms. A slice that
+//! ends gave NO bytes, so the wrapper retries it and the stream position is
+//! never lost, also in the middle of a message. How a slice ends depends on
+//! the platform (see [`Timed`]):
+//!
+//! - Unix: `SO_RCVTIMEO` on the socket. A recv that times out returns
+//!   EAGAIN and takes no byte (POSIX). Under TLS, SSL_read reports
+//!   WANT_READ (see tls.rs).
+//! - Windows: the driver never sets `SO_RCVTIMEO` on the query socket and
+//!   never lets a recv time out. After such a timeout Windows leaves the
+//!   socket state indeterminate, with a potential for data loss (Microsoft,
+//!   setsockopt). The read waits for readability with `WSAPoll` for the
+//!   slice, and calls recv only when a byte, EOF or an error is there.
 //!
 //! The crate is synchronous: a running call blocks its thread and cannot be
 //! dropped half-way like a future. Cancel from another thread with a
@@ -100,6 +109,11 @@ pub(crate) fn send_cancel(t: &CancelTarget, deadline: Duration) -> std::io::Resu
             return Err(std::io::Error::new(ErrorKind::TimedOut,
                 "the server did not close the cancel connection within the deadline"));
         }
+        // Windows: wait for readability, never a recv timeout (see SharedTcp).
+        // The data of this socket does not matter, but no recv is cut off.
+        #[cfg(windows)]
+        if !sock_ready(&s, left(end))? { continue; }
+        #[cfg(not(windows))]
         s.set_read_timeout(Some(left(end)))?;
         match s.read(&mut b) {
             Ok(0) => return Ok(()),
@@ -363,6 +377,14 @@ impl CancelHandle {
     }
 }
 
+/// The longest single read wait; the stress test makes it short, so that
+/// many bursts fall near a slice boundary in a short run.
+fn slice() -> Duration {
+    #[cfg(test)]
+    { if let Some(d) = test_hook::SLICE.with(|h| h.get()) { return d; } }
+    SLICE
+}
+
 /// (#1070) The wall-clock bound of a held cancel; a test makes it short.
 fn hold_max() -> Duration {
     #[cfg(test)]
@@ -405,8 +427,39 @@ fn poll_in(fd: std::os::raw::c_int, wait: Duration) -> std::io::Result<bool> {
     }
 }
 
+/// (review of PR #1127, S1) WSAPoll on one socket for input. True when a
+/// byte, EOF or an error waits within `wait`. It never reads a byte and
+/// never sets a socket option.
+#[cfg(windows)]
+fn wsa_poll_in(sock: usize, wait: Duration) -> std::io::Result<bool> {
+    #[repr(C)]
+    struct WsaPollFd { fd: usize, events: i16, revents: i16 }
+    #[link(name = "ws2_32")]
+    extern "system" { fn WSAPoll(fds: *mut WsaPollFd, nfds: u32, timeout: i32) -> i32; }
+    // POLLRDNORM: normal data, and also EOF or a reset (POLLHUP, POLLERR
+    // come in revents without a request).
+    const POLLRDNORM: i16 = 0x0100;
+    // Round up: a wait under 1 ms must wait, never spin with 0 ms.
+    let ms = wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+    let mut p = WsaPollFd { fd: sock, events: POLLRDNORM, revents: 0 };
+    // SAFETY: one valid WSAPOLLFD on the stack; WSAPoll writes only revents.
+    let n = unsafe { WSAPoll(&mut p, 1, ms) };
+    if n < 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(n > 0)
+}
+
+/// True when the socket has a byte, EOF or an error to read within `wait`.
+#[cfg(windows)]
+fn sock_ready(s: &TcpStream, wait: Duration) -> std::io::Result<bool> {
+    wsa_poll_in(std::os::windows::io::AsRawSocket::as_raw_socket(s) as usize, wait)
+}
+#[cfg(all(unix, test))]
+fn sock_ready(s: &TcpStream, wait: Duration) -> std::io::Result<bool> {
+    poll_in(std::os::unix::io::AsRawFd::as_raw_fd(s), wait)
+}
+
 /// Run one non-blocking look at the socket, then restore blocking mode.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn idle_look(set_nb: impl Fn(bool) -> std::io::Result<()>, look: impl Fn(&mut [u8]) -> std::io::Result<usize>)
     -> std::io::Result<bool> {
     set_nb(true)?;
@@ -420,13 +473,17 @@ fn idle_look(set_nb: impl Fn(bool) -> std::io::Result<()>, look: impl Fn(&mut [u
     }
 }
 
+/// A plain `TcpStream` control sets `SO_RCVTIMEO`. Not on Windows: there
+/// the control is [`SharedTcp`], so this impl does not exist and a Windows
+/// build cannot use a socket timeout for a slice by mistake.
+#[cfg(not(windows))]
 impl SockCtl for TcpStream {
     fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> { TcpStream::set_read_timeout(self, d) }
     #[cfg(unix)]
     fn ready(&self, wait: Duration) -> std::io::Result<bool> {
         poll_in(std::os::unix::io::AsRawFd::as_raw_fd(self), wait)
     }
-    /// Windows: a peek with a short read timeout, then the old timeout.
+    /// Other platforms: a peek with a short read timeout, then the old timeout.
     #[cfg(not(unix))]
     fn ready(&self, wait: Duration) -> std::io::Result<bool> {
         if wait.is_zero() { return idle_look(|nb| self.set_nonblocking(nb), |b| self.peek(b)).map(|ok| !ok); }
@@ -448,34 +505,75 @@ impl SockCtl for TcpStream {
 /// does not reach reads on the original handle (measured on Windows 11: the
 /// read ran to the end of the server's silence). So a clone cannot enforce
 /// the query timeout, the cancel drain or the handshake error deadline there.
-/// Both the reader and the control hold the same `Arc<TcpStream>` instead.
-/// The reads and the timeout calls come from the one thread of the call.
-#[cfg(windows)]
-pub(crate) struct SharedTcp(Arc<TcpStream>);
+/// Both the reader and the control hold the same `Arc` instead. The reads
+/// and the wait calls come from the one thread of the call.
+///
+/// (review of PR #1127, S1) No recv on this socket is ever cut off by a
+/// timeout. Microsoft documents for `SO_RCVTIMEO`: after a timeout "the
+/// socket state is indeterminate, and should not be used; TCP sockets in
+/// this state have a potential for data loss". So the control never sets
+/// `SO_RCVTIMEO`: it stores the wait of the next read. The read waits for
+/// readability (`WSAPoll`) for at most that wait. When the wait ends with no
+/// input, the read returns `TimedOut` and calls no recv. Else it calls recv,
+/// which returns at once (a byte, EOF or an error is there).
+///
+/// The Unix test build has this type too, over poll(2), so the Linux tests
+/// run the same design. The Unix product keeps the `try_clone` control:
+/// a Unix recv that times out takes no byte (POSIX), so it has no such risk.
+#[cfg(any(windows, all(unix, test)))]
+pub(crate) struct SharedTcp(Arc<SharedInner>);
 
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, test)))]
+struct SharedInner {
+    tcp: TcpStream,
+    /// The wait of each read; `None`: block until input (no wait limit).
+    wait: Mutex<Option<Duration>>,
+}
+
+#[cfg(any(windows, all(unix, test)))]
 impl SharedTcp {
     /// The reader and the control of one socket.
     pub(crate) fn pair(tcp: TcpStream) -> (SharedTcp, SharedTcp) {
-        let a = Arc::new(tcp);
+        let a = Arc::new(SharedInner { tcp, wait: Mutex::new(None) });
         (SharedTcp(a.clone()), SharedTcp(a))
     }
     /// Another control of the same handle (not a duplicate handle).
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn try_clone(&self) -> std::io::Result<SharedTcp> { Ok(SharedTcp(self.0.clone())) }
+    fn wait(&self) -> Option<Duration> { *self.0.wait.lock().unwrap_or_else(|p| p.into_inner()) }
+    /// The socket itself, for a test that reads its options.
+    #[cfg(test)]
+    pub(crate) fn socket(&self) -> &TcpStream { &self.0.tcp }
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, test)))]
 impl Read for SharedTcp {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { (&*self.0).read(buf) }
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(w) = self.wait() {
+            // No input within the wait: end the slice here, before any recv.
+            if !sock_ready(&self.0.tcp, w)? {
+                return Err(std::io::Error::new(ErrorKind::TimedOut, "no input within the read wait"));
+            }
+        }
+        (&self.0.tcp).read(buf)
+    }
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, test)))]
 impl Write for SharedTcp {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { (&*self.0).write(buf) }
-    fn flush(&mut self) -> std::io::Result<()> { (&*self.0).flush() }
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { (&self.0.tcp).write(buf) }
+    fn flush(&mut self) -> std::io::Result<()> { (&self.0.tcp).flush() }
 }
-#[cfg(windows)]
+#[cfg(any(windows, all(unix, test)))]
 impl SockCtl for SharedTcp {
-    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> { SockCtl::set_read_timeout(&*self.0, d) }
-    fn ready(&self, wait: Duration) -> std::io::Result<bool> { SockCtl::ready(&*self.0, wait) }
+    /// Stores the wait of the next reads. It never sets `SO_RCVTIMEO`.
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        // The same contract as TcpStream::set_read_timeout: zero is refused.
+        if d == Some(Duration::ZERO) {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, "a read wait of zero"));
+        }
+        *self.0.wait.lock().unwrap_or_else(|p| p.into_inner()) = d;
+        Ok(())
+    }
+    fn ready(&self, wait: Duration) -> std::io::Result<bool> { sock_ready(&self.0.tcp, wait) }
 }
 
 #[cfg(unix)]
@@ -698,7 +796,7 @@ impl TimerState {
             if let (Some(run), Some(target)) = (self.run.clone(), self.target) {
                 if let Some(id) = run.hold_for_timeout() { CancelHandle { target, run }.hold_timer(id); }
             }
-            self.set_timeout(Some(SLICE));
+            self.set_timeout(Some(slice()));
             return Ok(());
         }
         let end = match self.phase {
@@ -749,8 +847,8 @@ impl TimerState {
             Phase::Query(end) | Phase::Drain(end) => end,
         };
         let end = match self.idle_end { Some(i) => end.min(i), None => end };
-        let slice = end.saturating_duration_since(Instant::now()).min(SLICE).max(Duration::from_millis(1));
-        self.set_timeout(Some(slice));
+        let wait = end.saturating_duration_since(Instant::now()).min(slice()).max(Duration::from_millis(1));
+        self.set_timeout(Some(wait));
         Ok(())
     }
 
@@ -817,8 +915,20 @@ impl SharedTimer {
     pub(crate) fn borrow(&self) -> std::sync::MutexGuard<'_, TimerState> { self.borrow_mut() }
 }
 
-/// The query stream with deadlines: it retries a read that timed out (it
-/// returned no bytes, so nothing is lost) until the deadline of the phase.
+/// The query stream with deadlines. Before each read it sets the wait of
+/// the read slice (at most 250 ms, never past the deadline of the phase).
+/// A slice that ends with no input returns `WouldBlock` or `TimedOut`, and
+/// the stream retries the read until the deadline of the phase.
+///
+/// The guarantee: a slice that ends took NO byte from the stream, so the
+/// retry continues at the same position, also in the middle of a message.
+/// - Unix: the slice is `SO_RCVTIMEO`. A recv that times out returns
+///   EAGAIN and takes no byte (POSIX `recv`).
+/// - Windows: the inner stream is [`SharedTcp`]. The slice is a readability
+///   wait (`WSAPoll`); recv runs only when input is there, with no timeout,
+///   so no recv is ever cut off. `SO_RCVTIMEO` stays unset on the socket.
+/// - TLS (Unix only): SSL_read reports WANT_READ, and the TLS layer keeps
+///   a partial record (see tls.rs).
 pub(crate) struct Timed {
     pub(crate) inner: Box<dyn ReadWrite>,
     pub(crate) st: SharedTimer,
@@ -859,30 +969,6 @@ impl Write for Timed {
 
 /// (#1014) A test runs code at the moment the driver read 'Z' and before
 /// the call ended: the window of a late cancel.
-/// Windows only: the read timeout of the control must reach the reads of the
-/// reader. With a `try_clone` control it does not (see [`SharedTcp`]).
-#[cfg(all(test, windows))]
-mod windows_tests {
-    use super::*;
-
-    #[test]
-    fn control_timeout_reaches_the_reader_on_windows() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        let h = std::thread::spawn(move || {
-            let (_s, _) = l.accept().unwrap();
-            std::thread::sleep(Duration::from_secs(3));    // silent: sends nothing
-        });
-        let (mut reader, ctl) = SharedTcp::pair(TcpStream::connect(("127.0.0.1", port)).unwrap());
-        ctl.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-        let t = Instant::now();
-        let e = reader.read(&mut [0u8; 1]).unwrap_err();
-        assert!(matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{e:?}");
-        assert!(t.elapsed() < Duration::from_secs(2), "the timeout did not reach the read: {:?}", t.elapsed());
-        h.join().unwrap();
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_hook {
     use std::cell::RefCell;
@@ -890,5 +976,77 @@ pub(crate) mod test_hook {
     // (#1070) A short wall-clock bound of a held cancel, for one test.
     // It is per thread: the thread that starts the hold reads it.
     thread_local! { pub static HOLD_MAX: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) }; }
+    // (review of PR #1127, S2) A short read slice, for the stress test. It is
+    // per thread: the thread that reads the connection reads it.
+    thread_local! { pub static SLICE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) }; }
     pub fn fire() { AFTER_READY.with(|h| if let Some(f) = h.borrow_mut().take() { f() }); }
+}
+
+/// (review of PR #1127, S1) The shared reader and control of one socket:
+/// the wait of the control reaches the reads of the reader, and the socket
+/// never gets a receive timeout. The tests run on Windows and on Unix.
+#[cfg(all(test, any(unix, windows)))]
+mod shared_tcp_tests {
+    use super::*;
+
+    fn loopback() -> (TcpStream, SharedTcp, SharedTcp) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cli = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        let (reader, ctl) = SharedTcp::pair(cli);
+        (srv, reader, ctl)
+    }
+
+    /// The wait ends the read before any recv. A recv with no timeout would
+    /// block for the 3 s of silence, so the time proves that no recv ran.
+    /// SO_RCVTIMEO stays unset: no recv on the socket can time out.
+    #[test]
+    fn control_wait_reaches_the_reader_without_a_recv_timeout() {
+        let (srv, mut reader, ctl) = loopback();
+        let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_secs(3)); drop(srv); });
+        ctl.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let t = Instant::now();
+        let e = reader.read(&mut [0u8; 1]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut, "{e:?}");
+        assert!(t.elapsed() < Duration::from_secs(2), "the wait did not reach the read: {:?}", t.elapsed());
+        assert!(t.elapsed() >= Duration::from_millis(250), "the read ended before the wait: {:?}", t.elapsed());
+        assert_eq!(reader.socket().read_timeout().unwrap(), None, "SO_RCVTIMEO must stay unset");
+        assert!(ctl.set_read_timeout(Some(Duration::ZERO)).is_err(), "zero is refused, as TcpStream does");
+        h.join().unwrap();
+    }
+
+    /// After waits that ended with no input, the next bytes arrive whole and
+    /// in order; a wait of None blocks until the input comes.
+    #[test]
+    fn bytes_after_ended_waits_are_intact() {
+        let (mut srv, mut reader, ctl) = loopback();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            srv.write_all(b"abc").unwrap();
+            std::thread::sleep(Duration::from_millis(120));
+            srv.write_all(b"def").unwrap();
+            srv
+        });
+        ctl.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let (mut got, mut ended) = (Vec::new(), 0);
+        while got.len() < 3 {
+            let mut b = [0u8; 16];
+            match reader.read(&mut b) {
+                Ok(n) => got.extend_from_slice(&b[..n]),
+                Err(e) if e.kind() == ErrorKind::TimedOut => ended += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(ended > 0, "the test must see waits that ended");
+        ctl.set_read_timeout(None).unwrap();
+        while got.len() < 6 {
+            let mut b = [0u8; 16];
+            let n = reader.read(&mut b).unwrap();
+            assert!(n > 0, "EOF before the end of the data");
+            got.extend_from_slice(&b[..n]);
+        }
+        assert_eq!(got, b"abcdef");
+        let _srv = h.join().unwrap();
+        assert!(ctl.ready(Duration::ZERO).is_ok_and(|r| !r), "nothing more to read");
+    }
 }
