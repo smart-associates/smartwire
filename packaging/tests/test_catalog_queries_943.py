@@ -356,6 +356,17 @@ def test_render_view_guard_refuses_a_view_that_is_not_plain(doc, objtype):
         cq.render_ddl(doc, "view", V112, {"schema": "ADMIN", "view": "M"}, lambda k, p: [row])
 
 
+@pytest.mark.parametrize("spec, text", [(":literal", "a literal"), (":ident", "an identifier")])
+def test_render_refuses_a_null_in_a_literal_or_identifier_placeholder(doc, spec, text):
+    # A NULL must never become the text 'None' in DDL. A rule that can meet a NULL uses if_set.
+    rule = next(o for o in doc["ddl"]["objects"] if o["object"] == "view")
+    del rule["clauses"]["comment"]["if_set"]
+    rule["clauses"]["comment"]["template"] = "COMMENT ON VIEW {schema:ident} IS {description%s}" % spec
+    row = {"schema": "ADMIN", "viewname": "V", "description": None, "objtype": "VIEW", "definition": "SELECT 1;"}
+    with pytest.raises(cq.CatalogError, match="description' is NULL and cannot be " + text):
+        cq.render_ddl(doc, "view", V72, {"schema": "ADMIN", "view": "V"}, lambda k, p: [row])
+
+
 def test_render_procedure(doc):
     row = {"schema": "ADMIN", "procedure": "P", "arguments": "()", "returns": "INTEGER", "varargs": True,
            "executedasowner": True, "description": "", "proceduresource": "\nBEGIN\n RETURN 1;\nEND;\n"}

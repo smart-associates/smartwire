@@ -353,6 +353,20 @@ async def t_ddl_guards(conn, nps):
                  "a sequence of an unknown type", "DATATYPE")
 
 
+def t_a_null_literal_or_identifier_is_an_error():
+    # A NULL in {field:literal} or {field:ident} must never become the text
+    # 'None' or an empty literal in DDL.
+    for spec, text in ((":literal", "a literal"), (":ident", "an identifier")):
+        try:
+            catalog._format("IS {description%s}" % spec, lambda name: None)
+        except catalog.CatalogError as e:
+            check("description' is NULL and cannot be " + text in str(e), "the error names the field: " + str(e))
+        else:
+            check(False, "a NULL in " + spec + " raised no error")
+    check(catalog._format("IS {description}", lambda name: None) == "IS ",
+          "a NULL in a raw placeholder stays empty (if_set leaves the clause out)")
+
+
 def t_the_file():
     here = os.path.join(HERE, os.pardir, "smartwire_async")
     with open(os.path.join(here, "catalog-queries.json"), "rb") as f:
@@ -415,6 +429,8 @@ def t_the_file():
 
 async def amain():
     t_the_file()
+    t_a_null_literal_or_identifier_is_an_error()
+    print("  ok t_a_null_literal_or_identifier_is_an_error")
     for t in (t_lists_give_the_recorded_rows, t_ddl_is_the_text_of_the_gate_reader,
               t_values_and_identifiers_are_safe, t_a_failed_read_raises, t_ddl_guards):
         await with_conn(t)

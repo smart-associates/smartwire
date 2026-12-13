@@ -204,6 +204,11 @@ def _passes(spec, get):
 def _fmt(template, lookup):
     def sub(m):
         v = lookup(m.group(1))
+        if v is None and m.group(2) is not None:
+            # A NULL must never become the text 'None' (or an empty text) in DDL: a rule that can meet a NULL
+            # uses if_set, so the clause is left out.
+            raise CatalogError("DDL field %r is NULL and cannot be %s" % (
+                m.group(1), "an identifier" if m.group(2) == "ident" else "a literal"))
         if m.group(2) == "ident":
             return quote_ident(v)
         if m.group(2) == "literal":

@@ -511,6 +511,20 @@ def test_ddl_guards():
         mat.rows("view", schema=S, view="I944_V")[0]["objtype"] = objtype
         expect(E, lambda: catalog.ddl(mat, "view", "I944_V", S),
                "not rendered as CREATE VIEW")
+    # A NULL in a {field:literal} or {field:ident} placeholder is an error:
+    # never the text 'None', never an empty literal.
+    for spec, text in ((":literal", "a literal"), (":ident", "an identifier")):
+        doc = copy.deepcopy(catalog.document())
+        rule = [o for o in doc["ddl"]["objects"] if o["object"] == "view"][0]
+        del rule["clauses"]["comment"]["if_set"]
+        rule["clauses"]["comment"]["template"] = (
+            "COMMENT ON VIEW {schema:ident} IS {description%s}" % spec)
+        nul = ReplayConnection(doc=doc)
+        nul.rows("view", schema=S, view="I944_V")[0]["description"] = None
+        expect(E, lambda: catalog._render(
+            doc, "view", VERSION, dict(schema=S, view="I944_V"),
+            lambda key, p: catalog._fetch(nul, doc, key, VERSION, p)),
+            "description' is NULL and cannot be " + text)
     expect(E, lambda: catalog.ddl(c, "index", "X", S), "no active row")
     expect(E, lambda: catalog.ddl(c, None, "X", S))
     expect(E, lambda: catalog.ddl(c, "procedure", "I944_P", S), "arguments")
