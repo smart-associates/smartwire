@@ -1024,6 +1024,28 @@ async def test_plain_dotted_name_is_refused_before_any_statement(env):
           "a quoted \"a.b\" loads")
 
 
+async def test_windows_paths_rules(env):
+    # Review of PR #1118 (all drivers): no \\?\ verbatim prefix in the SQL
+    # path; a refused server write goes to the platform null sink.
+    sp = load._sql_path
+    assert sp("\\\\?\\C:\\Temp\\smartwire-load-1\\rows.txt") == \
+        "C:\\Temp\\smartwire-load-1\\rows.txt"
+    assert sp("\\\\?\\UNC\\srv\\share\\w\\rows.txt") == "\\\\srv\\share\\w\\rows.txt"
+    assert sp("C:\\a\\rows.txt") == "C:\\a\\rows.txt" and sp("/tmp/w/rows.txt") == "/tmp/w/rows.txt"
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_W", [("I", "INTEGER")])
+    await load.load_rows(c, "ICX_W", [(1,)])
+    assert "\\\\?\\" not in nps.inserts[-1], nps.inserts[-1]
+    pkg = os.path.join(HERE, "..", "smartwire_async")
+    for name in sorted(os.listdir(pkg)):
+        if name.endswith(".py"):
+            with open(os.path.join(pkg, name), encoding="utf-8") as f:
+                assert "/dev/null" not in f.read(), \
+                    "%s names /dev/null; use os.devnull" % name
+    print("ok   Windows paths: no \\\\?\\ prefix in the SQL; os.devnull, "
+          "never /dev/null")
+
+
 async def test_duplicate_column_names_are_refused_before_the_file(env):
     nps, c = await env.conn()
     nps.add_table("ADMIN", "ICX_D", [("A", "INTEGER"), ("B", "INTEGER")])
