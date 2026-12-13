@@ -858,6 +858,17 @@ export class Connection {
     return { served: e?.served ?? false, refused: e?.refused };
   }
 
+  /**
+   * @internal The driver cannot trust what a statement of the open
+   * transaction did (for example, a load that the server answered with
+   * success, but that failed a check of the driver after the INSERT). Only
+   * ROLLBACK can run after this, and commit() rolls back and throws, so the
+   * rows of that statement are never committed.
+   */
+  failTransaction(): void {
+    if (this.inTx) this.txFailed = true;
+  }
+
   /** @internal What executeBatch needs. */
   batchEnv(): { localDataDir: string | undefined; log: Logger; closeNow(): void } {
     return { localDataDir: this.extOpts.localDataDir, log: this.log, closeNow: () => this.abandon() };
@@ -1906,7 +1917,13 @@ export class Connection {
               const also = ext.refused !== undefined ? `; also: ${ext.refused}` : "";
               throw new SmartWireError(`external table load failed: ${ext.loadError}${also}; the server sent no error`, { results: out });
             }
-            if (ext.refused !== undefined) throw new SmartWireError(ext.refused, { results: out });
+            if (ext.refused !== undefined) {
+              // The server can have ended the statement with success (for
+              // example, it inserted the rows of a load). The driver refused a
+              // part of the exchange, so that work must never be committed.
+              if (this.inTx) this.txFailed = true;
+              throw new SmartWireError(ext.refused, { results: out });
+            }
             if (serverAbort) {
               // #477: an abort with no 'E' must never read as a success.
               if (this.inTx) this.txFailed = true;

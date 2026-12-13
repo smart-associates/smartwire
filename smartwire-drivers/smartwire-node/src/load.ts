@@ -746,7 +746,7 @@ function describeBad(bad: LoadBadRow[]): string {
  * the INSERT already ran there: the text names rollback(), never "nothing
  * is loaded".
  */
-const kept = (ownTx: boolean): string => (ownTx ? "; the load is rolled back" : "; the INSERT ran in your open transaction: call rollback()");
+const kept = (ownTx: boolean): string => (ownTx ? "; the load is rolled back" : "; the INSERT ran in your open transaction, and the driver marked it failed: call rollback() (commit() rolls back and throws)");
 
 interface Plan {
   label: string;
@@ -944,9 +944,22 @@ async function execute(conn: LoadHost, doc: LoadDoc, version: number[], p: Plan,
       created = true;
     }
     if (sent === 0) return;
+    c.expectLoad(data);
+    try {
+      await insert(c);
+    } catch (e) {
+      // The INSERT was sent. When a check of the driver fails after it, the
+      // server can still hold the rows in the open transaction. Mark that
+      // transaction failed: commit() then rolls back and throws, so the
+      // rows of a failed load are never committed (also in the caller's
+      // transaction and in a transaction() block of the caller).
+      c.failTransaction();
+      throw e;
+    }
+  };
+  const insert = async (c: LoadHost): Promise<void> => {
     let res: Result | undefined;
     let failure: unknown;
-    c.expectLoad(data);
     try {
       res = await c.query(insertSql, undefined, options);
     } catch (e) {

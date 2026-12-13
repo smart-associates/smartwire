@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { after, afterEach, describe, it } from "node:test";
-import { BadRowsError, Catalog, CatalogError, CatalogNotFoundError, connect, LoadError, loadCsv, loadRows, SmartWireError, type Connection } from "../src/index";
+import { BadRowsError, Catalog, CatalogError, CatalogNotFoundError, connect, LoadError, loadCsv, loadRows, SmartWireError, TransactionRolledBackError, type Connection } from "../src/index";
 import { loadHooks, parseBulkLoad, shippedBulkLoadPath, valueKind } from "../src/load";
 import { guardPath, sqlPath } from "../src/exttab";
 import { C, E, FakeNps, T, target, Z } from "./fakenps";
@@ -197,15 +197,15 @@ describe("B2: loadRows", () => {
     assert.equal(srv.has("ADMIN", "ICX_TX"), false);
   });
 
-  it("in the caller's transaction a created table does not stay: DROP after a client failure, rollback() after a server error", async () => {
+  it("in the caller's transaction a created table does not stay: the transaction is failed after a client failure or a server error", async () => {
     const { srv, c } = await conn((s) => { s.readFile = false; });
     await c.begin();
     const err = await rejects(loadRows(c, "ICX_TX", [[1]], { columns: ["I"] }), LoadError, /did not read the client file/);
-    assert.match(err.message, /INSERT ran in your open transaction: call rollback\(\)/);
-    assert.equal(srv.has("ADMIN", "ICX_TX"), false);
-    assert.match(srv.sent.at(-1) as string, /^DROP TABLE "ADMIN"."ICX_TX"$/);
+    assert.match(err.message, /INSERT ran in your open transaction, and the driver marked it failed: call rollback\(\)/);
+    assert.ok(c.transactionFailed, "a failed load must fail the caller's transaction");
     assert.equal(words(srv).includes("COMMIT"), false);
-    await c.rollback();
+    await rejects(c.commit(), TransactionRolledBackError);
+    assert.equal(srv.has("ADMIN", "ICX_TX"), false);
     const b = await conn();
     await b.c.begin();
     await rejects(loadRows(b.c, "ICX_TX2", [[1, "toolong"]], { columns: [["I", "INTEGER"], ["T", "VARCHAR(1)"]] }), BadRowsError);
@@ -214,6 +214,69 @@ describe("B2: loadRows", () => {
     assert.ok(warnings.some((w) => /rollback\(\) removes the table/.test(w)));
     await b.c.rollback();
     assert.equal(b.srv.has("ADMIN", "ICX_TX2"), false);
+  });
+
+  // Review of #1114 (S1): a check of the driver that fails AFTER the server
+  // inserted the rows must never let the caller commit those rows.
+  it("a refused log file in the caller's transaction: commit() rolls back and no row is stored", async () => {
+    const other = tmp();
+    const { srv, c } = await conn((s) => {
+      s.logDirOverride = other;
+      s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"], ["T", "VARCHAR(1)"]]);
+    });
+    await c.begin();
+    await rejects(loadRows(c, "ICX_E", [[1, "a"], [2, "toolong"]], { maxErrors: 1 }), LoadError, /outside the work directory/);
+    assert.ok(c.transactionFailed);
+    await rejects(c.commit(), TransactionRolledBackError);
+    assert.equal(words(srv).includes("COMMIT"), false, "COMMIT was sent after a failed load");
+    assert.deepEqual(srv.data("ADMIN", "ICX_E"), [], "the rows of the failed load were committed");
+    assert.equal(c.inTransaction, false);
+    await c.query("SELECT 1");
+  });
+
+  it("more rows dropped than maxErrors in the caller's transaction: commit() rolls back and no row is stored", async () => {
+    const { srv, c } = await conn((s) => {
+      s.honourMaxErrors = false;
+      s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"], ["T", "VARCHAR(1)"]]);
+    });
+    await c.begin();
+    await rejects(loadRows(c, "ICX_E", [[1, "a"], [2, "toolong"]]), BadRowsError, /inserted 1 of 2/);
+    await rejects(c.commit(), TransactionRolledBackError);
+    assert.equal(words(srv).includes("COMMIT"), false);
+    assert.deepEqual(srv.data("ADMIN", "ICX_E"), []);
+  });
+
+  it("a count above the rows sent inside a transaction() block that catches the error: the block end rolls back", async () => {
+    const { srv, c } = await conn((s) => {
+      s.extraCount = 1;
+      s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"]]);
+    });
+    await rejects(c.transaction(async (t) => {
+      await rejects(loadRows(t, "ICX_E", [[1], [2]]), LoadError, /inserted 3 rows, but 2 were sent/);
+    }), TransactionRolledBackError);
+    assert.equal(words(srv).includes("COMMIT"), false);
+    assert.deepEqual(srv.data("ADMIN", "ICX_E"), []);
+    assert.equal(c.inTransaction, false);
+  });
+
+  it("a refused exchange of the caller's own external-table statement fails the open transaction", async () => {
+    // Not a load of the helper: the connection itself marks the transaction
+    // failed when it refuses a part of the exchange (connection.ts).
+    const root = tmp();
+    const other = tmp();
+    const { srv, c } = await conn((s) => {
+      s.unloadInstead = path.join(other, "evil.txt");
+      s.addTable("ADMIN", "ICX_E", [["I", "INTEGER"]]);
+    }, { localDataDir: root });
+    await c.begin();
+    const file = path.join(root, "in.txt");
+    fs.writeFileSync(file, "1\n");
+    const sql = `INSERT INTO "ADMIN"."ICX_E" ("I") SELECT * FROM EXTERNAL '${file}' ("I" INTEGER) USING (REMOTESOURCE 'odbc' MAXERRORS 1 LOGDIR '${root}')`;
+    await assert.rejects(c.query(sql), /refused/);
+    assert.deepEqual(fs.readdirSync(other), [], "the refused unload wrote a file");
+    assert.ok(c.transactionFailed, "a refused exchange must fail the open transaction");
+    await rejects(c.commit(), TransactionRolledBackError);
+    assert.equal(words(srv).includes("COMMIT"), false);
   });
 
   it("an aborted transaction of the caller is refused before any statement", async () => {
