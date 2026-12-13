@@ -118,6 +118,14 @@ pub fn changes_session(sql: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// (#944 hardening) A nested block comment is one comment.
+    #[test]
+    fn block_comments_nest_944() {
+        use super::changes_session;
+        assert!(!changes_session("/* a /* b */ SET x = 1 */ SELECT 1"));
+        assert!(changes_session("/* a /* b */ c */ SET x = 1"));
+        assert!(changes_session("/* a /* b */ SELECT 1"), "no end: fail closed");
+    }
     use super::*;
 
     /// (#1014) The allowlist fails closed: every statement that is not on

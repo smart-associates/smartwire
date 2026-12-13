@@ -4165,6 +4165,28 @@ mod tests {
         assert!(render_params("SELECT 1 -- ?", &one).is_err());
         assert!(render_params("SELECT ?, ?", &one).is_err());
     }
+    /// (#944 hardening) NPS block comments nest. Every scanner must see
+    /// `/* a /* b */ ; SET DATESTYLE x */` as ONE comment: the first `*/`
+    /// closes only the inner one. A scanner that stops there reads the rest
+    /// as SQL code.
+    #[test]
+    fn block_comments_nest_in_every_scanner_944() {
+        let nested = "/* a /* b */ ; SET DATESTYLE SQL; COMMIT */ ";
+        assert!(!has_statement_separator(&format!("SELECT 1 {nested}")));
+        assert!(has_statement_separator(&format!("SELECT 1 {nested}; SELECT 2")));
+        assert!(!sets_datestyle(&format!("{nested}SELECT 1")));
+        assert!(sets_datestyle(&format!("{nested}SET DATESTYLE SQL")));
+        assert!(first_keyword_is(&format!("{nested}COMMIT"), "COMMIT"));
+        assert!(!first_keyword_is(&format!("{nested}SELECT 1"), "SET"));
+        assert!(is_single_commit(&format!("{nested}COMMIT")));
+        assert!(!is_single_commit(&format!("{nested}COMMIT; SELECT 1")));
+        // An unterminated nested comment has no end.
+        assert!(!is_single_commit("/* a /* b */ COMMIT"));
+        assert!(!first_keyword_is("/* a /* b */ COMMIT", "COMMIT"));
+        let one = [Value::Text("x".into())];
+        assert_eq!(render_params(&format!("SELECT ? {nested}"), &one).unwrap(), format!("SELECT 'x' {nested}"));
+        assert!(render_params("SELECT ? /* a /* b */", &one).is_err());
+    }
     #[test]
     fn julian_roundtrip() {
         let jd = date2j(2026, 7, 22);
