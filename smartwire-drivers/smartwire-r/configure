@@ -17,6 +17,9 @@
 #   SMARTWIRE_R_WITHOUT_KERBEROS=1  build without Kerberos
 #   SMARTWIRE_R_REQUIRE_TLS=1       stop when TLS cannot be built
 #   SMARTWIRE_R_REQUIRE_KERBEROS=1  stop when Kerberos cannot be built
+#   SMARTWIRE_R_OPENSSL_DIRS        the folders to search for OpenSSL when
+#                                   pkg-config does not know it (default:
+#                                   /opt/R/<arch>, then the Homebrew folders)
 #
 # Windows: configure.win runs this script with SMARTWIRE_R_WINDOWS=1. Then
 # OpenSSL is the static library of Rtools (pkg-config --static), the
@@ -59,6 +62,20 @@ static_only() {
   return 0
 }
 
+# static_libs <pkg-config> <plain flags>: the static flags of openssl, or
+# the plain flags when pkg-config --static fails or prints nothing (a .pc
+# file whose Requires.private names a package that is not installed). Then
+# the link test decides, and its NOTE names the flags that it used. An
+# empty result would make the link test fail and lose TLS for no reason.
+static_libs() {
+  if out=$("$1" --static --libs openssl 2>"$tmp/pc.log") && [ -n "$out" ]; then
+    echo "$out"
+  else
+    echo "smartwire configure: pkg-config --static --libs openssl failed; using: $2" >&2
+    echo "$2"
+  fi
+}
+
 PKG_CPPFLAGS=""
 PKG_LIBS=""
 
@@ -73,8 +90,12 @@ if [ -z "${SMARTWIRE_R_WITHOUT_TLS}" ]; then
     if [ -z "$ssl_static" ] && static_only "$(pkg-config --variable=libdir libssl 2>/dev/null)"; then
       ssl_static="--static"
     fi
-    # shellcheck disable=SC2086
-    ssl_cflags=$(pkg-config --cflags openssl); ssl_libs=$(pkg-config $ssl_static --libs openssl)
+    # pkgconf also fails --cflags when a Requires.private is missing: then
+    # the include folder of the .pc file is enough.
+    ssl_cflags=$(pkg-config --cflags openssl 2>/dev/null) ||
+      ssl_cflags="-I$(pkg-config --variable=includedir openssl)"
+    ssl_libs=$(pkg-config --libs openssl)
+    [ -n "$ssl_static" ] && ssl_libs=$(static_libs pkg-config "$ssl_libs")
   elif [ "$windows" = yes ]; then
     ssl_cflags=""; ssl_libs="-lssl -lcrypto -lz -lws2_32 -lgdi32 -lcrypt32"
   else
@@ -83,14 +104,16 @@ if [ -z "${SMARTWIRE_R_WITHOUT_TLS}" ]; then
     # Only the folder of this architecture: an arm64 R cannot link x86_64
     # libraries, and the reverse.
     arch=$(uname -m)
-    for d in "/opt/R/$arch" /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl /usr/local/opt/openssl; do
+    dirs="/opt/R/$arch /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3 /opt/homebrew/opt/openssl /usr/local/opt/openssl"
+    for d in ${SMARTWIRE_R_OPENSSL_DIRS:-$dirs}; do
       if [ -f "$d/include/openssl/ssl.h" ]; then
         ssl_cflags="-I$d/include"; ssl_libs="-L$d/lib -lssl -lcrypto"
         if command -v pkg-config >/dev/null 2>&1; then pc=pkg-config
         elif [ -x "$d/bin/pkg-config" ]; then pc="$d/bin/pkg-config"
         else pc=""; fi
         if static_only "$d/lib" && [ -f "$d/lib/pkgconfig/openssl.pc" ] && [ -n "$pc" ]; then
-          ssl_libs=$(PKG_CONFIG_PATH="$d/lib/pkgconfig" "$pc" --static --libs openssl)
+          ssl_libs=$(PKG_CONFIG_PATH="$d/lib/pkgconfig"; export PKG_CONFIG_PATH
+                     static_libs "$pc" "$ssl_libs")
         fi
         break
       fi

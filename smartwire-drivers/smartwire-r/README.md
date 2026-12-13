@@ -54,6 +54,7 @@ unsecured session needs no system library.
 | `KRB5_CFLAGS`, `KRB5_LIBS` | Replace the detection of the GSS-API library. |
 | `SMARTWIRE_R_WITHOUT_TLS=1`, `SMARTWIRE_R_WITHOUT_KERBEROS=1` | Build without the feature. |
 | `SMARTWIRE_R_REQUIRE_TLS=1`, `SMARTWIRE_R_REQUIRE_KERBEROS=1` | Stop the install when the feature cannot be built. Use these in an automated build that must have the feature. |
+| `SMARTWIRE_R_OPENSSL_DIRS` | The folders that configure searches for OpenSSL when pkg-config does not know it. The default is `/opt/R/<arch>` (the CRAN macOS toolchain), then the Homebrew folders. |
 
 On Windows (`configure.win`) the package links the static OpenSSL of Rtools
 (Rtools 4.5 or later), so TLS works there too. The transport uses Winsock.

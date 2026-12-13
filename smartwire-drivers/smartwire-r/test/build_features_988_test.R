@@ -157,35 +157,51 @@ cat("ok windows_tls_rules_in_source\n")
 # 8. (PR #1105) An OpenSSL folder with static libraries only: configure must
 #    ask pkg-config for the static flags, so that Libs.private (-lz here)
 #    reaches the link. A folder with a shared libssl gets the plain flags.
-#    The libraries here are empty, so the link test fails; the NOTE then
-#    names the flags that it tried.
+#    When pkg-config --static fails (a Requires.private that is not
+#    installed), configure keeps the plain flags: an empty result would lose
+#    TLS. Each case runs twice: through pkg-config, and through the folder
+#    scan of macOS (SMARTWIRE_R_OPENSSL_DIRS, with no .pc file on the
+#    pkg-config path). The libraries here are empty, so the link test
+#    fails; the NOTE then names the flags that it tried.
 if (nzchar(Sys.which("pkg-config"))) {
-  ssl_flags <- function(shared) {
-    p <- file.path(work, if (shared) "ssl_shared" else "ssl_static")
+  n_cfg <- 0L
+  ssl_flags <- function(kind, scan = FALSE) {
+    n_cfg <<- n_cfg + 1L
+    p <- file.path(work, paste0("ssl_", kind, "_", n_cfg))
     dir.create(file.path(p, "lib", "pkgconfig"), recursive = TRUE)
-    dir.create(file.path(p, "include"))
+    dir.create(file.path(p, "include", "openssl"), recursive = TRUE)
+    file.create(file.path(p, "include", "openssl", "ssl.h"))
     for (l in c("libssl", "libcrypto"))
       writeBin(charToRaw("!<arch>\n"), file.path(p, "lib", paste0(l, ".a")))
-    if (shared) file.create(file.path(p, "lib", "libssl.so"))
+    if (kind == "shared") file.create(file.path(p, "lib", "libssl.so"))
     pc <- function(name, extra) writeLines(c(paste0("prefix=", p), "libdir=${prefix}/lib",
       "includedir=${prefix}/include", paste0("Name: ", name), "Description: test",
       "Version: 3.0.0", extra), file.path(p, "lib", "pkgconfig", paste0(name, ".pc")))
     pc("openssl", "Requires: libssl libcrypto")
     pc("libssl", c("Requires.private: libcrypto", "Libs: -L${libdir} -lssl", "Cflags: -I${includedir}"))
-    pc("libcrypto", c("Libs: -L${libdir} -lcrypto", "Libs.private: -lz", "Cflags: -I${includedir}"))
-    d <- file.path(work, if (shared) "cfg_shared" else "cfg_static"); dir.create(d)
+    pc("libcrypto", c("Libs: -L${libdir} -lcrypto", "Libs.private: -lz", "Cflags: -I${includedir}",
+                      if (kind == "broken") "Requires.private: zlib-that-is-not-installed"))
+    d <- file.path(work, paste0("cfg_", n_cfg)); dir.create(d)
+    empty <- file.path(work, paste0("pc_empty_", n_cfg)); dir.create(empty)
     file.copy(file.path(here, c("configure", "src")), d, recursive = TRUE)
     owd <- setwd(d); on.exit(setwd(owd))
-    out <- suppressWarnings(system2("sh", "configure", stdout = TRUE, stderr = TRUE,
-      env = c(paste0("R_HOME=", R.home()), paste0("PKG_CONFIG_LIBDIR=", p, "/lib/pkgconfig"),
-              "PKG_CONFIG_PATH=", "SMARTWIRE_R_WITHOUT_KERBEROS=1")))
+    env <- c(paste0("R_HOME=", R.home()), "PKG_CONFIG_PATH=", "SMARTWIRE_R_WITHOUT_KERBEROS=1",
+             if (scan) c(paste0("PKG_CONFIG_LIBDIR=", empty), paste0("SMARTWIRE_R_OPENSSL_DIRS=", p))
+             else paste0("PKG_CONFIG_LIBDIR=", p, "/lib/pkgconfig"))
+    out <- suppressWarnings(system2("sh", "configure", stdout = TRUE, stderr = TRUE, env = env))
     l <- grep("OpenSSL flags:|The link test used:", out, value = TRUE)
     stopifnot(length(l) == 1L)
-    l
+    list(flags = l, plain = grepl(paste0("-L", p, "/lib -lssl -lcrypto"), l, fixed = TRUE),
+         inc = grepl(paste0("-I", p, "/include"), l, fixed = TRUE))
   }
-  stopifnot(grepl("-lz", ssl_flags(shared = FALSE), fixed = TRUE),
-            !grepl("-lz", ssl_flags(shared = TRUE), fixed = TRUE))
+  for (scan in c(FALSE, TRUE)) {
+    st <- ssl_flags("static", scan); sh <- ssl_flags("shared", scan); br <- ssl_flags("broken", scan)
+    stopifnot(grepl("-lz", st$flags, fixed = TRUE),
+              !grepl("-lz", sh$flags, fixed = TRUE), sh$plain,
+              br$plain, br$inc, !grepl("-lz", br$flags, fixed = TRUE))
+  }
   cat("ok static_only_openssl_gets_the_static_flags\n")
+  cat("ok failed_static_flags_keep_the_plain_flags\n")
 } else message("skip static_only_openssl: no pkg-config")
 
 cat("ALL BUILD TESTS PASSED\n")
