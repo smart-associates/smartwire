@@ -179,6 +179,11 @@ def _check_rule_keys(doc, path):
     def bad(what):
         return LoadRulesError("%s: %s; this driver does not implement it"
                               % (path, what))
+    def on(rows):
+        # RULE KEYS AND is_active (7.5 rule 11): the strict check applies
+        # to active rows. A row that is switched off may name a value that
+        # this driver does not implement yet.
+        return [r for r in rows if r.get("is_active")]
     csv = doc["csv_rules"]
     for key in csv:
         if key not in _CSV_KEYS:
@@ -224,24 +229,24 @@ def _check_rule_keys(doc, path):
                 isinstance(c, str) and len(c) == 1 for c in v):
             raise bad("escape_rules.%s is not a list of single characters"
                       % key)
-    for row in doc["column_encodings"]:
+    for row in on(doc["column_encodings"]):
         if row.get("encoding") not in _CODECS and \
                 row.get("encoding") != "binary":
             raise bad("column_encodings has the encoding %r (known: %s, "
                       "binary)" % (row.get("encoding"),
                                    ", ".join(sorted(_CODECS))))
-    for row in doc["float_text_rules"]:
+    for row in on(doc["float_text_rules"]):
         if row.get("form") not in _FLOAT_FORMS:
             raise bad("float_text_rules has the form %r (known: %s)"
                       % (row.get("form"), ", ".join(sorted(_FLOAT_FORMS))))
-    for row in doc["text_rules"]:
+    for row in on(doc["text_rules"]):
         if row.get("kind") not in _TEXT_CHECKS:
             raise bad("text_rules has the kind %r, which cannot come from "
                       "CSV text" % (row.get("kind"),))
-    for row in doc["value_refusals"]:
+    for row in on(doc["value_refusals"]):
         if not isinstance(row.get("ignore_case"), bool):
             raise bad("value_refusals.ignore_case is not true or false")
-    for row in doc["type_rules"]:
+    for row in on(doc["type_rules"]):
         for lim in row.get("limits") or ():
             if not isinstance(lim, dict) or lim.get("stat") not in _STATS or \
                     not set(lim) <= {"stat", "min", "max"}:
@@ -252,7 +257,7 @@ def _check_rule_keys(doc, path):
             if name not in _STATS:
                 raise bad("type_rules has the template placeholder {%s}"
                           % name)
-    for row in doc["using_options"]:
+    for row in on(doc["using_options"]):
         for name in _PLACEHOLDER_RE.findall(str(row.get("value", ""))):
             if name not in _OPTION_PLACEHOLDERS:
                 raise bad("using_options has the placeholder {%s}" % name)
@@ -974,8 +979,10 @@ def _describe_bad(bad, reasons=False):
     INFO line and out of an exception message. reasons=True gives the full
     reason, for a DEBUG line only; the caller has it in bad_rows."""
     def tail(b):
-        text = b["reason"] if reasons else core._bad_row_error_class(b["reason"])
-        return ": " + text if text else ""
+        # SERVER REASON CLASS (7.5 rule 8): no part of the reason, not even
+        # a letters-only prefix, goes into a message. A letters-only prefix
+        # still leaks a letters-only field value such as a name.
+        return ": " + b["reason"] if reasons else " refused by the server"
     shown = "; ".join(
         "row %d%s (column %s, %s)%s" % (
             b["row"], " line %d" % b["line"] if "line" in b else "",
@@ -1147,6 +1154,7 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
     # autocommit off it runs in the caller's transaction and never commits.
     own_tx = bool(conn.autocommit)
     created = False
+    insert_sent = False
     bad = []
     try:
         with conn.transaction() if own_tx else contextlib.nullcontext():
@@ -1159,6 +1167,7 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
                     inserted = 0
                 else:
                     _set_expected(conn, data)
+                    insert_sent = True
                     try:
                         cur.execute(insert_sql)
                     except core.DatabaseError as exc:
@@ -1211,6 +1220,14 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
             finally:
                 cur.close()
     except BaseException:
+        if insert_sent and not own_tx and getattr(conn, "_sock", None):
+            # FAILED LOAD IN CALLER TX (7.5 rule 18): the server's INSERT
+            # may have run in the caller's open transaction, and the driver
+            # fails the load (log outside the work dir, MAXERRORS ignored,
+            # file never read, count above rows sent). The transaction must
+            # not commit those rows by accident: only ROLLBACK may end it.
+            conn.in_transaction = True
+            conn._tx_failed = True
         if created and not own_tx:
             _drop_created(conn, _statement(doc, "drop_table", version,
                                            {"table": qualified}),

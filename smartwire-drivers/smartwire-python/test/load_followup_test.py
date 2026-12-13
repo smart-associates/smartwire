@@ -544,7 +544,7 @@ def test_bad_rows_error_message_holds_no_field_value():
                       [(1,), ("secretvalue",)])
     text = str(exc)
     assert "secretvalue" not in text, text
-    assert "row 2 (column ID, INTEGER): bad integer" in text, text
+    assert "row 2 (column ID, INTEGER) refused by the server" in text, text
     assert "secretvalue" in exc.bad_rows[0]["reason"], exc.bad_rows
     # The same for a CSV load (the line is named too).
     tmp, path = bl._csv("id\n1\nsecretvalue\n")
@@ -554,7 +554,7 @@ def test_bad_rows_error_message_holds_no_field_value():
     finally:
         bl.shutil.rmtree(tmp)
     assert "secretvalue" not in str(exc), str(exc)
-    assert "row 2 line 3 (column ID, INTEGER): bad integer" in str(exc), exc
+    assert "row 2 line 3 (column ID, INTEGER) refused by the server" in str(exc), exc
     print("ok   EXCEPTION PRIVACY: BadRowsError names row, column and class")
 
 
@@ -611,7 +611,7 @@ def test_executemany_bulk_error_holds_no_field_value():
     sets[4] = (13,)
     exc = _raises(core.DataError, c.cursor().executemany, em.SQL, sets)
     text = str(exc)
-    assert '"13"' not in text and "set 5 (column 1, INT4): bad integer" \
+    assert '"13"' not in text and "set 5 (column 1, INT4) refused by the server" \
         in text, text
     assert exc.bad_rows == [{"row": 5, "column": 1, "type": "INT4",
                              "reason": 'bad integer, "13"[\\n]'}], \

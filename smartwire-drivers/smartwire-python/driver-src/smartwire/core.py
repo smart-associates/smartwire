@@ -2079,10 +2079,8 @@ class Cursor():
             # can quote the field content; the message holds its error
             # class only. The full reason is in exc.bad_rows.
             shown = "; ".join(
-                "set %d (column %d, %s)%s" % (
-                    b[0], b[1], b[2],
-                    ": " + _bad_row_error_class(b[3])
-                    if _bad_row_error_class(b[3]) else "")
+                "set %d (column %d, %s) refused by the server" % (
+                    b[0], b[1], b[2])
                 for b in bad[:10])
             more = "" if len(bad) <= 10 else "; and %d more" % (len(bad) - 10)
             text = ("executemany: %d of %d parameter sets failed: %s%s"
@@ -2993,6 +2991,16 @@ def _unload_unlink(path, **kw):
     os.unlink(path, **kw)
 
 
+def _same_file(a, b):
+    """WINDOWS SAME FILE (7.5 rule 13): True only when two stat results
+    name one file. The device of the two names is always compared. An inode
+    (file index) of 0 proves nothing, so it never counts as the same file:
+    the caller then refuses the file instead of trusting it."""
+    if a.st_ino == 0 or b.st_ino == 0:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def _created_unload(name, fh, st):
     """#862: the record of an unload file that this statement created:
     (name, file, fstat, parent directory fd or None). The parent fd is
@@ -3008,7 +3016,7 @@ def _created_unload(name, fh, st):
                           | getattr(os, "O_CLOEXEC", 0))
             now = os.stat(os.path.basename(name), dir_fd=dfd,
                           follow_symlinks=False)
-            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            if not _same_file(now, st):
                 os.close(dfd)
                 dfd = None
         except OSError:
@@ -5841,6 +5849,18 @@ class Connection():
         code = self._read(1)
         self._pos_known = False
         self._read(4)
+        if code == b"x":
+            # DRAIN TYPES (CATALOG-AND-LOAD.md 7.5 rule 14): the parser
+            # abort of an external table has one 4-byte field. A drain that
+            # stopped here closed the socket under the answer, and NPS 7.2
+            # restarts (#188).
+            self._read(4)
+            self._pos_known = True
+            return None
+        if code == b"e":
+            return self._drain_log_frame()
+        if code == b"l":
+            return self._drain_file_request()
         if code in (READY_FOR_QUERY, b"L"):
             return True
         if code in (b"0", b"A"):
@@ -5861,6 +5881,45 @@ class Connection():
             self._pos_known = True
             return None
         return False
+
+    def _drain_log_frame(self):
+        """An 'e' frame (a log file of an external table) in the drain:
+        read it with its real layout and write it to nowhere. The caller
+        already failed or cancelled; the log must not make the drain stop
+        before 'Z'. Returns None to go on, or False for a malformed frame."""
+        length = i_unpack(self._read(4))[0]
+        if not 1 <= length <= _MAX_EXT_NAME:
+            return False
+        self._read(length)        # the log directory and its NUL
+        self._read_ext_cname()    # the file name
+        self._read(4)             # the log type
+        while True:
+            count = i_unpack(self._read(4))[0]
+            if count == 0:
+                break
+            if count < 0:
+                return False
+            self._read(count)
+        self._pos_known = True
+        return None
+
+    def _drain_file_request(self):
+        """An 'l' frame (the server asks for the load file) in the drain.
+        Late request (7.5 rule 19): the statement is already cancelled or
+        failed, so the driver answers with the error frame, never with
+        data, and reads on to 'Z'. The exchange is the one of xferTable up
+        to the answer. Returns None to go on, or False for a bad frame."""
+        self._read(4)
+        self._read_ext_cname()
+        self._read(4)                         # the host version
+        self._write(bytearray(i_pack(1)))     # the client version
+        self._flush()
+        self._read(4)                         # the format
+        self._read(4)                         # the block size
+        self._write(bytearray(_EXTAB_ERROR_FRAME))
+        self._flush()
+        self._pos_known = True
+        return None
 
     def _track_tx(self):
         """Follow the transaction tags of the last SQL text. Returns True
@@ -5941,7 +6000,7 @@ class Connection():
             try:
                 now = os.stat(base, follow_symlinks=False, **kw)
                 if (not stat.S_ISREG(now.st_mode)
-                        or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino)):
+                        or not _same_file(now, st)):
                     self.log.warning("unload failed: the name %r now points "
                                      "at another file; the driver does not "
                                      "remove it (#862)", name)
@@ -7532,7 +7591,7 @@ class Connection():
             real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = "the opened file is %r, outside local_data_dir" % (real,)
-        elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
+        elif before is not None and not _same_file(st, before):
             why = "the file changed between the check and the open"
         elif stat.S_ISFIFO(st.st_mode):
             pass
