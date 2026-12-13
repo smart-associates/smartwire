@@ -294,7 +294,6 @@ function parse_columns(label, columns)
     (columns isa AbstractString || columns isa Symbol || !applicable(iterate, columns)) &&
         throw(ArgumentError("$label: columns must be a list of names or name => type pairs"))
     out = Tuple{String,Union{String,Nothing}}[]
-    seen = Set{String}()
     for item in columns
         name, typ = if item isa Union{AbstractString,Symbol}
             (item, nothing)
@@ -311,8 +310,6 @@ function parse_columns(label, columns)
                 "type such as INTEGER, NUMERIC(12,2) or NVARCHAR(40)"))
             typ = uppercase(typ)
         end
-        name in seen && throw(ArgumentError("$label: columns: $(repr(name)) is given twice"))
-        push!(seen, name)
         push!(out, (name, typ))
     end
     isempty(out) && throw(ArgumentError("$label: columns must not be empty"))
