@@ -56,8 +56,17 @@ sub override {
 sub sqls { my ($rep) = @_; return [ map { /^sql (.*)/s ? $1 : () } @$rep ] }
 sub sql_like { my ($rep, $re) = @_; return scalar grep { $_ =~ $re } @{ sqls($rep) } }
 sub rows_of { my ($rep) = @_; my ($r) = map { /^rows (.*)/ ? $J->decode($1) : () } @$rep; return $r }
-sub tmp_left { my @l = glob(File::Spec->catfile(File::Spec->tmpdir, 'smartwire-load-*')); return scalar @l }
-my $tmp_before = tmp_left();
+# The work directories that the loads of this test made. A count of every
+# smartwire-load-* in the temp directory was wrong when another driver's
+# tests ran at the same time. The wrapper is set before any fork.
+my @work_made;
+{
+    no warnings 'redefine';
+    my $orig = \&Smart::Wire::Load::_work_dir;
+    *Smart::Wire::Load::_work_dir = sub { my $d = $orig->(@_); push @work_made, $d; return $d };
+}
+sub tmp_left { return scalar grep { -e $_ } @work_made }
+my $tmp_before = 0;
 
 # ---- 1. a new table from every kind ----------------------------------------------------
 {
@@ -485,6 +494,6 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     check(Smart::Wire::Client::_load_norm_path("$d/sub/../sub") eq Cwd::realpath("$d/sub"), 'paths: a .. is resolved before the compare');
 }
 
-check(tmp_left() == $tmp_before, 'no temporary directory is left at the end');
+check(@work_made > 20 && tmp_left() == $tmp_before, 'no temporary directory is left at the end (' . scalar(@work_made) . ' made)');
 print $failed ? "$failed checks FAILED\n" : "all checks passed\n";
 exit($failed ? 1 : 0);
