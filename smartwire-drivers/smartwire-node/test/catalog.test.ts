@@ -35,6 +35,7 @@ function replay(rec: Recorded, seen: string[] = []): CatalogHost {
 function host(version: string, answer: (sql: string, params: readonly unknown[]) => { columns: string[]; rows: unknown[][] }, seen: string[] = []): CatalogHost {
   return {
     query: (sql, params) => {
+      if (sql === "SELECT identifier_case") return Promise.resolve({ columns: [{ name: "IDENTIFIER_CASE" }], rows: [["UPPERCASE"]] });
       seen.push(sql);
       const r = /version\(\)/i.test(sql) ? { columns: ["VERSION"], rows: [[version]] } : answer(sql, params ?? []);
       return Promise.resolve({ columns: r.columns.map((name) => ({ name })), rows: r.rows });
@@ -233,7 +234,10 @@ describe("catalog: a catalog value never ends its place in the DDL text", () => 
     assert.match(unsafeFragment("SELECT 1; SELECT 2", true) ?? "", /second statement/);
     assert.match(unsafeFragment("\"open", false) ?? "", /quoted name with no end/);
     assert.match(unsafeFragment("'open''", false) ?? "", /string literal with no end/);
-    assert.match(unsafeFragment("/* a /* b */ */", false) ?? "", /nested block comment/);
+    // Block comments nest on NPS: the text after the inner "*/" is still comment.
+    assert.equal(unsafeFragment("1 /* a /* b */ ; */ + 2", false), undefined);
+    assert.match(unsafeFragment("1 /* a /* b */ ;", false) ?? "", /block comment with no end/);
+    assert.match(unsafeFragment("1 /* a /* b */ */ ; 2", false) ?? "", /second statement/);
     assert.match(unsafeFragment("1 -- x", false) ?? "", /comment that runs to the end/);
     assert.match(unsafeFragment("a\0b", false) ?? "", /NUL/);
   });

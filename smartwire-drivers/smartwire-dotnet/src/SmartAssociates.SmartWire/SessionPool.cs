@@ -69,18 +69,48 @@ internal sealed class SessionPool
     /// <summary>Take a slot, and an idle session when one is usable.</summary>
     internal Lease Rent(TimeSpan wait)
     {
-        if (!_slots.Wait(wait)) throw Exhausted(wait);
+        // A zero wait first: a free slot is no wait. Only a call that must wait counts.
+        if (!_slots.Wait(0))
+        {
+            Interlocked.Increment(ref _waits);
+            if (!_slots.Wait(wait)) throw Exhausted(wait);
+        }
         return Take();
     }
 
     /// <summary>#1016: Rent that waits for a free slot with no thread.</summary>
     internal async ValueTask<Lease> RentAsync(TimeSpan wait, CancellationToken ct)
     {
-        if (!await _slots.WaitAsync(wait, ct).ConfigureAwait(false)) throw Exhausted(wait);
+        if (!_slots.Wait(0))
+        {
+            Interlocked.Increment(ref _waits);
+            if (!await _slots.WaitAsync(wait, ct).ConfigureAwait(false)) throw Exhausted(wait);
+        }
         return Take();
     }
 
-    private SmartWireException Exhausted(TimeSpan wait) => new(
+    private long _waits, _timeouts;
+
+    /// <summary>The numbers of the pool in one snapshot (CATALOG-AND-LOAD.md
+    /// section 6). The idle count and the free slots are read under the lock of
+    /// the idle list, so they match each other.</summary>
+    internal (int Size, int Idle, int InUse, int MaxSize, long Waits, long Timeouts) Stats()
+    {
+        lock (_idle)
+        {
+            // A lent session holds a slot; an idle session holds none.
+            int inUse = Max - _slots.CurrentCount;
+            return (inUse + _idle.Count, _idle.Count, inUse, Max, Interlocked.Read(ref _waits), Interlocked.Read(ref _timeouts));
+        }
+    }
+
+    private SmartWireException Exhausted(TimeSpan wait)
+    {
+        Interlocked.Increment(ref _timeouts);
+        return ExhaustedError(wait);
+    }
+
+    private SmartWireException ExhaustedError(TimeSpan wait) => new(
         $"connection pool exhausted: {Max} sessions of this connection string are open (MaxPoolSize), "
       + $"and none came back within {wait.TotalSeconds:0} s (PoolTimeout); close or dispose the connections that you no longer use");
 

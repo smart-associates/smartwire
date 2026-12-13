@@ -63,7 +63,7 @@ import zipfile
 # Cargo writes these files into each package of a git checkout.
 CARGO_FILES = (".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig")
 CRATE_FILES = ("LICENSE", "README.md")
-NPM_FILES = ("LICENSE", "README.md", "catalog-queries.json", "package.json",
+NPM_FILES = ("LICENSE", "README.md", "bulk-load.json", "catalog-queries.json", "package.json",
              "session-settings.json")
 NUPKG_ID = "SmartAssociates.SmartWire"
 # NuGet writes these files into each package, and one core-properties file in
