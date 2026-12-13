@@ -149,6 +149,7 @@ public sealed class SmartWireConnection : DbConnection
         // session still holds a pool slot: free it first, else each such
         // Open loses one slot until the pool is exhausted.
         if (_lease is not null) CloseCore(false);
+        IdentifierCaseCache = null; // a new session can reach another server
         var p = Parse(_connectionString);
         try
         {
@@ -308,6 +309,54 @@ public sealed class SmartWireConnection : DbConnection
         catch (SmartWireException)
         {
             ReleaseFailedLease();
+            throw;
+        }
+        // Only a new session gets here: a session that the pool lends again
+        // returned above and keeps the setup of its first Open.
+        RunOnConnect();
+    }
+
+    /// <summary>
+    /// CATALOG-AND-LOAD.md section 6: a delegate that gets the new connection
+    /// after the login and before Open returns, for example to set the
+    /// session up. It runs once for each NEW NPS session: a session that the
+    /// connection pool (Pooling=true) lends again keeps the setup of its
+    /// first Open and does not run the delegate again. If the delegate throws,
+    /// the driver closes the session (a pool never takes it back) and the
+    /// exception goes to the caller of Open. The delegate must not leave a
+    /// transaction open: commit or roll it back in the delegate, else Open
+    /// throws InvalidOperationException. OpenAsync runs the delegate on the
+    /// thread of the Open call. Set the property before Open.
+    /// </summary>
+    public Action<SmartWireConnection>? OnConnect { get; set; }
+
+    private void RunOnConnect()
+    {
+        var hook = OnConnect;
+        if (hook is null) return;
+        try
+        {
+            hook(this);
+            if (_inTx)
+                // The first statement of the caller would join this
+                // transaction, and a pool would roll back the setup.
+                throw new InvalidOperationException("OnConnect left a transaction open: commit or roll it back in OnConnect");
+        }
+        catch
+        {
+            // A half set-up session must not reach the caller, and must not go
+            // back to the pool, where the next Open would get it with no setup.
+            try
+            {
+                _sessionDirty = true;
+                Close();
+            }
+            catch (Exception closeError)
+            {
+                string w = $"smartwire: WARNING - OnConnect failed, and the close of the connection failed too: {closeError.Message}";
+                Console.Error.WriteLine(w);
+                SessionSettings.Debug?.Invoke(w);
+            }
             throw;
         }
     }
@@ -557,6 +606,23 @@ public sealed class SmartWireConnection : DbConnection
     /// <summary>#982: close every idle session of every pool.</summary>
     public static void ClearAllPools() => SessionPool.ClearAll();
 
+    /// <summary>
+    /// CATALOG-AND-LOAD.md section 6: the state of the connection pool of this
+    /// connection's connection string, read as one snapshot: size, idle, in
+    /// use, the largest size (MaxPoolSize), and the counters waits and
+    /// timeouts. When the string has more than one pool (a changed session
+    /// setting gives another pool), the numbers add up. A connection string
+    /// with no pool yet (Pooling=false, or no Open yet) gives all zero.
+    /// </summary>
+    public static SmartWirePoolStats GetPoolStats(SmartWireConnection connection)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        var pools = SessionPool.FindByPrefix(connection._connectionString + "\u0001");
+        var all = pools.Select(p => p.Stats()).ToList();
+        return new SmartWirePoolStats(all.Sum(x => x.Size), all.Sum(x => x.Idle), all.Sum(x => x.InUse),
+            all.Sum(x => x.MaxSize), all.Sum(x => x.Waits), all.Sum(x => x.Timeouts));
+    }
+
     private static bool ParseBoolKey(Dictionary<string, string> p, string key, string name)
         => p.GetValueOrDefault(key)?.Trim().ToLowerInvariant() switch
         {
@@ -692,6 +758,11 @@ public sealed class SmartWireConnection : DbConnection
     /// procedures, synonyms, sequences and keys, and the CREATE text of a
     /// table, view, procedure, synonym or sequence.</summary>
     public SmartWireCatalog Catalog => new(this);
+
+    /// <summary>The identifier_case of the server, read once for each
+    /// connection by <see cref="SmartWireCatalog.GetIdentifierCase"/> (names
+    /// follow the SQL rule, CATALOG-AND-LOAD.md 5.1). Cleared at each Open.</summary>
+    internal string? IdentifierCaseCache;
 
     /// <summary>#1015: the ADO.NET schema collections. With no name: the
     /// list of the collections (MetaDataCollections). The collections are
@@ -1200,17 +1271,7 @@ public sealed class SmartWireConnection : DbConnection
     /// depth count, "/* /* x */ COMMIT; */ ROLLBACK" shows a COMMIT that the
     /// user never sent. Returns the index after the comment, or -1 when it
     /// is not closed. The caller must point at a "/*".</summary>
-    private static int SkipBlockComment(string s, int i)
-    {
-        int depth = 0, n = s.Length;
-        while (i < n)
-        {
-            if (string.CompareOrdinal(s, i, "/*", 0, 2) == 0) { depth++; i += 2; }
-            else if (string.CompareOrdinal(s, i, "*/", 0, 2) == 0) { i += 2; if (--depth == 0) return i; }
-            else i++;
-        }
-        return -1;
-    }
+    private static int SkipBlockComment(string s, int i) => SqlText.SkipBlockComment(s, i);
 
     /// <summary>#290: true when the text starts with CREATE [OR REPLACE]
     /// PROCEDURE.</summary>
@@ -1485,3 +1546,10 @@ public sealed class SmartWireNoticeEventArgs : EventArgs
     /// <summary>The NOTICE texts joined by new lines.</summary>
     public string Message => string.Join("\n", Notices);
 }
+
+/// <summary>CATALOG-AND-LOAD.md section 6: the state of a connection pool
+/// (<see cref="SmartWireConnection.GetPoolStats"/>). <c>Size</c> is the number
+/// of NPS sessions of the pool (idle plus in use). <c>Waits</c> counts the
+/// Open calls that found no free slot and waited. <c>Timeouts</c> counts the
+/// Open calls that gave up after PoolTimeout.</summary>
+public sealed record SmartWirePoolStats(int Size, int Idle, int InUse, int MaxSize, long Waits, long Timeouts);

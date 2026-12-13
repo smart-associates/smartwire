@@ -119,6 +119,7 @@ internal static class CatalogExport
         f.Extra = st =>
         {
             lock (sent) sent.Add(st);
+            if (st == "SELECT identifier_case") return Catalog1015.Table(new[] { "IDENTIFIER_CASE" }, new[] { "UPPERCASE" });
             if (st.Contains("FROM _v_external")) return Catalog1015.Table(new[] { "SCHEMA", "TABLENAME", "DATAOBJECT" });
             if (st.Contains("FROM _v_schema")) return Catalog1015.Table(new[] { "DATABASE", "SCHEMA", "OWNER", "SCHEMAID" }, new[] { "DB", "MY_S", "O", "1" });
             if (st.Contains("FROM _v_sequence")) return Catalog1015.Table(new[] { "DATABASE", "SCHEMA", "SEQNAME", "OWNER", "OBJID" });
@@ -160,7 +161,7 @@ internal static class CatalogExport
         T.Check(sent.Last(s => s.Contains("_v_table_storage_stat")).Contains("objid >  0"), "#ExportDdl TableSizes(includeSystem) sets the bound to 0");
         // An injection attempt stays a literal.
         cat.Users("x' OR '1'='1");
-        T.Check(sent.Last(s => s.Contains("_v_user")).Contains("'x'' OR ''1''=''1'"), "#ExportDdl a pattern with a quote stays one literal");
+        T.Check(sent.Last(s => s.Contains("_v_user")).Contains("'X'' OR ''1''=''1'"), "#ExportDdl a pattern with a quote stays one literal (a plain pattern folds to upper case, 5.1)");
 
         // external_table: no row is an error (empty_means not_found), never an empty table.
         string nf = Fails(() => cat.ExternalTable("S", "NOPE"));

@@ -213,6 +213,7 @@ internal static class Catalog1015
         f.Extra = st =>
         {
             lock (sent) sent.Add(st);
+            if (st == "SELECT identifier_case") return Table(new[] { "IDENTIFIER_CASE" }, new[] { "UPPERCASE" });
             if (st.Contains("FROM _v_table WHERE schema LIKE")) return Table(new[] { "DATABASE", "SCHEMA", "TABLENAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID" },
                 new[] { "DB", "ADMIN", "T1", "TABLE", "O", null, "300001" }, new[] { "DB", "ADMIN", "T2", "TABLE", "O", "two", "300002" });
             if (st.Contains("FROM _v_view WHERE schema LIKE")) return Frame('E', Encoding.UTF8.GetBytes("ERROR:  Permission denied on \"_V_VIEW\".\n\0"));

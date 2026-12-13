@@ -30,7 +30,12 @@ internal static class Lexer80
         T.Check(d == "SELECT \"a\"\"@x\", /* @x */ 'v'", $"identifier escape and block comment: {d}");
         string e = R("INSERT INTO t VALUES (@a, @b, @unknown)", ("@a", "a"), ("@b", null));
         T.Check(e == "INSERT INTO t VALUES ('a', NULL, @unknown)", $"ordinary SQL: {e}");
-        foreach (var bad in new[] { "SELECT 'open @x", "SELECT \"open @x", "SELECT /* open @x", "SELECT /* /* n */ @x", "SELECT /* /* @x */ @x */ @x" })
+        foreach (var bad in new[] { "SELECT 'open @x", "SELECT \"open @x", "SELECT /* open @x", "SELECT /* /* n */ @x" })
             T.Check(Throws(bad), $"unterminated construct must fail: {bad}");
+        // Batch B1: NPS block comments nest, so the depth is counted. The old
+        // rule refused a nested comment; now the comment ends at its own "*/"
+        // and the @x inside it stays text.
+        string f = R("SELECT /* /* @x */ @x */ @x", ("@x", "v"));
+        T.Check(f == "SELECT /* /* @x */ @x */ 'v'", $"a nested block comment hides its @x, the one after it binds: {f}");
     }
 }

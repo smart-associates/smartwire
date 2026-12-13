@@ -120,7 +120,10 @@ internal static class RemoteSource
 
     private static int SkipBlock(string s, int i)
     {
-        int j = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
-        return j < 0 ? s.Length : j + 2;
+        // NPS block comments nest, so the comment ends at the "*/" that
+        // matches its own "/*". A REMOTESOURCE word inside a nested comment
+        // is then still a comment and the scanner must not rewrite it.
+        int e = SqlText.SkipBlockComment(s, i);
+        return e < 0 ? s.Length : e;
     }
 }
