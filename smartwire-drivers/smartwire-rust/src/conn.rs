@@ -3767,9 +3767,6 @@ impl Connection {
     }
 }
 
-/// The file of a log that the server writes during a bulk load: the
-/// directory (the LOGDIR of the statement) joined with the platform rule.
-
 /// (GH #122, Windows) `open_log_unique` in the open work directory of a
 /// load: `leaf`, then `leaf.2` to `leaf.1000` when a name exists (#656).
 #[cfg(windows)]
@@ -3785,6 +3782,8 @@ fn open_unique_in(wd: &extopen::WorkDir, leaf: &str) -> std::result::Result<std:
     Err(OpenFail::Violation(format!("{leaf:?} and the names {leaf:?}.2 to .{MAX_SUFFIX} exist already (#656)")))
 }
 
+/// The file of a log that the server writes during a bulk load: the
+/// directory (the LOGDIR of the statement) joined with the platform rule.
 pub(crate) fn load_log_path(dir: &str, name: &str, suffix: &str) -> std::path::PathBuf {
     std::path::Path::new(dir).join(format!("{name}{suffix}"))
 }
