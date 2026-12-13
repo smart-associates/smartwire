@@ -1319,8 +1319,15 @@ class NetezzaDialect(default.DefaultDialect):
                 raise exc.NoSuchTableError(name)
             more["database"] = rows[0]["database"]
         adapter = _CatalogConnection(connection)
+        # The names above are as NPS stores them. A named catalog function
+        # folds a plain name, so double quotes keep the stored case.
+        quote = _catalog.quote_identifier
+        more = dict(more)
+        if more.get("database") is not None:
+            more["database"] = quote(more["database"])
         try:
-            return _catalog.ddl_statements(adapter, kind, name, schema, **more)
+            return _catalog.ddl_statements(
+                adapter, kind, quote(name), quote(schema), **more)
         except _catalog.ObjectNotFoundError:
             raise exc.NoSuchTableError(name) from None
         finally:

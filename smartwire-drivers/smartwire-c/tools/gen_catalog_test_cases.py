@@ -102,7 +102,7 @@ PROC = {"database": "TESTDB", "schema": "ADMIN", "procedure": "I948_P",
         "varargs": "f", "executedasowner": "t", "owner": "ADMIN", "description": None,
         "proceduresource": "\nBEGIN\n  RETURN $1 + 1;\nEND;\n"}
 VIEW = {"database": "TESTDB", "schema": "ADMIN", "viewname": "I948_V", "owner": "ADMIN",
-        "description": "a view; with 'quotes'", "definition": "SELECT 1 AS ONE;"}
+        "description": "a view; with 'quotes'", "definition": "SELECT 1 AS ONE;", "objtype": "VIEW"}
 SYN = {"database": "TESTDB", "schema": "ADMIN", "synonym_name": "I948_S", "refdatabase": "TESTDB",
        "refschema": "ADMIN", "refobjname": "I948_T", "owner": "ADMIN", "description": None}
 
@@ -135,6 +135,8 @@ DDL_CASES = [
     ("view: with a comment", "view", {"schema": "ADMIN", "view": "I948_V"}, {"view": [VIEW]}),
     ("view: the definition has no terminator", "view", {"schema": "ADMIN", "view": "I948_V"},
      {"view": [dict(VIEW, description=None, definition="SELECT 1 AS ONE\n")]}),
+    ("view: a materialized view is refused", "view", {"schema": "ADMIN", "view": "I948_V"},
+     {"view": [dict(VIEW, objtype="MATERIALIZED VIEW")]}),
     ("view: no such view", "view", {"schema": "ADMIN", "view": "I948_V"}, {"view": []}),
     ("procedure", "procedure", {"schema": "ADMIN", "procedure": "I948_P", "arguments": "(INTEGER)"},
      {"procedure_definition": [PROC]}),

@@ -98,7 +98,7 @@ PLAIN_TABLE = {"table": [dict(TABLE, description=None)], "columns": [col(1, "ID"
                "primary_key": [], "unique_keys": [], "foreign_keys": [], "distribution_columns": [],
                "organize_columns": []}
 VIEW = {"database": "DB", "schema": "ADMIN", "viewname": "I1020_V", "owner": "ADMIN", "description": None,
-        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);"}
+        "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);", "objtype": "VIEW"}
 PROC = {"database": "DB", "schema": "ADMIN", "procedure": "I1020_P", "proceduresignature": "I1020_P(INTEGER)",
         "arguments": "(INTEGER)", "returns": "INTEGER", "varargs": "false", "executedasowner": "true",
         "owner": "ADMIN", "description": "a proc; with 'quotes'",

@@ -1273,7 +1273,7 @@
    "rows": []
   },
   {
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
    "args": [
     "ADMIN",
     "I1012_V"
@@ -1284,7 +1284,8 @@
     "VIEWNAME",
     "OWNER",
     "DESCRIPTION",
-    "DEFINITION"
+    "DEFINITION",
+    "OBJTYPE"
    ],
    "rows": [
     [
@@ -1293,12 +1294,13 @@
      "I1012_V",
      "I1012USER",
      "issue 1012 view",
-     "SELECT I1012_T.\"ID\", I1012_T.CUST FROM ADMIN.I1012_T WHERE (I1012_T.AMT > '0'::NUMERIC);"
+     "SELECT I1012_T.\"ID\", I1012_T.CUST FROM ADMIN.I1012_T WHERE (I1012_T.AMT > '0'::NUMERIC);",
+     "VIEW"
     ]
    ]
   },
   {
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
    "args": [
     "ADMIN",
     "I1012_vMixed"
@@ -1309,7 +1311,8 @@
     "VIEWNAME",
     "OWNER",
     "DESCRIPTION",
-    "DEFINITION"
+    "DEFINITION",
+    "OBJTYPE"
    ],
    "rows": [
     [
@@ -1318,12 +1321,13 @@
      "I1012_vMixed",
      "I1012USER",
      null,
-     "SELECT \"I1012_Mixed\".\"select\", \"I1012_Mixed\".\"Col Q-x\" FROM ADMIN.\"I1012_Mixed\";"
+     "SELECT \"I1012_Mixed\".\"select\", \"I1012_Mixed\".\"Col Q-x\" FROM ADMIN.\"I1012_Mixed\";",
+     "VIEW"
     ]
    ]
   },
   {
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"I1012DB\".._v_view WHERE schema = ? AND viewname = ?",
    "args": [
     "ADMIN",
     "I1012_VL"
@@ -1334,7 +1338,8 @@
     "VIEWNAME",
     "OWNER",
     "DESCRIPTION",
-    "DEFINITION"
+    "DEFINITION",
+    "OBJTYPE"
    ],
    "rows": [
     [
@@ -1343,7 +1348,8 @@
      "I1012_VL",
      "I1012USER",
      null,
-     "SELECT ('it''s \\ ; x'::\"VARCHAR\")::VARCHAR(20) AS C, I1012_R.X FROM ADMIN.I1012_R;"
+     "SELECT ('it''s \\ ; x'::\"VARCHAR\")::VARCHAR(20) AS C, I1012_R.X FROM ADMIN.I1012_R;",
+     "VIEW"
     ]
    ]
   },
