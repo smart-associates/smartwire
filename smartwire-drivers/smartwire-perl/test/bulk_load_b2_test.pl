@@ -570,6 +570,33 @@ for my $bad ('1,5', 'abc', '12abc', '') {
           "a timestamp with 7 fraction digits is refused, never cut, no value in the text ($err)");
 }
 
+# ---- 18c. a number that was also used as a string ---------------------------------------
+{
+    my ($n, $x) = (5, 2.5);
+    my $str = "$n $x";    # both now have a string form too
+    my ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_DUAL', [[$n, $x]], columns => ['n', 'x']) });
+    my ($create) = grep { /^CREATE TABLE/ } @{ sqls($rep) };
+    # Before Perl 5.36 an integer used as a string has the string flag; a
+    # float keeps its number flag only.
+    my $want = $Smart::Wire::Load::CREATED_AS_NUMBER ? '"N" BIGINT, "X" DOUBLE PRECISION' : '"N" NVARCHAR(1), "X" DOUBLE PRECISION';
+    check(($create // '') =~ /\Q$want\E/, 'a number used as a string: ' . ($Smart::Wire::Load::CREATED_AS_NUMBER ? 'a number (Perl 5.36+)' : 'text (Perl before 5.36, as documented)')
+          . ' (' . ($create // $err) . ')');
+    my $t = '7';
+    my $sum = $t + 0;     # a string used as a number stays text
+    ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_DUAL2', [[$t]], columns => ['t']) });
+    ($create) = grep { /^CREATE TABLE/ } @{ sqls($rep) };
+    check(($create // '') =~ /"T" NVARCHAR\(1\)/, 'a string used as a number loads as text (' . ($create // $err) . ')');
+}
+
+# ---- 18d. WINDOWS SAME-FILE: an inode 0 is never the same file; the device counts -------
+{
+    my $S = \&Smart::Wire::Client::_same_file;
+    check($S->([7, 42], 7, 42), 'same file: the same device and inode');
+    check(!$S->([7, 0], 7, 0), 'same file: inode 0 on both sides is not the same file');
+    check(!$S->([7, 42], 7, 0) && !$S->([7, 0], 7, 42), 'same file: inode 0 on one side is not the same file');
+    check(!$S->([8, 42], 7, 42), 'same file: another device is not the same file');
+}
+
 # ---- 18b. TYPE-RULE MESSAGE: the sizes of the values, never a value -------------------------
 {
     my $big = '9' x 40;

@@ -375,9 +375,18 @@ sub _parse_columns {
 
 # A Perl value that holds a number and no string form (B flags), as JSON::PP
 # reads it.
+# A number that was also used as a string ("$n") has a string form too.
+# Perl 5.36 and later keep how the value was made (builtin::created_as_number),
+# so such a value still loads as a number. An older Perl cannot tell it from
+# a string that was used as a number, so it loads as text there; give
+# { type => 'integer', value => $n } or 0 + $n (README, "Bulk load").
+our $CREATED_AS_NUMBER = defined &builtin::created_as_number ? \&builtin::created_as_number : undef;
 sub _number_flags {
     my $f = B::svref_2object(\$_[0])->FLAGS;
-    return (0, 0) if $f & B::SVp_POK;
+    if ($f & B::SVp_POK) {
+        no warnings;
+        return (0, 0) unless $CREATED_AS_NUMBER && $CREATED_AS_NUMBER->($_[0]);
+    }
     return (($f & B::SVp_IOK) ? 1 : 0, ($f & B::SVp_NOK) ? 1 : 0);
 }
 

@@ -3271,7 +3271,7 @@ sub _ext_load_file {
         sysopen($fh, $want, O_RDONLY | $self->_ext_nofollow_flag)
             or return $self->_ext_load_fail($name, "cannot open the load file: $!");
         my @st = stat $fh;
-        unless (@st && -f _ && $st[0] == $x->{dev} && $st[1] == $x->{ino}) {
+        unless (@st && -f _ && _same_file(\@st, $x->{dev}, $x->{ino})) {
             close $fh;
             return $self->_ext_load_fail($name, 'external-table path refused: the load file '
                 . 'is not the file that the load helper wrote');
@@ -3500,6 +3500,16 @@ sub _load_expect {
     $self->{load_expect} = { file => $f, dir => $d, dev => $st[0], ino => $st[1], served => 0 };
     return;
 }
+# The stat result @$st is the file with $dev and $ino. An inode 0 proves
+# nothing (WINDOWS SAME-FILE, review of PR #1120: a Perl on Windows that
+# gives no file index), so it is never the same file. The device is always
+# compared. Strawberry Perl 5.42 on Windows gives the real file index.
+sub _same_file {
+    my ($st, $dev, $ino) = @_;
+    return 0 unless defined $ino && $ino != 0 && $st->[1] != 0;
+    return $st->[0] == $dev && $st->[1] == $ino ? 1 : 0;
+}
+
 # End the guard. Returns { served, nzlog, nzlog_cut }.
 sub _load_expect_end { my $self = shift; return delete($self->{load_expect}) // {} }
 
