@@ -18,6 +18,10 @@ appliance directly, so it needs no 'ODBC' or 'Java' layer.
 
 ## R CMD check results
 
+All three checks ran on the same tarball, built from commit b599f45b of
+https://github.com/smart-associates/smartwire. The later commits change
+only this file, which is not in the tarball.
+
 Windows and macOS: 0 errors | 0 warnings | 1 note.
 Linux: 0 errors | 0 warnings | 2 notes (the second note is explained below).
 
@@ -50,7 +54,9 @@ policy asks for Windows and macOS.
   library, so the Windows build has no 'Kerberos' login.
 * Network use. Every test and example that needs an appliance is skipped
   when the test environment variables are not set. No test and no example
-  connects to a host on CRAN. The connection example is in \dontrun{}
+  connects to a remote host on CRAN. One Windows test connects to port 1
+  of the loopback address (127.0.0.1) to check the text of a refused
+  connection; nothing listens there, and no data leaves the machine. The connection example is in \dontrun{}
   because it needs a reachable NPS appliance and a login; the same Rd file
   has an example that runs offline.
 * The package writes no file outside tempdir() during the checks.
