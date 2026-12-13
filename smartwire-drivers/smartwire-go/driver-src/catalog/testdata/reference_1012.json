@@ -1021,8 +1021,16 @@
  "exports": [
   {
    "database": null,
+   "identifier_case": "UPPERCASE",
    "objects": null,
    "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "MY\\_S",
+      0
+     ]
+    },
     {
      "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
      "values": [
@@ -1050,7 +1058,7 @@
      ]
     },
     {
-     "sql": "SELECT database, schema, viewname, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
      "values": [
       "MY\\_S",
       "%",
@@ -1073,15 +1081,24 @@
     }
    ],
    "schema": "MY_S",
+   "stored": "MY_S",
    "version": "7.2.1.11"
   },
   {
    "database": "DB1",
+   "identifier_case": "UPPERCASE",
    "objects": [
     "view",
     "table"
    ],
    "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM \"DB1\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "S",
+      0
+     ]
+    },
     {
      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
      "values": [
@@ -1092,7 +1109,7 @@
      ]
     },
     {
-     "sql": "SELECT database, schema, viewname, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
      "values": [
       "S",
       "%",
@@ -1101,12 +1118,21 @@
     }
    ],
    "schema": "S",
+   "stored": "S",
    "version": "7.2.1.11"
   },
   {
    "database": null,
+   "identifier_case": "UPPERCASE",
    "objects": null,
    "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "MY\\_S",
+      0
+     ]
+    },
     {
      "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
      "values": [
@@ -1134,7 +1160,239 @@
      ]
     },
     {
-     "sql": "SELECT database, schema, viewname, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "MY\\_S",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+     "values": [
+      "MY\\_S",
+      "%"
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+     "values": [
+      "MY\\_S",
+      "%"
+     ]
+    }
+   ],
+   "schema": "my_s",
+   "stored": "MY_S",
+   "version": "7.2.1.11"
+  },
+  {
+   "database": "db1",
+   "identifier_case": "UPPERCASE",
+   "objects": [
+    "view",
+    "table"
+   ],
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM \"DB1\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "S",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "S",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "S",
+      "%",
+      200000
+     ]
+    }
+   ],
+   "schema": "s",
+   "stored": "S",
+   "version": "7.2.1.11"
+  },
+  {
+   "database": null,
+   "identifier_case": "UPPERCASE",
+   "objects": null,
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "My\\_s",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+     "values": [
+      "My\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "My\\_s",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "My\\_s",
+      "%",
+      "EXTERNAL TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "My\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+     "values": [
+      "My\\_s",
+      "%"
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+     "values": [
+      "My\\_s",
+      "%"
+     ]
+    }
+   ],
+   "schema": "\"My_s\"",
+   "stored": "My_s",
+   "version": "7.2.1.11"
+  },
+  {
+   "database": null,
+   "identifier_case": "LOWERCASE",
+   "objects": null,
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "my\\_s",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+     "values": [
+      "my\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "my\\_s",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "my\\_s",
+      "%",
+      "EXTERNAL TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "my\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+     "values": [
+      "my\\_s",
+      "%"
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+     "values": [
+      "my\\_s",
+      "%"
+     ]
+    }
+   ],
+   "schema": "MY_S",
+   "stored": "my_s",
+   "version": "7.2.1.11"
+  },
+  {
+   "database": null,
+   "identifier_case": "UPPERCASE",
+   "objects": null,
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "MY\\_S",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+     "values": [
+      "MY\\_S",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "MY\\_S",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "MY\\_S",
+      "%",
+      "EXTERNAL TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
      "values": [
       "MY\\_S",
       "%",
@@ -1157,15 +1415,24 @@
     }
    ],
    "schema": "MY_S",
+   "stored": "MY_S",
    "version": "11.2.1.10"
   },
   {
    "database": "DB1",
+   "identifier_case": "UPPERCASE",
    "objects": [
     "view",
     "table"
    ],
    "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM \"DB1\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "S",
+      0
+     ]
+    },
     {
      "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
      "values": [
@@ -1176,7 +1443,7 @@
      ]
     },
     {
-     "sql": "SELECT database, schema, viewname, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objid > ? ORDER BY database, schema, viewname",
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
      "values": [
       "S",
       "%",
@@ -1185,7 +1452,602 @@
     }
    ],
    "schema": "S",
+   "stored": "S",
    "version": "11.2.1.10"
+  },
+  {
+   "database": null,
+   "identifier_case": "UPPERCASE",
+   "objects": null,
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "MY\\_S",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+     "values": [
+      "MY\\_S",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "MY\\_S",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "MY\\_S",
+      "%",
+      "EXTERNAL TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "MY\\_S",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+     "values": [
+      "MY\\_S",
+      "%"
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+     "values": [
+      "MY\\_S",
+      "%"
+     ]
+    }
+   ],
+   "schema": "my_s",
+   "stored": "MY_S",
+   "version": "11.2.1.10"
+  },
+  {
+   "database": "db1",
+   "identifier_case": "UPPERCASE",
+   "objects": [
+    "view",
+    "table"
+   ],
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM \"DB1\".._v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "S",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM \"DB1\".._v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "S",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM \"DB1\".._v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "S",
+      "%",
+      200000
+     ]
+    }
+   ],
+   "schema": "s",
+   "stored": "S",
+   "version": "11.2.1.10"
+  },
+  {
+   "database": null,
+   "identifier_case": "UPPERCASE",
+   "objects": null,
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "My\\_s",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+     "values": [
+      "My\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "My\\_s",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "My\\_s",
+      "%",
+      "EXTERNAL TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "My\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+     "values": [
+      "My\\_s",
+      "%"
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+     "values": [
+      "My\\_s",
+      "%"
+     ]
+    }
+   ],
+   "schema": "\"My_s\"",
+   "stored": "My_s",
+   "version": "11.2.1.10"
+  },
+  {
+   "database": null,
+   "identifier_case": "LOWERCASE",
+   "objects": null,
+   "queries": [
+    {
+     "sql": "SELECT database, schema, owner, schemaid FROM _v_schema WHERE schema LIKE ? AND schemaid > ? ORDER BY database, schema",
+     "values": [
+      "my\\_s",
+      0
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, seqname, owner, objid FROM _v_sequence WHERE schema LIKE ? AND seqname LIKE ? AND objid > ? ORDER BY database, schema, seqname",
+     "values": [
+      "my\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "my\\_s",
+      "%",
+      "TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE ? AND tablename LIKE ? AND objtype LIKE ? AND objid > ? ORDER BY database, schema, tablename",
+     "values": [
+      "my\\_s",
+      "%",
+      "EXTERNAL TABLE",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, viewname, objtype, owner, description, objid FROM _v_view WHERE schema LIKE ? AND viewname LIKE ? AND objtype = 'VIEW' AND objid > ? ORDER BY database, schema, viewname",
+     "values": [
+      "my\\_s",
+      "%",
+      200000
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, procedure, proceduresignature, arguments, numargs, returns, varargs, executedasowner, owner, description, objid FROM _v_procedure WHERE schema LIKE ? AND procedure LIKE ? ORDER BY database, schema, procedure, proceduresignature",
+     "values": [
+      "my\\_s",
+      "%"
+     ]
+    },
+    {
+     "sql": "SELECT database, schema, synonym_name, refdatabase, refschema, refobjname, owner, description, objid FROM _v_synonym WHERE schema LIKE ? AND synonym_name LIKE ? ORDER BY database, schema, synonym_name",
+     "values": [
+      "my\\_s",
+      "%"
+     ]
+    }
+   ],
+   "schema": "MY_S",
+   "stored": "my_s",
+   "version": "11.2.1.10"
+  }
+ ],
+ "folds": [
+  {
+   "folded": "ADMIN",
+   "identifier_case": "UPPERCASE",
+   "name": "admin"
+  },
+  {
+   "folded": "ADMIN",
+   "identifier_case": "UPPERCASE",
+   "name": "Admin"
+  },
+  {
+   "folded": "ADMIN",
+   "identifier_case": "UPPERCASE",
+   "name": "ADMIN"
+  },
+  {
+   "folded": "ICX_STRAßE",
+   "identifier_case": "UPPERCASE",
+   "name": "icx_straße"
+  },
+  {
+   "folded": "ICX_STRAßE",
+   "identifier_case": "UPPERCASE",
+   "name": "ICX_STRAßE"
+  },
+  {
+   "folded": "İSTANBUL",
+   "identifier_case": "UPPERCASE",
+   "name": "İstanbul"
+  },
+  {
+   "folded": "İ",
+   "identifier_case": "UPPERCASE",
+   "name": "i̇"
+  },
+  {
+   "folded": "ᾳ",
+   "identifier_case": "UPPERCASE",
+   "name": "ᾳ"
+  },
+  {
+   "folded": "ŉ",
+   "identifier_case": "UPPERCASE",
+   "name": "ŉ"
+  },
+  {
+   "folded": "ﬁ",
+   "identifier_case": "UPPERCASE",
+   "name": "ﬁ"
+  },
+  {
+   "folded": "CAFÉ",
+   "identifier_case": "UPPERCASE",
+   "name": "café"
+  },
+  {
+   "folded": "ΣΣ",
+   "identifier_case": "UPPERCASE",
+   "name": "σς"
+  },
+  {
+   "folded": "O'BRIEN",
+   "identifier_case": "UPPERCASE",
+   "name": "O'Brien"
+  },
+  {
+   "folded": "Quoted",
+   "identifier_case": "UPPERCASE",
+   "name": "\"Quoted\""
+  },
+  {
+   "folded": "a\"b",
+   "identifier_case": "UPPERCASE",
+   "name": "\"a\"\"b\""
+  },
+  {
+   "folded": "O'Brien",
+   "identifier_case": "UPPERCASE",
+   "name": "\"O'Brien\""
+  },
+  {
+   "folded": "ADMIN",
+   "identifier_case": "UPPERCASE",
+   "name": "\"ADMIN\""
+  },
+  {
+   "folded": "admin",
+   "identifier_case": "UPPERCASE",
+   "name": "\"admin\""
+  },
+  {
+   "error": "the quoted name '\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "UPPERCASE",
+   "name": "\""
+  },
+  {
+   "error": "the quoted name '\"abc' is not complete: a quote inside must be doubled",
+   "identifier_case": "UPPERCASE",
+   "name": "\"abc"
+  },
+  {
+   "error": "the quoted name '\"a\"b\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "UPPERCASE",
+   "name": "\"a\"b\""
+  },
+  {
+   "folded": "ABC\"",
+   "identifier_case": "UPPERCASE",
+   "name": "abc\""
+  },
+  {
+   "error": "the quoted name '\"a\"x\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "UPPERCASE",
+   "name": "\"a\"x\""
+  },
+  {
+   "folded": "",
+   "identifier_case": "UPPERCASE",
+   "name": ""
+  },
+  {
+   "folded": "admin",
+   "identifier_case": "LOWERCASE",
+   "name": "admin"
+  },
+  {
+   "folded": "admin",
+   "identifier_case": "LOWERCASE",
+   "name": "Admin"
+  },
+  {
+   "folded": "admin",
+   "identifier_case": "LOWERCASE",
+   "name": "ADMIN"
+  },
+  {
+   "folded": "icx_straße",
+   "identifier_case": "LOWERCASE",
+   "name": "icx_straße"
+  },
+  {
+   "folded": "icx_straße",
+   "identifier_case": "LOWERCASE",
+   "name": "ICX_STRAßE"
+  },
+  {
+   "folded": "İstanbul",
+   "identifier_case": "LOWERCASE",
+   "name": "İstanbul"
+  },
+  {
+   "folded": "i̇",
+   "identifier_case": "LOWERCASE",
+   "name": "i̇"
+  },
+  {
+   "folded": "ᾳ",
+   "identifier_case": "LOWERCASE",
+   "name": "ᾳ"
+  },
+  {
+   "folded": "ŉ",
+   "identifier_case": "LOWERCASE",
+   "name": "ŉ"
+  },
+  {
+   "folded": "ﬁ",
+   "identifier_case": "LOWERCASE",
+   "name": "ﬁ"
+  },
+  {
+   "folded": "café",
+   "identifier_case": "LOWERCASE",
+   "name": "café"
+  },
+  {
+   "folded": "σς",
+   "identifier_case": "LOWERCASE",
+   "name": "σς"
+  },
+  {
+   "folded": "o'brien",
+   "identifier_case": "LOWERCASE",
+   "name": "O'Brien"
+  },
+  {
+   "folded": "Quoted",
+   "identifier_case": "LOWERCASE",
+   "name": "\"Quoted\""
+  },
+  {
+   "folded": "a\"b",
+   "identifier_case": "LOWERCASE",
+   "name": "\"a\"\"b\""
+  },
+  {
+   "folded": "O'Brien",
+   "identifier_case": "LOWERCASE",
+   "name": "\"O'Brien\""
+  },
+  {
+   "folded": "ADMIN",
+   "identifier_case": "LOWERCASE",
+   "name": "\"ADMIN\""
+  },
+  {
+   "folded": "admin",
+   "identifier_case": "LOWERCASE",
+   "name": "\"admin\""
+  },
+  {
+   "error": "the quoted name '\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "LOWERCASE",
+   "name": "\""
+  },
+  {
+   "error": "the quoted name '\"abc' is not complete: a quote inside must be doubled",
+   "identifier_case": "LOWERCASE",
+   "name": "\"abc"
+  },
+  {
+   "error": "the quoted name '\"a\"b\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "LOWERCASE",
+   "name": "\"a\"b\""
+  },
+  {
+   "folded": "abc\"",
+   "identifier_case": "LOWERCASE",
+   "name": "abc\""
+  },
+  {
+   "error": "the quoted name '\"a\"x\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "LOWERCASE",
+   "name": "\"a\"x\""
+  },
+  {
+   "folded": "",
+   "identifier_case": "LOWERCASE",
+   "name": ""
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "admin"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "Admin"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "ADMIN"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "icx_straße"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "ICX_STRAßE"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "İstanbul"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "i̇"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "ᾳ"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "ŉ"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "ﬁ"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "café"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "σς"
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "O'Brien"
+  },
+  {
+   "folded": "Quoted",
+   "identifier_case": "MIXED",
+   "name": "\"Quoted\""
+  },
+  {
+   "folded": "a\"b",
+   "identifier_case": "MIXED",
+   "name": "\"a\"\"b\""
+  },
+  {
+   "folded": "O'Brien",
+   "identifier_case": "MIXED",
+   "name": "\"O'Brien\""
+  },
+  {
+   "folded": "ADMIN",
+   "identifier_case": "MIXED",
+   "name": "\"ADMIN\""
+  },
+  {
+   "folded": "admin",
+   "identifier_case": "MIXED",
+   "name": "\"admin\""
+  },
+  {
+   "error": "the quoted name '\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "MIXED",
+   "name": "\""
+  },
+  {
+   "error": "the quoted name '\"abc' is not complete: a quote inside must be doubled",
+   "identifier_case": "MIXED",
+   "name": "\"abc"
+  },
+  {
+   "error": "the quoted name '\"a\"b\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "MIXED",
+   "name": "\"a\"b\""
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": "abc\""
+  },
+  {
+   "error": "the quoted name '\"a\"x\"' is not complete: a quote inside must be doubled",
+   "identifier_case": "MIXED",
+   "name": "\"a\"x\""
+  },
+  {
+   "error": "no active identifier_folds row for identifier_case 'MIXED'",
+   "identifier_case": "MIXED",
+   "name": ""
   }
  ],
  "records": {

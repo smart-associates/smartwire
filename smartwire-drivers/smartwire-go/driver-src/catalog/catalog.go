@@ -11,11 +11,18 @@
 //	tables, err := cat.Tables(ctx, "", "ADMIN", "%")
 //	ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS")
 //
-// A name is the name as NPS stores it: an unquoted name is upper case, a
-// quoted name keeps its case. The package does not fold the case. A value
-// goes to the server as a "?" parameter of the driver, and a database,
-// schema or sequence name that becomes an identifier is quoted with
-// QuoteIdent.
+// Names. A named function (Databases, Schemas, Tables, Table, Views,
+// Columns, Procedures, Synonyms, Sequences, the key functions,
+// ExternalTable, the DDL functions, DDL and ExportDDL) reads a name as an
+// SQL statement reads it. A plain name folds to the identifier_case of the
+// server: on the default NPS, "admin" finds ADMIN. A name in double quotes
+// keeps its case: `"admin"` finds only admin, and "" is one quote. The
+// rule is the section identifier_folds of the file (see FoldName). The
+// Catalog reads the identifier_case once, at the first plain name. A call
+// with only quoted names sends no identifier_case query. Query does not
+// fold: it takes the name as NPS stores it. A value goes to the server as
+// a "?" parameter of the driver, and a database, schema or sequence name
+// that becomes an identifier is quoted with QuoteIdent.
 //
 // A failed catalog read is an error. It is never an empty list. A lookup
 // of one object that finds no row gives an error that wraps ErrNotFound.
@@ -37,6 +44,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Querier runs a query. *sql.DB, *sql.Conn and *sql.Tx are Queriers. Use a
@@ -77,6 +85,9 @@ type Catalog struct {
 	q       Querier
 	file    *File
 	version Version
+
+	caseMu    sync.Mutex // guards identCase
+	identCase string     // the identifier_case of the server, read at the first plain name
 }
 
 // Open returns a Catalog that uses the file that the driver ships. It

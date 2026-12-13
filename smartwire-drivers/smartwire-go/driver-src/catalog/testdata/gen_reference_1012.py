@@ -107,20 +107,47 @@ def reference():
             {"object": r["object"], "params": r["params"],
              "statements": cq.render_ddl(doc, r["object"], rec["version"], r["params"], fetch)}
             for r in rec["rendered"]]
-    # The list queries of an export of an empty schema: the order and the
-    # (escaped) parameters come from ddl.export.
+    # The list queries of an export of an empty schema: the order, the schema
+    # check and the (escaped) parameters come from ddl.export. The names
+    # follow the identifier_folds section: a plain name folds to the
+    # identifier_case of the server, a quoted name keeps its case.
     out["exports"] = []
+    check_key = doc["ddl"]["export"]["schema_check"]["list_query"]
     for version in BUILD_VERSIONS:
-        for database, schema, objects in [(None, "MY_S", None), ("DB1", "S", ["view", "table"])]:
+        for database, schema, objects, case, stored in [
+                (None, "MY_S", None, "UPPERCASE", "MY_S"),
+                ("DB1", "S", ["view", "table"], "UPPERCASE", "S"),
+                (None, "my_s", None, "UPPERCASE", "MY_S"),
+                ("db1", "s", ["view", "table"], "UPPERCASE", "S"),
+                (None, '"My_s"', None, "UPPERCASE", "My_s"),
+                (None, "MY_S", None, "LOWERCASE", "my_s")]:
             calls = []
 
-            def fetch(key, params, version=version, calls=calls):
+            def fetch(key, params, version=version, calls=calls, stored=stored):
                 sql, values = cq.build(cq.query(doc, key, version), params)
                 calls.append({"sql": sql, "values": values})
-                return []
-            cq.export_ddl(doc, version, schema, fetch, database=database, objects=objects)
+                # The schema check needs a row with the exact name.
+                return [{"schema": stored}] if key == check_key else []
+            cq.export_ddl(doc, version, schema, fetch, database=database, objects=objects,
+                          identifier_case=case)
             out["exports"].append({"version": version, "database": database, "schema": schema,
-                                   "objects": objects, "queries": calls})
+                                   "objects": objects, "identifier_case": case, "stored": stored,
+                                   "queries": calls})
+    # The name fold: the same names for every identifier_case of the file and
+    # one that it does not have. An unknown case or a bad quoted name is an
+    # error.
+    out["folds"] = []
+    for case in ["UPPERCASE", "LOWERCASE", "MIXED"]:
+        for name in ["admin", "Admin", "ADMIN", "icx_stra\u00dfe", "ICX_STRA\u00dfE", "\u0130stanbul",
+                     "i\u0307", "\u1fb3", "\u0149", "\ufb01", "caf\u00e9", "\u03c3\u03c2", "O'Brien",
+                     '"Quoted"', '"a""b"', '"O\'Brien"', '"ADMIN"', '"admin"', '"', '"abc', '"a"b"', 'abc"',
+                     '"a"x"', ""]:
+            case_out = {"identifier_case": case, "name": name}
+            try:
+                case_out["folded"] = cq.fold_name(doc, case, name)
+            except cq.CatalogError as exc:
+                case_out["error"] = str(exc)
+            out["folds"].append(case_out)
     return json.dumps(out, indent=1, ensure_ascii=False, sort_keys=True) + "\n"
 
 

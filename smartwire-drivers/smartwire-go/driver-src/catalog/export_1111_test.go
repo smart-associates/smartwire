@@ -282,7 +282,7 @@ func TestExportSortsByObjid1111(t *testing.T) {
 // so that MY_S does not also list the objects of MYXS.
 func TestExportEscapesTheSchemaInLists1111(t *testing.T) {
 	var seen []recorded
-	cat := open1012(t, exportServer(t, &seen, oneSchema, nil))
+	cat := open1012(t, exportServer(t, &seen, [][]driver.Value{{"DB1", "MY_S", "U", int64(1)}}, nil))
 	seen = nil
 	if _, err := cat.ExportDDL(ctx, "", "MY_S", []string{"view"}); err != nil {
 		t.Fatal(err)

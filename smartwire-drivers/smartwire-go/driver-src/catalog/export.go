@@ -91,19 +91,54 @@ func (c *Catalog) ExportDDL(ctx context.Context, database, schema string, object
 	if err != nil {
 		return nil, err
 	}
-	// A schema that does not exist must be an error: the list queries
-	// would give no row, and that reads as "the schema has no object".
-	// min_schemaid 0 also finds a system schema.
-	sq, err := c.file.query("schemas", c.version)
+	// The names follow the name rule of the package. The export folds the
+	// schema and the database once; the objects that it lists carry the
+	// names as the server stores them.
+	folded, err := c.foldParams(ctx, opt(Params{"schema": schema}, "database", database))
 	if err != nil {
 		return nil, err
 	}
-	found, err := c.run(ctx, sq, opt(Params{"min_schemaid": 0, "schema_pattern": EscapeLike(schema)}, "database", database), false)
+	schema = folded["schema"].(string)
+	database, _ = folded["database"].(string)
+	// A schema that does not exist must be an error: the list queries
+	// would give no row, and that reads as "the schema has no object".
+	// The file names the check (ddl.export.schema_check); the list query
+	// matches with LIKE, so the check needs the exact name: a row of
+	// another schema never stands for this one.
+	check := c.file.check
+	if check == nil {
+		return nil, errors.New("catalog: the file has no ddl.export.schema_check")
+	}
+	sq, err := c.file.query(check.ListQuery, c.version)
+	if err != nil {
+		return nil, err
+	}
+	cp := Params{}
+	for name, v := range check.ListValues {
+		cp[name] = v
+	}
+	for pname, arg := range check.ListArgs {
+		value := map[string]string{"schema": schema, "database": database}[arg]
+		if value == "" {
+			continue
+		}
+		if kindOf(sq, pname) == "like" {
+			value = EscapeLike(value)
+		}
+		cp[pname] = value
+	}
+	found, err := c.run(ctx, sq, cp, false)
 	if err != nil {
 		return nil, fmt.Errorf("catalog: DDL export: the check of the schema: %w", err)
 	}
-	if len(found) == 0 {
-		return nil, fmt.Errorf("catalog: DDL export: no such schema %q: %w", schema, ErrNotFound)
+	exists := false
+	for _, r := range found {
+		if r.String(check.MatchField) == schema {
+			exists = true
+		}
+	}
+	if !exists {
+		return nil, fmt.Errorf("catalog: DDL export: no such schema %q (a plain name folds to the identifier_case of the server; a name in double quotes keeps its case): %w", schema, ErrNotFound)
 	}
 	args := map[string]string{"schema": schema, "database": database}
 	statements := []string{}
@@ -156,7 +191,7 @@ func (c *Catalog) ExportDDL(ctx context.Context, database, schema string, object
 				}
 				ddlParams[p] = v
 			}
-			got, err := c.DDL(ctx, row.Object, ddlParams)
+			got, err := c.ddl(ctx, row.Object, ddlParams)
 			if err != nil {
 				// A refused or vanished object stops the export and names
 				// the object: a skip would give a schema with a hole.
@@ -166,4 +201,15 @@ func (c *Catalog) ExportDDL(ctx context.Context, database, schema string, object
 		}
 	}
 	return statements, nil
+}
+
+// kindOf returns the kind of the parameter of a query row ("" when the
+// row has no such parameter).
+func kindOf(q *queryRow, name string) string {
+	for _, p := range q.Params {
+		if p.Name == name {
+			return p.Kind
+		}
+	}
+	return ""
 }

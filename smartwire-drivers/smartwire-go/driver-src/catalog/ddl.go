@@ -171,7 +171,20 @@ func fieldLookup(c clause, row, objRow Row, params Params, extra map[string]stri
 // with a catalog value that could end its place in the DDL text is an
 // error that wraps ErrUnsafeDDL. Review the DDL of an object that another
 // user owns before you run it (see the package text).
+//
+// The names in params follow the name rule of the package (a plain name
+// folds to the identifier_case of the server). The export reads the names
+// that the server stored, so it calls ddl, which does not fold.
 func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]string, error) {
+	folded, err := c.foldParams(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return c.ddl(ctx, object, folded)
+}
+
+// ddl is DDL for names as the server stores them.
+func (c *Catalog) ddl(ctx context.Context, object string, params Params) ([]string, error) {
 	obj, err := c.file.object(object, c.version)
 	if err != nil {
 		return nil, err

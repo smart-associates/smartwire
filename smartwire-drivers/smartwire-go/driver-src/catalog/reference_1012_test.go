@@ -30,15 +30,23 @@ type referenceFile struct {
 		Error   string                 `json:"error"`
 	} `json:"builds"`
 	Exports []struct {
-		Version  string   `json:"version"`
-		Database *string  `json:"database"`
-		Schema   string   `json:"schema"`
-		Objects  []string `json:"objects"`
-		Queries  []struct {
+		Version        string   `json:"version"`
+		Database       *string  `json:"database"`
+		Schema         string   `json:"schema"`
+		Objects        []string `json:"objects"`
+		IdentifierCase string   `json:"identifier_case"`
+		Stored         string   `json:"stored"`
+		Queries        []struct {
 			SQL    string        `json:"sql"`
 			Values []interface{} `json:"values"`
 		} `json:"queries"`
 	} `json:"exports"`
+	Folds []struct {
+		IdentifierCase string `json:"identifier_case"`
+		Name           string `json:"name"`
+		Folded         string `json:"folded"`
+		Error          string `json:"error"`
+	} `json:"folds"`
 	Records map[string][]struct {
 		Object     string                 `json:"object"`
 		Params     map[string]interface{} `json:"params"`
@@ -171,7 +179,8 @@ func TestReferenceDDL1012(t *testing.T) {
 			t.Fatalf("%s: %d reference objects, %d recorded", name, len(want), len(rec.Rendered))
 		}
 		for i, r := range rec.Rendered {
-			got, err := cat.DDL(context.Background(), r.Object, Params(r.Params))
+			// The record holds the names as the server stores them: no fold.
+			got, err := cat.ddl(context.Background(), r.Object, Params(r.Params))
 			if err != nil {
 				t.Errorf("%s: DDL %s %v: %v", name, r.Object, r.Params, err)
 				continue
@@ -214,13 +223,13 @@ func TestReferenceIsCurrent1012(t *testing.T) {
 }
 
 // ExportDDL reads the same list queries, in the same order and with the
-// same values, as the reference reader. The Go reader first reads the
-// schema, which the reference reader does not do yet: that read is
-// skipped here.
+// same values, as the reference reader: first the check of the schema,
+// then each list. The names fold first, with the identifier_case of the
+// server. The read of identifier_case itself is not in the reference.
 func TestReferenceExport1111(t *testing.T) {
 	var ref referenceFile
 	readJSON(t, "reference_1012.json", &ref)
-	if len(ref.Exports) < 4 {
+	if len(ref.Exports) < 12 {
 		t.Fatalf("only %d export cases", len(ref.Exports))
 	}
 	for _, e := range ref.Exports {
@@ -228,11 +237,11 @@ func TestReferenceExport1111(t *testing.T) {
 		h := func(q string, args []driver.Value) (*fakeAnswer, error) {
 			seen = append(seen, recorded{q, args})
 			if strings.Contains(q, "_v_schema ") {
-				return answer(columnsOf(t, q), []driver.Value{"DB1", e.Schema, "U", int64(1)}), nil
+				return answer(columnsOf(t, q), []driver.Value{"DB1", e.Stored, "U", int64(1)}), nil
 			}
 			return answer(columnsOf(t, q)), nil
 		}
-		cat, err := Open(ctx, fakeDB(t, withVersion(e.Version, h)))
+		cat, err := Open(ctx, fakeDB(t, withServer(e.Version, e.IdentifierCase, nil, h)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -243,14 +252,39 @@ func TestReferenceExport1111(t *testing.T) {
 		if _, err := cat.ExportDDL(ctx, database, e.Schema, e.Objects); err != nil {
 			t.Fatal(err)
 		}
-		got := seen[1:] // the first read is the schema check
+		got := seen
 		if len(got) != len(e.Queries) {
 			t.Fatalf("%s %s: %d queries, the reference reader reads %d", e.Version, e.Schema, len(got), len(e.Queries))
 		}
 		for i, q := range e.Queries {
 			if got[i].sql != q.SQL || argsKey(got[i].args) != argsKey(q.Values) && !(len(got[i].args) == 0 && len(q.Values) == 0) {
-				t.Errorf("%s %s query %d:\n go  %s %v\n ref %s %v", e.Version, e.Schema, i, got[i].sql, got[i].args, q.SQL, q.Values)
+				t.Errorf("%s %s (%s) query %d:\n go  %s %v\n ref %s %v", e.Version, e.Schema, e.IdentifierCase, i, got[i].sql, got[i].args, q.SQL, q.Values)
 			}
+		}
+	}
+}
+
+// FoldName gives what the reference reader gives, for each name and each
+// identifier_case of the reference file, and the same error cases.
+func TestReferenceFolds(t *testing.T) {
+	var ref referenceFile
+	readJSON(t, "reference_1012.json", &ref)
+	if len(ref.Folds) < 50 {
+		t.Fatalf("only %d fold cases", len(ref.Folds))
+	}
+	f, err := Shipped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range ref.Folds {
+		got, err := f.FoldName(c.IdentifierCase, c.Name)
+		switch {
+		case c.Error != "" && err == nil:
+			t.Errorf("%s %q: %q, the reference reader refuses it: %s", c.IdentifierCase, c.Name, got, c.Error)
+		case c.Error == "" && err != nil:
+			t.Errorf("%s %q: %v, the reference reader gives %q", c.IdentifierCase, c.Name, err, c.Folded)
+		case c.Error == "" && got != c.Folded:
+			t.Errorf("%s %q: %q, the reference reader gives %q", c.IdentifierCase, c.Name, got, c.Folded)
 		}
 	}
 }

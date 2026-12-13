@@ -29,6 +29,8 @@ type File struct {
 	queries    []*queryRow
 	objects    []*ddlObject
 	export     []*exportRow
+	check      *schemaCheck
+	folds      *foldSpec
 	terminator string
 }
 
@@ -123,9 +125,11 @@ func Load(data []byte) (*File, error) {
 			Terminator *string      `json:"statement_terminator"`
 			Objects    []*ddlObject `json:"objects"`
 			Export     *struct {
-				Order []*exportRow `json:"order"`
+				Order       []*exportRow `json:"order"`
+				SchemaCheck *schemaCheck `json:"schema_check"`
 			} `json:"export"`
 		} `json:"ddl"`
+		Folds *foldSpec `json:"identifier_folds"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
@@ -135,9 +139,10 @@ func Load(data []byte) (*File, error) {
 	if len(doc.Queries) == 0 || doc.DDL == nil || doc.DDL.Terminator == nil {
 		return nil, errors.New("catalog: catalog-queries.json needs 'queries', 'ddl' and 'ddl.statement_terminator'")
 	}
-	f := &File{queries: doc.Queries, objects: doc.DDL.Objects, terminator: *doc.DDL.Terminator}
+	f := &File{queries: doc.Queries, objects: doc.DDL.Objects, terminator: *doc.DDL.Terminator, folds: doc.Folds}
 	if doc.DDL.Export != nil {
 		f.export = doc.DDL.Export.Order
+		f.check = doc.DDL.Export.SchemaCheck
 	}
 	keys := map[string]bool{}
 	for i, q := range f.queries {
@@ -210,6 +215,19 @@ func Load(data []byte) (*File, error) {
 		for _, arg := range r.ListArgs {
 			if arg != "schema" && arg != "database" {
 				return nil, fmt.Errorf("catalog: %s: list_args may name only 'schema' or 'database', not %q", where, arg)
+			}
+		}
+	}
+	if err := f.checkFolds(keys); err != nil {
+		return nil, err
+	}
+	if c := f.check; c != nil {
+		if !keys[c.ListQuery] || c.MatchField == "" {
+			return nil, fmt.Errorf("catalog: ddl.export.schema_check needs a list_query of the file and a match_field")
+		}
+		for _, arg := range c.ListArgs {
+			if arg != "schema" && arg != "database" {
+				return nil, fmt.Errorf("catalog: ddl.export.schema_check: list_args may name only 'schema' or 'database', not %q", arg)
 			}
 		}
 	}
