@@ -265,7 +265,7 @@ na.register_duckdb(con, "sales", tbl)
 con.execute("SELECT region, sum(amt) FROM sales GROUP BY 1").fetchall()
 ```
 
-`__version__` is `"0.3.29"`, the version of smartwire-async.
+`__version__` is `"0.3.30"`, the version of smartwire-async.
 
 ## Scope
 
