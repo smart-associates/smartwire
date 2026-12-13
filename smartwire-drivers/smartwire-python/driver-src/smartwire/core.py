@@ -2075,8 +2075,15 @@ class Cursor():
                                     hit.group(4).strip()))
         missing = n - (loaded if loaded >= 0 else 0)
         if bad and len(bad) == missing:
-            shown = "; ".join("set %d (column %d, %s): %s" % b
-                              for b in bad[:10])
+            # EXCEPTION PRIVACY (review of jdbc #1117): the server reason
+            # can quote the field content; the message holds its error
+            # class only. The full reason is in exc.bad_rows.
+            shown = "; ".join(
+                "set %d (column %d, %s)%s" % (
+                    b[0], b[1], b[2],
+                    ": " + _bad_row_error_class(b[3])
+                    if _bad_row_error_class(b[3]) else "")
+                for b in bad[:10])
             more = "" if len(bad) <= 10 else "; and %d more" % (len(bad) - 10)
             text = ("executemany: %d of %d parameter sets failed: %s%s"
                     % (len(bad), n, shown, more))
@@ -2087,6 +2094,8 @@ class Cursor():
                     "(the load log lists %d)" % (loaded, n, len(bad)))
             sets = [b[0] for b in bad] or [0]
         exc = DataError(text)
+        exc.bad_rows = [{"row": b[0], "column": b[1], "type": b[2],
+                         "reason": b[3]} for b in bad]
         exc.executemany_failed_sets = sets
         exc.executemany_failed_set = sets[0]
         exc.executemany_rowcount = 0
@@ -2624,6 +2633,17 @@ _BULK_RERUN_MAX = 50000
 #   1: 6(16) [3, DATE] month greater than 12, "2024-13-45"[|]
 _BULK_BAD_RE = re.compile(
     r"^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$")
+
+
+def _bad_row_error_class(reason):
+    """The error class of an NPS bad-row reason: the text before the quoted
+    field content ('month greater than 12, "2024-13-45"[|]' gives 'month
+    greater than 12'). LOG PRIVACY and EXCEPTION PRIVACY (security review
+    of jdbc #1117): a WARNING or INFO line and an exception message name
+    the row, the column and this class, never the field content."""
+    cut = min([i for i in (reason.find('"'), reason.find("'"),
+                           reason.find("[")) if i >= 0] or [len(reason)])
+    return reason[:cut].rstrip(" ,:")
 
 
 class _NotBulk(Exception):

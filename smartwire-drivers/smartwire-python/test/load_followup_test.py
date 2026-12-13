@@ -520,6 +520,105 @@ def test_warning_line_holds_no_row_value():
     print("ok   LOG PRIVACY: no row value in a WARNING or INFO line of the load")
 
 
+# ------------------------------------------------------- EXCEPTION PRIVACY
+
+def _quoting_reasons():
+    """check_value of the fake NPS, with the reason that quotes the field
+    as NPS does ('bad integer, "secretvalue"')."""
+    orig = bl.check_value
+
+    def quoting(sql_type, raw):
+        v, why = orig(sql_type, raw)
+        return v, (why and "%s, \"%s\"[|]" % (why, raw.decode()))
+    return mock.patch.object(bl, "check_value", quoting)
+
+
+def test_bad_rows_error_message_holds_no_field_value():
+    # EXCEPTION PRIVACY (review of jdbc #1117): the message of BadRowsError
+    # names the row, the column, the type and the error class. The server
+    # reason quotes the field; it stays in exc.bad_rows only.
+    srv, c = _conn()
+    srv.add_table("ADMIN", "ICX_X", [("ID", "INTEGER")])
+    with _quoting_reasons():
+        exc = _raises(load.BadRowsError, load.load_rows, c, "ICX_X",
+                      [(1,), ("secretvalue",)])
+    text = str(exc)
+    assert "secretvalue" not in text, text
+    assert "row 2 (column ID, INTEGER): bad integer" in text, text
+    assert "secretvalue" in exc.bad_rows[0]["reason"], exc.bad_rows
+    # The same for a CSV load (the line is named too).
+    tmp, path = bl._csv("id\n1\nsecretvalue\n")
+    try:
+        with _quoting_reasons():
+            exc = _raises(load.BadRowsError, load.load_csv, c, "ICX_X", path)
+    finally:
+        bl.shutil.rmtree(tmp)
+    assert "secretvalue" not in str(exc), str(exc)
+    assert "row 2 line 3 (column ID, INTEGER): bad integer" in str(exc), exc
+    print("ok   EXCEPTION PRIVACY: BadRowsError names row, column and class")
+
+
+def test_value_refusal_messages_hold_no_field_value():
+    # EXCEPTION PRIVACY: a value that the client refuses is named by its
+    # row, its column and the code point, never by its text.
+    srv, c = _conn()
+    srv.add_table("ADMIN", "ICX_V", [("R", "REAL"), ("V", "VARCHAR(20)"),
+                                     ("A", "INTEGER")])
+    # The REAL rule reason says "infinite"; the value text "inf" is checked
+    # below by the form of the message.
+    cases = [((float("inf"), "a", 1), "R", ["value inf", "'inf'"]),
+             ((1.0, "secret\u0141x", 1), "V", ["secret", "\u0141"]),
+             ((1.0, "secret\x00x", 1), "V", ["secret"]),
+             ((1.0, "a", "secret\u20ac"), "A", ["secret", "\u20ac"])]
+    for row, col, hidden in cases:
+        exc = _raises(core.DataError, load.load_rows, c, "ICX_V", [row])
+        text = str(exc)
+        assert "row 1, column %s" % col in text, text
+        for h in hidden:
+            assert h not in text, (h, text)
+    exc = _raises(core.DataError, load.load_rows, c, "ICX_V",
+                  [(1.0, "secret\u0141x", 1)])
+    assert "U+0141 at character 7 of the value" in str(exc), exc
+    # REAL refuses inf on the client; the message names the rule.
+    exc = _raises(core.DataError, load.load_rows, c, "ICX_V",
+                  [(float("-inf"), "a", 1)])
+    assert "the value cannot load into REAL" in str(exc), exc
+    # The CSV reader: a character after a closing quote, a byte that is
+    # not UTF-8, and a text_rules set with no rule for the value.
+    for body, hidden in ((b'v\n"a"secret\n', "secret"),
+                         (b"v\nsecret\xff\n", "secret")):
+        tmp, path = bl._csv(body)
+        try:
+            exc = _raises(core.Error, load.load_csv, c, "ICX_W", path)
+        finally:
+            bl.shutil.rmtree(tmp)
+        assert hidden not in str(exc) and "0xff" not in str(exc), str(exc)
+    doc = dict(load.document())
+    doc["text_rules"] = [r for r in doc["text_rules"] if r["kind"] == "integer"]
+    rules = load._TextRules(doc, (11, 2))
+    exc = _raises(load.LoadRulesError, rules.kind, "secret")
+    assert "secret" not in str(exc), exc
+    print("ok   EXCEPTION PRIVACY: value refusals name no field value")
+
+
+def test_executemany_bulk_error_holds_no_field_value():
+    # The executemany bulk path (#842) has the same rule: its message names
+    # the set, the column and the error class; exc.bad_rows has the reason.
+    import executemany_bulk_842_test as em
+    srv = em.BulkNps()
+    c = em.base._connection(srv)
+    sets = [(k + 100,) for k in range(em.N)]
+    sets[4] = (13,)
+    exc = _raises(core.DataError, c.cursor().executemany, em.SQL, sets)
+    text = str(exc)
+    assert '"13"' not in text and "set 5 (column 1, INT4): bad integer" \
+        in text, text
+    assert exc.bad_rows == [{"row": 5, "column": 1, "type": "INT4",
+                             "reason": 'bad integer, "13"[\\n]'}], \
+        exc.bad_rows
+    print("ok   EXCEPTION PRIVACY: the executemany bulk error names no value")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -535,3 +634,6 @@ if __name__ == "__main__":
     test_warning_line_holds_no_row_value()
     test_verbatim_dotdot_cannot_escape_local_data_dir()
     test_datestyle_guard_reads_a_quoted_name()
+    test_bad_rows_error_message_holds_no_field_value()
+    test_value_refusal_messages_hold_no_field_value()
+    test_executemany_bulk_error_holds_no_field_value()
