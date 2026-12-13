@@ -136,7 +136,7 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError'), 'max_errors 0: a BadRowsError (' . ref($err) . ": $err)");
     check(ref $err && @{ $err->bad_rows } == 1 && $err->bad_rows->[0]{row} == 2 && $err->bad_rows->[0]{column} eq 'V'
           && $err->bad_rows->[0]{reason} =~ /BAD/, 'max_errors 0: bad_rows names row 2, column V and keeps the server reason');
-    check("$err" =~ /row 2 \(column V, INT8\)/ && "$err" !~ /"BAD"/ && "$err" =~ /the load is rolled back/, 'max_errors 0: the text names row, column and type, no value');
+    check("$err" =~ /row 2 \(column V, BIGINT\)/ && "$err" !~ /"BAD"/ && "$err" =~ /the load is rolled back/, 'max_errors 0: the text names row, column and type, no value');
     my @s = @{ sqls($rep) };
     check($s[-1] eq 'ROLLBACK' && !grep({ $_ eq 'COMMIT' } @s), 'max_errors 0: ROLLBACK, no COMMIT (the CREATE goes with it)');
 }
@@ -150,7 +150,7 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     my ($ins) = grep { /^INSERT/ } @{ sqls($rep) };
     check($ins =~ /MAXERRORS 2 /, 'max_errors 1: MAXERRORS 2');
     my $w = join '', @$warn;
-    check($w =~ /1 rows rejected \(max_errors 1\): row 2 \(column V, INT8\)/ && $w !~ /"BAD"|expected an integer/, "max_errors 1: the WARNING names row and column, no value or reason ($w)");
+    check($w =~ /1 rows rejected \(max_errors 1\): row 2 \(column V, BIGINT\)/ && $w !~ /"BAD"|expected an integer/, "max_errors 1: the WARNING names row and column, no value or reason ($w)");
 }
 
 # ---- 6. a server that ignores MAXERRORS is caught; inserted > sent; a strange tag ---------
@@ -400,7 +400,7 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
           'csv: the bad row 4 names CSV line 7 (got line ' . ($res ? $res->bad_rows->[0]{line} // 'undef' : $err) . ')');
     # A text column of an existing BIGINT table: the server refuses BAD; max_errors 0 names the line.
     ($rep, $err) = run({}, sub { $L->can('load_csv')->($_[0], 'icx_csv2', "$dir/a.csv", columns => [['id', 'BIGINT'], 'name', 'amount', 'code', 'when']) });
-    check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError') && "$err" =~ /row 4 line 7 \(column ID, INT8\)/, "csv: max_errors 0 names row 4 line 7 ($err)");
+    check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError') && "$err" =~ /row 4 line 7 \(column ID, BIGINT\)/, "csv: max_errors 0 names row 4 line 7 ($err)");
     # A broken CSV: an open quote, a character after a closing quote, a wrong field count, bad UTF-8.
     for my $case (["a\n\"x\n", qr/no closing quote/], ["a\n\"x\"y\n", qr/line 2: a character follows a closing quote/],
                   ["a,b\n1\n", qr/line 2 has 1 fields, and 2 columns/], ["a\n\xff\n", qr/line 2 of the file is not UTF-8/]) {
@@ -497,6 +497,24 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     local $Smart::Wire::Load::DOC_CACHE{ $path } = $doc;
     my ($rep) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_M', [[1]], columns => ['v']) });
     check(sql_like($rep, qr/^CREATE TABLE "ADMIN"\."ICX_M" \("V" INTEGER\)/), 'metadata: an added type_rules row changes CREATE TABLE');
+}
+
+# ---- 17b. SERVER REASON CLASS v2: the type comes from the driver, never from the log --------
+{
+    my $log = "  1: 2(1) [2, Smith] Bad numeric value Smith in column 3\n";
+    my ($rep, $err, $res, $warns) = run({ log_text => $log }, sub {
+        $L->can('load_rows')->($_[0], 'ICX_RC', [[1, 'a'], [2, 'BAD'], [3, 'c']], columns => [['id', 'BIGINT'], ['n', 'NVARCHAR(9)']], max_errors => 1);
+    });
+    my $w = join ' | ', @$warns;
+    check($res && $res->rejected == 1 && $w =~ /row 2 \(column N, NVARCHAR\(9\)\)/ && $w !~ /Smith/,
+          "reason class: the WARNING names row 2, column N and the driver type NVARCHAR(9), not Smith ($w)");
+    check($res && $res->bad_rows->[0]{reason} =~ /Smith/ && $res->bad_rows->[0]{type} eq 'NVARCHAR(9)',
+          'reason class: the server reason stays in bad_rows; its type is the driver type');
+    ($rep, $err) = run({ log_text => $log }, sub {
+        $L->can('load_rows')->($_[0], 'ICX_RC', [[1, 'a'], [2, 'BAD']], columns => [['id', 'BIGINT'], ['n', 'NVARCHAR(9)']]);
+    });
+    check($err && "$err" =~ /row 2 \(column N, NVARCHAR\(9\)\)/ && "$err" !~ /Smith/,
+          "reason class: the exception text has no Smith ($err)");
 }
 
 # ---- 18a. VALUE CHECK FOR EVERY KIND: a float text is checked before the conversion -------

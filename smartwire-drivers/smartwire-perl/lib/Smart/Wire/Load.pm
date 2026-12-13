@@ -890,8 +890,12 @@ sub _bad_rows {
     my @bad;
     for my $l (split /\r?\n/, $text) {
         my ($row, $colno, $type, $reason) = $l =~ $BAD_RE or next;
-        my %b = (row => 0 + $row, column => ($colno >= 1 && $colno <= @$cols ? $cols->[$colno - 1]{name} : 0 + $colno),
-                 type => $type =~ s/\s+\z//r, reason => $reason =~ s/\s+\z//r);
+        # SERVER REASON CLASS v2 (review of PR #1120): the column name and
+        # type come from the driver's own columns, never from the log text,
+        # which can quote the field. Only 'reason' holds server text.
+        my $col = $colno >= 1 && $colno <= @$cols ? $cols->[$colno - 1] : undef;
+        my %b = (row => 0 + $row, column => ($col ? $col->{name} : 0 + $colno),
+                 type => ($col ? $col->{type} : undef), reason => $reason =~ s/\s+\z//r);
         $b{line} = $line_of->($row) if $line_of;
         push @bad, \%b;
     }
@@ -903,7 +907,7 @@ sub _bad_rows {
 sub _describe_bad {
     my ($bad) = @_;
     my @shown = map { "row $_->{row}" . (defined $_->{line} ? " line $_->{line}" : '')
-                    . " (column $_->{column}, $_->{type})" } @$bad[0 .. ($#$bad < 9 ? $#$bad : 9)];
+                    . " (column $_->{column}" . (defined $_->{type} ? ", $_->{type}" : '') . ')' } @$bad[0 .. ($#$bad < 9 ? $#$bad : 9)];
     my $s = join '; ', @shown;
     $s .= '; and ' . (@$bad - 10) . ' more' if @$bad > 10;
     return length $s ? "$s (the server reasons are in bad_rows)" : '';

@@ -159,6 +159,7 @@ sub parse_records {
 #   insert_error => an error text for the INSERT (after the file is read)
 #   before_end => bytes to send after the file is read and before the end
 #   log_dir => a directory for the log frame in place of the LOGDIR of the SQL
+#   log_text => the .nzlog body after 'Found bad records' in place of the made one
 #   on_insert => sub { my ($io, $sql, $file) = @_ } (runs after the file is read; true = done)
 # Reports: 'sql ...' (start), 'rows <json>' of the loaded file, 'perm f=.. d=..'.
 sub load_handler {
@@ -207,6 +208,7 @@ sub load_handler {
                     last;
                 }
             }
+            $log = $o{log_text} if defined $o{log_text} && $nbad;
             my $out = $o{before_end} // '';
             $out .= log_frame($logdir, 'load', 1, "Found bad records\n\n$log") if $nbad && defined $logdir;
             if ($o{insert_error}) { $io->send($out . error($o{insert_error})); return }
