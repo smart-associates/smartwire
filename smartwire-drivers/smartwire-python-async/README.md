@@ -759,7 +759,10 @@ for bad in res.bad_rows:                     # up to 5 bad rows are left out
   this rule stays until the driver has read the rest of the server answer.
 - The event loop: the rows (also a generator) and the CSV file are read,
   and the temporary file is written, in a worker thread
-  (`asyncio.to_thread`). The driver
+  (`asyncio.to_thread`). An iterable that is not a list or a tuple must
+  allow a read from another thread. A database cursor (for example
+  `sqlite3`) often does not: pass `list(cursor)`. Otherwise the load raises
+  `load.ProgrammingError`. The driver
   sends the file one server block at a time and gives the other tasks a
   turn after each block. Do not change the list of rows until the call
   returns.

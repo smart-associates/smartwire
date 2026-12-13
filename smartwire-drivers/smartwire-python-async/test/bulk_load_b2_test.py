@@ -1331,6 +1331,28 @@ async def test_iterator_rows_are_read_off_the_event_loop(env):
     print("ok   an iterator of rows is read in the worker thread")
 
 
+async def test_thread_bound_iterator_gives_a_load_error(env):
+    # Review round 2 of PR #1112, note 2: a non-list iterable is read in the
+    # worker thread. A sqlite3 cursor refuses that thread. The caller gets
+    # load.ProgrammingError that says to pass list(cursor), never the
+    # foreign sqlite3.ProgrammingError; nothing is sent.
+    import sqlite3
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_L", [("I", "INTEGER")])
+    db = sqlite3.connect(":memory:")
+    try:
+        cur = db.execute("SELECT 1 UNION ALL SELECT 2")
+        exc = await _raises(load.ProgrammingError, load.load_rows(c, "ICX_L", cur))
+        assert "list(" in str(exc) and isinstance(exc.__cause__, sqlite3.ProgrammingError), exc
+        assert nps.inserts == [] and "begin" not in _words(nps), nps.sent
+        res = await load.load_rows(c, "ICX_L", list(db.execute("SELECT 1 UNION ALL SELECT 2")))
+        assert res.inserted == 2, res
+    finally:
+        db.close()
+    print("ok   a thread-bound iterator (sqlite3 cursor) gives load.ProgrammingError "
+          "that says to pass list(cursor)")
+
+
 async def test_cancel_waits_for_the_thread_and_removes_the_file(env):
     before = _leftovers()
     nps, c = await env.conn()

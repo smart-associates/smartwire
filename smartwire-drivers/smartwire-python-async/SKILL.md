@@ -134,4 +134,5 @@ res.inserted, res.rejected, res.bad_rows
 - `BadRowsError` only when the logged bad rows are more than `max_errors`.
   Another server error keeps its SQLSTATE and carries `bad_rows`.
 - The rows, the CSV file and the temporary file are handled in a worker
-  thread, so the event loop stays free.
+  thread, so the event loop stays free. Pass `list(cursor)`, not a
+  database cursor that works only in its own thread.

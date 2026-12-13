@@ -1149,7 +1149,8 @@ async def load_rows(conn, table, rows, columns=None, schema=None,
     """Load rows from memory into a table (CATALOG-AND-LOAD.md 7.1).
 
     rows: sequences (lists, tuples) or mappings (dicts); an iterator is read
-    once into a list, in the worker thread. With mappings the column names are the keys of the
+    once into a list, in the worker thread, so it must allow a read from
+    another thread (pass list(cursor) for a database cursor). With mappings the column names are the keys of the
     first row, and every row must have exactly these keys. columns: names,
     or (name, type) pairs; for a new table a pair gives the type, a bare
     name takes the type from the type rules of bulk-load.json (every value
@@ -1174,9 +1175,23 @@ async def load_rows(conn, table, rows, columns=None, schema=None,
 
         def read_all(stop):
             out = []
-            for row in source:
-                _checkpoint(stop)
-                out.append(row)
+            try:
+                for row in source:
+                    _checkpoint(stop)
+                    out.append(row)
+            except _Stopped:
+                raise
+            except Exception as exc:
+                # Review round 2 of PR #1112: some iterables work only in
+                # the thread that made them (a sqlite3 cursor, for
+                # example). Give a load error that says what to do, with
+                # the iterable's own error as the cause.
+                raise ProgrammingError(
+                    "load_rows: reading the rows failed in the worker "
+                    "thread (%s: %s). An iterable that is not a list or a "
+                    "tuple is read in a worker thread and must allow that; "
+                    "pass a list, for example list(cursor)"
+                    % (type(exc).__name__, exc)) from exc
             return out
         rows = await _in_thread(read_all)
     mapping = bool(rows) and isinstance(rows[0], collections.abc.Mapping)
