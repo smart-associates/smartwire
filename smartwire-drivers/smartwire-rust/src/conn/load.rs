@@ -1727,13 +1727,13 @@ fn bad_rows(work: &Path, memory_logs: &[(String, Vec<u8>)], cols: &[Col], src: &
 
 /// The bad rows for a WARNING line or an error message (LOG PRIVACY and
 /// EXCEPTION PRIVACY, security review of jdbc #1117): the row, the line,
-/// the column, its type and the error class. The server reason can quote
+/// the column and its type. The server reason can quote
 /// the field, so the full reason stays in `bad_rows` and in DEBUG.
 fn describe(bad: &[BadRow]) -> String {
-    describe_with(bad, |b| {
-        let class = error_class(&b.reason);
-        if class.is_empty() { String::new() } else { format!(": {class}") }
-    })
+    // (SERVER REASON CLASS, contract 7.5 rule 8) No part of the reason, not
+    // even a letters-only prefix, goes into a message: the prefix of "Bad
+    // numeric value Smith in column 3" still holds the value Smith.
+    describe_with(bad, |_| " refused by the server".to_string())
 }
 
 /// The bad rows with the full server reason: for DEBUG only.
@@ -1748,14 +1748,6 @@ fn describe_with(bad: &[BadRow], reason: impl Fn(&BadRow) -> String) -> String {
         b.column, b.column_type, reason(b))).collect();
     if bad.len() > 10 { s.push(format!("and {} more", bad.len() - 10)); }
     s.join("; ")
-}
-
-/// The error class of an NPS bad-row reason: the text before the quoted
-/// field content ('month greater than 12, "2024-13-45"' gives 'month
-/// greater than 12').
-fn error_class(reason: &str) -> &str {
-    let end = reason.find(['"', '\'', '[']).unwrap_or(reason.len());
-    reason[..end].trim_end_matches([' ', ',', ':'])
 }
 
 /// A character of a value for an error message: its code point and its

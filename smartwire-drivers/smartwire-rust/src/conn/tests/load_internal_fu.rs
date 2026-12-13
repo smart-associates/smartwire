@@ -5,13 +5,16 @@ use super::*;
 
 // ---- EXCEPTION PRIVACY (review of jdbc #1117) --------------------------------
 
-/// The error class of an NPS reason is the text before the quoted field.
+/// (SERVER REASON CLASS) A reason that holds a letters-only value: no part of
+/// it is in the text of a message. The full reason stays in the bad row.
 #[test]
-fn error_class_drops_the_field() {
-    assert_eq!(error_class("text field too long for column, \"toolong\"[o]"), "text field too long for column");
-    assert_eq!(error_class("month greater than 12, \"2024-13-45\""), "month greater than 12");
-    assert_eq!(error_class("bad value: 'abc'"), "bad value");
-    assert_eq!(error_class("no quote here"), "no quote here");
+fn bad_row_text_holds_no_part_of_the_reason() {
+    let bad = [BadRow { row: 4, line: None, column: "N".into(), column_type: "INTEGER".into(),
+                        reason: "Bad numeric value Smith in column 3".into() }];
+    let text = describe(&bad);
+    assert!(!text.contains("Smith") && !text.contains("Bad numeric"), "{text}");
+    assert!(text.contains("row 4") && text.contains("column N") && text.contains("refused by the server"), "{text}");
+    assert!(describe_full(&bad).contains("Smith"), "the full reason is for DEBUG");
 }
 
 /// A CSV value that no text rule reads, and a character after a closing

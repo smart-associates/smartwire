@@ -1247,7 +1247,8 @@ fn bad_row_field_stays_out_of_errors_and_warnings() {
     // max_errors 0: the bad-rows error.
     let e = c.load_rows("ICX_E", &rows, &opts()).unwrap_err();
     assert!(e.message().contains("row 2") && e.message().contains("column T"), "{e}");
-    assert!(e.message().contains("value too long"), "the error class must stay: {e}");
+    // SERVER REASON CLASS: fixed driver text only, no part of the reason.
+    assert!(e.message().contains("refused by the server") && !e.message().contains("value too long"), "{e}");
     assert!(!e.message().contains(SECRET), "the field value is in the error: {e}");
     assert!(e.bad_rows()[0].reason.contains(SECRET), "the full reason must stay in bad_rows: {:?}", e.bad_rows());
     assert!(!format!("{e:?}").replace(&format!("{:?}", e.bad_rows()), "").contains(SECRET), "{e:?}");
@@ -1257,7 +1258,7 @@ fn bad_row_field_stays_out_of_errors_and_warnings() {
     assert!(res.bad_rows[0].reason.contains(SECRET), "{res:?}");
     let warned: Vec<&String> = c.notices().iter().filter(|x| x.contains("rows rejected")).collect();
     assert_eq!(warned.len(), 1, "{:?}", c.notices());
-    assert!(warned[0].contains("row 2") && warned[0].contains("value too long"), "{warned:?}");
+    assert!(warned[0].contains("row 2") && warned[0].contains("refused by the server") && !warned[0].contains("value too long"), "{warned:?}");
     assert!(!c.notices().iter().any(|x| x.contains(SECRET)), "the field value is in a WARNING: {:?}", c.notices());
 }
 
