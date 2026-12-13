@@ -53,7 +53,7 @@ jobs:
           files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
           echo "$files"
           all=0
-          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|smartwire-drivers/catalog-queries\.json|testing/)'; then all=1; fi
+          if echo "$files" | grep -qE '^(\.github/|packaging/|smartwire-drivers/session-settings\.json|smartwire-drivers/catalog-queries\.json|smartwire-drivers/bulk-load\.json|testing/)'; then all=1; fi
           list=$(echo "$files" | sed -nE 's#^smartwire-drivers/smartwire-([a-z-]+)/.*#\1#p' | sort -u | tr '\n' ' ')
           echo "all=$all" >> "$GITHUB_OUTPUT"
           echo "list= $list" >> "$GITHUB_OUTPUT"
@@ -231,6 +231,9 @@ jobs:
           python test/client_version_1024_test.py
           python test/json_encoding_1063_test.py
           python test/catalog_944_test.py
+          python test/api_items_test.py
+          python test/bulk_load_test.py
+          python test/load_review_1110_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
