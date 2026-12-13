@@ -23,6 +23,7 @@ interface Seen { sql: string; values: unknown[] }
 function fake(version: string, rules: [RegExp, Answer][], seen: Seen[] = []): CatalogHost {
   return {
     query: (sql, params) => {
+      if (sql === "SELECT identifier_case") return Promise.resolve({ columns: [{ name: "IDENTIFIER_CASE" }], rows: [["UPPERCASE"]] });
       seen.push({ sql, values: [...(params ?? [])] });
       const r = /version\(\)/i.test(sql) ? { columns: ["VERSION"], rows: [[version]] } : rules.find(([re]) => re.test(sql))?.[1];
       if (r === undefined) return Promise.reject(new Error(`no answer for: ${sql}`));
@@ -33,7 +34,8 @@ function fake(version: string, rules: [RegExp, Answer][], seen: Seen[] = []): Ca
 const V11 = "Release 11.2.1.10 [Build 300]";
 const V72 = "Release 7.2.1.11-P2 [Build 7]";
 const SCHEMA: Answer = { columns: ["DATABASE", "SCHEMA", "OWNER", "SCHEMAID"], rows: [["DB1", "MY_S", "ADMIN", "300000"]] };
-const viewList = (rows: [string, string][]): Answer => ({ columns: ["DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "OBJID"], rows: rows.map(([n, o]) => ["DB1", "MY_S", n, "ADMIN", null, o]) });
+// The export lists the views with the query plain_views: it has the column OBJTYPE and keeps only OBJTYPE = 'VIEW'.
+const viewList = (rows: [string, string][]): Answer => ({ columns: ["DATABASE", "SCHEMA", "VIEWNAME", "OBJTYPE", "OWNER", "DESCRIPTION", "OBJID"], rows: rows.map(([n, o]) => ["DB1", "MY_S", n, "VIEW", "ADMIN", null, o]) });
 const none = (cols: string[]): Answer => ({ columns: cols, rows: [] });
 
 describe("catalog extension: the list functions run the SQL of the file", () => {
@@ -79,13 +81,14 @@ describe("catalog extension: exportDdl", () => {
   function viewHost(list: Answer, seen: Seen[] = [], defs: Record<string, string> = { VA: "SELECT ID FROM VB;", VB: "SELECT ID FROM T;" }): CatalogHost {
     return {
       query: (sql, params) => {
+        if (sql === "SELECT identifier_case") return Promise.resolve({ columns: [{ name: "IDENTIFIER_CASE" }], rows: [["UPPERCASE"]] });
         seen.push({ sql, values: [...(params ?? [])] });
         let r: Answer;
         if (/version\(\)/i.test(sql)) r = { columns: ["VERSION"], rows: [[V11]] };
         else if (/_v_schema/.test(sql)) r = SCHEMA;
         else if (/definition/i.test(sql)) {
           const name = (params as string[]).find((p) => p in defs);
-          r = { columns: ["DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION"], rows: name === undefined ? [] : [["DB1", "MY_S", name, "ADMIN", null, defs[name]]] };
+          r = { columns: ["DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE"], rows: name === undefined ? [] : [["DB1", "MY_S", name, "ADMIN", null, defs[name], "VIEW"]] };
         } else if (/_v_view/.test(sql)) r = list;
         else r = none([]);
         return Promise.resolve({ columns: r.columns.map((name) => ({ name })), rows: r.rows });

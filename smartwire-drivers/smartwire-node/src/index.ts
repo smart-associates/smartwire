@@ -8,10 +8,10 @@
 
 export { connect, Connection } from "./connection";
 export { RowStream } from "./stream";
-export { Pool, type PoolOptions } from "./pool";
-export { SmartWireError, CommitOutcomeUnknownError } from "./errors";
+export { Pool, type PoolOptions, type PoolStats } from "./pool";
+export { SmartWireError, CommitOutcomeUnknownError, TransactionRolledBackError } from "./errors";
 export { literal, renderParams } from "./sql";
-export { Catalog, CatalogError, type CatalogParams, type CatalogRow, type TableKeys } from "./catalog";
+export { Catalog, CatalogError, CatalogNotFoundError, type CatalogParams, type CatalogRow, type TableKeys } from "./catalog";
 export type {
   BatchOptions, BatchResult, CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
 } from "./types";

@@ -47,3 +47,16 @@ export class CommitOutcomeUnknownError extends SmartWireError {
     this.name = "CommitOutcomeUnknownError";
   }
 }
+
+/**
+ * The server rolled the transaction back, or the driver did: the work is
+ * not committed. A statement of the transaction failed, or COMMIT was
+ * answered with ROLLBACK. sqlstate 40000. It is a SmartWireError, so a
+ * catch of SmartWireError still sees it.
+ */
+export class TransactionRolledBackError extends SmartWireError {
+  constructor(message: string, options: { sqlstate?: string; results?: Result[]; cause?: unknown } = {}) {
+    super(message, { ...options, sqlstate: "40000" });
+    this.name = "TransactionRolledBackError";
+  }
+}

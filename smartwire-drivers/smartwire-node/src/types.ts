@@ -1,5 +1,7 @@
 // Public data types of the smartwire Node.js driver.
 
+import type { Connection } from "./connection";
+
 /** The JavaScript value of one result cell. NULL is `null`. */
 export type Value = null | boolean | number | bigint | string | Buffer;
 
@@ -56,6 +58,14 @@ export interface Logger {
 }
 
 export interface ConnectOptions {
+  /**
+   * A function that gets the new connection after the login and before
+   * connect() returns, for example to set the session up. If it throws (or
+   * its promise rejects), the driver closes the connection and the error
+   * goes to the caller. It must not leave a transaction open: commit() or
+   * rollback() in it. A pool runs it for each connection that it opens.
+   */
+  onConnect?: (conn: Connection) => void | Promise<void>;
   host: string;
   /** Default 5480. */
   port?: number;

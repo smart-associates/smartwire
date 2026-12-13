@@ -66,11 +66,33 @@ export function literal(v: unknown): string {
 /**
  * The indexes of each character of `chars` outside '...' literals, "..."
  * identifiers (both with doubled-quote escapes), -- comments and block
- * comments. An unterminated literal, identifier or block comment, or a
- * nested block comment, throws: the server lexer decides, never a guess.
+ * comments. Block comments nest, as they do on NPS (proven on NPS 7.2 and
+ * 11.2): the comment ends at the "*\/" that matches its first "/*". An
+ * unterminated literal, identifier or block comment throws.
  */
 export function codePositions(sql: string, chars: string): number[] {
   return scanCode(sql, (c) => chars.includes(c));
+}
+
+/**
+ * The index after the block comment that starts at `start` (where "/*" is),
+ * or -1 when it has no end. NPS block comments NEST: every "/*" inside opens
+ * one more level, and the comment ends when the depth is 0 again. A scanner
+ * that stops at the first "*\/" would read the text after it as code.
+ */
+export function blockCommentEnd(sql: string, start: number): number {
+  let depth = 0;
+  let i = start;
+  const n = sql.length;
+  while (i < n) {
+    if (sql[i] === "/" && sql[i + 1] === "*") { depth++; i += 2; }
+    else if (sql[i] === "*" && sql[i + 1] === "/") {
+      depth--;
+      i += 2;
+      if (depth === 0) return i;
+    } else i++;
+  }
+  return -1;
 }
 
 function scanCode(sql: string, want: (c: string) => boolean): number[] {
@@ -94,11 +116,9 @@ function scanCode(sql: string, want: (c: string) => boolean): number[] {
       const k = sql.indexOf("\n", i);
       i = k < 0 ? n : k + 1;
     } else if (sql.startsWith("/*", i)) {
-      const k = sql.indexOf("*/", i + 2);
-      if (k < 0) throw new SmartWireError(`unterminated /* comment at offset ${i}`);
-      const nested = sql.indexOf("/*", i + 2);
-      if (nested >= 0 && nested < k) throw new SmartWireError(`nested /* comment at offset ${i}`);
-      i = k + 2;
+      const end = blockCommentEnd(sql, i);
+      if (end < 0) throw new SmartWireError(`unterminated /* comment at offset ${i}`);
+      i = end;
     } else {
       if (want(c)) pos.push(i);
       i++;
@@ -139,9 +159,9 @@ export function firstKeyword(sql: string): string {
       const e = sql.indexOf("\n", i);
       i = e < 0 ? n : e + 1;
     } else if (sql.startsWith("/*", i)) {
-      const e = sql.indexOf("*/", i + 2);
+      const e = blockCommentEnd(sql, i);
       if (e < 0) return "";
-      i = e + 2;
+      i = e;
     } else break;
   }
   let j = i;
@@ -160,6 +180,21 @@ export function statementCount(sql: string): number {
   } catch {
     return 0;
   }
+}
+
+/**
+ * True when a statement of the SQL text is COMMIT, COMMIT WORK, END,
+ * ROLLBACK or ABORT. When the text cannot be split, only its first keyword
+ * counts.
+ */
+export function endsTransaction(sql: string): boolean {
+  let starts: number[];
+  try {
+    starts = statementStarts(sql);
+  } catch {
+    starts = [0];
+  }
+  return starts.some((k) => ["COMMIT", "END", "ROLLBACK", "ABORT"].includes(firstKeyword(sql.slice(k))));
 }
 
 /**
@@ -250,7 +285,24 @@ export function changesSession(sql: string): boolean {
   return false;
 }
 
-const SET_DATESTYLE = /(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/iy;
+const SET_DATESTYLE = /SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/iy;
+
+/** The index of the first character at or after `i` that is no blank and in no comment. */
+function skipBlanks(sql: string, i: number): number {
+  const n = sql.length;
+  while (i < n) {
+    if (/\s/.test(sql[i])) i++;
+    else if (sql.startsWith("--", i)) {
+      const e = sql.indexOf("\n", i);
+      i = e < 0 ? n : e + 1;
+    } else if (sql.startsWith("/*", i)) {
+      const e = blockCommentEnd(sql, i);
+      if (e < 0) return n; // a comment with no end holds the rest of the text
+      i = e;
+    } else break;
+  }
+  return i;
+}
 
 /**
  * True when a statement of the text is SET DATESTYLE. The driver reads
@@ -267,7 +319,7 @@ export function setsDatestyle(sql: string): boolean {
     return true;
   }
   return starts.some((i) => {
-    SET_DATESTYLE.lastIndex = i;
+    SET_DATESTYLE.lastIndex = skipBlanks(sql, i);
     return SET_DATESTYLE.test(sql);
   });
 }
