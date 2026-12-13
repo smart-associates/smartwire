@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "smartwire-speedups"
+version = "0.1.0"
+description = "Optional native row decoder for the smartwire Python driver"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+
+[tool.maturin]
+module-name = "smartwire_speedups"

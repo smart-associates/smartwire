@@ -1,0 +1,21 @@
+[package]
+name = "smartwire-speedups"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Optional native row decoder for the smartwire Python driver"
+publish = false
+
+[lib]
+name = "smartwire_speedups"
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3-py39: one wheel per platform works for every Python from 3.9.
+pyo3 = { version = "0.25", features = ["abi3-py39", "extension-module"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

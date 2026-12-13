@@ -7022,6 +7022,26 @@ class Connection():
         if dbg:
             self.log.debug("Actual message is: %d bytes", len(data))
 
+        # Optional native decode (the smartwire-speedups package). It gives
+        # a row only when it is sure that the code below gives the same
+        # row; for an error, a rare type or any doubt it returns None, and
+        # this method decodes the same frame. It is off when DEBUG is on
+        # (the per-field log lines come from the code below) and in
+        # text_values mode.
+        if _native is not None and not dbg and not self._text_values:
+            plan = getattr(tupdesc, "_native_plan", None)
+            if plan is None:
+                plan = _native_plan(self, tupdesc)
+                try:
+                    tupdesc._native_plan = plan
+                except AttributeError:
+                    pass
+            if plan:
+                row = plan.decode(data)
+                if row is not None:
+                    cursor._cached_rows.append(row)
+                    return
+
         #  if length > tupdesc.maxRecordSize:
         #  maxRecordSize = length
 
@@ -8709,6 +8729,96 @@ def _iso_date_text(year, month, day):
 
 
 _BYTE_BITS = [[(b >> n) & 1 for n in range(8)] for b in range(256)]
+
+
+# Optional native row decoder (the separate smartwire-speedups package, see
+# speedups/README.md). The pure-Python decoder stays the default and the
+# fallback: with no extension installed, or with SMARTWIRE_NO_NATIVE=1, this
+# module works as before. The extension returns a row only when it is sure
+# that Res_read_dbos_tuple gives the same row, and it returns None for every
+# error and every rare type, so errors always come from the Python code.
+_native = None
+_NATIVE_ABI = 1
+
+
+def _load_native():
+    if os.environ.get("SMARTWIRE_NO_NATIVE", "").strip().lower() \
+            not in ("", "0", "false", "no"):
+        return None
+    try:
+        import smartwire_speedups
+    except ImportError as e:
+        # Not installed is normal. An extension that is installed but does
+        # not load (wrong platform, wrong library) is worth one warning.
+        if getattr(e, "name", None) != "smartwire_speedups":
+            logging.getLogger("smartwire").warning(
+                "smartwire_speedups is installed but does not load (%s); "
+                "the pure-Python decoder is used", e)
+        return None
+    if getattr(smartwire_speedups, "ABI", None) != _NATIVE_ABI:
+        logging.getLogger("smartwire").warning(
+            "smartwire_speedups has ABI %r, this driver needs %r; the "
+            "pure-Python decoder is used",
+            getattr(smartwire_speedups, "ABI", None), _NATIVE_ABI)
+        return None
+    return smartwire_speedups
+
+
+_native = _load_native()
+
+
+def native_decoder_active():
+    """True when rows are decoded by the optional native extension."""
+    return _native is not None
+
+
+# The kind codes of speedups/src/lib.rs. Types that are not in the table
+# (INTERVAL, TIMETZ, MONEY and so on) make the whole row take the Python path.
+_NATIVE_KIND = {
+    NzTypeChar: 1, NzTypeNChar: 2, NzTypeNVarChar: 3,
+    NzTypeGeometry: 4, NzTypeVarBinary: 4,
+    NzTypeVarChar: 5, NzTypeUnknown: 5, NzTypeVarFixedChar: 5,
+    NzTypeVector: 5,
+    NzTypeJson: 6, NzTypeJsonb: 6, NzTypeJsonpath: 6,
+    NzTypeInt8: 7, NzTypeInt: 8, NzTypeInt2: 9, NzTypeInt1: 10,
+    NzTypeDouble: 11, NzTypeFloat: 12, NzTypeDate: 13, NzTypeTime: 14,
+    NzTypeTimestamp: 15, NzTypeNumeric: 16, NzTypeBool: 17,
+}
+
+
+def _native_text_mode(name):
+    """1 = LATIN9, 2 = UTF-8, 0 = a codec that the extension does not know."""
+    try:
+        codec = codecs.lookup(name).name
+    except (LookupError, TypeError):
+        return 0
+    return {"iso8859-15": 1, "utf-8": 2}.get(codec, 0)
+
+
+def _native_plan(conn, tupdesc):
+    """The native Plan of one row description, or False when the native
+    decoder cannot serve it (the Python decoder then runs, as before)."""
+    try:
+        cols = []
+        for i in range(tupdesc.numFields):
+            cols.append((
+                _NATIVE_KIND.get(conn.CTable_i_fieldType(tupdesc, i), 0),
+                conn.CTable_i_fieldSize(tupdesc, i),
+                tupdesc.field_offset[i],
+                tupdesc.field_fixedSize[i] != 0,
+                tupdesc.field_physField[i],
+                conn.CTable_i_fieldPrecision(tupdesc, i),
+                conn.CTable_i_fieldScale(tupdesc, i),
+                conn.CTable_i_fieldNumericDigit32Count(tupdesc, i)))
+        json_mode = {"auto": 0, "latin9": 1, "utf8": 2}[conn._json_encoding]
+        return _native.Plan(
+            cols, tupdesc.fixedFieldsSize, tupdesc.nullsAllowed != 0,
+            _native_text_mode(conn._char_varchar_encoding),
+            _native_text_mode(conn._client_encoding), json_mode,
+            bytes(range(256)).decode("iso8859-15"),
+            Decimal, date, Datetime, time)
+    except Exception:  # noqa: BLE001 - any doubt means: no native plan
+        return False
 
 # Speed: typed DATE and TIMESTAMP values repeat a lot. The date of one day
 # number is immutable, so keep it. The cache stops growing at a fixed size.
