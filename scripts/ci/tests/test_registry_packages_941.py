@@ -116,6 +116,8 @@ def test_the_good_npm_list_passes():
     ([f for f in NPM_GOOD if f != "dist/index.d.ts"], NPM_SRC, "dist/index.d.ts is not in the package"),
     ([f for f in NPM_GOOD if f != "LICENSE"], NPM_SRC, "LICENSE is not in the package"),
     ([f for f in NPM_GOOD if f != "session-settings.json"], NPM_SRC, "session-settings.json is not in"),
+    # The load reads bulk-load.json at run time: a package without it cannot load.
+    ([f for f in NPM_GOOD if f != "bulk-load.json"], NPM_SRC, "bulk-load.json is not in the package"),
     (list(rp.NPM_FILES), [], "src/index.ts is not a tracked file"),
 ])
 def test_a_bad_npm_list_is_refused(packed, tracked, expect):
