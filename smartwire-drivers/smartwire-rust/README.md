@@ -257,9 +257,10 @@ for statement in cat.ddl_table(None, "ADMIN", "CUSTOMERS")? {
 | `query_all_databases(key, params)` | A list query for all databases. When NPS refuses the cross-database view, the driver reads each database in turn. |
 
 - `database: None` reads the current database. A pattern is a LIKE pattern; `None` matches every name. `_` and `%` are wildcards: use `catalog::escape_like(name)` to match a name as such.
-- Give each name as NPS stores it: an unquoted name is upper case.
+- A plain name folds like an unquoted name in SQL. The driver reads the `identifier_case` of the server once for each connection and folds each plain name and each plain LIKE pattern: `admin` finds `ADMIN` on a default NPS system. A name in double quotes keeps its case, and `""` inside is one quote: `"\"admin\""` is the lower-case schema `admin`. A name with an incomplete quote is an error, and so is an unknown `identifier_case`. The fold works on each character alone and keeps a character that has no one-character form: `icx_straße` finds `ICX_STRAßE`. `query(key, params)` does not fold: it takes the name as NPS stores it. `catalog::fold_name(case, name)` is the one fold function of the crate; `Catalog::fold(name)` calls it with the case of the connection.
 - A value is a bound parameter. A database, schema or sequence name that becomes an identifier is quoted, with `"` doubled. An empty identifier and a NUL byte are refused before anything is sent.
 - The rows are `CatalogRows`. The column names are those of the `columns` list of the query in the file. `row.get("name")` gives `None` for SQL NULL.
+- `keys` of a table that does not exist is an error (`no such object`); a table with no key gives empty lists.
 - A failed read is an error, never an empty list. A lookup of one object that finds no row is an error (`no such object`). A list with no match is an empty list.
 - `ddl_table` renders a permanent table: columns, types, NOT NULL, DEFAULT, constraints, `DISTRIBUTE ON` and `ORGANIZE ON`. It refuses an external table and a temporary table.
 - NPS keeps the text of a procedure signature as the CREATE statement wrote it. The rendered DDL quotes the name, so the `proceduresignature` column of a recreated procedure holds the quotes.
@@ -276,7 +277,7 @@ let some = cat.export_ddl("ADMIN", None, Some(&["table", "view"]))?;
 ```
 
 - `export_ddl` exports six kinds: sequence, table, external_table, view, procedure and synonym. The order is the `ddl.export` order of the shared file. It does not export functions, aggregates, libraries or materialized views, and a schema that holds them is not an error.
-- The schema name must be exact. `"admin"` does not find `ADMIN`: the call returns an error, not an empty list. An existing schema with no object of the six kinds gives an empty list.
+- A plain schema name folds (`export_ddl("admin", ...)` exports `ADMIN`). The quoted form `"\"admin\""` names the lower-case schema: when it does not exist, the call returns an error, not an empty list. An existing schema with no object of the six kinds gives an empty list.
 - `objects` limits the kinds. Case does not matter. An empty list and an unknown kind are errors.
 - A rule that refuses a listed object, or a listed object that is gone, is an error that names the object. The call never returns a partial export.
 - `include_system: true` also lists the system objects.
@@ -285,11 +286,31 @@ let some = cat.export_ddl("ADMIN", None, Some(&["table", "view"]))?;
 view definition, a type text and a procedure body come from the catalog as
 text that the owner of the object wrote. The driver refuses an object when
 such a value could end its place in the DDL text: a `;` outside literals, a
-literal, quoted name or comment with no end, or the text `END_PROC` inside a
-procedure body. The error message contains `catalog::UNSAFE_DDL`. These
+literal, quoted name or comment with no end, a `--` comment that runs to the
+end of the value, a NUL byte, or the text `END_PROC` inside a procedure body.
+Block comments nest on NPS, so the driver counts the depth in every SQL
+scanner (the catalog check, `?` binding, the guards for COMMIT and SET
+DATESTYLE, and the pool). The error message contains `catalog::UNSAFE_DDL`. These
 checks do not make the DDL safe to run. A default expression, a view query
 and a procedure body still run with your rights when you run the DDL or use
 the object. Read the DDL of an object that you do not own before you run it.
+
+### Small API: status message, on_connect, transaction
+
+```rust
+// The command tag of the last statement.
+conn.execute("INSERT INTO t VALUES (1)")?;
+assert_eq!(conn.status_message(), Some("INSERT 0 1"));
+
+// Run a function on each new connection, after the login.
+let opts = ConnectOpts::new("host", "db", "user", "pw")
+    .with_on_connect(|c| { c.execute("SET TIME ZONE 'UTC'")?; Ok(()) });
+```
+
+- `status_message()` is the tag of the last completed statement. It is `None` before the first statement and after a failed one.
+- `with_on_connect` runs the function after the login and the session settings, before `connect` returns. A pool runs it for each connection that it opens. When the function fails, the driver closes the connection and `connect` returns the error. When it leaves a transaction open, the driver rolls it back, closes the connection and returns `25001`. Its statements are the base session: they do not make the connection "changed" for a pool.
+- `transaction()` returns a guard. A nested call fails (`25001`), and so does a call in a failed transaction (`25P02`). While the guard lives, SQL text with COMMIT, ROLLBACK, END or ABORT is refused and nothing is sent: use `Transaction::commit` and `Transaction::rollback`. A commit of a failed transaction rolls back and returns `40000`. A dropped guard rolls back.
+- Not added, because the language or the crate has them: `callproc` (run `CALL name(?)` with `execute_params`), `rownumber` (use the iterator, `enumerate()`), and `pool.stats()` (the pools of `r2d2`, `bb8` and `deadpool` have `state()` or `status()`).
 
 ## Connection pool (#1014)
 

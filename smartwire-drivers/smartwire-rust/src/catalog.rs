@@ -14,7 +14,9 @@
 //!   parameter path ([`Connection::query_params`]). An `identifier`
 //!   parameter becomes a quoted identifier (`"` doubled). A NUL byte or an
 //!   empty identifier is refused before anything is sent.
-//! - Names are given as NPS stores them: an unquoted name is upper case.
+//! - Names follow SQL: a plain name folds with the `identifier_case` of the
+//!   server (`admin` finds ADMIN), a double-quoted name keeps its case, and
+//!   [`fold_name`] is the one function for it. `query` does not fold.
 //! - A failed read is an error. A lookup of one object that finds no row
 //!   is an error ("no such object"), never an empty answer.
 //!

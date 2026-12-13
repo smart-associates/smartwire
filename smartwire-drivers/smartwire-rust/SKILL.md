@@ -55,6 +55,9 @@ the export order are rows of `src/catalog-queries.json`; the code holds no
 catalog SQL. Offline tests: `src/conn/tests/catalog_ext.rs`. Live check:
 `cargo run --example catalog_ext_e2e` (objects `ICX_RUST_*`).
 
+## Names and small API (batch B1)
+A plain catalog name folds like SQL: `identifier_case` is read once for each connection, then `catalog::fold_name(case, name)` folds each plain name and LIKE pattern (`admin` finds `ADMIN`, `icx_straße` finds `ICX_STRAßE`). A double-quoted name keeps its case (`"\"admin\""`). `query()` does not fold. `keys()` of a missing table is an error. `Connection::status_message()`, `ConnectOpts::with_on_connect(f)` and the refusals of `transaction()` (nested, COMMIT or ROLLBACK SQL inside) are in the README. Block comments nest: every scanner uses `src/sqllex.rs`. Offline tests: `src/conn/tests/catalog_ext.rs` (names) and `src/conn/tests/small_api_b1.rs`. Live check: `cargo run --example names_b1_e2e` (objects `ICX_RUST_B1_*`).
+
 ## Layout
 - `src/conn.rs` — protocol: handshake/auth/query/dbos/exttab (the core)
 - `src/hash.rs` — in-crate MD5/SHA-256/base64 (RFC/FIPS test vectors)

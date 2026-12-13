@@ -113,8 +113,11 @@ fn main() {
         let some = cat.export_ddl(&sc, Some(&db), Some(&["View", "TABLE"]));
         check("export_ddl filtered", some.as_ref().is_ok_and(|s| s.iter().any(|x| x.contains("ICX_RUST_V")) && s.iter().any(|x| x.contains("ICX_RUST_T"))
               && !s.iter().any(|x| x.contains("CREATE EXTERNAL"))), format!("{:?} statements", some.as_ref().map(|s| s.len())));
-        let e = cat.export_ddl(&sc.to_lowercase(), None, None);
-        check("export_ddl wrong case", e.as_ref().is_err_and(|e| e.message().contains("no such schema")), format!("{:?}", e.as_ref().err().map(|e| e.message().to_string())));
+        // A plain lower-case schema folds to the stored name; the quoted form does not.
+        let e = cat.export_ddl(&sc.to_lowercase(), None, Some(&["table"]));
+        check("export_ddl plain lower case folds", e.is_ok(), format!("{:?}", e.as_ref().err().map(|e| e.message().to_string())));
+        let e = cat.export_ddl(&format!("\"{}\"", sc.to_lowercase()), None, None);
+        check("export_ddl quoted wrong case", e.as_ref().is_err_and(|e| e.message().contains("no such schema")), format!("{:?}", e.as_ref().err().map(|e| e.message().to_string())));
         let e = cat.export_ddl(&sc, None, Some(&[]));
         check("export_ddl empty filter", e.is_err(), format!("{:?}", e.as_ref().err().map(|e| e.message().to_string())));
 
