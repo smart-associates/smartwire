@@ -2434,8 +2434,20 @@ print.smartwire_result <- function(x, ...) {
   i <- 1L
   while (i <= n) {
     if (native) {
-      r <- .Call("sw_r_dbos_rows", d, bodies, i, ncol, con$char_enc, con$json_enc,
-                 PACKAGE = "smartwire")
+      # (PR #1129 review, MEDIUM-2) An internal fault of the compiled decoder
+      # (an R error from C, an allocation failure) comes before it gives any
+      # row of this call. The bytes of the run have left the read buffer, so
+      # the R decoder decodes the rest of the run from row i: no row is lost
+      # and no row is doubled. An interrupt is no error and still stops here.
+      r <- tryCatch(.Call("sw_r_dbos_rows", d, bodies, i, ncol, con$char_enc, con$json_enc,
+                          PACKAGE = "smartwire"),
+                    error = function(e) {
+                      warning("smartwire: the compiled row decoder failed (",
+                              conditionMessage(e), "); the R decoder decodes the rest of these rows",
+                              call. = FALSE)
+                      NULL
+                    })
+      if (is.null(r)) { native <- FALSE; next }
       .sw_push_rows(st, r$rows)
       if (is.na(r$stop)) break
       i <- r$stop

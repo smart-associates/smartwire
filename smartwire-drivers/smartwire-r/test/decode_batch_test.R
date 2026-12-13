@@ -230,4 +230,46 @@ for (end in list(list(name = "sw_clear_result()", f = function(con, res) sw_clea
         paste(end$name, "after a lost position inside a transaction warns of the rollback"))
   check(isTRUE(r$con$closed) && !isTRUE(r$con$in_tx), paste(end$name, "leaves the connection closed"))
 }
+# ---- 4. (PR #1129 review, MEDIUM-2) a fault of the compiled decoder ---------------
+# A .Call() that raises takes the R decoder for the rest of the run: the same
+# rows as the R decoder alone, with one warning. First the fault on the first
+# call, then on the second call (after a bad row made C stop and R decode it).
+local({
+  real <- get(".sw_push_dbos", envir = ns)
+  env$dec_state$noise <- 0          # no NUL byte: every row but row 120 decodes
+  on.exit({ env$dec_state$noise <- 1
+            if (exists(".sw_push_dbos", envir = env, inherits = FALSE)) rm(".sw_push_dbos", envir = env) })
+  for (fail_at in 1:2) {
+    set.seed(1L)                     # a table of values that the R decoder all decodes
+    tb <- env$dec_table(6L, utf8 = FALSE)
+    bodies <- lapply(1:300, function(i) env$dec_row(tb, bad = i == 120L))
+    a <- env$dec_run(tb, bodies, FALSE, "latin9", "latin9")
+    calls <- 0L
+    f <- real
+    environment(f) <- list2env(list(.Call = function(name, ...) {
+      if (identical(name, "sw_r_dbos_rows")) {
+        calls <<- calls + 1L
+        if (calls == fail_at) stop("injected fault")
+        if (calls == 1L) {               # fail_at 2: C decodes rows 1..150 and stops at 151
+          args <- list(...); args[[2]] <- args[[2]][1:150]
+          r <- do.call(base::.Call, c(list(name), args)); r$stop <- 151L
+          return(r)
+        }
+      }
+      base::.Call(name, ...)
+    }), parent = ns)
+    env$.sw_push_dbos <- f
+    w <- character()
+    b <- withCallingHandlers(env$dec_run(tb, bodies, TRUE, "latin9", "latin9"),
+                             warning = function(x) { w <<- c(w, conditionMessage(x)); invokeRestart("muffleWarning") })
+    rm(".sw_push_dbos", envir = env)
+    check(calls >= fail_at, sprintf("the injected fault hit compiled call %d", fail_at))
+    check(identical(a$rows, b$rows) && identical(a$err, b$err),
+          sprintf("a fault of compiled call %d: the same %d rows as the R decoder", fail_at, length(a$rows)))
+    check(length(a$rows) >= 290L, sprintf("the fault test decodes %d of 300 rows", length(a$rows)))
+    check(length(w) == 1L && grepl("injected fault", w),
+          sprintf("a fault of compiled call %d gives one warning with its cause", fail_at))
+  }
+})
+
 cat("decode_batch_test: all checks passed\n")
