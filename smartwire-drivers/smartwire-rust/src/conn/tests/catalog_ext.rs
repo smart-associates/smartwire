@@ -279,7 +279,7 @@ fn schema_found(name: &str) -> Vec<u8> {
     table(4, &[row_of("schemas", &[("database", "DB"), ("schema", name)])])
 }
 fn view_source(name: &str, sql: &str) -> Vec<u8> {
-    table(columns_of("view").len(), &[row_of("view", &[("database", "DB"), ("schema", "S"), ("viewname", name), ("definition", sql)])])
+    table(columns_of("view").len(), &[row_of("view", &[("database", "DB"), ("schema", "S"), ("viewname", name), ("objtype", "VIEW"), ("definition", sql)])])
 }
 
 /// The whole export: the schema check first, then each kind in file order.

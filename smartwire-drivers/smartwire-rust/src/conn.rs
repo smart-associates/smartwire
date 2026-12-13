@@ -17,6 +17,7 @@ use crate::kerberos;
 use crate::keepalive;
 use crate::latin9;
 use crate::session;
+use crate::sqllex;
 use crate::types::{ColumnIndex, Date, FromSql, Interval, Numeric, Row, Time, TimeTz, Timestamp};
 
 // ---- wire constants (HSV2 handshake opcodes, auth codes, client types) ----
@@ -986,7 +987,7 @@ fn is_single_commit(sql: &str) -> bool {
             i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
             text.push(' ');
         } else if b[i..].starts_with(b"/*") {
-            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+            match sqllex::skip_block_comment(b, i) { Some(e) => i = e, None => return false }
             text.push(' ');
         } else {
             text.push(b[i] as char);
@@ -1022,7 +1023,7 @@ fn sets_datestyle(sql: &str) -> bool {
             else if b[i..].starts_with(b"--") {
                 i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
             } else if b[i..].starts_with(b"/*") {
-                i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+                i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
             } else { break; }
         }
         i
@@ -1070,7 +1071,7 @@ fn sets_datestyle(sql: &str) -> bool {
         } else if b[i..].starts_with(b"--") {
             i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
         } else if b[i..].starts_with(b"/*") {
-            i = sql[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+            i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
         } else {
             i += 1;
         }
@@ -1098,7 +1099,7 @@ fn first_keyword_is(sql: &str, kw: &str) -> bool {
         else if b[i..].starts_with(b"--") {
             i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
         } else if b[i..].starts_with(b"/*") {
-            match sql[i + 2..].find("*/") { Some(e) => i = i + 2 + e + 2, None => return false }
+            match sqllex::skip_block_comment(b, i) { Some(e) => i = e, None => return false }
         } else { break; }
     }
     let end = i + kw.len();
@@ -3916,9 +3917,7 @@ fn has_statement_separator(sql: &str) -> bool {
             }
             b'-' if b.get(i + 1) == Some(&b'-') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) { i += 1; }
-                i += 2;
+                i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
             }
             b';' => { last_semicolon = Some(i); i += 1; }
             c if !c.is_ascii_whitespace() => { if last_semicolon.is_some() { return true; } i += 1; }
@@ -3930,7 +3929,7 @@ fn has_statement_separator(sql: &str) -> bool {
 
 /// GH #80: render `?` placeholders with a lexer that agrees with the
 /// server about what is outside SQL text. It skips `--` line comments,
-/// block comments (nesting refused), `"..."` identifiers (`""` escape) and `'...'`
+/// block comments (nesting counted), `"..."` identifiers (`""` escape) and `'...'`
 /// literals (`''` escape). An unterminated literal, identifier or block
 /// comment is an error, because a guess there lets a bound value become SQL.
 fn render_params(sql: &str, params: &[Value]) -> Result<String> {
@@ -3960,19 +3959,9 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
                 while i < b.len() && b[i] != b'\n' { i += 1; }
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut depth = 0usize;
-                loop {
-                    if i >= b.len() {
-                        return Err(Error::new("unterminated block comment in SQL text"));
-                    }
-                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                        if depth > 0 { return Err(Error::new("nested block comment in SQL text (refused: the server's nesting rule is not assumed)")); }
-                        depth += 1; i += 2; }
-                    else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                        depth -= 1; i += 2;
-                        if depth == 0 { break; }
-                    } else { i += 1; }
-                }
+                // NPS block comments nest: count the depth.
+                i = sqllex::skip_block_comment(b, i)
+                    .ok_or_else(|| Error::new("unterminated block comment in SQL text"))?;
             }
             b'?' => {
                 out.push_str(&sql[seg..i]);
@@ -4166,7 +4155,7 @@ mod tests {
                    "SELECT 'it''s ?', 'x' /* ? 'q */ -- ?\n");
         assert_eq!(render_params("SELECT \"a\"\"?\", ?", &one).unwrap(), "SELECT \"a\"\"?\", 'x'");
         assert_eq!(render_params("SELECT /* ? */ ?", &one).unwrap(), "SELECT /* ? */ 'x'");
-        assert!(render_params("SELECT /* /* ? */ ? */ ?", &one).is_err());
+        assert_eq!(render_params("SELECT /* /* ? */ ? */ ?", &one).unwrap(), "SELECT /* /* ? */ ? */ 'x'");
         assert_eq!(render_params("SELECT ? -- end ?", &one).unwrap(), "SELECT 'x' -- end ?");
         assert_eq!(render_params("INSERT INTO t VALUES (?, ?)", &[Value::Text("a".into()), Value::Null]).unwrap(),
                    "INSERT INTO t VALUES ('a', NULL)");

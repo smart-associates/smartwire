@@ -66,6 +66,7 @@ pub mod pool;
 #[cfg(feature = "tokio")]
 pub mod aio;
 mod session;
+mod sqllex;
 // (#1054) The verdict is tested on every system; only Windows calls it.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winsec;

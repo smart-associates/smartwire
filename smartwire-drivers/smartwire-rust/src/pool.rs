@@ -44,8 +44,7 @@ fn statements(sql: &str) -> Option<Vec<Vec<Tok>>> {
         else if c == b'-' && b.get(i + 1) == Some(&b'-') {
             while i < b.len() && b[i] != b'\n' { i += 1; }
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
-            let end = sql[i + 2..].find("*/")?;
-            i = i + 2 + end + 2;
+            i = crate::sqllex::skip_block_comment(b, i)?;
         } else if c == b'\'' || c == b'"' {
             let mut j = i + 1;
             loop {

@@ -231,6 +231,16 @@ pub(crate) fn build(row: &Json, params: &[(&str, &str)]) -> Result<(String, Vec<
             i = j + 1;
             continue;
         }
+        // A `:name` in a comment is text, not a parameter.
+        if c == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i = crate::sqllex::skip_block_comment(b, i)
+                .ok_or_else(|| err(format!("query {key:?}: a block comment has no end")))?;
+            continue;
+        }
         if c == b':' {
             if b.get(i + 1) == Some(&b':') { i += 2; continue; }
             if b.get(i + 1).copied().is_some_and(is_name_start) {
@@ -439,8 +449,11 @@ const BODY_CLOSE: &str = "END_PROC";
 /// - a literal, a quoted name or a block comment with no end, and a `--`
 ///   comment that runs to the end of the value: each takes the text after
 ///   the value into itself;
-/// - a nested block comment (the nesting rule of the server is not
-///   assumed) and a NUL byte.
+/// - a NUL byte.
+///
+/// Block comments nest on NPS, so the check counts their depth: a `;` in
+/// `/* a /* b */ ; */` is inside the comment, and `/* a /* b */ ; ` has no
+/// end.
 ///
 /// The check does not make the DDL safe to run: a default expression, a
 /// view query and a procedure body still run with the rights of the user
@@ -469,13 +482,8 @@ pub fn check_fragment(text: &str, final_semicolon: bool) -> std::result::Result<
             while i < n && b[i] != b'\n' && b[i] != b'\r' { i += 1; }
             if i >= n { return Err("a -- comment that runs to the end of the value".into()); }
         } else if ch == b'/' && b.get(i + 1) == Some(&b'*') {
-            i += 2;
-            loop {
-                if i >= n { return Err("a block comment with no end".into()); }
-                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') { return Err("a nested block comment".into()); }
-                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') { i += 2; break; }
-                i += 1;
-            }
+            // NPS block comments nest: the depth is counted.
+            i = crate::sqllex::skip_block_comment(b, i).ok_or("a block comment with no end")?;
         } else if ch == b';' {
             let only_space_after = b[i + 1..].iter().all(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'));
             if !final_semicolon || !only_space_after {

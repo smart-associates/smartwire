@@ -365,14 +365,14 @@ fn a_value_that_ends_its_place_in_the_ddl_is_refused() {
     let doc = catalog::doc().unwrap();
     let obj = catalog::ddl_object(doc, "table", &V112).unwrap();
     let params = [("schema", "ADMIN"), ("relation", "T")];
-    for bad in ["0); DROP TABLE \"ADMIN\".\"X\"; --", "0;", "'x", "\"x", "0 -- note", "0 /* open", "0 /* a /* b */ */"] {
+    for bad in ["0); DROP TABLE \"ADMIN\".\"X\"; --", "0;", "'x", "\"x", "0 -- note", "0 /* open", "0 /* a /* b */ ; ", "0 /* a /* b */ */ ; 1", "\0", "0 /* a /* b */"] {
         let mut src = table_sources("TABLE", &[]);
         src[1].1.rows[1][8] = Some(bad.to_string());
         let e = catalog::render(doc, obj, "table", &params, &src).unwrap_err();
         assert!(e.message().contains(catalog::UNSAFE_DDL), "{bad:?}: {}", e.message());
     }
     // The same characters inside a literal, a name or a closed comment stay.
-    for good in ["'a;b--c'", "\"a;b\"", "0 /* ; */", "0 -- c\n"] {
+    for good in ["'a;b--c'", "\"a;b\"", "0 /* ; */", "0 -- c\n", "0 /* a /* b ; */ ; */"] {
         let mut src = table_sources("TABLE", &[]);
         src[1].1.rows[1][8] = Some(good.to_string());
         let got = catalog::render(doc, obj, "table", &params, &src).unwrap();
