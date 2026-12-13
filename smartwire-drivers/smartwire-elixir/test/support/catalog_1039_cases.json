@@ -7104,7 +7104,18 @@
    "args": {
     "schema": "ADMIN"
    },
-   "error": "DDL export of view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: objtype is None: a materialized view, system view or management view is not rendered as CREATE VIEW",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"SEQ1\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"T_OLD\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_SAME\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_NEW\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"E1\"\n(\n    \"X\" INTEGER\n)\nUSING\n(\n    DATAOBJECT ('/tmp/e 1.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"E1\" IS 'the ''ext'' table';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P1\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN 1;\nEND;\nEND_PROC;",
+    "CREATE SYNONYM \"ADMIN\".\"S1\" FOR \"DB1\".\"ADMIN\".\"T1\";"
+   ],
    "calls": [
     [
      "schemas",
@@ -7604,7 +7615,111 @@
        "owner": null,
        "description": null,
        "definition": "SELECT 1;",
-       "objtype": null
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "view": "V2"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "viewname": "V",
+       "owner": null,
+       "description": null,
+       "definition": "SELECT 1;",
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "procedures",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": null,
+       "arguments": "(INTEGER)",
+       "numargs": null,
+       "returns": null,
+       "varargs": null,
+       "executedasowner": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "procedure": "P1",
+      "arguments": "(INTEGER)"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": "P1(INTEGER)",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": "f",
+       "executedasowner": "t",
+       "owner": "ADMIN",
+       "description": null,
+       "proceduresource": "\nBEGIN\n  RETURN 1;\nEND;\n"
+      }
+     ]
+    ],
+    [
+     "synonyms",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": null,
+       "refschema": null,
+       "refobjname": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "synonym": "S1"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": "DB1",
+       "refschema": "ADMIN",
+       "refobjname": "T1",
+       "owner": null,
+       "description": null
       }
      ]
     ]
@@ -7616,7 +7731,18 @@
     "schema": "ADMIN",
     "database": "DB1"
    },
-   "error": "DDL export of view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: objtype is None: a materialized view, system view or management view is not rendered as CREATE VIEW",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"SEQ1\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"T_OLD\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_SAME\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_NEW\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"E1\"\n(\n    \"X\" INTEGER\n)\nUSING\n(\n    DATAOBJECT ('/tmp/e 1.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"E1\" IS 'the ''ext'' table';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P1\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN 1;\nEND;\nEND_PROC;",
+    "CREATE SYNONYM \"ADMIN\".\"S1\" FOR \"DB1\".\"ADMIN\".\"T1\";"
+   ],
    "calls": [
     [
      "schemas",
@@ -8121,7 +8247,113 @@
        "owner": null,
        "description": null,
        "definition": "SELECT 1;",
-       "objtype": null
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "view": "V2"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "viewname": "V",
+       "owner": null,
+       "description": null,
+       "definition": "SELECT 1;",
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "procedures",
+     {
+      "database": "DB1",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": null,
+       "arguments": "(INTEGER)",
+       "numargs": null,
+       "returns": null,
+       "varargs": null,
+       "executedasowner": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "procedure": "P1",
+      "arguments": "(INTEGER)"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": "P1(INTEGER)",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": "f",
+       "executedasowner": "t",
+       "owner": "ADMIN",
+       "description": null,
+       "proceduresource": "\nBEGIN\n  RETURN 1;\nEND;\n"
+      }
+     ]
+    ],
+    [
+     "synonyms",
+     {
+      "database": "DB1",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": null,
+       "refschema": null,
+       "refobjname": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "synonym": "S1"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": "DB1",
+       "refschema": "ADMIN",
+       "refobjname": "T1",
+       "owner": null,
+       "description": null
       }
      ]
     ]
@@ -8136,7 +8368,13 @@
      "VIEW"
     ]
    },
-   "error": "DDL export of view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: objtype is None: a materialized view, system view or management view is not rendered as CREATE VIEW",
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"T_OLD\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_SAME\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_NEW\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;"
+   ],
    "calls": [
     [
      "schemas",
@@ -8500,7 +8738,26 @@
        "owner": null,
        "description": null,
        "definition": "SELECT 1;",
-       "objtype": null
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "view": "V2"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "viewname": "V",
+       "owner": null,
+       "description": null,
+       "definition": "SELECT 1;",
+       "objtype": "VIEW"
       }
      ]
     ]
@@ -8681,7 +8938,18 @@
    "args": {
     "schema": "ADMIN"
    },
-   "error": "DDL export of view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: objtype is None: a materialized view, system view or management view is not rendered as CREATE VIEW",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"SEQ1\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"T_OLD\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_SAME\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_NEW\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"E1\"\n(\n    \"X\" INTEGER\n)\nUSING\n(\n    DATAOBJECT ('/tmp/e 1.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"E1\" IS 'the ''ext'' table';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P1\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN 1;\nEND;\nEND_PROC;",
+    "CREATE SYNONYM \"ADMIN\".\"S1\" FOR \"DB1\".\"ADMIN\".\"T1\";"
+   ],
    "calls": [
     [
      "schemas",
@@ -9181,7 +9449,111 @@
        "owner": null,
        "description": null,
        "definition": "SELECT 1;",
-       "objtype": null
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "view": "V2"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "viewname": "V",
+       "owner": null,
+       "description": null,
+       "definition": "SELECT 1;",
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "procedures",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": null,
+       "arguments": "(INTEGER)",
+       "numargs": null,
+       "returns": null,
+       "varargs": null,
+       "executedasowner": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "procedure": "P1",
+      "arguments": "(INTEGER)"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": "P1(INTEGER)",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": "f",
+       "executedasowner": "t",
+       "owner": "ADMIN",
+       "description": null,
+       "proceduresource": "\nBEGIN\n  RETURN 1;\nEND;\n"
+      }
+     ]
+    ],
+    [
+     "synonyms",
+     {
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": null,
+       "refschema": null,
+       "refobjname": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "synonym": "S1"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": "DB1",
+       "refschema": "ADMIN",
+       "refobjname": "T1",
+       "owner": null,
+       "description": null
       }
      ]
     ]
@@ -9193,7 +9565,18 @@
     "schema": "ADMIN",
     "database": "DB1"
    },
-   "error": "DDL export of view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: objtype is None: a materialized view, system view or management view is not rendered as CREATE VIEW",
+   "statements": [
+    "CREATE SEQUENCE \"ADMIN\".\"SEQ1\" AS BIGINT START WITH 5 INCREMENT BY 3 MINVALUE 1 MAXVALUE 1000 CYCLE;",
+    "CREATE TABLE \"ADMIN\".\"T_OLD\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_SAME\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_NEW\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE EXTERNAL TABLE \"ADMIN\".\"E1\"\n(\n    \"X\" INTEGER\n)\nUSING\n(\n    DATAOBJECT ('/tmp/e 1.csv')\n    DELIMITER '|'\n    NULLVALUE 'NULL'\n    MAXERRORS 5\n    SKIPROWS 1\n    FILLRECORD TRUE\n    DATESTYLE 'YMD'\n    DATEDELIM '-'\n    TIMEDELIM ':'\n    DATETIMEDELIM ' '\n    MERIDIANDELIM ' '\n    FORMAT 'TEXT'\n    COMPRESS 'FALSE'\n);",
+    "COMMENT ON TABLE \"ADMIN\".\"E1\" IS 'the ''ext'' table';",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE PROCEDURE \"ADMIN\".\"P1\"(INTEGER, CHARACTER VARYING(20))\nRETURNS INTEGER\nEXECUTE AS OWNER\nLANGUAGE NZPLSQL AS\nBEGIN_PROC\nBEGIN\n  RETURN 1;\nEND;\nEND_PROC;",
+    "CREATE SYNONYM \"ADMIN\".\"S1\" FOR \"DB1\".\"ADMIN\".\"T1\";"
+   ],
    "calls": [
     [
      "schemas",
@@ -9698,7 +10081,113 @@
        "owner": null,
        "description": null,
        "definition": "SELECT 1;",
-       "objtype": null
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "view": "V2"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "viewname": "V",
+       "owner": null,
+       "description": null,
+       "definition": "SELECT 1;",
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "procedures",
+     {
+      "database": "DB1",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": null,
+       "arguments": "(INTEGER)",
+       "numargs": null,
+       "returns": null,
+       "varargs": null,
+       "executedasowner": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "procedure_definition",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "procedure": "P1",
+      "arguments": "(INTEGER)"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "procedure": "P1",
+       "proceduresignature": "P1(INTEGER)",
+       "arguments": "(INTEGER, CHARACTER VARYING(20))",
+       "returns": "INTEGER",
+       "varargs": "f",
+       "executedasowner": "t",
+       "owner": "ADMIN",
+       "description": null,
+       "proceduresource": "\nBEGIN\n  RETURN 1;\nEND;\n"
+      }
+     ]
+    ],
+    [
+     "synonyms",
+     {
+      "database": "DB1",
+      "schema_pattern": "ADMIN"
+     },
+     [
+      {
+       "database": "DB1",
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": null,
+       "refschema": null,
+       "refobjname": null,
+       "owner": null,
+       "description": null,
+       "objid": null
+      }
+     ]
+    ],
+    [
+     "synonym",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "synonym": "S1"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "synonym_name": "S1",
+       "refdatabase": "DB1",
+       "refschema": "ADMIN",
+       "refobjname": "T1",
+       "owner": null,
+       "description": null
       }
      ]
     ]
@@ -9713,7 +10202,13 @@
      "VIEW"
     ]
    },
-   "error": "DDL export of view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: view {'database': 'DB1', 'schema': 'ADMIN', 'view': 'V1'}: objtype is None: a materialized view, system view or management view is not rendered as CREATE VIEW",
+   "statements": [
+    "CREATE TABLE \"ADMIN\".\"T_OLD\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_SAME\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE TABLE \"ADMIN\".\"T_NEW\"\n(\n    \"X\" INTEGER\n)\nDISTRIBUTE ON RANDOM;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;",
+    "CREATE OR REPLACE VIEW \"ADMIN\".\"V\" AS\nSELECT 1;"
+   ],
    "calls": [
     [
      "schemas",
@@ -10077,7 +10572,26 @@
        "owner": null,
        "description": null,
        "definition": "SELECT 1;",
-       "objtype": null
+       "objtype": "VIEW"
+      }
+     ]
+    ],
+    [
+     "view",
+     {
+      "database": "DB1",
+      "schema": "ADMIN",
+      "view": "V2"
+     },
+     [
+      {
+       "database": null,
+       "schema": "ADMIN",
+       "viewname": "V",
+       "owner": null,
+       "description": null,
+       "definition": "SELECT 1;",
+       "objtype": "VIEW"
       }
      ]
     ]

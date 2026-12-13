@@ -188,7 +188,7 @@ EXPORT_LISTS = {
 }
 EXPORT_SOURCES = {
     "sequence_attributes": seq()["sequence_attributes"],
-    "view": [cols("view", schema="ADMIN", viewname="V", definition="SELECT 1;")],
+    "view": [cols("view", schema="ADMIN", viewname="V", definition="SELECT 1;", objtype="VIEW")],
     "procedure_definition": proc()["procedure_definition"],
     "synonym": [cols("synonym", schema="ADMIN", synonym_name="S1", refdatabase="DB1", refschema="ADMIN",
                      refobjname="T1")],
