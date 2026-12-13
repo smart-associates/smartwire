@@ -929,6 +929,20 @@ jobs:
       # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
       - run: julia --project=. test/catalog_1041_test.jl
         working-directory: smartwire-drivers/smartwire-julia
+      # (#944) the catalog queries of the shared file
+      - run: julia --project=. test/catalog_944_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B1) the catalog name fold and the small API
+      - run: julia --project=. test/catalog_names_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/api_small_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) a line comment ends at CR in every scanner; the quoted SET DATESTYLE guard
+      - run: julia --project=. test/line_end_b2_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) the bulk load (load_rows, load_csv) against a fake server
+      - run: julia --project=. test/bulk_load_b2_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
       # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
       # Only these tests need registry packages; the driver needs none.
       - run: julia --project=test/interfaces -e 'using Pkg; Pkg.instantiate()'

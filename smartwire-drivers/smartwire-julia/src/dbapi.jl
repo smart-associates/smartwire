@@ -324,37 +324,44 @@ end
 ```
 
 - An exception in `f` sends ROLLBACK and goes on to the caller. When the
-  ROLLBACK fails too, a `CompositeException` holds both errors.
+  ROLLBACK fails too, the driver logs a warning and the exception of `f` goes
+  on (the server rolls back the transaction of a closed session).
 - A statement that failed in the transaction makes COMMIT throw ("rolled back,
   not committed"): nothing reads as committed.
-- NPS has no nested transactions and no savepoints: a call inside an open
-  transaction throws and sends nothing.
-- When `f` itself sends COMMIT or ROLLBACK, the call throws after `f`: the
-  driver does not know what the block wanted.
+- NPS has no nested transactions and no savepoints: a nested call, and a call
+  while a transaction is open or failed, throw and send nothing.
+- Inside `f`, a COMMIT or ROLLBACK in the SQL text throws and sends nothing:
+  the block commits or rolls back at its end.
 - The connection is not reserved for the task: a statement that another task
   sends on the same connection joins the transaction. Use one connection per
   task for separate transactions.
 """
 function transaction(f, c::Connection)
     c.closed && throw(SmartWireError("connection is closed"))
-    c.in_tx && throw(SmartWireError("a transaction is already open on this connection; " *
-        "NPS has no nested transactions or savepoints; nothing was sent"))
+    c.tx_block && throw(SmartWireError("nested SmartWire.transaction: NPS has no savepoints, so a " *
+        "block cannot hold another block; nothing was sent"))
+    c.in_tx && throw(SmartWireError("a transaction is already open on this connection (or it " *
+        "failed); NPS has no nested transactions or savepoints; send COMMIT or ROLLBACK before " *
+        "the block; nothing was sent"))
     query(c, "BEGIN")
+    c.tx_block = true
     local r
     try
         r = f()
-    catch e
-        bt = catch_backtrace()
+    catch
+        # The block ends here: the ROLLBACK is the driver's own.
+        c.tx_block = false
         if !c.closed && c.in_tx
             try
                 query(c, "ROLLBACK")
             catch re
-                throw(CompositeException([CapturedException(e, bt),
-                                          CapturedException(re, catch_backtrace())]))
+                # The error of the block is the one the caller needs.
+                @warn "SmartWire.transaction: the ROLLBACK after an error in the block failed" exception = re
             end
         end
         rethrow()
     end
+    c.tx_block = false
     c.in_tx || throw(SmartWireError("the transaction ended inside the block (COMMIT or " *
         "ROLLBACK in the block); the driver sent no COMMIT"))
     query(c, "COMMIT")

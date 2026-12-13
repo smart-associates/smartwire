@@ -38,6 +38,43 @@ type matrix), error-drain on 'E', injection-safe params (hostile input
 inert), real update counts, external tables both directions + log files,
 TLS security_level 2/3 both gens both levels.
 
+## Catalog and DDL export
+`SmartWire.Catalog` (see README, "Catalog and DDL"). Each query and DDL rule is
+data in `src/catalog-queries.json`.
+```julia
+Cat = SmartWire.Catalog
+Cat.table_sizes(conn; schema="ADMIN")       # also: sessions, running_queries, query_history,
+Cat.users(conn)                             # users, groups, group_members, functions, aggregates,
+Cat.objects(conn; objtype="VIEW")           # objects, plain_views, external_table(conn, schema, name)
+Cat.ddl(conn, "external_table", "ADMIN", "EXT")
+Cat.export_ddl(conn, "ADMIN"; objects=["table", "view"])   # DDL of a schema, in run order
+```
+A missing schema or object throws. A refused object throws and is named.
+Names read as in SQL: a plain name folds to the server's identifier_case
+(`export_ddl(conn, "admin")` exports ADMIN), a name in double quotes keeps its
+case (`"\"admin\""`). `Cat.fetch` does not fold. The DDL renderer refuses a `;`
+outside a literal, text that does not end and `END_PROC` in a body.
+
+## Transactions, on_connect, status
+```julia
+SmartWire.transaction(conn) do ... end          # COMMIT, ROLLBACK on an exception
+SmartWire.connect(...; on_connect = c -> SmartWire.query(c, "SET ..."))
+SmartWire.status_message(conn)                  # "INSERT 0 5"
+```
+A nested block, an open transaction and COMMIT or ROLLBACK text in the block
+throw and send nothing. NPS comments nest; a `--` comment ends at CR or LF.
+
+## Bulk load
+```julia
+SmartWire.load_rows(conn, "orders", [(1, "a"), (2, "b")]; columns=["id", "name"])
+SmartWire.load_csv(conn, "sales", "/data/sales.csv"; header=true, max_errors=5)
+```
+One external-table INSERT from a private 0600 file in a 0700 work directory.
+The rules are data in `src/bulk-load.json` (a byte-equal copy of
+`smartwire-drivers/bulk-load.json`). `max_errors=0`: one bad row fails the
+load (sqlstate 22000, `e.bad_rows`). Names fold as in the catalog. No field
+value in messages or logs.
+
 ## Test
 ```bash
 julia test/unit_tests.jl   # offline: MD5 vectors, dates, decimals
