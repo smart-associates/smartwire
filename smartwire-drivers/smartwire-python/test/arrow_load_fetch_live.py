@@ -61,7 +61,9 @@ def make_table():
         "i64": pa.array([nul(i, (i - 500) * 9007199254740993)
                          for i in ids], pa.int64()),
         "f32": pa.array([nul(i, i * 0.25 - 100) for i in ids], pa.float32()),
-        "f64": pa.array([nul(i, i * 1.1e-5 - 3) for i in ids], pa.float64()),
+        "f64": pa.array([nul(i, float("inf") if i == 10 else
+                          float("-inf") if i == 20 else i * 1.1e-5 - 3)
+                         for i in ids], pa.float64()),
         "dec": pa.array([nul(i, D(i - 500) / D(100)) for i in ids],
                         pa.decimal128(12, 2)),
         "str": pa.array([nul(i, "r%d €Š|\\\n" % i if i % 5 == 0
@@ -107,7 +109,7 @@ def run(label, host):
     conn.autocommit = True
     cur = conn.cursor()
     names = ["ICX_ARROW_RT", "ICX_ARROW_DF", "ICX_ARROW_EMPTY",
-             "ICX_ARROW_EXIST"]
+             "ICX_ARROW_EXIST", "ICX_ARROW_NULL"]
 
     def drop():
         for n in names:
@@ -147,6 +149,19 @@ def run(label, host):
         check(label, "load into an existing table (create=never)",
               r.inserted == 2 and set(tuple(x) for x in cur.fetchall())
               == {(1, "x"), (None, None)}, repr(r))
+
+        # a null-type column: an existing BIGINT column takes the NULLs
+        cur.execute("CREATE TABLE ICX_ARROW_NULL (a BIGINT, b INTEGER)")
+        r = smartwire.load_arrow(conn, pa.table({"a": pa.nulls(2),
+                                                 "b": [1, 2]}),
+                                 "ICX_ARROW_NULL", create="never")
+        cur.execute("SELECT a, b FROM ICX_ARROW_NULL")
+        check(label, "null-type column into an existing table",
+              r.inserted == 2 and sorted(
+                  tuple(x) for x in cur.fetchall()) == [(None, 1), (None, 2)])
+        cur.execute("SELECT a FROM ICX_ARROW_NULL")
+        check(label, "table type is kept (BIGINT, fetched as int64)",
+              str(cur.fetch_arrow().schema.types[0]) == "int64")
 
         # pandas round trip
         frame = pd.DataFrame({

@@ -118,6 +118,12 @@ def _column_plan(pa, name, column):
         except pa.ArrowInvalid as exc:
             raise _refuse(name, t, "a value has nanoseconds, which NPS "
                           "TIMESTAMP cannot keep (%s)" % exc) from None
+    if types.is_null(t):
+        # A column of only None (Arrow type null, also an all-None pandas
+        # object column). There is no value to refuse or to change. An
+        # existing table keeps its own column type (the given type is
+        # ignored). A new table gets the type of an empty text column.
+        return _EMPTY_TEXT, column
     if types.is_dictionary(t):
         raise _refuse(name, t, "a dictionary column; cast it to its value "
                       "type")

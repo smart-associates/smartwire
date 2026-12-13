@@ -877,13 +877,14 @@ that Python cannot hold. The driver never rounds, widens, truncates or
 turns a value into text to make it fit.
 
 `load_dataframe()` does not load the index (call `df.reset_index()` first).
+A column of only None (Arrow type null) loads as NULLs: an existing table keeps its own column type, a new table gets NVARCHAR(255).
 As everywhere in pandas, NaN in a float column is a missing value and loads
 as NULL. Column names must be strings.
 
 `fetch_arrow()` and `fetch_dataframe()` read the rest of the result set. The
 Arrow types are: BYTEINT int8, SMALLINT int16, INTEGER int32, BIGINT int64,
 REAL float32, DOUBLE PRECISION float64, NUMERIC decimal128(38, s) with s the
-largest scale among the values (NPS sends no scale), BOOLEAN bool, DATE
+largest scale among the values of that result (NPS sends no scale; two fetches of the same column can differ in scale), BOOLEAN bool, DATE
 date32, TIME time64[us], TIMESTAMP timestamp[us] (no zone), binary types
 binary. Character types and any other type (such as INTERVAL) are string.
 `fetch_dataframe()` uses Arrow-backed dtypes, so an integer column with NULL

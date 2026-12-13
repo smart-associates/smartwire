@@ -157,6 +157,15 @@ check("empty table: no rows, types given, text and binary get a length",
 c = loaded(pa.table({"s": pa.array([None, None], pa.string())}))
 check("all-null string column gets a length", c["columns"] == [
     ("s", "NVARCHAR(255)")] and c["rows"] == [(None,), (None,)])
+c = loaded(pa.table({"n": pa.nulls(2), "i": pa.array([1, 2], pa.int32())}))
+check("null-type column (all None) loads as NULLs with the empty-text type",
+      c["columns"] == [("n", "NVARCHAR(255)"), ("i", "INTEGER")]
+      and c["rows"] == [(None, 1), (None, 2)], str(c))
+del CALLS[:]
+_ld(pd.DataFrame({"n": [None, None], "i": [1, 2]}), "T", "conn")
+check("DataFrame: an all-None object column loads as NULLs",
+      CALLS[0]["columns"][0] == ("n", "NVARCHAR(255)")
+      and CALLS[0]["rows"] == [(None, 1), (None, 2)], str(CALLS))
 check("text with a value is sized by the bulk load (no type given)",
       loaded(pa.table({"s": ["abc"]}))["columns"] == [("s", None)])
 
@@ -165,7 +174,6 @@ for t, why in [(pa.uint8(), "unsigned"), (pa.uint64(), "unsigned"),
                (pa.float16(), "half"), (pa.date64(), "no NPS type"),
                (pa.time32("s"), "no NPS type"),
                (pa.duration("us"), "no NPS type"),
-               (pa.null(), "no NPS type"),
                (pa.binary(4), "no NPS type"),
                (pa.list_(pa.int32()), "no NPS type"),
                (pa.struct([("a", pa.int32())]), "no NPS type")]:
