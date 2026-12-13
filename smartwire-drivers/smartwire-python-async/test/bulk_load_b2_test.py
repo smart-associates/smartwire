@@ -1921,6 +1921,71 @@ async def test_rule14_19_drain_after_cancel_reads_e_x_and_late_l(env):
           "the late l gets the error frame")
 
 
+class LateAskAfterErrorNps(LoadNps):
+    """The reply to 'select 1' is the error, then a late 'l' file request,
+    then 'Z'. What the driver writes for the request goes to `got`."""
+
+    def __init__(self):
+        LoadNps.__init__(self)
+        self.got = None
+
+    async def _run(self, sql, reader, writer):
+        if sql.lower().strip() != "select 1":
+            return await LoadNps._run(self, sql, reader, writer)
+        writer.write(self._fail("load failed") + b"l" + MARK + MARK
+                     + b"/tmp/late\0" + i32(1))
+        await writer.drain()
+        version = await reader.readexactly(4)               # client version
+        writer.write(i32(0) + i32(self.block))              # format, block
+        await writer.drain()
+        self.got = version + await reader.readexactly(len(sa._EXTAB_ERROR_FRAME))
+        return b""
+
+
+async def test_rule19_late_l_after_an_e_error_gets_the_error_frame(env):
+    # A late 'l' in the drain after 'E': the driver sends its client
+    # version, then the error frame, never data, and reads on to 'Z'.
+    nps, c = await env.conn(LateAskAfterErrorNps())
+    exc = await _raises(sa.SmartWireError, c.query("select 1"))
+    assert "load failed" in str(exc), exc
+    assert nps.got == i32(1) + sa._EXTAB_ERROR_FRAME, nps.got
+    assert not c._closed, "the drain closed the connection"
+    res = await c.query("select current_schema")
+    assert [list(r) for r in res.rows] == [["ADMIN"]], res.rows
+    print("ok   rule 19: a late l after an E error gets the error frame; "
+          "the connection stays usable")
+
+
+async def test_rule18_cancel_of_the_load_in_the_caller_tx(env):
+    # FAILED LOAD IN CALLER TX, cancel path: the caller cancels the load
+    # task after the INSERT started. The recovery drains the answer; the
+    # transaction then allows only ROLLBACK.
+    nps = CancelLogNps(False)
+    nps.add_table("ADMIN", "FU_R18C", [("I", "INTEGER")])
+    nps, c = await env.conn(nps)
+    await c.begin()
+    task = asyncio.ensure_future(load.load_rows(c, "FU_R18C", [(1,)]))
+    while not nps.inserts:
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.01)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    await asyncio.wait_for(c._wait_recovery(), 30)
+    assert not c._closed
+    sent = len(nps.sent)
+    exc = await _raises(sa.SmartWireError, c.commit())
+    assert getattr(exc, "sqlstate", None) in ("40000", None), exc
+    assert "40000" in str(exc) or getattr(exc, "sqlstate", None) == "40000", exc
+    assert "commit" not in _words(nps)[sent:], nps.sent
+    await c.rollback()
+    assert not c.in_transaction and not c.transaction_failed
+    print("ok   rule 18: a cancelled load in the caller's tx: COMMIT throws "
+          "40000, no COMMIT is sent, ROLLBACK works")
+
+
 async def main():
     logging.disable(logging.CRITICAL)
     # A private temp root: other test runs on the host also create
