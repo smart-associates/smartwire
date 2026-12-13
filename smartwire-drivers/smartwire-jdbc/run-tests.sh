@@ -122,6 +122,8 @@ OFFLINE_TESTS=(
   # CATALOG-AND-LOAD.md batch B2: a CR ends a '--' comment; the bulk load (fake server).
   biz.smartassociates.smartwire.jdbc.CrLineEndB2Test
   biz.smartassociates.smartwire.jdbc.BulkLoadB2Test
+  # Follow-up rules of the load (review of #1117): log with localDataDir, sparse line map, rule keys, privacy, name trim.
+  biz.smartassociates.smartwire.jdbc.LoadRulesFuTest
   # Decode-speed pass of the row path: the same values and texts as before (RowDecodeBench is the speed check, not run here).
   biz.smartassociates.smartwire.jdbc.RowDecodePerfTest
   biz.smartassociates.smartwire.jdbc.RowDecodeOracleTest

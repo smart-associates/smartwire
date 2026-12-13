@@ -195,6 +195,33 @@ final class LoadNps implements AutoCloseable {
         out.write(type); out.writeInt(-1); out.writeInt(b.length); out.write(b);
     }
 
+    /** "e", "x" or "l": a frame that follows the 'E' frame and comes before 'Z' (7.5 rules 14, 16, 19). */
+    volatile String lateFrame;
+    /** True when the client answered a late 'l' with the 12-byte error frame. */
+    volatile boolean lateLoadRefused;
+
+    private void failWithLateFrames(String text) throws IOException {
+        fail(text);
+        if ("e".equals(lateFrame)) {
+            byte[] d = "/tmp\0".getBytes(StandardCharsets.UTF_8), body = "late log\n".getBytes(StandardCharsets.UTF_8);
+            out.write('e'); out.writeInt(-1); out.writeInt(d.length); out.write(d);
+            out.write("T.late.nzlog".getBytes(StandardCharsets.UTF_8)); out.write(0);
+            out.writeInt(1);
+            out.writeInt(body.length); out.write(body); out.writeInt(0);
+        } else if ("x".equals(lateFrame)) {
+            out.write(new byte[]{'x', -1, -1, -1, -1, 0, 0, 0, 7});   // a non-zero field: it is no length
+        } else if ("l".equals(lateFrame)) {
+            out.write('l'); out.writeInt(-1); out.writeInt(0);
+            out.write("/nowhere/late.dat".getBytes(StandardCharsets.UTF_8)); out.write(0);
+            out.writeInt(1); out.writeInt(0); out.writeInt(65536);
+            out.flush();
+            in.readInt();                                    // client version
+            byte[] frame = in.readNBytes(12);
+            lateLoadRefused = frame.length == 12 && frame[3] == 2;   // EXTAB_SOCK_ERROR
+        }
+        z();
+    }
+
     private void z() throws IOException { out.write('Z'); out.writeInt(-1); out.writeInt(0); }
 
     private void tag(String t) throws IOException { msg('C', t + "\0"); }
@@ -419,8 +446,8 @@ final class LoadNps implements AutoCloseable {
             out.writeInt(1);
             out.writeInt(body.length); out.write(body); out.writeInt(0);
         }
-        if (cancel) { fail("Query was cancelled."); z(); return; }
-        if (errorAfterFile != null) { fail(errorAfterFile); z(); return; }
+        if (cancel) { failWithLateFrames("Query was cancelled."); return; }
+        if (errorAfterFile != null) { failWithLateFrames(errorAfterFile); return; }
         if (abort) fail("External Table : count of bad input rows reached maxerrors limit");
         else {
             data.get(k).addAll(good);

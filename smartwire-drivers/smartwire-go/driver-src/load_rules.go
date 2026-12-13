@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12/catalog"
 )
@@ -85,7 +86,7 @@ type loadTypeRow struct {
 	Encoding          string `json:"encoding"`
 	Form              string `json:"form"`
 	TextPattern       string `json:"text_pattern"`
-	IgnoreCase        bool   `json:"ignore_case"`
+	IgnoreCase        bool   `json:"-"` // set by checkRuleKeys
 	Reason            string `json:"reason"`
 }
 
@@ -154,7 +155,123 @@ func parseLoadDoc(data []byte) (*loadDoc, error) {
 			return nil, loadErr(ErrLoadRules, "bulk-load.json: escape_rules.escaped_characters holds %q, not one ASCII character", c)
 		}
 	}
+	if err := checkRuleKeys(data, &d); err != nil {
+		return nil, err
+	}
 	return &d, nil
+}
+
+// Rule keys (contract 7.5 rule 11): every key and value of the file that
+// the driver reads must be one that it implements. Before, a value that the
+// driver did not know was read in silence with a fixed behaviour.
+var (
+	knownCSVKeys     = map[string]bool{"encoding": true, "strip_bom": true, "unquoted_empty": true, "quoted_empty": true, "record_ends": true, "skip_empty_lines": true, "conflict_kind": true, "about": true}
+	knownEscapeKeys  = map[string]bool{"delimiter": true, "escape": true, "null_marker": true, "record_end": true, "escaped_characters": true, "refused_characters": true, "about": true, "proof": true}
+	knownEncodings   = map[string]bool{"utf-8": true, "latin9": true, "ascii": true, "binary": true}
+	knownFloatForms  = map[string]bool{"positional": true, "shortest": true}
+	knownStats       = map[string]bool{"min_value": true, "max_value": true, "precision": true, "scale": true, "max_chars": true, "max_bytes": true}
+	knownOptionNames = map[string]bool{"maxerrors": true, "logdir": true}
+)
+
+func checkRuleKeys(data []byte, d *loadDoc) error {
+	bad := func(format string, args ...any) error {
+		return loadErr(ErrLoadRules, "bulk-load.json: "+format+"; this driver does not implement it", args...)
+	}
+	var raw struct {
+		CSV     map[string]json.RawMessage   `json:"csv_rules"`
+		Escape  map[string]json.RawMessage   `json:"escape_rules"`
+		Types   []map[string]json.RawMessage `json:"type_rules"`
+		Options []map[string]json.RawMessage `json:"using_options"`
+		Refuse  []map[string]json.RawMessage `json:"value_refusals"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return loadErr(ErrLoadRules, "bulk-load.json cannot be read: %v", err)
+	}
+	for k := range raw.CSV {
+		if !knownCSVKeys[k] {
+			return bad("csv_rules has the key %q", k)
+		}
+	}
+	for k, want := range map[string]string{"unquoted_empty": `"null"`, "quoted_empty": `"empty_string"`} {
+		if got := string(raw.CSV[k]); got != want {
+			return bad("csv_rules.%s is %s (only %s is known)", k, got, want)
+		}
+	}
+	for k := range raw.Escape {
+		if !knownEscapeKeys[k] {
+			return bad("escape_rules has the key %q", k)
+		}
+	}
+	if d.CSVRules.Encoding != "utf-8" {
+		return bad("csv_rules.encoding is %q (only utf-8 is known)", d.CSVRules.Encoding)
+	}
+	if utf8.RuneCountInString(d.EscapeRules.Escape) != 1 {
+		return bad("escape_rules.escape is not one character")
+	}
+	for _, r := range d.ColumnEncodings {
+		if r.IsActive && !knownEncodings[r.Encoding] {
+			return bad("column_encodings has the encoding %q", r.Encoding)
+		}
+	}
+	for _, r := range d.FloatTextRules {
+		if r.IsActive && !knownFloatForms[r.Form] {
+			return bad("float_text_rules has the form %q", r.Form)
+		}
+	}
+	for _, r := range d.TextRules {
+		if _, ok := textChecks[r.Kind]; r.IsActive && !ok {
+			return bad("text_rules has the kind %q, which cannot come from CSV text", r.Kind)
+		}
+	}
+	isActive := func(m map[string]json.RawMessage) bool { return string(m["is_active"]) == "true" }
+	for i, m := range raw.Refuse {
+		if !isActive(m) {
+			continue
+		}
+		if v := string(m["ignore_case"]); v != "true" && v != "false" {
+			return bad("value_refusals.ignore_case is not true or false")
+		}
+		d.ValueRefusals[i].IgnoreCase = string(m["ignore_case"]) == "true"
+	}
+	for _, m := range raw.Types {
+		if !isActive(m) {
+			continue
+		}
+		var limits []map[string]json.RawMessage
+		_ = json.Unmarshal(m["limits"], &limits)
+		for _, lim := range limits {
+			var stat string
+			_ = json.Unmarshal(lim["stat"], &stat)
+			for k := range lim {
+				if k != "stat" && k != "min" && k != "max" {
+					return bad("type_rules has a limit with the key %q", k)
+				}
+			}
+			if !knownStats[stat] {
+				return bad("type_rules has the limit stat %q", stat)
+			}
+		}
+		var tmpl string
+		_ = json.Unmarshal(m["template"], &tmpl)
+		for _, g := range loadPlaceholderRe.FindAllStringSubmatch(tmpl, -1) {
+			if !knownStats[g[1]] {
+				return bad("type_rules has the template placeholder {%s}", g[1])
+			}
+		}
+	}
+	for _, m := range raw.Options {
+		if !isActive(m) {
+			continue
+		}
+		var val string
+		_ = json.Unmarshal(m["value"], &val)
+		for _, g := range loadPlaceholderRe.FindAllStringSubmatch(val, -1) {
+			if !knownOptionNames[g[1]] {
+				return bad("using_options has the placeholder {%s}", g[1])
+			}
+		}
+	}
+	return nil
 }
 
 var (
@@ -467,7 +584,7 @@ func (t *textRules) kind(text string) (string, error) {
 			return t.kinds[i], nil
 		}
 	}
-	return "", loadErr(ErrLoadRules, "bulk-load.json: text_rules: no rule reads the value %q", text)
+	return "", loadErr(ErrLoadRules, "bulk-load.json: text_rules: no rule reads a value of %d characters", utf8.RuneCountInString(text))
 }
 
 // textChecks: after a text rule matches, the value must also convert to
@@ -545,7 +662,7 @@ func (w *loadWriter) field(dst []byte, col *loadCol, value any) ([]byte, error) 
 	}
 	for _, r := range col.refusals {
 		if r.re.MatchString(s) {
-			return nil, fmt.Errorf("%q cannot load into %s: %s", s, col.sqlType, r.reason)
+			return nil, fmt.Errorf("the value cannot load into %s: %s", col.sqlType, r.reason)
 		}
 	}
 	var enc []byte
@@ -556,13 +673,13 @@ func (w *loadWriter) field(dst []byte, col *loadCol, value any) ([]byte, error) 
 		b, bad, ok := encodeLatin9(s)
 		if !ok {
 			// Never replace a character: the caller must see the value.
-			return nil, fmt.Errorf("LATIN9 cannot hold the character %c (U+%04X)", bad, bad)
+			return nil, fmt.Errorf("LATIN9 cannot hold the character %s", describeChar(s, bad))
 		}
 		enc = b
 	case "ascii":
 		for _, r := range s {
 			if r >= 0x80 {
-				return nil, fmt.Errorf("ASCII cannot hold the character %c (U+%04X)", r, r)
+				return nil, fmt.Errorf("ASCII cannot hold the character %s", describeChar(s, r))
 			}
 		}
 		enc = []byte(s)
@@ -570,6 +687,20 @@ func (w *loadWriter) field(dst []byte, col *loadCol, value any) ([]byte, error) 
 		return nil, loadErr(ErrLoadRules, "bulk-load.json: the encoding %q is unknown", col.encoding)
 	}
 	return w.escapeBytes(dst, enc), nil
+}
+
+// describeChar names a character of a value by its code point and its
+// position. EXCEPTION PRIVACY (review of jdbc #1117): the text of the
+// value stays out of the message.
+func describeChar(s string, r rune) string {
+	pos := 0
+	for _, c := range s {
+		pos++
+		if c == r {
+			break
+		}
+	}
+	return fmt.Sprintf("U+%04X at character %d of the value", r, pos)
 }
 
 // latin9Special are the eight LATIN9 (ISO 8859-15) bytes that differ from

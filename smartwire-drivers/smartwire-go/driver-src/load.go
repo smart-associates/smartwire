@@ -178,7 +178,7 @@ var decimalTextRe = regexp.MustCompile(`\A([+-]?)([0-9]*)(?:\.([0-9]*))?\z`)
 func parseDecimalText(s string) (text string, intDigits, scale int, err error) {
 	m := decimalTextRe.FindStringSubmatch(s)
 	if m == nil || m[2] == "" && m[3] == "" {
-		return "", 0, 0, fmt.Errorf("the decimal %q is not positional digits with an optional sign and point", s)
+		return "", 0, 0, errors.New("the decimal is not positional digits with an optional sign and point")
 	}
 	whole := strings.TrimLeft(m[2], "0")
 	intDigits = len(whole)
@@ -346,7 +346,7 @@ func offsetText(off int) (string, error) {
 		sign, off = "-", -off
 	}
 	if off%60 != 0 {
-		return "", fmt.Errorf("the UTC offset has seconds (%ds); NPS TIMETZ text takes hours and minutes", off)
+		return "", errors.New("the UTC offset has seconds; NPS TIMETZ text takes hours and minutes")
 	}
 	h, m := off/3600, off%3600/60
 	if m == 0 {
@@ -395,13 +395,13 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 		// zone with another offset is refused: NPS TIMESTAMP has no time
 		// zone, and the load must not shift the value in silence.
 		if _, off := t.Zone(); off != 0 {
-			return nil, fmt.Errorf("a time.Time with the UTC offset %ds (location %q): NPS TIMESTAMP has no time zone; give the time in UTC", off, t.Location())
+			return nil, fmt.Errorf("a time.Time with a UTC offset that is not 0 (location %q): NPS TIMESTAMP has no time zone; give the time in UTC", t.Location())
 		}
 		if t.Nanosecond()%1000 != 0 {
 			return nil, errors.New("a timestamp with nanoseconds: NPS keeps microseconds")
 		}
 		if t.Year() < 1 || t.Year() > 9999 {
-			return nil, fmt.Errorf("the year %d is outside 1 to 9999", t.Year())
+			return nil, errors.New("the year is outside 1 to 9999")
 		}
 		if strings.EqualFold(col.sqlType, "DATE") {
 			// NPS refuses timestamp text in a DATE column (a bad row, live
@@ -409,7 +409,7 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 			// that loads as the date. A time of day would be lost, so it is
 			// refused on the client.
 			if t.Hour() != 0 || t.Minute() != 0 || t.Second() != 0 || t.Nanosecond() != 0 {
-				return nil, fmt.Errorf("a time.Time with a time of day (%s) cannot load into a DATE column; give Date or a time at midnight", t.Format("15:04:05.999999"))
+				return nil, errors.New("a time.Time with a time of day cannot load into a DATE column; give Date or a time at midnight")
 			}
 			return t.Format("2006-01-02"), nil
 		}
@@ -422,7 +422,7 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 		d := v.(Date)
 		t := time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, time.UTC)
 		if d.Year < 1 || d.Year > 9999 || t.Year() != d.Year || t.Month() != d.Month || t.Day() != d.Day {
-			return nil, fmt.Errorf("%04d-%02d-%02d is not a valid date", d.Year, int(d.Month), d.Day)
+			return nil, errors.New("the value is not a valid date")
 		}
 		return fmt.Sprintf("%04d-%02d-%02d", d.Year, int(d.Month), d.Day), nil
 	case kindTime:
@@ -435,7 +435,7 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 			x, off, zoned = tv.tod, tv.off, true
 		}
 		if x.Hour < 0 || x.Hour > 23 || x.Minute < 0 || x.Minute > 59 || x.Second < 0 || x.Second > 59 || x.Microsecond < 0 || x.Microsecond > 999999 {
-			return nil, fmt.Errorf("%+v is not a valid time of day", x)
+			return nil, errors.New("the value is not a valid time of day")
 		}
 		s := fmt.Sprintf("%02d:%02d:%02d", x.Hour, x.Minute, x.Second)
 		if x.Microsecond != 0 {
@@ -456,7 +456,7 @@ func loadText(kind string, v any, col *loadCol) (any, error) {
 			return s, nil
 		}
 		if off != 0 {
-			return nil, fmt.Errorf("a time of day with the UTC offset %ds (a TIMETZ value) cannot load into a %s column: the zone would be lost; load it into a TIMETZ column", off, col.sqlType)
+			return nil, fmt.Errorf("a time of day with a UTC offset that is not 0 (a TIMETZ value) cannot load into a %s column: the zone would be lost; load it into a TIMETZ column", col.sqlType)
 		}
 		return s, nil
 	case kindBytes:
@@ -670,7 +670,7 @@ type loadJob struct {
 	// of rows; pass2 writes the records and returns the count.
 	pass1   func(cols []*loadCol) (int64, error)
 	pass2   func(cols []*loadCol, w *loadWriter, out *bufio.Writer) (int64, error)
-	lineOf  []int64         // the CSV line of each record (LoadCSV)
+	lineOf  *csvLineMap     // the CSV line of each record (LoadCSV)
 	version catalog.Version // the release of the server, set by run
 }
 
@@ -1246,7 +1246,7 @@ type loadRun struct {
 	createSQL, insertSQL string
 	dropSQL, data, work  string
 	sent, maxErrors      int64
-	lineOf               []int64
+	lineOf               *csvLineMap
 }
 
 var loadTagRe = regexp.MustCompile(`\AINSERT [0-9]+ ([0-9]+)\z`)
@@ -1276,6 +1276,7 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 	created := false
 	var bad []BadRow
 	var inserted int64
+	insertRan := false
 	defer func() {
 		if err == nil {
 			return
@@ -1291,6 +1292,15 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 		if created {
 			cn.dropCreated(r)
 		}
+		// Failed load in the caller's transaction (contract 7.5 rule 18):
+		// once the INSERT may have run, a driver-side failure (log outside
+		// the work directory, MAXERRORS ignored, file never read, count
+		// above the rows sent) leaves rows of unknown state in the caller's
+		// transaction. Mark it failed so that only ROLLBACK can end it and
+		// COMMIT cannot keep a doubtful load.
+		if insertRan && cn.isInTransaction() && !cn.bad {
+			cn.txnStatus = txnStatusInFailedTransaction
+		}
 	}()
 	if r.createSQL != "" {
 		if _, err := cn.ExecContext(ctx, r.createSQL, nil); err != nil {
@@ -1300,12 +1310,14 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 	}
 	if r.sent > 0 {
 		cn.loadFile, cn.loadDir, cn.loadServed = r.data, r.work, false
+		insertRan = true
 		_, xerr := cn.ExecContext(ctx, r.insertSQL, nil)
 		served := cn.loadServed
 		tag := cn.lastTag
 		cn.loadFile, cn.loadDir, cn.loadServed = "", "", false
 		if xerr != nil {
 			bad = readBadRows(r.work, r.cols, r.lineOf)
+			debugBad(r.label, r.qualified, bad)
 			// The bad-rows error only when the logged bad rows are more
 			// than MaxErrors: then MAXERRORS failed the statement. Any other
 			// failure (a cancel, a lost disk) keeps the server error and
@@ -1336,6 +1348,7 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 			return nil, loadErr(ErrLoadAnswer, "%s: the server inserted %d rows, but %d were sent%s", r.label, inserted, r.sent, kept(ownTx))
 		}
 		bad = readBadRows(r.work, r.cols, r.lineOf)
+		debugBad(r.label, r.qualified, bad)
 		if r.sent-inserted > r.maxErrors {
 			// MAXERRORS should have failed the statement; a load never
 			// drops a row in silence.
@@ -1386,13 +1399,34 @@ func (cn *conn) dropCreated(r *loadRun) {
 	}
 }
 
+// badRowErrorClass is the error class of an NPS bad-row reason: the text
+// before the quoted field content ('month greater than 12, "2024-13-45"'
+// gives 'month greater than 12').
+func badRowErrorClass(reason string) string {
+	if i := strings.IndexAny(reason, "\"'["); i >= 0 {
+		reason = reason[:i]
+	}
+	return strings.TrimRight(reason, " ,:")
+}
+
+// debugBad writes the full server reason of each bad row to the DEBUG log
+// only (LOG PRIVACY, review of jdbc #1117).
+func debugBad(label, qualified string, bad []BadRow) {
+	if len(bad) == 0 || !logEnabled(&Debug) {
+		return
+	}
+	for _, b := range bad {
+		elog.Debugf(chopPath(funName()), "%s: %s: bad row %d line %d column %s (%s): %s", label, qualified, b.Row, b.Line, b.Column, b.Type, b.Reason)
+	}
+}
+
 // loadBadRe reads a line of the "Found bad records" list of an .nzlog
 // file:  1: 6(16) [3, DATE] month greater than 12, "2024-13-45"[|]
 var loadBadRe = regexp.MustCompile(`^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$`)
 
 // readBadRows reads the bad rows that the server logged in the .nzlog
 // files of the work directory. Row is the 1-based record of the file.
-func readBadRows(work string, cols []*loadCol, lineOf []int64) []BadRow {
+func readBadRows(work string, cols []*loadCol, lineOf *csvLineMap) []BadRow {
 	entries, err := os.ReadDir(work)
 	if err != nil {
 		return nil
@@ -1422,15 +1456,18 @@ func readBadRows(work string, cols []*loadCol, lineOf []int64) []BadRow {
 			if colno > 0 && colno <= len(cols) {
 				b.Column = cols[colno-1].name
 			}
-			if lineOf != nil && row > 0 && row <= int64(len(lineOf)) {
-				b.Line = lineOf[row-1]
-			}
+			b.Line = lineOf.lineOf(row)
 			bad = append(bad, b)
 		}
 	}
 	return bad
 }
 
+// describeBad gives the bad rows for an error message or a WARNING line:
+// the row, the CSV line, the column, the type and the error class, never
+// the field content. LOG PRIVACY and EXCEPTION PRIVACY (review of jdbc
+// #1117): the server reason can quote the field ('bad integer, "4111..."'),
+// so the full reason goes only to BadRows and to the DEBUG log.
 func describeBad(bad []BadRow) string {
 	var parts []string
 	for i, b := range bad {
@@ -1441,7 +1478,11 @@ func describeBad(bad []BadRow) string {
 		if b.Line > 0 {
 			line = fmt.Sprintf(" line %d", b.Line)
 		}
-		parts = append(parts, fmt.Sprintf("row %d%s (column %s, %s): %s", b.Row, line, b.Column, b.Type, b.Reason))
+		part := fmt.Sprintf("row %d%s (column %s, %s)", b.Row, line, b.Column, b.Type)
+		if k := badRowErrorClass(b.Reason); k != "" {
+			part += ": " + k
+		}
+		parts = append(parts, part)
 	}
 	s := strings.Join(parts, "; ")
 	if len(bad) > 10 {

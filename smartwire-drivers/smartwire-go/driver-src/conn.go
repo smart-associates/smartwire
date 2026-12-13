@@ -477,13 +477,17 @@ func (cn *conn) checkedExtTabPath(candidate string) string {
 	if cfg == "" {
 		return candidate // unset: behaviour unchanged
 	}
-	root, err := filepath.EvalSymlinks(cfg)
+	root, err := resolvePlain(cfg)
 	if err != nil {
 		cn.extRefuse(fmt.Sprintf(
 			"external-table containment: localdatadir %q cannot be resolved: %v", cfg, err))
 		return ""
 	}
-	root, _ = filepath.Abs(root)
+	// WINDOWS CONTAINMENT (review of #1126): the server path is checked
+	// only in its normal form. The \\?\ prefix goes BEFORE the resolve,
+	// so a ".." inside a verbatim path is resolved like any other ".."
+	// and cannot step out of localdatadir past the check.
+	candidate = plainPath(candidate)
 
 	// #466: a relative name resolves against localdatadir, not the process
 	// working directory. All drivers use the same rule.
@@ -496,13 +500,12 @@ func (cn *conn) checkedExtTabPath(candidate string) string {
 			"whose final component is not a file name", candidate))
 		return ""
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(candidate))
+	parent, err := resolvePlain(filepath.Dir(candidate))
 	if err != nil {
 		cn.extRefuse(fmt.Sprintf("external-table path refused: the server asked for %q, "+
 			"whose directory cannot be resolved: %v", candidate, err))
 		return ""
 	}
-	parent, _ = filepath.Abs(parent)
 	resolved := filepath.Join(parent, base)
 
 	if resolved != root && !strings.HasPrefix(resolved, root+string(filepath.Separator)) {
@@ -630,6 +633,10 @@ type conn struct {
 	// so that a cancel request goes out only while a statement runs.
 	haveCancelKey bool
 	stmtRunning   atomic.Bool
+	// rollingBack is true while the driver sends its own ROLLBACK (the end of
+	// a transaction whose context ended). The cancel watcher must not cancel
+	// that ROLLBACK: a cancelled cleanup fails and marks the connection bad.
+	rollingBack atomic.Bool
 	// PR #1034 review M1 (late_cancel.go): cancelMu guards sockWaiting and
 	// cancelWake. sockWaiting is true while the statement reader waits in
 	// a socket read. cancelWake is set while an ended context waits for
@@ -1363,7 +1370,10 @@ func (cn *conn) Commit() (err error) {
 
 func (cn *conn) Rollback() (err error) {
 	defer cn.closeTxn()
-	return cn.rollback()
+	// The cancel watcher never cancels this ROLLBACK (rollingBack), so a
+	// deadline is the only bound: a server that never answers must not hang
+	// the caller for ever. On expiry rollback marks the connection bad.
+	return cn.rollbackWithin(cancelDrainTimeout)
 }
 
 // rollback sends ROLLBACK. Commit of a failed transaction uses it too, so
@@ -1378,6 +1388,8 @@ func (cn *conn) rollback() (err error) {
 	if err := cn.checkIsInTransaction(true); err != nil {
 		return err
 	}
+	cn.rollingBack.Store(true)
+	defer cn.rollingBack.Store(false)
 	_, commandTag, err := cn.simpleExec("ROLLBACK")
 	if err != nil {
 		if cn.isInTransaction() {
@@ -1627,6 +1639,13 @@ func (cn *conn) xferTable() error {
 		// server's spelling of it: the check and the open use one path.
 		asked = cn.loadFile
 	}
+	// Late file request (contract 7.5 rule 19): after a cancel went out, a
+	// file request is late. Sending the file would only feed a statement that
+	// is ending. The driver answers with the error frame and reads on to 'Z'.
+	if cn.cancelWentOut() {
+		cn.failLoad("the statement was cancelled before the file was sent")
+		return nil
+	}
 	loadFrom := cn.checkedExtTabPath(asked)
 	if loadFrom == "" {
 		// The version exchange has happened and the server waits for data
@@ -1694,20 +1713,34 @@ func (cn *conn) xferTable() error {
 // want (a canonical path). The name is resolved through every symbolic
 // link; a name that does not resolve is not the file.
 func sameRealPath(name, want string) bool {
+	// The load keeps its paths without the Windows verbatim prefix
+	// (plainPath); compare both sides in that one form. resolvePlain
+	// strips the prefix before and after the resolve (WINDOWS
+	// CONTAINMENT, review of #1126).
+	name = plainPath(name)
 	if !filepath.IsAbs(name) {
 		return false
 	}
-	real, err := filepath.EvalSymlinks(name)
+	real, err := resolvePlain(name)
 	if err != nil {
 		return false
 	}
-	// The load keeps its paths without the Windows verbatim prefix
-	// (plainPath); compare both sides in that one form.
-	real, want = plainPath(real), plainPath(want)
+	want = plainPath(want)
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(filepath.Clean(real), filepath.Clean(want))
 	}
 	return filepath.Clean(real) == filepath.Clean(want)
+}
+
+// samePathText reports whether two paths are the same text after
+// filepath.Clean, without the Windows verbatim prefix, and on Windows
+// without case (NTFS names compare without case).
+func samePathText(a, b string) bool {
+	a, b = filepath.Clean(plainPath(a)), filepath.Clean(plainPath(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // loadDirTarget returns the path to open for a file that the server names
@@ -1717,11 +1750,17 @@ func sameRealPath(name, want string) bool {
 // returned path, so the check and the open use one path: the server's
 // spelling (a link in a parent directory) is never opened.
 func (cn *conn) loadDirTarget(path string) string {
+	path = plainPath(path) // the normal form only (WINDOWS CONTAINMENT)
 	base := filepath.Base(path)
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
 		return ""
 	}
-	if !sameRealPath(filepath.Dir(path), cn.loadDir) {
+	// The server names the LOGDIR that the load sent, so the text matches
+	// first. That check needs no resolve: when the work directory is gone
+	// (a disk or permission problem), the open below fails with a WARNING
+	// instead of a refusal that fails the load (#513: a log problem is
+	// never an error). Another spelling must resolve to the directory.
+	if dir := filepath.Dir(path); !samePathText(dir, cn.loadDir) && !sameRealPath(dir, cn.loadDir) {
 		return ""
 	}
 	return filepath.Join(cn.loadDir, base)
@@ -1787,7 +1826,7 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 		// inside it. Open the path that the check returned.
 		fullpath = loadLog
 		var used string
-		if fh, used, err = cn.openLogUnique(fullpath); err != nil {
+		if fh, used, err = openLoadLog(cn.loadDir, filepath.Base(loadLog)); err != nil {
 			msg := fmt.Sprintf("the server's log file %q was not written: %v", fullpath, err)
 			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
 			cn.addNotice("WARNING: " + msg)
@@ -1865,7 +1904,12 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 
 		if status {
 			if _, err := fh.Write([]byte(dataBuffer)); err != nil {
-				elog.Infof(chopPath(funName()), "Error in writing data to file: %q", err)
+				// CANCEL CLEANUP RULE (#513): a log problem is never an
+				// error. The rest of the stream is read to nowhere, so the
+				// read goes on to 'Z' and the statement keeps its own result.
+				msg := fmt.Sprintf("the server's log file %q was not written completely: %v", fh.Name(), err)
+				elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+				cn.addNotice("WARNING: " + msg)
 				status = false
 			} else {
 				elog.Debugln(chopPath(funName()), "Successfully written data into file", fh.Name())
