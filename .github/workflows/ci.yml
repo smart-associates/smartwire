@@ -148,6 +148,7 @@ jobs:
           python test/unload_datestyle_keepalive_466_test.py
           python test/nofrom_varbinary_672_test.py
           python test/hostile_frames_739_test.py
+          python test/drain_timeout_logdir_zero_test.py
           python test/reset_mid_query_744_test.py
           python test/tls_option_values_751_test.py
           python test/verify_level_752_test.py
@@ -262,6 +263,7 @@ jobs:
           python test/load_review_1110_test.py
           python test/load_followup_test.py
           python test/load_rules_8_19_test.py
+          python test/drain_timeout_logdir_zero_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.

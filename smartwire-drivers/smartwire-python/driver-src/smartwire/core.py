@@ -5877,9 +5877,9 @@ class Connection():
         already failed or cancelled; the log must not make the drain stop
         before 'Z'. Returns None to go on, or False for a malformed frame."""
         length = i_unpack(self._read(4))[0]
-        if not 1 <= length <= _MAX_EXT_NAME:
+        if not 0 <= length <= _MAX_EXT_NAME:
             return False
-        self._read(length)        # the log directory and its NUL
+        self._read(length)        # the log directory and its NUL (0: none)
         self._read_ext_cname()    # the file name
         self._read(4)             # the log type
         while True:
@@ -6375,6 +6375,35 @@ class Connection():
             return stop.value
 
     def _answer_reader(self, cursor, pause):
+        """Read the answer to 'Z', with a time limit after a server error.
+        After an 'E' frame the server must send 'Z' within DRAIN_SECONDS
+        (the limit of every other drain, rule F2). Else the watchdog shuts
+        the socket down, the driver closes the connection, and raises
+        ConnectionClosedError. Before, a server that sent 'E' and then
+        nothing held the call without end."""
+        self._err_watchdog = None
+        try:
+            return (yield from self._answer_reader_body(cursor, pause))
+        except BaseException as exc:
+            wd = self._err_watchdog
+            self._err_watchdog = None
+            if wd is not None and self._stop_watchdog(*wd):
+                self.log.warning("the server sent an error and no "
+                                 "ReadyForQuery within %s s: the connection "
+                                 "is closed", DRAIN_SECONDS)
+                self._close_quietly()
+                raise ConnectionClosedError(
+                    "the server sent an error and no ReadyForQuery within "
+                    "%s s; the connection is closed" % DRAIN_SECONDS
+                ) from exc
+            raise
+        finally:
+            wd = self._err_watchdog
+            self._err_watchdog = None
+            if wd is not None:
+                self._stop_watchdog(*wd)
+
+    def _answer_reader_body(self, cursor, pause):
         """Read the answer to 'Z'. A generator (#408): with pause > 0 it
         yields when the current result set holds pause rows. It pauses only
         in the first result set, so that the rows of the later sets of a
@@ -6418,6 +6447,9 @@ class Connection():
                                "backend: %s", str(data, self._client_encoding))
                 continue
             if response == READY_FOR_QUERY or response == b"L":
+                wd, self._err_watchdog = self._err_watchdog, None
+                if wd is not None:
+                    self._stop_watchdog(*wd)
                 self._at_z = True
                 self._pos_known = True
                 # #1025: from here a cancel would reach an idle session.
@@ -6439,6 +6471,8 @@ class Connection():
                 data = self._read(length)
                 self._pos_known = True
                 self.error = str(data, self._client_encoding)
+                if self._err_watchdog is None:
+                    self._err_watchdog = self._start_watchdog(DRAIN_SECONDS)
                 # #495: error text can carry row and bound values (RAISE
                 # EXCEPTION, conversion errors), as #343 and #392. The log
                 # gets the length and the SQLSTATE; the exception the text.
@@ -6634,14 +6668,17 @@ class Connection():
             if response == b"e":
 
                 length = i_unpack(self._read(4))[0]
-                if not 1 <= length <= _MAX_EXT_NAME:
+                if not 0 <= length <= _MAX_EXT_NAME:
                     self._malformed_dbos("external table log directory length "
-                                         "%d outside 1..%d" % (length, _MAX_EXT_NAME))
-                logDir = str(self._read(length - 1), self._client_encoding)
-
-                self._read(1)
-                #  ignore one byte as it is null character at
-                #  the end of the string
+                                         "%d outside 0..%d" % (length, _MAX_EXT_NAME))
+                # Length 0: the server names no folder (no bytes follow).
+                # Length n >= 1: n - 1 characters and one NUL.
+                if length == 0:
+                    logDir = ""
+                else:
+                    logDir = str(self._read(length - 1),
+                                 self._client_encoding)
+                    self._read(1)   # the NUL at the end of the string
                 filename = str(self._read_ext_cname(), self._client_encoding)
                 logType = i_unpack(self._read(4))[0]
                 if not self.getFileFromBE(logDir, filename, logType,
