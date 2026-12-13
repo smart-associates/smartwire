@@ -1803,19 +1803,27 @@ defmodule SmartWire do
   # text cannot be split, any SET DATESTYLE text counts: the check can only
   # refuse too much, never too little.
   @doc false
+  # (QUOTED SET NAME, review of #1126, live on 7.2 and 11.2) NPS also takes
+  # SET "DATESTYLE" TO 'SQL' and SET "datestyle" TO 'SQL'. So this check reads
+  # a double-quoted word by its content ("" is one quote), without regard to
+  # case, as well as the plain word.
   def sets_datestyle?(sql) when is_binary(sql) do
     sql
-    |> lex(new_stmt(), [])
+    |> lex(Map.put(new_stmt(), :qwords, true), [])
     |> Enum.any?(fn
-      ["SET", "DATESTYLE" | _] -> true
-      ["SET", w, "DATESTYLE" | _] when w in ["SESSION", "LOCAL"] -> true
+      ["SET", w, d | _] when w in ["SESSION", "LOCAL"] -> datestyle_word?(d)
+      ["SET", w | _] -> datestyle_word?(w)
       _ -> false
     end)
   catch
-    :unknown -> Regex.match?(~r/\bSET\s+((SESSION|LOCAL)\s+)?DATESTYLE\b/i, sql)
+    :unknown -> Regex.match?(~r/\bSET\s+((SESSION|LOCAL)\s+)?(DATESTYLE\b|"DATESTYLE")/i, sql)
   end
 
   def sets_datestyle?(_sql), do: false
+
+  defp datestyle_word?("DATESTYLE"), do: true
+  defp datestyle_word?({:quoted, name}), do: ascii_upcase(name) == "DATESTYLE"
+  defp datestyle_word?(_), do: false
 
   defp new_stmt(keep \\ 4), do: %{words: [], nwords: 0, content: false, body: false, keep: keep}
 
@@ -1833,11 +1841,21 @@ defmodule SmartWire do
 
   defp lex(<<"/*", r::binary>>, st, acc), do: lex(skip_block(r, 1), st, acc)
 
+  # A double-quoted word is a word of the statement only for a check that
+  # asks for it (:qwords, the SET DATESTYLE guard): {:quoted, content}, with
+  # "" as one quote. The other checks see it as content, as before.
+  defp lex(<<?", r::binary>>, %{qwords: true} = st, acc) do
+    rest = skip_quoted(r, ?")
+    name = binary_part(r, 0, byte_size(r) - byte_size(rest) - 1) |> String.replace(~s(""), ~s("))
+    lex(rest, add_word(st, {:quoted, name}), acc)
+  end
+
   defp lex(<<q, r::binary>>, st, acc) when q in [?', ?"] do
     lex(skip_quoted(r, q), %{st | content: true}, acc)
   end
 
-  defp lex(<<?;, r::binary>>, %{body: false} = st, acc), do: lex(r, new_stmt(st.keep), end_stmt(st, acc))
+  defp lex(<<?;, r::binary>>, %{body: false} = st, acc),
+    do: lex(r, Map.merge(new_stmt(st.keep), Map.take(st, [:qwords])), end_stmt(st, acc))
 
   defp lex(<<c, _::binary>> = b, st, acc) when c in ?a..?z or c in ?A..?Z or c == ?_ do
     {word, rest} = take_word(b, 0)
