@@ -754,8 +754,25 @@ def test_validate_export_fires(doc, change, text):
     ("UPPERCASE", '"a""b c-d"', 'a"b c-d'),
     ("UPPERCASE", '"lower"', "lower"),
     ("UPPERCASE", "I944\\_%", "I944\\_%"),
+    # An apostrophe is a normal character in a quoted name: only a lone double quote is an error.
+    ("UPPERCASE", '"O\'Brien"', "O'Brien"),
+    ("UPPERCASE", "o'brien", "O'BRIEN"),
 ])
 def test_fold_name(doc, case, name, want):
+    assert cq.fold_name(doc, case, name) == want
+
+
+@pytest.mark.parametrize("case, name, want", [
+    # NPS folds each character on its own: it stores icx_straße as ICX_STRAßE (live 7.2 and 11.2), and
+    # Python's str.upper() on the whole text gives ICX_STRASSE.
+    ("UPPERCASE", "icx_straße", "ICX_STRAßE"),
+    ("UPPERCASE", "ß", "ß"),
+    # The lower case of a dotted capital I is two characters in Python: the capital stays.
+    ("LOWERCASE", "ICX_İ", "icx_İ"),
+    ("LOWERCASE", "ICX_ÄB", "icx_äb"),
+    ("UPPERCASE", "äöü", "ÄÖÜ"),
+])
+def test_fold_name_folds_each_character_on_its_own(doc, case, name, want):
     assert cq.fold_name(doc, case, name) == want
 
 
