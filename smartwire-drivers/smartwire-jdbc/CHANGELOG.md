@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Fixed: bulk load rules 8, 11, 14, 16, 18 and 19 of CATALOG-AND-LOAD.md
+  7.5.** An exception message of a load holds no part of a field value (no
+  year, no character, no server reason). The reader of `bulk-load.json`
+  refuses an unknown `type_rules` stat or template name and an unknown
+  `using_options` placeholder, on active rows only. The drain after an error
+  frame reads an `e` log file, an `x` parser abort and a late `l` file request
+  by their own layouts to `Z` (the late request gets the error frame). A load
+  that the driver fails after the INSERT ran, in the caller's open
+  transaction, marks the transaction failed: COMMIT throws and ROLLBACK works.
 - **Added: bulk load, `SmartWireLoad.loadRows` and `loadCsv`
   (CATALOG-AND-LOAD.md section 7).** `conn.unwrap(SmartWireLoad.class)`
   loads rows or a CSV file through one external-table INSERT from a private
