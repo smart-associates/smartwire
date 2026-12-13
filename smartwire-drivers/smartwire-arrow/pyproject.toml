@@ -19,7 +19,7 @@ requires-python = ">=3.9"
 # smartwire_arrow imports smartwire_async at run time, so pip must install it.
 # The lower bound is the version of this release (the group "async" releases
 # the three packages together). scripts/ci/python_packages.py checks it.
-dependencies = ["pyarrow>=10", "smartwire-async>=0.3.29"]
+dependencies = ["pyarrow>=10", "smartwire-async>=0.3.30"]
 # The search terms of every SmartWire package, plus the Arrow terms.
 keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
             "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",

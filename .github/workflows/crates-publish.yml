@@ -74,6 +74,8 @@ jobs:
       - run: cargo test --locked --all-features
       - run: cargo test --locked --features r2d2
       - run: rustup target add x86_64-pc-windows-gnu && cargo check --locked --target x86_64-pc-windows-gnu
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --locked --tests --target x86_64-pc-windows-gnu
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --locked --tests --all-features --target x86_64-pc-windows-gnu
       - name: The package holds only the library source, the README and the licence
         run: |
           cargo package --locked --list > "$RUNNER_TEMP/crate-files.txt"

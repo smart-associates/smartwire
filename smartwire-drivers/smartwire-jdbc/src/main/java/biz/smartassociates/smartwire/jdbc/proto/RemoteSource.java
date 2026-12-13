@@ -99,9 +99,9 @@ public final class RemoteSource {
         return n;
     }
 
+    /** A CR or a LF ends a '--' comment, as on the server (CATALOG-AND-LOAD.md 5.1 rule 9). */
     private static int skipLine(String s, int i) {
-        int j = s.indexOf('\n', i);
-        return j < 0 ? s.length() : j + 1;
+        return SqlLexer.lineCommentEnd(s, i);
     }
 
     /** #185: block comments nest, as on the server. */

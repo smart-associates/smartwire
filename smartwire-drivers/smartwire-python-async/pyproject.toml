@@ -62,4 +62,7 @@ version = {attr = "smartwire_async.__version__"}
 [tool.setuptools.package-data]
 # #978: the session-settings catalog, a byte copy of
 # smartwire-drivers/session-settings.json (a test checks it).
-smartwire_async = ["error-rules.json", "session-settings.json", "catalog-queries.json"]
+# CATALOG-AND-LOAD.md 7.3: the bulk-load rules, a byte copy of
+# smartwire-drivers/bulk-load.json (packaging/bulk_load.py checks it).
+smartwire_async = ["error-rules.json", "session-settings.json", "catalog-queries.json",
+                   "bulk-load.json"]

@@ -20,7 +20,21 @@ NULL
 #'
 #' `Smartwire()` gives the driver object for [DBI::dbConnect()].
 #'
+#' @return `Smartwire()` returns an object of class `SmartwireDriver`.
+#'   `show()` prints a one-line description and returns `NULL` invisibly.
+#'   `dbIsValid()` returns `TRUE`. `dbGetInfo()` returns a named list with
+#'   `driver.version`, `client.version` and `max.connections`.
+#'   `dbDataType()` returns the NPS type name of the R object as a character
+#'   string.
+#'
 #' @examples
+#' # These lines need no appliance.
+#' drv <- Smartwire()
+#' drv
+#' dbDataType(drv, 1L)
+#' dbDataType(drv, "text")
+#'
+#' # A connection needs a reachable NPS appliance and a login.
 #' \dontrun{
 #' library(DBI)
 #' con <- dbConnect(smartwire::Smartwire(), host = "nps-host", dbname = "DEV",

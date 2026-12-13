@@ -10,6 +10,7 @@ const U8: &[u8] = b"{\"a\":\"\xc3\xa9\xe2\x82\xac\xc5\xbc\"}";     // é€ż in
 const JSON_TYPES: [i32; 3] = [NZ_JSON, NZ_JSONB, NZ_JSONPATH];
 const JSON_OIDS: [i32; 3] = [OID_JSON, OID_JSONB, OID_JSONPATH];
 
+#[cfg(unix)]
 fn conn_json(enc: &str, input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
     let (server, mut c) = scripted(input);
     c.json_enc = latin9::JsonEncoding::parse(enc).unwrap();
@@ -37,6 +38,7 @@ fn text_answer(oid: i32, vals: &[&[u8]]) -> Vec<u8> {
 
 /// The table path, default option: both byte forms read right, in one
 /// result set, for each JSON type.
+#[cfg(unix)]
 #[test]
 fn table_path_reads_utf8_and_latin9() {
     assert_eq!(ConnectOpts::default().json_encoding, "auto");
@@ -50,6 +52,7 @@ fn table_path_reads_utf8_and_latin9() {
 }
 
 /// The text-row path gives the same text for the same bytes.
+#[cfg(unix)]
 #[test]
 fn text_row_path_reads_utf8_and_latin9() {
     for oid in JSON_OIDS {
@@ -62,6 +65,7 @@ fn text_row_path_reads_utf8_and_latin9() {
 
 /// The LATIN9 fall-back is only for the JSON types: a text row of another
 /// type (VARCHAR 1043, NVARCHAR 2530) stays strict UTF-8.
+#[cfg(unix)]
 #[test]
 fn text_row_of_another_type_stays_strict() {
     for oid in [1043, 2530, 25] {
@@ -75,6 +79,7 @@ fn text_row_of_another_type_stays_strict() {
 
 /// json_encoding utf8 is strict on both paths: 22021 with the column and
 /// the option name; the connection stays open and in step.
+#[cfg(unix)]
 #[test]
 fn utf8_option_refuses_latin9_bytes_with_22021() {
     for (k, mut input) in [dbos_text_answer(NZ_JSON, 40, &[L9]), text_answer(OID_JSONB, &[L9])].into_iter().enumerate() {
@@ -91,6 +96,7 @@ fn utf8_option_refuses_latin9_bytes_with_22021() {
 }
 
 /// json_encoding latin9 decodes every value as LATIN9, on both paths.
+#[cfg(unix)]
 #[test]
 fn latin9_option_decodes_every_value_as_latin9() {
     for input in [dbos_text_answer(NZ_JSONPATH, 40, &[L9, b"\xc3\xa9"]), text_answer(OID_JSONPATH, &[L9, b"\xc3\xa9"])] {
@@ -104,6 +110,7 @@ fn latin9_option_decodes_every_value_as_latin9() {
 
 /// The decode-error rule: a 22021 of the client never fails the open
 /// transaction when the server sent no error.
+#[cfg(unix)]
 #[test]
 fn utf8_option_error_keeps_the_transaction() {
     let mut input = answer(&["BEGIN"]);

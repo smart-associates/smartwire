@@ -37,6 +37,11 @@ final class Temporal {
 
     /** The fields of t, or null when t is not a date or timestamp text. */
     static Fields parse(String t) {
+        // Speed (SELECT * decode): the regex cost more than the rest of a date or timestamp read.
+        // The hand reader takes the exact shape the server sends. Any other text, valid or not,
+        // goes to the regex below, so the accepted texts and the fields do not change.
+        Fields q = parseFast(t);
+        if (q != null) return q;
         Matcher m = TEXT.matcher(t);
         if (!m.matches()) return null;
         Fields f = new Fields();
@@ -51,6 +56,55 @@ final class Temporal {
             f.second = Integer.parseInt(m.group(6));
             if (m.group(7) != null) f.nano = Integer.parseInt((m.group(7) + "00000000").substring(0, 9));
         }
+        return f;
+    }
+
+    private static int dig(String t, int i) {
+        int c = t.charAt(i) - '0';
+        return c >= 0 && c <= 9 ? c : -1;
+    }
+
+    /** A two-digit number at i, or -1. */
+    private static int two(String t, int i) {
+        int a = dig(t, i), b = dig(t, i + 1);
+        return a < 0 || b < 0 ? -1 : a * 10 + b;
+    }
+
+    /** yyyy-mm-dd[ hh:mm:ss[.f1..f9]][ BC] with a four-digit year, or null (the caller then uses the regex). */
+    private static Fields parseFast(String t) {
+        int n = t.length();
+        if (n < 10 || t.charAt(4) != '-' || t.charAt(7) != '-') return null;
+        int y0 = dig(t, 0), y1 = dig(t, 1), y2 = dig(t, 2), y3 = dig(t, 3);
+        int mo = two(t, 5), d = two(t, 8);
+        if ((y0 | y1 | y2 | y3 | mo | d) < 0) return null;
+        Fields f = new Fields();
+        int y = ((y0 * 10 + y1) * 10 + y2) * 10 + y3;
+        f.month = mo; f.day = d;
+        int i = 10;
+        if (i < n && (t.charAt(i) == ' ' || t.charAt(i) == 'T') && n >= i + 9) {
+            if (t.charAt(i + 3) != ':' || t.charAt(i + 6) != ':') return null;
+            int h = two(t, i + 1), mi = two(t, i + 4), s = two(t, i + 7);
+            if ((h | mi | s) < 0) return null;
+            f.hasTime = true; f.hour = h; f.minute = mi; f.second = s;
+            i += 9;
+            if (i < n && t.charAt(i) == '.') {
+                int k = 0, v = 0;
+                for (i++; i < n && k < 9; i++) {
+                    int c = dig(t, i);
+                    if (c < 0) break;
+                    v = v * 10 + c; k++;
+                }
+                if (k == 0) return null;
+                for (int j = k; j < 9; j++) v *= 10;
+                f.nano = v;
+            }
+        }
+        boolean bc = false;
+        if (i < n) {
+            if (n - i == 3 && t.charAt(i) == ' ' && t.charAt(i + 1) == 'B' && t.charAt(i + 2) == 'C') bc = true;
+            else return null;
+        }
+        f.year = bc ? 1 - y : y;
         return f;
     }
 
@@ -74,11 +128,26 @@ final class Temporal {
      * LocalDateTime.class) does not use this method and stays exact.
      */
     private static long millis(int year, int month, int day, int h, int mi, int s, int ms, TimeZone tz) {
-        set(new GregorianCalendar(UTC), false, year, month, day, h, mi, s, ms).getTimeInMillis();
-        return set(new GregorianCalendar(tz), true, year, month, day, h, mi, s, ms).getTimeInMillis();
+        // The strict check of the fields. A date after the calendar cutover (1582) with day 1..28 and a
+        // time in range cannot fail it, so that case skips the check; any other value still gets it.
+        boolean plain = year >= 1583 && month >= 1 && month <= 12 && day >= 1 && day <= 28
+            && h >= 0 && h <= 23 && mi >= 0 && mi <= 59 && s >= 0 && s <= 59 && ms >= 0 && ms <= 999;
+        if (!plain) set(UTC_CAL.get(), false, year, month, day, h, mi, s, ms).getTimeInMillis();
+        return set(zoneCalendar(tz), true, year, month, day, h, mi, s, ms).getTimeInMillis();
     }
 
+    // Speed (SELECT * decode): two new GregorianCalendar objects for each date or timestamp read cost
+    // more than the rest of the read. A calendar is cleared by set() before each use, so one per
+    // thread gives the same instants. The zone calendar is renewed when the zone changes.
     private static final TimeZone UTC = TimeZone.getTimeZone("UTC");
+    private static final ThreadLocal<GregorianCalendar> UTC_CAL = ThreadLocal.withInitial(() -> new GregorianCalendar(UTC));
+    private static final ThreadLocal<GregorianCalendar> ZONE_CAL = new ThreadLocal<>();
+
+    private static GregorianCalendar zoneCalendar(TimeZone tz) {
+        GregorianCalendar g = ZONE_CAL.get();
+        if (g == null || !g.getTimeZone().equals(tz)) { g = new GregorianCalendar(tz); ZONE_CAL.set(g); }
+        return g;
+    }
 
     private static GregorianCalendar set(GregorianCalendar g, boolean lenient,
                                          int year, int month, int day, int h, int mi, int s, int ms) {

@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover - dev-checkout convenience
             "Install it with: pip install smartwire-async"
         ) from None
 
-__version__ = "0.3.29"
+__version__ = "0.3.30"
 __all__ = ["to_arrow", "to_polars", "register_duckdb", "query_duckdb",
            "connect", "fetch_arrow", "unload_arrow", "unload_arrow_async",
            "unload_parquet", "unload_parquet_async", "stream_arrow",
