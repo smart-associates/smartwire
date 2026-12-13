@@ -357,6 +357,7 @@ ROWID = DBAPITypeObject("ROWID", 26)
 from smartwire.pool import (Pool, PooledConnection,  # noqa: E402
                             PoolTimeoutError, create_pool)
 # CATALOG-AND-LOAD.md section 7: the bulk-load helper.
+from smartwire._arrow import load_arrow, load_dataframe  # noqa: E402
 from smartwire.load import (load_rows, load_csv, LoadResult,  # noqa: E402
                             BadRowsError)
 
@@ -379,7 +380,8 @@ __all__ = [
     "LogOptions", "STRING", "NUMBER", "DATETIME", "BINARY", "ROWID",
     "apilevel", "threadsafety", "paramstyle",
     "Pool", "PooledConnection", "PoolTimeoutError", "create_pool",
-    "load_rows", "load_csv", "LoadResult", "BadRowsError"]
+    "load_rows", "load_csv", "LoadResult", "BadRowsError",
+    "load_arrow", "load_dataframe"]
 
 """Version string for smartwire.
     .. versionadded:: 1.9.11

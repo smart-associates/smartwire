@@ -878,6 +878,11 @@ int smartwire_rollback(smartwire_conn *c);
  *   - A statement of the block that fails and that fn ignores fails the
  *     transaction on NPS. The block then rolls back and returns -1 with
  *     SQLSTATE 40000; it never reports a commit.
+ *   - fn must not call smartwire_close() on c: the block still uses c after fn
+ *     returns (use after free).
+ *   - A stream that fn leaves open is closed by the block before COMMIT or
+ *     ROLLBACK (the rest of its rows is read and dropped). The stream pointer
+ *     is invalid after the block. A failed close rolls the transaction back.
  *   - A failed ROLLBACK after a failed block is a WARNING on stderr. The error
  *     text is the one of the block.
  * smartwire_callproc() runs CALL name(?, ...) with the params bound as for

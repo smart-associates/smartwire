@@ -176,7 +176,7 @@ jobs:
       - name: smartwire-python offline tests
         working-directory: smartwire-drivers/smartwire-python
         run: |
-          pip install scramp looseversion numpy pandas  # numpy and pandas: #613
+          pip install scramp looseversion numpy pandas pyarrow  # numpy and pandas: #613; pyarrow: Arrow tests
           python test/closed_connection_test.py
           python test/transactions_146_test.py
           python test/rowcount_total_635_test.py
@@ -214,6 +214,7 @@ jobs:
           python test/date_bc_340_test.py
           python test/typed_values_342_test.py
           python test/decode_speed_test.py
+          python test/native_decode_diff_test.py  # no extension here: the SKIP path and the fallback checks
           python test/varbinary_bytes_341_test.py
           python test/unload_file_error_345_test.py
           python test/result_log_392_test.py
@@ -264,6 +265,20 @@ jobs:
           python test/load_followup_test.py
           python test/load_rules_8_19_test.py
           python test/drain_timeout_logdir_zero_test.py
+          python test/arrow_load_fetch_test.py
+      # The optional native row decoder (speedups/). The pure-Python steps
+      # above run with no extension. Here the extension is built and the
+      # differential test must run (SMARTWIRE_REQUIRE_NATIVE=1 makes a
+      # missing extension a failure). The Rust toolchain is on the runner.
+      - name: smartwire-python native decoder, build and differential test
+        working-directory: smartwire-drivers/smartwire-python
+        run: |
+          pip install maturin
+          (cd speedups && cargo fetch --locked && maturin build --release --locked -o "$RUNNER_TEMP/speedups")
+          pip install --no-deps "$RUNNER_TEMP"/speedups/smartwire_speedups-*.whl
+          SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py
+          python test/decode_speed_test.py
+          python test/nchar_pad_376_test.py
       - name: smartwire-pyida offline tests (pandas 3, then pandas 2)
         # pandas 3 changed the dtypes of text and dates and the meaning of
         # series[0]; both versions are in use, so the upload test runs on each.
