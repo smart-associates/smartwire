@@ -229,20 +229,26 @@ static const struct ddl_case {
     { "table: no relation parameter", "table", { "schema", "ADMIN", NULL }, 0, {
       }, 0, { NULL } },
     { "view: with a comment", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
-        { "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
-          6, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION" }, 1, {
-            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;" },
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;", "VIEW" },
         } },
       }, 2, { "CREATE OR REPLACE VIEW \"ADMIN\".\"I948_V\" AS\nSELECT 1 AS ONE;", "COMMENT ON VIEW \"ADMIN\".\"I948_V\" IS 'a view; with ''quotes''';" } },
     { "view: the definition has no terminator", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
-        { "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
-          6, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION" }, 1, {
-            { "TESTDB", "ADMIN", "I948_V", "ADMIN", NULL, "SELECT 1 AS ONE\n" },
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", NULL, "SELECT 1 AS ONE\n", "VIEW" },
         } },
       }, 1, { "CREATE OR REPLACE VIEW \"ADMIN\".\"I948_V\" AS\nSELECT 1 AS ONE;" } },
+    { "view: a materialized view is refused", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 1, {
+            { "TESTDB", "ADMIN", "I948_V", "ADMIN", "a view; with 'quotes'", "SELECT 1 AS ONE;", "MATERIALIZED VIEW" },
+        } },
+      }, 0, { NULL } },
     { "view: no such view", "view", { "schema", "ADMIN", "view", "I948_V", NULL }, 1, {
-        { "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
-          6, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION" }, 0, {
+        { "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = 'ADMIN' AND viewname = 'I948_V'",
+          7, { "DATABASE", "SCHEMA", "VIEWNAME", "OWNER", "DESCRIPTION", "DEFINITION", "OBJTYPE" }, 0, {
         } },
       }, 0, { NULL } },
     { "procedure", "procedure", { "schema", "ADMIN", "procedure", "I948_P", "arguments", "(INTEGER)", NULL }, 1, {

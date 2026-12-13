@@ -98,6 +98,13 @@ A new row in `ddl.objects` with `object: external_table`. Sources: the
   `dataobject_quote` in `['NO']` (NPS stores a DATAOBJECT path with a single
   quote one character short).
 - A table comment, if any, renders as for a table.
+- The `view` rule has a guard too: the `view` query returns `objtype`, and
+  the guard `objtype` in `['VIEW']` refuses any other row. Reason: "a
+  materialized view, system view or management view is not rendered as CREATE
+  VIEW". An ADMIN user sees these rows in `_v_view` (live proof on NPS 11:
+  `MATERIALIZED VIEW`, `SYSTEM VIEW` and `MANAGEMENT VIEW`). A missing
+  `objtype` is refused as well. The DDL export is safe already, because
+  `plain_views` lists only `VIEW`.
 - The live proof renders the DDL of two test external tables with many
   options, drops them, runs the DDL, and compares the `_v_external` rows and
   the columns before and after. The test objects are named `ICX_*`.
@@ -183,9 +190,50 @@ Rules for every reader:
    gives an empty list.
 
 API, in each language's idiom: `export_ddl(conn, schema, database=None,
-objects=None)` returns the statements in order. The reference is
+objects=None)` returns the statements in order. `schema` and `database` are
+names as section 5.1 says. The reference is
 `export_ddl` in `packaging/catalog_queries.py`; the Python driver has the
 same algorithm.
+
+## 5.1 Names (catalog and load: one rule)
+
+Every named catalog function reads a name the way an SQL statement reads it.
+This holds for a name of a schema, a table or relation, a view, a procedure,
+a synonym, a sequence and a database, for the `schema` and `database` of
+`export_ddl`, and for a LIKE pattern. The bulk load follows the same rule
+(section 7.2). The rows of the section `identifier_folds` of
+`catalog-queries.json` hold the rule as data:
+
+1. The driver runs the query `identifier_case` once for each connection and
+   keeps the value (`UPPERCASE` on both lab appliances).
+2. A plain name folds with the `fold` of the first active row for that value
+   (`upper` or `lower`). So `export_ddl(conn, "admin")` exports ADMIN on an
+   UPPERCASE system.
+3. A name in double quotes keeps its exact case: the quotes go away and `""`
+   is one quote. `'"MixedCase"'` finds MixedCase. A quoted name needs no
+   `identifier_case`.
+4. A name that starts with a double quote must end with one, and every quote
+   inside must be doubled. Else it is an error.
+5. A LIKE pattern follows the same rule: a plain pattern folds and a quoted
+   pattern keeps its case. The escape character stays as it is.
+6. A value that is not a name stays as it is: a number, an object type
+   (`objtype_pattern`), the `arguments` of a procedure and a kind of the
+   `objects` filter. The lists `name_params` and `pattern_params` of the
+   section say which parameters fold.
+7. An `identifier_case` with no active row is an error, never a guess. A
+   schema that does not exist is still an error (`export_ddl(conn,
+   '"admin"')` finds no schema on an UPPERCASE system).
+8. The generic call (`query` in the Python driver) does not fold: it takes a
+   name as NPS stores it. A tool that lists objects and then asks for the
+   DDL of each one passes a name as NPS stores it, so it must put the name
+   in double quotes.
+
+The reference is `fold_name`, `fold_params` and the `identifier_case`
+argument of `export_ddl` in `packaging/catalog_queries.py`. The Python driver
+has `fold_name`, `identifier_case` and the folding of each named function.
+The other ports follow later; each needs a test that a plain lower-case name
+finds the upper-case object, that a quoted name keeps its case, that a
+LOWERCASE server folds to lower case and that an unknown case is an error.
 
 ## 6. Small API items (Python sync reference; ports where the concept exists)
 
@@ -229,6 +277,24 @@ drops a row in silence.
    never commits. If the helper created the table and the load fails, the
    table must not stay.
 6. Log the row count sent and the count inserted.
+
+Owner name rule for the load helper (the table, the schema and each column):
+
+1. A plain name folds to the `identifier_case` of the server. This applies to
+   a table name, a schema name, a column name, a key of a column mapping and a
+   CSV header. The section `identifier_folds` of `catalog-queries.json` gives
+   the fold (see section 5.1). The load must use that section and no rows of
+   its own in `bulk-load.json`.
+2. A name in double quotes keeps its case. Inside the quotes, `""` is one
+   double quote.
+3. The SQL quotes the resolved name.
+4. Two names that resolve to the same name are an error. The helper never
+   drops one of them and never picks one of them.
+
+NPS block comments nest. This is proven live. Every statement scanner (the
+`;` check of a DDL fragment, the check of a view definition and the check of a
+procedure body) must count the nesting depth of `/* ... */`. A scanner that
+ends a comment at the first `*/` reads a second statement as text.
 
 ### 7.3 `smartwire-drivers/bulk-load.json`
 
