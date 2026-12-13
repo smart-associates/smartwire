@@ -483,6 +483,14 @@ jobs:
       # Windows. A check for that target needs no linker.
       - run: rustup target add x86_64-pc-windows-gnu && cargo check --target x86_64-pc-windows-gnu
         working-directory: smartwire-drivers/smartwire-rust
+      # (review of PR #1127, S3) The tests and every feature must compile
+      # for Windows too (the WSAPoll read wait, the Windows-only tests). The
+      # target add is repeated so that each step stands alone; it is a no-op
+      # when the target is there. A check needs no linker.
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --tests --target x86_64-pc-windows-gnu
+        working-directory: smartwire-drivers/smartwire-rust
+      - run: rustup target add x86_64-pc-windows-gnu && cargo check --tests --all-features --target x86_64-pc-windows-gnu
+        working-directory: smartwire-drivers/smartwire-rust
 
   jvm:
     needs: changes
