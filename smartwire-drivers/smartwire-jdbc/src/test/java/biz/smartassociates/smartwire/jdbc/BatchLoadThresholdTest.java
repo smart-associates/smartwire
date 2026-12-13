@@ -26,6 +26,7 @@ public class BatchLoadThresholdTest {
         fallbackAtThreshold();
         failedLoadAtThreshold();
         lazyRender();
+        valuesPastThreshold();
         System.out.println("[OK] BatchLoadThresholdTest: " + checks + " checks passed");
     }
 
@@ -171,6 +172,24 @@ public class BatchLoadThresholdTest {
         List<String> out = new java.util.ArrayList<>();
         for (String q : f.queries()) if (q.startsWith("INSERT")) out.add(q);
         return out;
+    }
+
+    /** A value the loop refuses is refused in addBatch also past the threshold (row 1 and row 3 alike). */
+    static void valuesPastThreshold() throws Exception {
+        Object[] bad = {Double.NaN, Float.POSITIVE_INFINITY, "a\0b"};
+        String[] state = {"22000", "22000", "22021"};
+        for (int k = 0; k < bad.length; k++) {
+            for (int rowNo : new int[]{1, 3}) {
+                FakeWire f = new FakeWire();
+                SmartWireConnection c = conn(f, true, 2);
+                try (PreparedStatement ps = c.prepareStatement(SQL)) {
+                    for (int i = 1; i < rowNo; i++) { ps.setInt(1, i); ps.setString(2, "ok"); ps.addBatch(); }
+                    ps.setInt(1, rowNo); ps.setObject(2, bad[k]);
+                    try { ps.addBatch(); fail("value " + k + " row " + rowNo + " was accepted"); }
+                    catch (SQLException e) { expect("value " + k + " row " + rowNo + " refused " + state[k], state[k].equals(e.getSQLState()), e.getSQLState()); }
+                }
+            }
+        }
     }
 
     static void expect(String what, boolean ok, String got) {

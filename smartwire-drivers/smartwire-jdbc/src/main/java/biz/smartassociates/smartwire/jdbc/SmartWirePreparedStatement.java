@@ -596,6 +596,7 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         if (n < threshold) addRenderedBatch(rendered());   // also checks the parameters, and gives the loop texts
         else {
             checkBound();
+            validateValues();
             if (n == threshold) discardRenderedBatch();
         }
         // #184: copy now, as the loop renders now; a caller may reuse one Timestamp for every row.
@@ -606,6 +607,16 @@ class SmartWirePreparedStatement extends UnsupportedPreparedStatement {
         for (Object o : row)
             if (o == ExtBatch.NOT_FAST) { fastTexts.put(fastRows.size(), rendered()); break; }
         fastRows.add(row);
+    }
+
+    /**
+     * The same value checks as render(), without keeping the text. A value that the
+     * loop refuses (NaN, infinity, a NUL byte, ...) must fail in addBatch also for a
+     * row past the threshold, else it would go into the load instead of failing.
+     */
+    private void validateValues() throws SQLException {
+        try { for (Object o : params) literal(o); }
+        catch (RuntimeException | LinkageError | OutOfMemoryError e) { throw internal(e); }
     }
 
     /** The loop texts of the rows again, for a batch whose texts addBatch dropped. */
