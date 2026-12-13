@@ -199,6 +199,7 @@ defmodule Catalog1039Test do
     {port, st} = start(fn sql ->
       cond do
         sql =~ "version()" -> {:send, text(["VERSION"], [[@version]])}
+        sql =~ "identifier_case" -> {:send, text(["IDENTIFIER_CASE"], [["UPPERCASE"]])}
         sql =~ "_v_table_xdb" -> {:send, err("Permission denied on \"_V_TABLE_XDB\".")}
         sql =~ "\"DB2\".._v_table" -> {:send, err("Permission denied on \"_V_TABLE\".")}
         sql =~ "\"DB3\".._v_table" -> {:send, text(tcols, [trow_vals.("T3")])}
@@ -218,8 +219,9 @@ defmodule Catalog1039Test do
     check("tables/2 gives rows as maps of lower-case column names, NULL as nil",
           match?([%{"tablename" => "T1", "description" => nil, "schema" => "v"}], rows) and map_size(hd(rows)) == length(tcols), inspect(rows))
     {want, _} = Catalog.build(trow, %{"schema_pattern" => "ADMIN"})
-    check("the version query runs once, then the SQL of the file goes to the server",
-          match?([v, ^want] when is_binary(v), seen(st)) and hd(seen(st)) =~ "version()", inspect(seen(st)))
+    check("the version query and the identifier_case query run once, then the SQL of the file goes to the server",
+          match?([v, i, ^want] when is_binary(v) and is_binary(i), seen(st)) and hd(seen(st)) =~ "version()" and
+            Enum.at(seen(st), 1) == "SELECT identifier_case", inspect(seen(st)))
     check("server_version/1 is a list of integers", Catalog.server_version(c) == [11, 2, 1, 10])
     clear(st)
     check("a list query with no row gives [] (empty_means: empty)", Catalog.tables(c, table_pattern: "NONE") == [] and length(seen(st)) == 1, inspect(seen(st)))
@@ -299,6 +301,7 @@ defmodule Catalog1039Test do
     {port2, st2} = start(fn sql ->
       cond do
         sql =~ "version()" -> {:send, text(["VERSION"], [[@version]])}
+        sql =~ "identifier_case" -> {:send, text(["IDENTIFIER_CASE"], [["UPPERCASE"]])}
         true -> {:send, text(["A"], [])}
       end
     end)
@@ -309,13 +312,17 @@ defmodule Catalog1039Test do
       script(st2, fn sql ->
         row = Catalog.query_row(key, [11, 2])
         # one row of text for every column of the file
-        if sql =~ "version()", do: {:send, text(["VERSION"], [[@version]])}, else: {:send, text(row["columns"], [Enum.map(row["columns"], fn _ -> nil end)])}
+        cond do
+          sql =~ "version()" -> {:send, text(["VERSION"], [[@version]])}
+          sql =~ "identifier_case" -> {:send, text(["IDENTIFIER_CASE"], [["UPPERCASE"]])}
+          true -> {:send, text(row["columns"], [Enum.map(row["columns"], fn _ -> nil end)])}
+        end
       end)
 
       clear(st2)
       rows = apply(Catalog, fun, [c2, params])
       {want, cols} = Catalog.build(Catalog.query_row(key, [11, 2]), Map.new(params, fn {k, v} -> {to_string(k), v} end))
-      sent = Enum.reject(seen(st2), &(&1 =~ "version()"))
+      sent = Enum.reject(seen(st2), &(&1 =~ "version()" or &1 =~ "identifier_case"))
       check("#{fun}/2 sends the SQL of the file row #{key} and returns rows as maps",
             sent == [want] and match?([%{}], rows) and Map.keys(hd(rows)) |> Enum.sort() == Enum.sort(cols), inspect({sent, want}))
     end
@@ -339,6 +346,7 @@ defmodule Catalog1039Test do
     script(st2, fn sql ->
       cond do
         sql =~ "version()" -> {:send, text(["VERSION"], [[@version]])}
+        sql =~ "identifier_case" -> {:send, text(["IDENTIFIER_CASE"], [["UPPERCASE"]])}
         sql =~ "_v_schema" -> {:send, sch.(["ADMIN", "ADMIN2"])}
         true -> {:send, text(["A"], [])}
       end
@@ -351,7 +359,7 @@ defmodule Catalog1039Test do
           Enum.at(sent, 0) =~ "_v_schema" and Enum.at(sent, 0) =~ "schema LIKE 'ADMIN'" and length(Enum.filter(sent, &(&1 =~ "_v_sequence"))) == 1 and
             length(sent) == 1 + length(Catalog.doc()["ddl"]["export"]["order"]), inspect(sent))
     check("the schema is a literal in the SQL and a name that is not there raises, never []",
-          raised(fn -> Catalog.export_ddl(c2, "admin") end) =~ "found no schema \"admin\"")
+          raised(fn -> Catalog.export_ddl(c2, "\"admin\"") end) =~ "found no schema \"admin\"")
     check("a schema name that is a LIKE match only (AD_MIN) raises: the check needs the exact name",
           raised(fn -> Catalog.export_ddl(c2, "AD_MIN") end) =~ "found no schema")
     clear(st2)
@@ -418,6 +426,7 @@ defmodule Catalog1039Test do
     script(st2, fn sql ->
       cond do
         sql =~ "version()" -> {:send, text(["VERSION"], [[@version]])}
+        sql =~ "identifier_case" -> {:send, text(["IDENTIFIER_CASE"], [["UPPERCASE"]])}
         sql =~ "_v_schema" -> {:send, sch.(["ADMIN"])}
         sql =~ "_v_table" -> {:send, err("Permission denied")}
         true -> {:send, text(["A"], [])}

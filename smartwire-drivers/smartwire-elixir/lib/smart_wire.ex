@@ -100,9 +100,13 @@ defmodule SmartWire do
     the appliance's text format. `update_count` carries the affected-row
     count for DML (-1 when the command tag had none). `notices` holds the
     NOTICE texts that the server sent for the statement, oldest first, at
-    most the last 100 (#1073, contract 9.7).
+    most the last 100 (#1073, contract 9.7). `command_tag` is the command
+    tag of the statement, for example `"INSERT 0 5"` or `"SELECT"` (NPS sends
+    no count with SELECT), or `nil` when the server sent none. For the
+    result of `query/2` it is the tag of the last statement of the text
+    (contract section 6, the status message).
     """
-    defstruct columns: [], rows: [], update_count: -1, num_rows: nil, notices: []
+    defstruct columns: [], rows: [], update_count: -1, num_rows: nil, notices: [], command_tag: nil
   end
 
   defstruct [:transport, :sock, :host, :database, :user, :local_data_dir,
@@ -174,7 +178,7 @@ defmodule SmartWire do
                  :drain_timeout, :tcp_keepalive, :tcp_keepalive_idle, :tcp_keepalive_interval,
                  :tcp_keepalive_count,
                  :ssl_verify, :ssl_root_cert, :char_varchar_encoding,
-                 :json_encoding, :session, :kerberos]
+                 :json_encoding, :session, :kerberos, :on_connect]
 
   @doc false
   def connect_keys, do: @connect_keys
@@ -297,7 +301,73 @@ defmodule SmartWire do
          {:ok, enc} <- char_varchar_encoding(opts),
          {:ok, jenc} <- json_encoding(opts),
          :ok <- kerberos_error(opts),
-         do: connect_checked(opts |> Keyword.put(:char_varchar_encoding, enc) |> Keyword.put(:json_encoding, jenc))
+         :ok <- on_connect_error(opts),
+         do:
+           opts
+           |> Keyword.put(:char_varchar_encoding, enc)
+           |> Keyword.put(:json_encoding, jenc)
+           |> connect_checked()
+           |> run_on_connect(Keyword.get(opts, :on_connect))
+  end
+
+  # (contract section 6, on_connect) A function of one argument, the new
+  # connection. It is checked before any network I/O.
+  defp on_connect_error(opts) do
+    case Keyword.get(opts, :on_connect) do
+      nil -> :ok
+      f when is_function(f, 1) -> :ok
+      other -> {:error, "on_connect must be a function that takes the connection, got #{inspect(other)}; nothing was sent"}
+    end
+  end
+
+  # The callback runs after the login and before connect/1 returns, for
+  # example to set the session up. WHY the close: a half set-up session must
+  # never reach the caller.
+  #
+  # - It raises, throws or exits: the driver closes the connection and raises
+  #   again.
+  # - It returns {:error, reason}: the driver closes the connection and
+  #   returns {:error, message}. A bare `SmartWire.query/2` as the last
+  #   expression returns that tuple on a failure, and it must not read as
+  #   success.
+  # - It leaves a transaction open: the driver closes the connection and
+  #   returns an error. The first statement of the caller would join that
+  #   transaction, and a pool would roll the set-up back.
+  defp run_on_connect({:ok, conn}, f) when is_function(f, 1) do
+    result =
+      try do
+        f.(conn)
+      catch
+        kind, reason ->
+          stack = __STACKTRACE__
+          close_after_on_connect(conn)
+          :erlang.raise(kind, reason, stack)
+      end
+
+    cond do
+      match?({:error, _}, result) ->
+        close_after_on_connect(conn)
+        {:error, "on_connect failed: " <> error_text(elem(result, 1))}
+
+      tx_open?(conn) or tx_failed?(conn) ->
+        close_after_on_connect(conn)
+        {:error, "on_connect left a transaction open: send COMMIT or ROLLBACK in on_connect"}
+
+      true ->
+        {:ok, conn}
+    end
+  end
+
+  defp run_on_connect(other, _f), do: other
+
+  defp error_text(%{message: m}) when is_binary(m), do: m
+  defp error_text(t) when is_binary(t), do: t
+  defp error_text(other), do: inspect(other)
+
+  defp close_after_on_connect(conn) do
+    close(conn)
+  rescue
+    e -> Logger.warning("smartwire: on_connect failed, and the close of the connection failed too: " <> Exception.message(e))
   end
 
   # (#1063, contract 9.11) auto (default), utf8 or latin9, as a string or an
@@ -469,8 +539,10 @@ defmodule SmartWire do
                          # on the server, 10: the run of a held cancel, 11: the
                          # run whose cancel went out (or minus the run whose
                          # answer is complete), 12: the run that sends an
-                         # external-table file, 13: a late 'E' can still come
-                         state: :atomics.new(13, signed: true)}
+                         # external-table file, 13: a late 'E' can still come,
+                         # 14: a transaction/2 block runs (COMMIT, ROLLBACK and
+                         # BEGIN text is refused, contract section 6)
+                         state: :atomics.new(14, signed: true)}
       try do
         {:ok, do_connect(conn, user, password, level, opts, sess)}
       rescue
@@ -599,7 +671,7 @@ defmodule SmartWire do
   def fetch_peer_certificate(opts) do
     opts =
       opts
-      |> Keyword.drop([:ssl_verify, :ssl_root_cert])
+      |> Keyword.drop([:ssl_verify, :ssl_root_cert, :on_connect])
       |> Keyword.put(:security_level, 2)
 
     with {:ok, conn} <- connect(opts) do
@@ -799,6 +871,24 @@ defmodule SmartWire do
   @doc "As `execute/2`, but it returns the count and raises `SmartWire.Error` on failure (#817)."
   def execute!(conn, sql), do: max(query!(conn, sql).update_count, 0)
 
+  @tx_block_msg "BEGIN, START, COMMIT, END, ROLLBACK and ABORT are refused inside SmartWire.transaction/2: " <>
+                  "the block owns the transaction (nothing was sent)"
+
+  @tx_words ~w(BEGIN START COMMIT END ROLLBACK ABORT)
+
+  # True while a transaction/2 block runs on the connection and the SQL text
+  # holds a transaction control statement. A text that cannot be split is
+  # judged by its words: a refusal of too much is safe, a miss is not.
+  defp tx_control_in_block?(%{state: st}, sql) when st != nil and is_binary(sql) do
+    :atomics.get(st, 14) == 1 and
+      case statement_keywords(sql) do
+        :unknown -> Regex.match?(~r/\b(BEGIN|START|COMMIT|END|ROLLBACK|ABORT)\b/i, sql)
+        kws -> Enum.any?(kws, &(&1 in @tx_words))
+      end
+  end
+
+  defp tx_control_in_block?(_conn, _sql), do: false
+
   defp stream_is_open?(%{state: st}) when st != nil, do: :atomics.get(st, 6) == 1
   defp stream_is_open?(_conn), do: false
 
@@ -815,6 +905,11 @@ defmodule SmartWire do
 
       no_key_timeout?(conn) ->
         {:error, error_struct(@no_key_msg <> "; nothing was sent", nil)}
+
+      # (contract section 6) Inside transaction/2 the block owns the
+      # transaction. A COMMIT or ROLLBACK of the caller would end it early.
+      tx_control_in_block?(conn, sql) ->
+        {:error, error_struct(@tx_block_msg, nil)}
 
       true ->
       Process.delete({__MODULE__, :sqlstate})
@@ -980,6 +1075,148 @@ defmodule SmartWire do
   end
 
   @doc """
+  Run `fun.(conn)` in one transaction (contract section 6). The driver sends
+  `BEGIN`, calls the function, and sends `COMMIT` when the function returns.
+  It returns `{:ok, result}` with the value of the function.
+
+  - The function raises, throws or exits: the driver sends `ROLLBACK` and
+    raises again with the same stacktrace. When that `ROLLBACK` fails, the
+    driver logs a warning and the error of the function still goes to the
+    caller (a lost link ends the transaction on the server).
+  - A statement of the block failed and the function caught the error: the
+    transaction is `:failed`, NPS has rolled it back, and the driver raises
+    `SmartWire.Error` (SQLSTATE 40000) at the end. It never sends `COMMIT`
+    for it and never reports a success.
+  - NPS has no savepoints. A nested `transaction/2`, and a call while a
+    transaction is open (`BEGIN` sent as SQL) or failed, raise `SmartWire.Error`
+    and send nothing.
+  - `BEGIN`, `START`, `COMMIT`, `END`, `ROLLBACK` and `ABORT` as SQL text
+    inside the block return `{:error, message}` (`query!/2` raises) and
+    send nothing.
+
+      {:ok, n} = SmartWire.transaction(conn, fn c ->
+        SmartWire.execute!(c, "INSERT INTO t VALUES (1)")
+        SmartWire.execute!(c, "INSERT INTO t VALUES (2)")
+      end)
+
+  For a pool use `SmartWire.DB.transaction/3`.
+  """
+  def transaction(%__MODULE__{state: st} = conn, fun) when st != nil and is_function(fun, 1) do
+    cond do
+      not open?(conn) ->
+        raise Error, message: "connection is closed"
+
+      :atomics.get(st, 14) == 1 ->
+        raise Error,
+          message: "nested SmartWire.transaction/2: NPS has no savepoints, so a block cannot hold another block"
+
+      transaction_status(conn) != :idle ->
+        raise Error,
+          message:
+            "SmartWire.transaction/2: a transaction is already open (#{transaction_status(conn)}); " <>
+              "send COMMIT or ROLLBACK before the block"
+
+      true ->
+        :ok
+    end
+
+    query!(conn, "BEGIN")
+    :atomics.put(st, 14, 1)
+
+    outcome =
+      try do
+        {:ok, fun.(conn)}
+      catch
+        kind, reason -> {:raised, kind, reason, __STACKTRACE__}
+      end
+
+    :atomics.put(st, 14, 0)
+
+    case outcome do
+      {:ok, result} ->
+        commit_block(conn)
+        {:ok, result}
+
+      {:raised, kind, reason, stack} ->
+        rollback_block(conn, kind, reason)
+        :erlang.raise(kind, reason, stack)
+    end
+  end
+
+  defp commit_block(conn) do
+    cond do
+      not open?(conn) ->
+        raise Error, message: "the connection was closed inside SmartWire.transaction/2: the transaction is not committed"
+
+      tx_failed?(conn) ->
+        # NPS answers COMMIT of an aborted transaction with the tag COMMIT and
+        # rolls it back: end it with ROLLBACK and say so.
+        case query_multi_struct(conn, "ROLLBACK") do
+          {:error, e} ->
+            Logger.warning("smartwire: transaction/2: the ROLLBACK of a failed transaction failed: #{e.message}")
+
+          _ ->
+            :ok
+        end
+
+        raise Error,
+          message:
+            "the transaction was rolled back, not committed: a statement in it failed (SQLSTATE 40000)",
+          sqlstate: "40000"
+
+      not tx_open?(conn) ->
+        raise Error, message: "the transaction ended inside SmartWire.transaction/2: nothing was committed"
+
+      true ->
+        case query_multi_struct(conn, "COMMIT") do
+          {:ok, _} -> :ok
+          {:error, e} -> raise e
+        end
+    end
+  end
+
+  # The error of the block is the one the caller needs: a failed ROLLBACK is a
+  # warning. It closes or breaks the connection, and the server rolls back the
+  # transaction of a closed session.
+  defp rollback_block(conn, kind, reason) do
+    if open?(conn) and transaction_status(conn) != :idle do
+      case query_multi_struct(conn, "ROLLBACK") do
+        {:error, e} ->
+          Logger.warning("smartwire: transaction/2: the ROLLBACK after #{inspect(kind)} #{inspect(reason)} failed: #{e.message}")
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
+  @proc_name ~r/\A(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"\x00]*(?:""[^"\x00]*)*")(?:\.(?:[A-Za-z_][A-Za-z0-9_$]*|"[^"\x00]*(?:""[^"\x00]*)*"))?\z/
+
+  @doc """
+  Run the stored procedure `name` with `CALL name(?, ...)` and the values of
+  `params` bound as in `query_params/3` (contract section 6). `name` is
+  `NAME`, `SCHEMA.NAME`, or a part in double quotes (`"My Proc"`). Another
+  text returns `{:error, message}` and sends nothing. NPS has no OUT
+  parameters: the value that the procedure returns is the result set.
+  """
+  def callproc(conn, name, params \\ []) do
+    cond do
+      not (is_binary(name) and Regex.match?(@proc_name, name)) ->
+        # WHY: the name goes into the SQL text, so it must be a name and
+        # nothing more. "p(); DROP TABLE t" stops here, before the send.
+        {:error,
+         "callproc: #{inspect(name)} is not a procedure name (NAME or SCHEMA.NAME; a quoted part may hold " <>
+           "any character except NUL); nothing was sent"}
+
+      not is_list(params) ->
+        {:error, "callproc: the parameters must be a list, got #{inspect(params)}; nothing was sent"}
+
+      true ->
+        query_params(conn, "CALL " <> name <> "(" <> Enum.map_join(params, ", ", fn _ -> "?" end) <> ")", params)
+    end
+  end
+
+  @doc """
   The transaction state that the driver keeps from the command tags (#237):
   `:idle` (no transaction), `:active` (after `BEGIN`) or `:failed` (a
   statement in the transaction failed; only `ROLLBACK` or `COMMIT` is sent,
@@ -1008,7 +1245,7 @@ defmodule SmartWire do
     pick = results |> Enum.reverse() |> Enum.find(List.last(results), &(&1.columns != []))
     # (#1073) The notices of every statement of the text, at most the last 100.
     notices = results |> Enum.flat_map(& &1.notices) |> Enum.take(-@max_notices)
-    %{pick | update_count: count, notices: notices}
+    %{pick | update_count: count, notices: notices, command_tag: List.last(results).command_tag}
   end
 
   @doc """
@@ -1481,17 +1718,20 @@ defmodule SmartWire do
 
   defp skip_lead(<<c, rest::binary>>) when c in [?\s, ?\t, ?\n, ?\r, ?\f, ?\v, ?;], do: skip_lead(rest)
 
+  # NPS ends a -- comment at the first "\r" or "\n" (live, NPS 7.2 and 11.2).
   defp skip_lead(<<"--", rest::binary>>) do
-    case :binary.split(rest, "\n") do
-      [_, r] -> skip_lead(r)
-      [_] -> ""
+    case split_line_end(rest) do
+      {_comment, _eol, r} -> skip_lead(r)
+      {_comment} -> ""
     end
   end
 
+  # NPS nests /* */ comments (live, NPS 7.2 and 11.2): count the depth, so the
+  # first "*/" of "/* a /* b */ c */" does not end the comment.
   defp skip_lead(<<"/*", rest::binary>>) do
-    case :binary.split(rest, "*/") do
-      [_, r] -> skip_lead(r)
-      [_] -> nil
+    case skip_block_soft(rest, 1) do
+      nil -> nil
+      r -> skip_lead(r)
     end
   end
 
@@ -1585,9 +1825,9 @@ defmodule SmartWire do
   end
 
   defp lex(<<"--", r::binary>>, st, acc) do
-    case :binary.split(r, "\n") do
-      [_, rest] -> lex(rest, st, acc)
-      [_] -> lex(<<>>, st, acc)
+    case split_line_end(r) do
+      {_comment, _eol, rest} -> lex(rest, st, acc)
+      {_comment} -> lex(<<>>, st, acc)
     end
   end
 
@@ -1641,6 +1881,32 @@ defmodule SmartWire do
 
   defp end_stmt(%{content: false}, acc), do: acc
   defp end_stmt(st, acc), do: [Enum.reverse(st.words) | acc]
+
+  # The text of a -- comment up to its first "\r" or "\n" (NPS ends the
+  # comment at either, live on NPS 7.2 and 11.2): {comment, eol, rest}, or
+  # {comment} when the text ends first.
+  @doc false
+  def split_line_end(text) do
+    case :binary.match(text, ["\n", "\r"]) do
+      {i, 1} ->
+        <<comment::binary-size(i), eol, rest::binary>> = text
+        {comment, <<eol>>, rest}
+
+      :nomatch ->
+        {text}
+    end
+  end
+
+  @doc false
+  # The rest after the end of a nested /* */ comment (`text` starts after the
+  # opening "/*"), or nil when it does not end.
+  def skip_block_comment(text), do: skip_block_soft(text, 1)
+
+  defp skip_block_soft(<<>>, _depth), do: nil
+  defp skip_block_soft(<<"*/", r::binary>>, 1), do: r
+  defp skip_block_soft(<<"*/", r::binary>>, d), do: skip_block_soft(r, d - 1)
+  defp skip_block_soft(<<"/*", r::binary>>, d), do: skip_block_soft(r, d + 1)
+  defp skip_block_soft(<<_, r::binary>>, d), do: skip_block_soft(r, d)
 
   defp skip_block(<<>>, _depth), do: throw(:unknown)
   defp skip_block(<<"*/", r::binary>>, 1), do: r
@@ -1794,6 +2060,7 @@ defmodule SmartWire do
         no_key_timeout?(conn) -> @no_key_msg <> "; nothing was sent"
         blank_sql?(sql) -> "empty SQL statement: nothing was sent to the server"
         tx_failed?(conn) and not first_keyword_is?(sql, "ROLLBACK") -> @aborted_msg
+        tx_control_in_block?(conn, sql) -> @tx_block_msg
         true -> nil
       end
 
@@ -3197,7 +3464,7 @@ defmodule SmartWire do
               do: Process.put({__MODULE__, :stmt_err}, "the server ignored the statement: " <> @aborted_msg)
 
           _ ->
-            push_result(res, parse_tag(tag, -1))
+            push_result(res, parse_tag(tag, -1), tag)
         end
 
         recv_loop(conn, nil, dbos, parse_tag(tag, count), unload)
@@ -3518,12 +3785,12 @@ defmodule SmartWire do
   # (#237) Keep the finished statement as one result. After a statement error
   # the server runs nothing more, but no later result may pass as part of a
   # failed call.
-  defp push_result(res, count) do
+  defp push_result(res, count, tag \\ nil) do
     unless Process.get({__MODULE__, :stmt_err}) do
       r =
         case res do
-          nil -> %Result{update_count: count, notices: take_notices()}
-          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count, notices: take_notices()}
+          nil -> %Result{update_count: count, notices: take_notices(), command_tag: tag}
+          r -> %Result{columns: r.columns, rows: Enum.reverse(r.rows), update_count: count, notices: take_notices(), command_tag: tag}
         end
 
       Process.put({__MODULE__, :results}, [r | Process.get({__MODULE__, :results}, [])])
@@ -3546,7 +3813,8 @@ defmodule SmartWire do
   # and '...' literals (both with doubled-quote escapes), the same lexical
   # states as the server. A '?' or an apostrophe inside any of them cannot
   # move a bound value out of its literal. An unterminated literal,
-  # identifier or block comment, or a nested /*, raises: never a guess.
+  # identifier or block comment raises: never a guess. A block comment nests
+  # and a -- comment ends at "\r" or "\n", as on the server.
   @doc false
   def interpolate(sql, params) do
     {out, left} = scan(sql, [], params)
@@ -3562,22 +3830,23 @@ defmodule SmartWire do
   end
 
   defp scan(<<"--", rest::binary>>, acc, ps) do
-    case :binary.split(rest, "\n") do
-      [c, r] -> scan(r, ["--" <> c <> "\n" | acc], ps)
-      [c] -> {["--" <> c | acc], ps}
+    # NPS ends the comment at the first "\r" or "\n": a "?" after "--c\r" is code.
+    case split_line_end(rest) do
+      {c, eol, r} -> scan(r, ["--" <> c <> eol | acc], ps)
+      {c} -> {["--" <> c | acc], ps}
     end
   end
 
+  # NPS nests block comments, so the comment ends at the "*/" that closes the
+  # outermost "/*". A comment that never closes raises: never a guess.
   defp scan(<<"/*", rest::binary>>, acc, ps) do
-    case :binary.split(rest, "*/") do
-      [c, r] ->
-        if :binary.match(c, "/*") != :nomatch,
-          do: raise(Error, message: "nested /* comment in statement")
-
-        scan(r, ["/*" <> c <> "*/" | acc], ps)
-
-      [_] ->
+    case skip_block_soft(rest, 1) do
+      nil ->
         raise Error, message: "unterminated /* comment in statement"
+
+      r ->
+        len = byte_size(rest) - byte_size(r)
+        scan(r, ["/*" <> binary_part(rest, 0, len) | acc], ps)
     end
   end
 
