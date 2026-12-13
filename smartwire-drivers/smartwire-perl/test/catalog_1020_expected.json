@@ -162,7 +162,7 @@
     "schema": "ADMIN",
     "view": "I1020_V"
    },
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"DB\".._v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"DB\".._v_view WHERE schema = ? AND viewname = ?",
    "values": [
     "ADMIN",
     "I1020_V"
@@ -521,7 +521,7 @@
     "schema": "ADMIN",
     "view": "I1020_V"
    },
-   "sql": "SELECT database, schema, viewname, owner, description, definition FROM \"DB\".._v_view WHERE schema = ? AND viewname = ?",
+   "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM \"DB\".._v_view WHERE schema = ? AND viewname = ?",
    "values": [
     "ADMIN",
     "I1020_V"
@@ -1152,6 +1152,7 @@
       "database": "DB",
       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
       "description": null,
+      "objtype": "VIEW",
       "owner": "ADMIN",
       "schema": "ADMIN",
       "viewname": "I1020_V"
@@ -1175,6 +1176,7 @@
       "database": "DB",
       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
       "description": "a view",
+      "objtype": "VIEW",
       "owner": "ADMIN",
       "schema": "ADMIN",
       "viewname": "I1020_V"
@@ -2376,6 +2378,7 @@
       "database": "DB",
       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
       "description": null,
+      "objtype": "VIEW",
       "owner": "ADMIN",
       "schema": "ADMIN",
       "viewname": "I1020_V"
@@ -2399,6 +2402,7 @@
       "database": "DB",
       "definition": "SELECT T.\"ID\", T.CUST FROM ADMIN.I1020_T T WHERE (T.AMT > '0'::NUMERIC);",
       "description": "a view",
+      "objtype": "VIEW",
       "owner": "ADMIN",
       "schema": "ADMIN",
       "viewname": "I1020_V"

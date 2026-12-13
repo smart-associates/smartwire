@@ -2402,7 +2402,7 @@
       ]
     },
     {
-      "sql": "SELECT database, schema, viewname, owner, description, definition FROM _v_view WHERE schema = ? AND viewname = ?",
+      "sql": "SELECT database, schema, viewname, owner, description, definition, objtype FROM _v_view WHERE schema = ? AND viewname = ?",
       "values": [
         "ADMIN",
         "I1017_V"
@@ -2431,6 +2431,10 @@
         [
           "DEFINITION",
           2530
+        ],
+        [
+          "OBJTYPE",
+          19
         ]
       ],
       "rows": [
@@ -2440,7 +2444,8 @@
           "I1017_V",
           "U1",
           "a view",
-          "SELECT I1017_T.\"ID\", I1017_T.CUST FROM ADMIN.I1017_T WHERE (I1017_T.AMT > '0'::NUMERIC);"
+          "SELECT I1017_T.\"ID\", I1017_T.CUST FROM ADMIN.I1017_T WHERE (I1017_T.AMT > '0'::NUMERIC);",
+          "VIEW"
         ]
       ]
     },
