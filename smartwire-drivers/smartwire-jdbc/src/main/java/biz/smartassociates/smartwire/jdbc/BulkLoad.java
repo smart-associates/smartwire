@@ -808,6 +808,40 @@ final class BulkLoad {
         return s.toString();
     }
 
+    /**
+     * The bad rows for a WARNING or INFO log line: the row, the CSV line, the
+     * column and the error class, never the reason text (it can quote the field).
+     */
+    static String describeForLog(List<SmartWireLoad.BadRow> bad) {
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < Math.min(10, bad.size()); i++) {
+            SmartWireLoad.BadRow b = bad.get(i);
+            s.append(i == 0 ? "" : "; ").append("row ").append(b.getRow());
+            if (b.getLine() > 0) s.append(" line ").append(b.getLine());
+            s.append(" (column ").append(b.getColumn()).append(", ").append(b.getType()).append("): ").append(errorClass(b.getReason()));
+        }
+        if (bad.size() > 10) s.append("; and ").append(bad.size() - 10).append(" more");
+        return s.toString();
+    }
+
+    /**
+     * The error class of a server reason: the words before the first comma,
+     * quote, colon or bracket ("text field too long for column, "abc"[d]"
+     * gives "text field too long for column"). NPS puts the field after
+     * these marks. Only letters, digits, blanks, '_' and '-' stay.
+     */
+    static String errorClass(String reason) {
+        if (reason == null) return "no reason";
+        int end = reason.length();
+        for (char c : new char[]{',', '"', '\'', ':', '['}) {
+            int i = reason.indexOf(c);
+            if (i >= 0 && i < end) end = i;
+        }
+        String k = reason.substring(0, end).replaceAll("[^A-Za-z0-9 _-]", "").trim();
+        if (k.length() > 60) k = k.substring(0, 60);
+        return k.isEmpty() ? "no reason class" : k;
+    }
+
     /** The bad rows that the server logged in the .nzlog files of the work directory. */
     static List<SmartWireLoad.BadRow> badRows(Path work, List<Col> cols, long[] lineOf) {
         List<SmartWireLoad.BadRow> bad = new ArrayList<>();
@@ -1089,9 +1123,16 @@ final class BulkLoad {
         SmartWireLoad.Result result = new SmartWireLoad.Result(qualified, sent, inserted[0], created[0], bad);
         SmartWireConnection.LOG.info(label + ": " + qualified + ": " + sent + " rows sent, " + inserted[0] + " inserted, "
             + result.getRejected() + " rejected");
-        if (result.getRejected() > 0)
+        if (result.getRejected() > 0) {
+            // Log privacy: the server reason can quote the field, and that is
+            // row data. WARNING gets the counts and, for each bad row, the row,
+            // the column and the error class only; the full reason goes to
+            // FINE. The result keeps the full reason for the caller.
             SmartWireConnection.LOG.warning(label + ": " + qualified + ": " + result.getRejected() + " rows rejected (maxErrors "
-                + maxErrors + "): " + (bad.isEmpty() ? "no bad row is logged" : describe(bad)));
+                + maxErrors + "): " + (bad.isEmpty() ? "no bad row is logged" : describeForLog(bad)));
+            if (!bad.isEmpty() && SmartWireConnection.LOG.isLoggable(java.util.logging.Level.FINE))
+                SmartWireConnection.LOG.fine(label + ": " + qualified + ": the reasons of the server: " + describe(bad));
+        }
         return result;
     }
 

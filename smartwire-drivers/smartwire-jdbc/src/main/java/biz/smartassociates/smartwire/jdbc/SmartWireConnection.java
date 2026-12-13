@@ -1598,7 +1598,11 @@ final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWi
                 // The error of the work is the one the caller needs. A failed
                 // ROLLBACK closes or breaks the connection, and the server rolls
                 // back the transaction of a closed session.
-                LOG.warning("transaction(): the ROLLBACK after " + t + " failed: " + rb);
+                // Log privacy: the message of t can hold row data (a load names
+                // its bad rows), so WARNING names only its class and SQLSTATE.
+                LOG.warning("transaction(): the ROLLBACK after " + t.getClass().getName()
+                    + (t instanceof SQLException ? " (SQLSTATE " + ((SQLException) t).getSQLState() + ")" : "") + " failed: " + rb);
+                if (LOG.isLoggable(java.util.logging.Level.FINE)) LOG.fine("transaction(): the error before the failed ROLLBACK: " + t);
                 t.addSuppressed(rb);
             } finally {
                 autoCommit = saved;

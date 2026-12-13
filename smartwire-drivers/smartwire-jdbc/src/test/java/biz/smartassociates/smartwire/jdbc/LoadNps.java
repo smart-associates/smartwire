@@ -393,7 +393,7 @@ final class LoadNps implements AutoCloseable {
             String why = null;
             for (int c = 0; c < defs.size(); c++) {
                 Object[] cv = checkValue(defs.get(c)[1], rec.get(c));
-                if (cv[1] != null) { why = (String) cv[1]; bad.add(new Object[]{r + 1, c + 1, defs.get(c)[1], why}); break; }
+                if (cv[1] != null) { why = (String) cv[1]; bad.add(new Object[]{r + 1, c + 1, defs.get(c)[1], why, rec.get(c) == null ? "" : new String(rec.get(c), StandardCharsets.UTF_8)}); break; }
                 row.add(cv[0]);
             }
             if (why == null) good.add(row);
@@ -411,7 +411,7 @@ final class LoadNps implements AutoCloseable {
             StringBuilder log = new StringBuilder("Found bad records\n\nbad #: input row #(byte offset)\n----\n");
             int n = 0;
             for (Object[] b : bad) log.append(++n).append(": ").append(b[0]).append("(1) [").append(b[1]).append(", ").append(b[2])
-                .append("] ").append(b[3]).append(", \"x\"[|]\n");
+                .append("] ").append(b[3]).append(", \"").append(b[4]).append("\"[|]\n");   // NPS quotes the field, as here
             byte[] d = ((logDirOverride != null ? logDirOverride : logdir) + "\0").getBytes(StandardCharsets.UTF_8);
             byte[] body = log.toString().getBytes(StandardCharsets.UTF_8);
             out.write('e'); out.writeInt(-1); out.writeInt(d.length); out.write(d);

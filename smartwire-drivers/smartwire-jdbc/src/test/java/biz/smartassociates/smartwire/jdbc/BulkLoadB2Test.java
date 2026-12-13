@@ -99,6 +99,7 @@ public class BulkLoadB2Test {
         parserAbortKeepsTheConnection();
         cancelDrainsBeforeTheWorkDirGoes();
         transactionGuardSparesDriverRollback();
+        logPrivacy();
         logOpenFailureAfterCancelIsAWarning();
         logWriteFailureAfterCancelIsAWarning();
         privateModes();
@@ -785,6 +786,52 @@ public class BulkLoadB2Test {
             SmartWireLoad.Result r = c.loadRows("ICX_C", rows(row(4, "d")));
             check(r.getInserted() == 1, "the next load works");
         }
+    }
+
+    static void logPrivacy() throws Exception {
+        // Security review of #1117: the server reason quotes the field, and that
+        // is row data. No INFO or WARNING line may hold it; FINE and the
+        // returned bad rows keep the full reason.
+        String secret = "secret-value-123";
+        java.util.logging.Logger lg = java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
+        java.util.logging.Level saved = lg.getLevel();
+        List<java.util.logging.LogRecord> got = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.logging.Handler h = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord r) { got.add(r); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        lg.setLevel(java.util.logging.Level.FINE);
+        lg.addHandler(h);
+        try (LoadNps srv = new LoadNps()) {
+            srv.addTable("ADMIN", "ICX_P", "TABLE", "I", "INTEGER", "T", "VARCHAR(1)");
+            SmartWireConnection c = srv.connection();
+            SmartWireLoad.Result r = c.loadRows("ICX_P", rows(row(1, "a"), row(2, secret)), new SmartWireLoad.Options().maxErrors(1));
+            check(r.getRejected() == 1 && r.getBadRows().get(0).getReason().contains(secret), "the returned bad row keeps the full reason: " + r.getBadRows());
+            // The load fails, and the ROLLBACK of its own transaction fails too:
+            // the warning of transaction() must not carry the error text.
+            srv.failPrefix = "rollback";
+            srv.failText = "rollback refused for the test";
+            raises(SmartWireLoad.BadRowsException.class, "maxErrors 0 and a failed ROLLBACK", () -> c.loadRows("ICX_P", rows(row(2, secret))));
+        } finally {
+            lg.removeHandler(h);
+            lg.setLevel(saved);
+        }
+        List<String> loud = new ArrayList<>(), fine = new ArrayList<>();
+        synchronized (got) {
+            for (java.util.logging.LogRecord x : got) {
+                String m = String.valueOf(x.getMessage()) + (x.getThrown() == null ? "" : " " + x.getThrown());
+                if (x.getLevel().intValue() >= java.util.logging.Level.INFO.intValue()) loud.add(m); else fine.add(m);
+            }
+        }
+        check(loud.stream().noneMatch(m -> m.contains(secret)), "no INFO or WARNING line holds the field value: " + loud);
+        check(loud.stream().anyMatch(m -> m.contains("1 rows rejected") && m.contains("row 2 (column T, VARCHAR(1)): value too long")),
+            "the WARNING names the row, the column and the error class: " + loud);
+        check(loud.stream().anyMatch(m -> m.contains("the ROLLBACK after") && m.contains("BadRowsException")),
+            "the failed ROLLBACK is still logged, with the error class: " + loud);
+        check(fine.stream().anyMatch(m -> m.contains(secret)), "FINE keeps the full reason");
+        check(BulkLoad.errorClass("bad int8 value, \"x1\"[2]").equals("bad int8 value") && BulkLoad.errorClass(null).equals("no reason"),
+            "errorClass stops at the first comma");
     }
 
     static java.util.logging.Handler capture;
