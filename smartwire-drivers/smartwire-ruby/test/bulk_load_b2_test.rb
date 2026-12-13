@@ -108,6 +108,17 @@ e = raised(SmartWire::LoadValueError, 'U+0000') { c.load_rows('icx_rb_b2_ex', [[
 check(e && !e.message.include?('a'.dup + "\0"), '2: a NUL character is refused')
 e = raised(SmartWire::LoadValueError, 'nanoseconds') { c.load_rows('icx_rb_b2_t', [[Time.at(0, 1, :nsec)]], columns: ['t']) }
 check(e, '2: a Time with nanoseconds is refused')
+# (review of PR #1121) A DateTime with a fraction below a microsecond is
+# refused like a Time with nanoseconds: never cut.
+dt = DateTime.new(2024, 1, 2, 3, 4, Rational(5_000_000_001, 1_000_000_000))
+e = raised(SmartWire::LoadValueError, 'nanoseconds') { c.load_rows('icx_rb_b2_t', [[dt]], columns: ['t']) }
+check(e && e.message.include?('row 1'), "2: a DateTime with a sub-microsecond fraction is refused (#{e&.message})")
+e = raised(SmartWire::LoadValueError) { c.load_rows('icx_rb_b2_dt', [[DateTime.new(2024, 1, 2, 3, 4, Rational(5_000_001, 1_000_000))]], columns: ['t']) }
+check(e.nil? && fake.files.last == "2024-01-02 03:04:05.000001\n", "2: a DateTime with whole microseconds loads (#{fake.files.last.inspect})")
+# (review of PR #1121) No part of a value in an exception: the year of a
+# refused date is not named.
+e = raised(SmartWire::LoadValueError, 'the year is outside 1..9999') { c.load_rows('icx_rb_b2_y', [[Date.new(12_345, 1, 1)]], columns: ['d']) }
+check(e && !e.message.include?('12345'), "2: a year outside 1..9999 is refused, and the text holds no year (#{e&.message})")
 e = raised(SmartWire::LoadValueError, 'row 1, column X') { c.load_rows('icx_rb_b2_t', [[Object.new]], columns: ['x']) }
 check(e && !fake.tables.key?("#{S}.ICX_RB_B2_T"), '2: a value of another type names the row and the column')
 n_ins = fake.inserts.size
@@ -360,6 +371,44 @@ check(raised(SmartWire::LoadRulesError, 'ebcdic') { SmartWire::Load.check_docume
 d = JSON.parse(File.read(SmartWire::Load::FILE))
 d['text_rules'][0]['kind'] = 'bytes'
 check(raised(SmartWire::LoadRulesError, 'bytes') { SmartWire::Load.check_document(d, 'test') }, '10: a text rule of an unknown kind is refused')
+# RULE KEYS, contract 7.5 rule 11 (review of PR #1121): the five checks of
+# the reference reader. Each bad copy raises LoadRulesError when it is read.
+rk = lambda do |label, part, &edit|
+  d = JSON.parse(File.read(SmartWire::Load::FILE))
+  edit.call(d)
+  check(raised(SmartWire::LoadRulesError, part) { SmartWire::Load.check_document(d, 'test') }, "10: rule 11: #{label} is refused")
+end
+rk.call("a type_rules limit with the stat 'min_valu'", 'min_valu') do |d|
+  d['type_rules'].find { |r| r['template'] == 'BIGINT' }['limits'][0]['stat'] = 'min_valu'
+end
+rk.call('a type_rules limit with the key lo', 'lo') do |d|
+  d['type_rules'].find { |r| r['template'] == 'BIGINT' }['limits'][0]['lo'] = 1
+end
+rk.call("the template 'NUMERIC({precison},0)'", 'precison') do |d|
+  d['type_rules'].find { |r| r['template'] == 'NUMERIC({precision},0)' }['template'] = 'NUMERIC({precison},0)'
+end
+rk.call("the using_options value '{log_dir}'", 'log_dir') do |d|
+  d['using_options'].find { |r| r['option'] == 'LOGDIR' }['value'] = '{log_dir}'
+end
+rk.call("value_refusals.ignore_case 'yes'", 'ignore_case') do |d|
+  d['value_refusals'][0]['ignore_case'] = 'yes'
+end
+rk.call("escape_rules.escape '\\\\' (2 characters)", 'escape') do |d|
+  d['escape_rules']['escape'] = '\\\\'
+end
+# The same five values in a row that is switched off are accepted.
+d = JSON.parse(File.read(SmartWire::Load::FILE))
+d['type_rules'] << { 'rule_order' => 98, 'is_active' => false, 'kind' => 'integer', 'template' => 'NUMERIC({precison},0)',
+                     'limits' => [{ 'stat' => 'min_valu', 'lo' => 1 }] }
+d['using_options'] << { 'rule_order' => 98, 'is_active' => false, 'option' => 'X', 'value' => '{log_dir}' }
+d['value_refusals'] << { 'rule_order' => 98, 'is_active' => false, 'format_type_pattern' => '^X', 'text_pattern' => 'x', 'ignore_case' => 'yes' }
+ok = begin
+  SmartWire::Load.check_document(d, 'test')
+rescue SmartWire::LoadRulesError => e
+  warn "  (got #{e.message})"
+  nil
+end
+check(ok, '10: rule 11: inactive rows with these values are accepted')
 # RULE KEYS AND is_active: the strict check applies to active rows. A row
 # that is switched off may name a value that the driver does not implement
 # yet (team rule: keep unused rows, switched off).

@@ -266,6 +266,18 @@ check(!text.match?(/INFO.*BAD/) && !out.include?('"BAD"') && !out.include?('bad 
       "9: no WARNING or INFO line holds a value (#{out.inspect})")
 check(e && !e.message.include?('bad value') && !e.message.include?('"BAD"') && !out2.include?('bad value'),
       "9: the exception text holds no server reason (#{e&.message.inspect})")
+# SERVER REASON CLASS v2: a letters-only value inside the server reason
+# ('Bad numeric value Smith in column 3') reaches no WARNING line and no
+# exception text; it stays in bad_rows.
+fake.log_body_hook = ->(body) { body.gsub('bad value, "BAD"[|]', 'Bad numeric value Smith in column 3') }
+r = nil
+out3 = stderr_of { r = c.load_rows('icx_rb_b2_g9', [[5, 'x'], [6, 'BAD']], columns: %w[k v], max_errors: 1) }
+check(r && r.rejected == 1 && r.bad_rows.first[:reason].include?('Smith'), "9: Smith is in bad_rows (#{r&.bad_rows.inspect})")
+check(out3.include?('WARNING') && !out3.include?('Smith'), "9: the WARNING line holds no Smith (#{out3.inspect})")
+e = nil
+out4 = stderr_of { e = raised(SmartWire::BadRowsError) { c.load_rows('icx_rb_b2_g9', [[7, 'BAD']]) } }
+check(e && !e.message.include?('Smith') && !out4.include?('Smith') && e.bad_rows.first[:reason].include?('Smith'),
+      "9: the exception text holds no Smith (#{e&.message.inspect})")
 c.close
 fake.close
 puts 'ok 9 log privacy'

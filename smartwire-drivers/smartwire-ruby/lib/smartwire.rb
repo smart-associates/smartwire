@@ -5062,7 +5062,21 @@ module SmartWire
       return false unless handle_st.ino == name_st.ino
       return true if handle_st.dev == name_st.dev
 
-      Gem.win_platform? && handle_st.dev.zero?
+      # (review of PR #1121) An inode of 0 proves nothing on Windows: Ruby
+      # gives 0 when it cannot read the file index. Then the dev is not
+      # skipped, and dev 0 against a drive number is two files.
+      Gem.win_platform? && handle_st.dev.zero? && !handle_st.ino.zero?
+    end
+
+    # (B2) The opened handle (st) is the file of the name before the open
+    # (pre, nil when no lstat was taken) and after it (post). pre and post
+    # both come from lstat of the name, so their dev must be equal on every
+    # platform: the Windows dev rule of ext_same_file? is only for a handle.
+    def ext_unchanged?(st, post, pre)
+      return false if post.symlink? || !ext_same_file?(st, post)
+      return true if pre.nil?
+
+      ext_same_file?(st, pre) && pre.dev == post.dev
     end
 
     def open_ext_file(path, write, inside_root_check, replace: false, log: false)
@@ -5154,7 +5168,7 @@ module SmartWire
         st = f.stat
         if nofollow.zero?
           post = File.lstat(path)
-          if post.symlink? || !ext_same_file?(st, post) || (pre && !ext_same_file?(st, pre))
+          unless ext_unchanged?(st, post, pre)
             raise ExtPathRefused, "external-table path refused: #{path.inspect} changed " \
                                   'between the check and the open (symbolic link or swapped file)'
           end

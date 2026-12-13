@@ -245,7 +245,12 @@ puts 'ok 7 a platform with NONBLOCK but no fcntl writes its files'
 # same. A dev compare refused every local_data_dir file on Windows, and the
 # #862 cleanup kept the file of a failed unload. Only a Windows handle dev 0
 # may differ; the ino must always be equal.
-St = Struct.new(:dev, :ino)
+St = Struct.new(:dev, :ino) do
+  def symlink? = false
+end
+Lnk = Struct.new(:dev, :ino) do
+  def symlink? = true
+end
 cl8 = SmartWire::Client.allocate
 win = lambda do |on|
   Gem.singleton_class.send(:define_method, :win_platform?) { on }
@@ -256,6 +261,11 @@ begin
   check(cl8.send(:ext_same_file?, St.new(0, 42), St.new(2, 42)), '8: Windows: handle dev 0 and name dev 2 with one ino is the same file')
   check(!cl8.send(:ext_same_file?, St.new(0, 42), St.new(2, 43)), '8: Windows: another ino is another file')
   check(!cl8.send(:ext_same_file?, St.new(3, 42), St.new(2, 42)), '8: Windows: a handle dev that is not 0 must be equal')
+  check(!cl8.send(:ext_same_file?, St.new(0, 0), St.new(2, 0)), '8: Windows: inode 0 on both sides with handle dev 0 is no proof: false')
+  # pre and post both come from lstat of the name: their dev must be equal.
+  check(cl8.send(:ext_unchanged?, St.new(0, 42), St.new(2, 42), St.new(2, 42)), '8: Windows: handle dev 0, pre and post dev 2: unchanged')
+  check(!cl8.send(:ext_unchanged?, St.new(0, 42), St.new(2, 42), St.new(3, 42)), '8: Windows: pre dev 3, post dev 2: changed')
+  check(!cl8.send(:ext_unchanged?, St.new(0, 42), Lnk.new(2, 42), nil), '8: a symbolic link after the open: changed')
   win.call(false)
   check(!cl8.send(:ext_same_file?, St.new(0, 42), St.new(2, 42)), '8: not Windows: dev 0 and dev 2 are two files')
   check(cl8.send(:ext_same_file?, St.new(2, 42), St.new(2, 42)), '8: not Windows: equal dev and ino is the same file')

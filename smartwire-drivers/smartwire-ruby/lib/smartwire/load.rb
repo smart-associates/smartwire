@@ -192,9 +192,42 @@ module SmartWire
       on.call(doc['float_text_rules']).each do |r|
         raise LoadRulesError, "#{path}: float_text_rules: unknown form #{r['form'].inspect}" unless FLOAT_FORMS.include?(r['form'])
       end
+      check_rule_values(doc, path, on)
       check_csv_rules(doc['csv_rules'], path, kinds)
       check_escape_rules(doc['escape_rules'], path)
       doc
+    end
+
+    # (B2, contract 7.5 rule 11, RULE KEYS) The stats that a type rule can
+    # test and name, and the placeholders of a USING option value. A name
+    # that this reader does not fill is a LoadRulesError when the file is
+    # read, never a KeyError or a wrong type during a load.
+    LIMIT_STATS = %w[min_value max_value precision scale max_chars max_bytes].freeze
+    LIMIT_KEYS = %w[stat min max].freeze
+    OPTION_PLACEHOLDERS = %w[maxerrors logdir].freeze
+
+    def check_rule_values(doc, path, on)
+      on.call(doc['type_rules']).each do |r|
+        (r['limits'] || []).each do |lim|
+          unless lim.is_a?(Hash) && LIMIT_STATS.include?(lim['stat']) && (lim.keys - LIMIT_KEYS).empty?
+            raise LoadRulesError, "#{path}: type_rules has the limit #{lim.inspect} (known stats: " \
+                                  "#{LIMIT_STATS.join(', ')}; keys stat, min, max)"
+          end
+        end
+        r['template'].to_s.scan(PLACEHOLDER_RE).flatten.each do |name|
+          raise LoadRulesError, "#{path}: type_rules has the template placeholder {#{name}}" unless LIMIT_STATS.include?(name)
+        end
+      end
+      on.call(doc['using_options']).each do |r|
+        r['value'].to_s.scan(PLACEHOLDER_RE).flatten.each do |name|
+          raise LoadRulesError, "#{path}: using_options has the placeholder {#{name}}" unless OPTION_PLACEHOLDERS.include?(name)
+        end
+      end
+      on.call(doc['value_refusals']).each do |r|
+        next if [true, false].include?(r['ignore_case'])
+
+        raise LoadRulesError, "#{path}: value_refusals.ignore_case must be true or false (row #{r['rule_order'].inspect})"
+      end
     end
 
     CSV_KEYS = %w[encoding strip_bom unquoted_empty quoted_empty record_ends skip_empty_lines conflict_kind about].freeze
@@ -228,6 +261,8 @@ module SmartWire
            %w[escaped_characters refused_characters].all? { |k| r[k].is_a?(Array) && r[k].all? { |c| c.is_a?(String) && c.length == 1 } } &&
            r['escaped_characters'].all?(&:ascii_only?)
       raise LoadRulesError, "#{path}: escape_rules: a value is missing or is not one ASCII character" unless ok
+      # (B2, rule 11) The escape character is exactly one character.
+      raise LoadRulesError, "#{path}: escape_rules.escape must be exactly 1 character" unless r['escape'].length == 1
     end
 
     def in_range?(row, version)
@@ -399,6 +434,11 @@ module SmartWire
         if value.is_a?(Time) && (value.nsec % 1000).nonzero?
           raise ValueRefused, 'a timestamp with nanoseconds: NPS keeps microseconds'
         end
+        # (review of PR #1121) A DateTime with a fraction below a microsecond
+        # is refused the same way: the driver never cuts a value.
+        if value.is_a?(DateTime) && (value.sec_fraction * 1_000_000).denominator != 1
+          raise ValueRefused, 'a timestamp with nanoseconds: NPS keeps microseconds'
+        end
 
         check_year(t.year)
         frac = t.is_a?(Time) ? t.usec : (t.sec_fraction * 1_000_000).to_i
@@ -425,7 +465,8 @@ module SmartWire
     end
 
     def check_year(year)
-      raise ValueRefused, "the year #{year} is outside 1..9999" unless year.between?(1, 9999)
+      # (review of PR #1121) The text names no part of the value.
+      raise ValueRefused, 'the year is outside 1..9999' unless year.between?(1, 9999)
     end
 
     # Positional digits, no exponent, no ".0" for a whole number.
