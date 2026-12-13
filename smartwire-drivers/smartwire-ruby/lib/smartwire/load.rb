@@ -1115,6 +1115,7 @@ module SmartWire
       # commits.
       own_tx = conn.autocommit && !conn.in_transaction?
       created = false
+      insert_tried = false
       inserted = 0
       bad = []
       body = lambda do
@@ -1124,6 +1125,7 @@ module SmartWire
         end
         next if sent.zero?
 
+        insert_tried = true
         conn.__send__(:ext_expect, data)
         begin
           conn.query(insert_sql)
@@ -1170,7 +1172,14 @@ module SmartWire
       begin
         own_tx ? conn.transaction { body.call } : body.call
       rescue Exception # rubocop:disable Lint/RescueException
+        # (rule 18) The INSERT may have run in the caller's transaction, and
+        # the driver fails the load on its own check (log outside the work
+        # directory, count above the rows sent, MAXERRORS ignored, file never
+        # read). The server did not fail the transaction, so the driver does:
+        # COMMIT must throw, and only ROLLBACK may run.
         drop_created(conn, statement(doc, 'drop_table', version, 'table' => qualified), qualified, label) if created && !own_tx
+        # The DROP runs first: after the mark, only ROLLBACK may run.
+        conn.__send__(:mark_tx_failed) if insert_tried && !own_tx && !conn.closed?
         raise
       end
       result = LoadResult.new(table: qualified, sent: sent, inserted: inserted, rejected: sent - inserted,
