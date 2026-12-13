@@ -278,12 +278,17 @@ function fetch(c::Connection, key::AbstractString; params...)
 end
 function fetch(c::Connection, key::AbstractString, params::AbstractDict)
     row = query_row(key, server_version(c))
-    sql, vals = build(row, params)
-    r = SmartWire.query(c, SmartWire.render_params(sql, vals))
-    rows = named_rows(row, r)
+    rows = fetch_rows(c, row, params)
     isempty(rows) && get(row, "empty_means", nothing) == "not_found" &&
         throw(catalog_error("query '$key' found no row: no such object"))
     rows
+end
+
+# The rows of one catalog query row, maybe none. The bulk load reads "no
+# row" of the query columns as "the table does not exist" (contract 7.2).
+function fetch_rows(c::Connection, row, params::AbstractDict)
+    sql, vals = build(row, params)
+    named_rows(row, SmartWire.query(c, SmartWire.render_params(sql, vals)))
 end
 
 # The rows of a result as NamedTuples with the column names of the file. A
@@ -357,11 +362,15 @@ function identifier_case(c::Connection; doc=DOC)::String
     c.catalog_case = value
 end
 
+# The SQL blanks around a name: space, tab, CR, LF, FF and VT.
+trim_name(text::AbstractString) = String(strip(text, [' ', '\t', '\r', '\n', '\f', '\v']))
+
 """
     Catalog.fold_name(doc, case, text) -> String
 
 A plain name folds the way the server folds an unquoted name (`case` is the
-identifier_case; an unknown case is an error). A name in double quotes keeps
+identifier_case; an unknown case is an error). The blanks around a name are
+not part of it. A name in double quotes keeps
 its case: the quotes go and a doubled quote is one quote. A name that starts
 with a double quote must end with one, with every quote inside doubled. Both
 the load and the catalog functions read a name with this one function.
@@ -369,6 +378,11 @@ the load and the catalog functions read a name with this one function.
 function fold_name(doc, case, text)
     text isa Symbol && (text = String(text))
     text isa AbstractString || throw(catalog_error("a name must be text, not $(typeof(text))"))
+    # NAME TRIM (review of jdbc #1117): the blanks around a name are not part
+    # of it, as in SQL ("id, name" names ID and NAME). So the catalog and the
+    # load fold one text to one name. A quoted name keeps the blanks inside
+    # its quotes.
+    text = trim_name(text)
     if startswith(text, '"')
         # A quoted name keeps its case: it needs no identifier_case.
         body = length(text) >= 2 && endswith(text, '"') ? chop(text; head=1, tail=1) : nothing
@@ -395,7 +409,7 @@ function fold_params(c::Connection, params::AbstractDict; doc=DOC)
     for (k, v) in params
         k = String(k)
         (k in names && v !== nothing && v !== missing) || continue
-        if case === nothing && !(v isa AbstractString && startswith(v, '"'))
+        if case === nothing && !(v isa AbstractString && startswith(trim_name(v), '"'))
             case = identifier_case(c; doc=doc)      # read once, only for a plain name
         end
         out[k] = fold_name(doc, case, v)

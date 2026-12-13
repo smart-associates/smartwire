@@ -69,7 +69,10 @@ check(safe(() -> [n for (_, _, n) in Cat.named_params("SELECT 1 --c :a\r:b")]) =
 
 # QUOTED SET NAME: NPS reads a quoted parameter name by its content.
 for sql in ("SET \"DATESTYLE\" TO 'SQL'", "SET \"datestyle\" TO 'SQL'", "set session \"DateStyle\" to 'SQL'",
-            "SELECT 1; SET \"DATESTYLE\" TO 'SQL'", "SET\"DATESTYLE\" TO 'SQL'", "SET DATESTYLE TO 'SQL'")
+            "SELECT 1; SET \"DATESTYLE\" TO 'SQL'", "SET\"DATESTYLE\" TO 'SQL'", "SET DATESTYLE TO 'SQL'",
+            # DATESTYLE GUARD WITH COMMENTS (review of node #1114): a comment is a blank.
+            "SET/**/DATESTYLE TO 'SQL'", "SET --x\n\"DATESTYLE\" TO 'SQL'", "SET /* a */ SESSION /* b */ datestyle TO 'SQL'",
+            "SET --x\r\"datestyle\" TO 'SQL'")
     check(SW.sets_datestyle(sql), "the DATESTYLE guard refuses $(repr(sql))")
 end
 for sql in ("SELECT '\"DATESTYLE\"'", "SELECT \"DATESTYLE\" FROM t", "SET \"DATE\"\"STYLE\" TO 'SQL'",

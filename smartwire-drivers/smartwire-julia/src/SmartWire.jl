@@ -90,6 +90,25 @@ struct Result
 end
 
 """
+    SmartWire.BadRow
+
+(Contract 7) A row that the server refused in a bulk load (`load_rows`,
+`load_csv`), from the "Found bad records" list of the server's .nzlog file:
+`row` is the 1-based record of the load file, `line` the CSV line (`nothing`
+for `load_rows`), `column` the column name, `type` the column type of the
+server and `reason` the full server reason. The reason can quote the field,
+so the driver never writes it to a log line above DEBUG or into an error
+message.
+"""
+struct BadRow
+    row::Int
+    line::Union{Int,Nothing}
+    column::String
+    type::String
+    reason::String
+end
+
+"""
 The server's error text (or a clear client-side message), verbatim.
 `results` (#237): when statement k of a multi-statement string fails, the
 results of statements 1..k-1, in order. The caller can see what ran before the
@@ -107,7 +126,14 @@ struct SmartWireError <: Exception
     # `nothing`. A stream timeout (#816) gives "57014".
     sqlstate::Union{String,Nothing}
     sqlstate_rule::Union{Int,Nothing}
+    # (Contract 7) An error of a bulk load after its INSERT went out: the bad
+    # rows that the server logged (maybe none) and the number of rows sent.
+    # `nothing` for every other error.
+    bad_rows::Union{Vector{BadRow},Nothing}
+    rows_sent::Union{Int,Nothing}
 end
+SmartWireError(msg::AbstractString, results::Vector{Result}, sqlstate, rule) =
+    SmartWireError(String(msg), results, sqlstate, rule, nothing, nothing)
 SmartWireError(msg::AbstractString, results::Vector{Result}=Result[]) =
     SmartWireError(String(msg), results, nothing, nothing)
 
@@ -404,6 +430,15 @@ mutable struct Connection
     status_tag::Union{String,Nothing}
     late_pending::Bool     # a late 'E' can still arrive (in a transaction)
     late_abort::Bool       # a late cancel aborted the transaction
+    # ---- Contract 7: the file guard of a bulk load (load_rows, load_csv) -----
+    # While the INSERT of a load runs, `load_file` is the load's own data file
+    # and `load_dir` its private work directory (both normal real paths). The
+    # server may then read only that file and write its log files only into
+    # that directory; any other file request and any unload is refused, and
+    # the load fails. `load_served`: the driver sent the whole file (DONE).
+    load_file::Union{String,Nothing}
+    load_dir::Union{String,Nothing}
+    load_served::Bool
 
     Connection(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed) =
         new(sock, tls, tls_ctx, host, database, user, local_data_dir, ext_refused, closed,
@@ -412,7 +447,8 @@ mutable struct Connection
             nothing, nothing, 0, Inf, false, nothing, nothing, 0, 60.0, 0.0, false, false, nothing,
             :latin9, String[], :auto, ReentrantLock(),
             0, 0.0, 0.0, 0, nothing, 0, false, 0, false, 0, false, 0, nothing,
-            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, nothing, false, nothing, false, false)
+            :none, 0.0, 0, 0.0, Tuple{String,String,String}[], nothing, nothing, nothing, false, nothing, false, false,
+            nothing, nothing, false)
 end
 
 # ---- transport (message envelope is BIG-endian) ------------------------------
@@ -3227,6 +3263,27 @@ function drain_cancelled!(c::Connection, secs::Real; resend::Bool, rollback::Boo
         rollback && raw_write(c, query_msg("ROLLBACK"))
         while true
             r = Char(read_byte(c))
+            # (CANCEL CLEANUP RULE, review of python-async #1112; PARSER ABORT)
+            # A cancelled external-table statement still sends its own
+            # frames: 'x' (the parser abort), the log files 'e', and maybe a
+            # file request 'l'. The drain reads each with its framing and goes
+            # on to 'Z'. Before, it closed the socket at the first of them,
+            # in the middle of the answer: on NPS 7.2 that can restart the
+            # appliance. A log goes where the main loop puts it (for a load:
+            # its work directory, which the load removes only after this
+            # drain); a file request gets the EXTAB_ERROR frame (#266).
+            if r == 'x'
+                read_n(c, 4); read_n(c, 4)
+                continue
+            elseif r == 'e'
+                read_n(c, 4)
+                ext_receive_log(c)
+                continue
+            elseif r == 'l'
+                read_n(c, 4)
+                ext_drain_load_request(c)
+                continue
+            end
             occursin(r, STANDARD_TYPES) ||
                 throw(SmartWireError("unexpected message type $(repr(r)) while draining"))
             read_n(c, 4)
@@ -3367,6 +3424,30 @@ function ext_refuse!(c::Connection, message::String)
     nothing
 end
 
+# ---- client paths: one normal form (WINDOWS PATHS, review of rust #1118 and #1126) ----
+# Windows can give a path with the verbatim prefix \\?\ (or \\?\UNC\ for a
+# share). That form is not a path for SQL text, and it keeps '..' as a name.
+no_verbatim(p::AbstractString) =
+    startswith(p, "\\\\?\\UNC\\") ? "\\\\" * String(p[9:end]) :
+    startswith(p, "\\\\?\\") ? String(p[5:end]) : String(p)
+# The real path in its normal form: the prefix goes before the resolve (so
+# the resolve removes a '..') and again after it.
+norm_real(p::AbstractString) = no_verbatim(realpath(no_verbatim(p)))
+# The separators of a path on this platform (Windows takes both).
+is_sep(ch::Char) = ch == '/' || (Sys.iswindows() && ch == '\\')
+trim_sep(p::AbstractString) = (q = rstrip(p, Sys.iswindows() ? ['/', '\\'] : ['/']); isempty(q) ? String(p[1:1]) : String(q))
+# True when `p` lies below the directory `root` (both in normal form). A
+# string prefix alone passes a sibling such as "/allowedevil" for "/allowed".
+function path_inside(p::AbstractString, root::AbstractString)
+    r = trim_sep(root)
+    (startswith(p, r) && ncodeunits(p) > ncodeunits(r)) || return false
+    is_sep(r[end]) && return true          # the root "/"
+    is_sep(p[nextind(p, lastindex(r))])
+end
+# A sink for a refused or failed server write: the platform null device, so
+# that the protocol goes on and nothing lands on disk.
+null_sink() = open(Sys.iswindows() ? "NUL" : "/dev/null", "a")
+
 """
 Resolve a server-supplied exttab path; `nothing` when refused.
 
@@ -3378,11 +3459,15 @@ unload creates it), so the PARENT is resolved and the file name re-attached.
 function checked_ext_path(c::Connection, candidate::AbstractString)
     c.local_data_dir === nothing && return String(candidate)
     root = try
-        realpath(c.local_data_dir)
+        norm_real(c.local_data_dir)
     catch e
         return ext_refuse!(c, "external-table containment: local_data_dir " *
                               "\"$(c.local_data_dir)\" cannot be resolved: $e")
     end
+    # WINDOWS CONTAINMENT (review of #1126): the server path is checked only
+    # in its normal form. A \\?\ path keeps '..' as a name, so the prefix goes
+    # BEFORE the resolve, and the resolve then removes the '..'.
+    candidate = no_verbatim(candidate)
     # #466: a relative name resolves against local_data_dir, not the process
     # working directory. All drivers use the same rule.
     isabspath(candidate) || (candidate = joinpath(root, candidate))
@@ -3393,13 +3478,13 @@ function checked_ext_path(c::Connection, candidate::AbstractString)
     end
     parent = dirname(candidate)
     resolved = try
-        joinpath(realpath(isempty(parent) ? "." : parent), base)
+        joinpath(norm_real(isempty(parent) ? "." : parent), base)
     catch e
         return ext_refuse!(c, "external-table path refused: the server asked for " *
                               "\"$candidate\", whose directory cannot be resolved: $e")
     end
-    rtrim = rstrip(root, '/')
-    if resolved != rtrim && !startswith(resolved, rtrim * "/")
+    rtrim = trim_sep(root)
+    if resolved != rtrim && !path_inside(resolved, rtrim)
         return ext_refuse!(c,
             "external-table path refused: the server asked for \"$candidate\", which " *
             "resolves to \"$resolved\", outside the configured local_data_dir " *
@@ -3673,10 +3758,12 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
                 "or a regular file with link count 1 (link count $(st.nlink)); " *
                 "local_data_dir forbids it"))
         end
-        root = rstrip(realpath(c.local_data_dir), '/')
+        # WINDOWS CONTAINMENT: both sides in the normal form, with the
+        # separator of the platform.
+        root = trim_sep(norm_real(c.local_data_dir))
         if check_root
-            real = realpath(path)
-            startswith(real, root * "/") || throw(ExtPathRefused(
+            real = norm_real(path)
+            path_inside(real, root) || throw(ExtPathRefused(
                 "external-table path refused: \"$path\" resolves to \"$real\", outside " *
                 "the configured local_data_dir \"$root\""))
         end
@@ -3685,7 +3772,7 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
         # the two steps moves the open outside the root. Check where the
         # OPENED descriptor really is, for writes and loads alike.
         real_fd = ext_fd_path(io)
-        if real_fd !== nothing && !startswith(real_fd, root * "/")
+        if real_fd !== nothing && !path_inside(no_verbatim(real_fd), root)
             throw(ExtPathRefused(
                 "external-table path refused: the opened file for \"$path\" is " *
                 "\"$real_fd\", outside the configured local_data_dir \"$root\" " *
@@ -3726,14 +3813,13 @@ end
 # Unload and log open: a violation goes to the null device, as a containment
 # refusal does; the statement fails at ReadyForQuery.
 function open_ext_write(c::Connection, target; excl::Bool=false)
-    nul = Sys.iswindows() ? "NUL" : "/dev/null"
-    target === nothing && return open(nul, "a")
+    target === nothing && return null_sink()
     try
         return open_ext_file(c, target, true, false; excl=excl)
     catch e
         (e isa ExtPathRefused || e isa ExtExists) || rethrow()
         ext_refuse!(c, e.msg)
-        return open(nul, "a")
+        return null_sink()
     end
 end
 
@@ -3745,8 +3831,7 @@ const EXT_LOG_MAX_TRIES = 1000
 # With `stamp` (the #656 unload time-stamp option) the names are NAME, then
 # NAME.YYYYMMDD-HHMMSS (local time), then NAME.YYYYMMDD-HHMMSS.2, .3, ...
 function open_ext_log(c::Connection, target; stamp::Bool=false)
-    nul = Sys.iswindows() ? "NUL" : "/dev/null"
-    target === nothing && return (open(nul, "a"), nothing)
+    target === nothing && return (null_sink(), nothing)
     ts = stamp ? Libc.strftime("%Y%m%d-%H%M%S", time()) : ""
     for k in 1:EXT_LOG_MAX_TRIES
         cand = k == 1 ? target : !stamp ? "$target.$k" :
@@ -3760,17 +3845,28 @@ function open_ext_log(c::Connection, target; stamp::Bool=false)
             e isa ExtExists && continue
             e isa ExtPathRefused || rethrow()
             ext_refuse!(c, e.msg)
-            return (open(nul, "a"), nothing)
+            return (null_sink(), nothing)
         end
     end
     ext_refuse!(c, "no free name for \"$target\" after $EXT_LOG_MAX_TRIES tries")
-    (open(nul, "a"), nothing)
+    (null_sink(), nothing)
 end
 
 function ext_unload_init(c::Connection)
     read_n(c, 10); read_n(c, 16)
     # path may arrive NUL-terminated with the NUL counted — strip it
     path = strip(split(String(read_ext_name(c)), '\0')[1])
+    if c.load_file !== nothing
+        # (Contract 7, review of PR #1110 N1) A bulk load writes no client
+        # file. A server that asks for an unload in the load statement gets
+        # nothing written: the data goes to the null sink and the load fails
+        # at 'Z' (its transaction rolls back).
+        ext_refuse!(c, "unload refused: the server asked to write \"$path\" during a load " *
+                       "from the driver's own temporary file; that statement writes no client file")
+        io = null_sink()
+        raw_write(c, UInt8[0, 0, 0, 0])
+        return io
+    end
     # Refused: keep speaking the protocol -- ack and stream as usual -- but send
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
@@ -3929,7 +4025,18 @@ function ext_load_file(c::Connection)
                                                "(must be 1..$EXT_MAX_BLOCK_SIZE)"))
     end
     fname = String(copy(name))
-    load_from = checked_ext_path(c, fname)
+    # (Contract 7, review of PR #1110 N1) During a bulk load the server may
+    # read only the load's own temporary file. Any other name is refused with
+    # the EXTAB_ERROR frame, also when local_data_dir is not set: a server
+    # must not read other client files through the load helper. The compare
+    # is on the normal real path (no \\?\ prefix on either side).
+    own = c.load_file !== nothing
+    if own
+        try_norm(fname) == c.load_file || return ext_load_fail(c, SmartWireError(
+            "external-table path refused: the load sent only its own temporary file " *
+            "\"$(c.load_file)\", and the server asked for \"$fname\""))
+    end
+    load_from = own ? c.load_file : checked_ext_path(c, fname)
     if load_from === nothing
         # A refusal is answered with EXTAB_ERROR, never DONE (DONE reads as an
         # empty file). The frame carries no detail (#51, #266): the resolved
@@ -3942,7 +4049,9 @@ function ext_load_file(c::Connection)
     # (#29) A file that cannot be opened or read must be answered with
     # EXTAB_ERROR, or the server waits for ever. See ext_load_fail.
     io = try
-        open_ext_file(c, load_from, false, true)
+        # The load's own file lies in its private 0700 directory: no
+        # containment walk is needed for it (and none exists off Linux).
+        own ? open(load_from, "r") : open_ext_file(c, load_from, false, true)
     catch e
         e isa ExtPathRefused && return ext_load_fail(c, SmartWireError(e.msg))
         e isa Union{SystemError,Base.IOError} || rethrow()
@@ -3965,8 +4074,27 @@ function ext_load_file(c::Connection)
         Base.close(io)
     end
     raw_write(c, pack_i32(EXTAB_DONE))
+    # (Contract 7) The load checks that the server read its whole file.
+    own && (c.load_served = true)
     nothing
 end
+
+# A file request that arrives while the driver drains a cancelled statement:
+# read it whole and answer with the EXTAB_ERROR frame (#266), so the server
+# ends the statement and the drain reads on to 'Z'. No file is sent.
+function ext_drain_load_request(c::Connection)
+    read_n(c, 4)                       # fixed pad
+    read_ext_cname(c)
+    read_n(c, 4)                       # host version
+    raw_write(c, pack_i32(1))          # client version = 1
+    read_n(c, 4)                       # format
+    read_n(c, 4)                       # block size
+    raw_write(c, EXT_LOAD_ERROR_FRAME)
+    nothing
+end
+
+# The normal real path, or `nothing` when the path cannot be resolved.
+try_norm(p::AbstractString) = try norm_real(p) catch; nothing end
 
 # (#266) The EXTAB_ERROR answer to a load request: 12 bytes, the int32
 # status and two strings of 2 bytes, each with an int16 length. Observed on
@@ -4037,6 +4165,72 @@ function ext_receive_log(c::Connection)
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
     log_path = joinpath(dir, String(name) * suffix)
+    io = c.load_dir !== nothing ? load_log_open(c, log_path) : ext_log_open(c, log_path)
+    # (CANCEL CLEANUP RULE, #513) A log problem is never an error: a write
+    # that fails (disk full, the directory gone) sends the rest of the log to
+    # the null sink with a WARNING, and the read goes on to the end of the
+    # stream, so the statement still reads to 'Z'.
+    try
+        while true
+            n = read_i32(c)
+            n == 0 && break            # zero length = end of file stream
+            data = read_n(c, n)
+            try
+                write(io, data)
+            catch e
+                e isa InterruptException && rethrow()
+                @warn "smartwire: the server's log file \"$log_path\" could not be written: " *
+                      "$(sprint(showerror, e)); the rest of the log is discarded"
+                try Base.close(io) catch end
+                io = null_sink()
+            end
+        end
+    finally
+        try
+            Base.close(io)
+        catch e
+            @warn "smartwire: the server's log file \"$log_path\" could not be closed: $(sprint(showerror, e))"
+        end
+    end
+end
+
+# (Contract 7, review of PR #1110 N1; LOCAL_DATA_DIR LOGS OFF LINUX, review of
+# jdbc #1117) During a bulk load the server writes its log files only into
+# the load's private work directory (the LOGDIR of the INSERT). A path whose
+# directory is another one is refused: its data goes to the null sink and
+# the load fails at 'Z'. The file is created in the work directory that the
+# load just made (mode 0700) with an exclusive create, which never follows a
+# link, on every platform: no local_data_dir walk is involved, so the log is
+# written on Windows and macOS too. A taken name moves to NAME.2, NAME.3, ...
+# A create that fails is a WARNING and the null sink: never an error.
+function load_log_open(c::Connection, log_path::AbstractString)
+    base = basename(log_path)
+    parent = dirname(log_path)
+    ok = !isempty(base) && base != "." && base != ".." &&
+         try_norm(isempty(parent) ? "." : parent) == c.load_dir
+    if !ok
+        ext_refuse!(c, "external table: the server asked to write the log file \"$log_path\" " *
+                       "outside the work directory of the load; the driver refuses it")
+        return null_sink()
+    end
+    flags = Base.Filesystem.JL_O_WRONLY | Base.Filesystem.JL_O_CREAT | Base.Filesystem.JL_O_EXCL
+    for k in 1:EXT_LOG_MAX_TRIES
+        path = joinpath(c.load_dir, k == 1 ? base : "$base.$k")
+        try
+            return Base.Filesystem.open(path, flags, 0o600)
+        catch e
+            e isa Base.IOError && e.code == Base.UV_EEXIST && continue
+            @warn "smartwire: the server's log file \"$path\" of the load could not be created: " *
+                  "$(sprint(showerror, e)); the log is discarded"
+            return null_sink()
+        end
+    end
+    @warn "smartwire: no free name for the server's log file \"$log_path\"; the log is discarded"
+    null_sink()
+end
+
+# The open of a server log file outside a bulk load (#522, #656).
+function ext_log_open(c::Connection, log_path::AbstractString)
     # (#522) With local_data_dir set, the server's log directory (/tmp by
     # default) lies outside it. Containment would refuse it and fail a load
     # that the server had already committed, so a retry would load the rows
@@ -4059,22 +4253,14 @@ function ext_receive_log(c::Connection)
         # stream is in flight, so drain it into the null device below.
         c.ext_refused = prev_refused
         @warn "smartwire: the server's log file \"$log_path\" was not written: $(sprint(showerror, e))"
-        open(Sys.iswindows() ? "NUL" : "/dev/null", "a")
+        null_sink()
     end
     if c.ext_refused !== prev_refused
         why = c.ext_refused
         c.ext_refused = prev_refused          # a log problem must not fail the load
         @warn "smartwire: the server's log file \"$log_path\" was not written: $why"
     end
-    try
-        while true
-            n = read_i32(c)
-            n == 0 && break            # zero length = end of file stream
-            write(io, read_n(c, n))
-        end
-    finally
-        Base.close(io)
-    end
+    io
 end
 
 # ---- dbos tuple decoding -----------------------------------------------------------
@@ -4460,5 +4646,6 @@ end
 include("dbapi.jl")
 include("session.jl")
 include("catalog.jl")
+include("load.jl")
 
 end # module

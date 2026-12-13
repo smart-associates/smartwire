@@ -588,8 +588,7 @@ SmartWire.status_message(conn)                  # "SET VARIABLE"
 
 ## Names
 
-One rule reads a name in every named catalog function and in the bulk load of
-a later release. `Cat.fold_name(Cat.DOC, case, text)` is that rule.
+One rule reads a name in every named catalog function and in the bulk load. `Cat.fold_name(Cat.DOC, case, text)` is that rule.
 
 ```julia
 Cat.export_ddl(conn, "admin")          # the schema ADMIN
@@ -609,6 +608,53 @@ Cat.fetch(conn, "columns"; schema="ADMIN", relation="T")   # generic call: no fo
 - `Cat.fetch` takes the name as NPS stores it. A tool that lists objects and
   then asks for the DDL of each one passes the stored name in double quotes.
 - `Cat.keys` of a table that does not exist throws (no such object).
+
+## Bulk load: load_rows and load_csv
+
+`load_rows` and `load_csv` load data with ONE external-table INSERT. The
+driver writes a private temporary file and the server reads that file.
+
+```julia
+r = SmartWire.load_rows(conn, "orders", [(1, "first", 9.5), (2, "second", nothing)];
+                        columns=["id", "name", "amount"])
+r.inserted                                      # 2 (from the INSERT tag of the server)
+
+r = SmartWire.load_csv(conn, "sales", "/data/sales.csv"; header=true, max_errors=5)
+r.rejected, r.bad_rows                          # rows the server refused, by row and CSV line
+```
+
+- A row is a vector or a tuple (in column order), or a NamedTuple or a Dict
+  (by column name). A Tables.jl table goes in as `Tables.rowtable(t)`.
+- A plain name folds to the `identifier_case` of the server (`"orders"`
+  loads ORDERS). A name in double quotes keeps its case. Spaces around a
+  plain name are not part of the name. A plain name with a `.` is refused:
+  pass `schema`, or quote the name.
+- A table that does not exist is created (`create="if_missing"`). The type
+  of each new column comes from the type rules of `src/bulk-load.json`, which
+  read EVERY value. A `name => type` pair in `columns` gives the type. For an
+  existing table, the types of the table decide.
+- `max_errors=0` (the default): one bad row fails the load and nothing is
+  inserted. The error is a `SmartWireError` with `sqlstate` "22000" and the
+  bad rows in `e.bad_rows`. `max_errors=n` leaves out up to n bad rows; the
+  result counts them.
+- With no transaction open, the load runs in its own transaction. Inside
+  `SmartWire.transaction(conn) do ... end` the load never commits; a table
+  that the load created is dropped when the load fails.
+- `load_csv` reads UTF-8. An unquoted empty field is NULL; `""` is the empty
+  string. `quotechar` is the quote character (`quote` is a reserved word in
+  Julia); `quotechar=nothing` turns quoting off.
+- NULL, the empty string, a backslash, the delimiter, CR, LF and the text
+  `\N` all load back exactly. A character that LATIN9 cannot hold in a CHAR
+  or VARCHAR column is an error that names the row and the column.
+- The server may read only the load's own file. It may write its log only
+  into the private work directory of the load. The driver refuses any other
+  file and any unload during the load. The driver always deletes the work
+  directory; a failed delete is a WARNING.
+- Error messages and INFO or WARNING logs name the row, the column and the
+  error class, never a field value. The server reason is in `bad_rows` and at
+  DEBUG.
+- `local_data_dir` (a `connect` keyword) puts the work directory under that
+  directory instead of the system temporary directory.
 
 ## Catalog and DDL (#1041)
 

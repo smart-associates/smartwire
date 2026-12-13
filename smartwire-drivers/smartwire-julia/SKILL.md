@@ -64,6 +64,17 @@ SmartWire.status_message(conn)                  # "INSERT 0 5"
 A nested block, an open transaction and COMMIT or ROLLBACK text in the block
 throw and send nothing. NPS comments nest; a `--` comment ends at CR or LF.
 
+## Bulk load
+```julia
+SmartWire.load_rows(conn, "orders", [(1, "a"), (2, "b")]; columns=["id", "name"])
+SmartWire.load_csv(conn, "sales", "/data/sales.csv"; header=true, max_errors=5)
+```
+One external-table INSERT from a private 0600 file in a 0700 work directory.
+The rules are data in `src/bulk-load.json` (a byte-equal copy of
+`smartwire-drivers/bulk-load.json`). `max_errors=0`: one bad row fails the
+load (sqlstate 22000, `e.bad_rows`). Names fold as in the catalog. No field
+value in messages or logs.
+
 ## Test
 ```bash
 julia test/unit_tests.jl   # offline: MD5 vectors, dates, decimals

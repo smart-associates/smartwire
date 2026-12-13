@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- New: `SmartWire.load_rows(conn, table, rows)` and
+  `SmartWire.load_csv(conn, table, path)` load data with one external-table
+  INSERT (CATALOG-AND-LOAD.md section 7). The rules are data in
+  `src/bulk-load.json`. The result `LoadResult` gives `sent`, `inserted`,
+  `rejected`, `created` and `bad_rows`. A failed load raises a
+  `SmartWireError` with the new fields `bad_rows` and `rows_sent`.
+- The external-table file guard: during a load the server may read only the
+  load's own file and write its log only into the load's work directory.
+- A failed write of a server log file is a WARNING and the driver goes on
+  reading the server's answer (before: the error stopped the read).
+- A plain name with spaces around it folds without the spaces, in the catalog
+  and in the load (`" orders "` is ORDERS).
+- The SET DATESTYLE guard reads a double-quoted name by its content:
+  `SET "datestyle" TO 'SQL'` is refused, also with comments between the words.
 - Names: every named catalog function reads a name as SQL does. A plain name
   and a plain LIKE pattern fold to the `identifier_case` of the server
   (`Catalog.export_ddl(conn, "admin")` exports ADMIN). A name in double quotes
