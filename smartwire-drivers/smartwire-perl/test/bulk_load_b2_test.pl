@@ -123,7 +123,7 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
     my ($rep, $err) = run({ tables => $tables }, sub {
         $L->can('load_rows')->($_[0], 'ICX_L9', [['ok'], ["secret \x{4e2d}"]]);
     });
-    check($err && "$err" =~ /row 2, column V: LATIN9 cannot hold the character at position 8/, "latin9: the error names row 2 and column V ($err)");
+    check($err && "$err" =~ /row 2, column V: LATIN9 cannot hold the character U\+4E2D at character 8 of the value/, "latin9: the error names row 2 and column V ($err)");
     check("$err" !~ /secret|\x{4e2d}/, 'latin9: the error holds no field value');
     check(!sql_like($rep, qr/^(?:INSERT|BEGIN)/), 'latin9: no BEGIN and no INSERT was sent');
 }

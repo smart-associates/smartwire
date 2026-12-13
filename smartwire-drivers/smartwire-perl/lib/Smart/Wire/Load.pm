@@ -709,13 +709,14 @@ sub _field {
     my $out = eval { Encode::encode($enc, $t, Encode::FB_CROAK() | Encode::LEAVE_SRC()) };
     return $out if defined $out;
     # Never replace a character: the caller must see the value. The text
-    # names the position, not the character (EXCEPTION PRIVACY).
-    my $pos = 0;
+    # names the code point and its place in the value, not the value
+    # (contract 7.5 rule 8, as the Python reference).
+    my ($pos, $bad) = (0, '');
     for my $ch (split //, $v) {
         $pos++;
-        last unless defined eval { Encode::encode($enc, $ch, Encode::FB_CROAK() | Encode::LEAVE_SRC()) };
+        $bad = $ch, last unless defined eval { Encode::encode($enc, $ch, Encode::FB_CROAK() | Encode::LEAVE_SRC()) };
     }
-    die uc($col->{encoding}) . " cannot hold the character at position $pos of the value\n";
+    die sprintf("%s cannot hold the character U+%04X at character %d of the value\n", uc($col->{encoding}), ord $bad, $pos);
 }
 
 # ---- CSV reader ------------------------------------------------------------------
