@@ -831,6 +831,64 @@ writer puts `\` before `\`, `|`, CR and LF. So the empty string, the text
 `\N`, the text `NULL`, a backslash, the delimiter, CR and LF all load as
 the same text.
 
+## Arrow and pandas: `load_arrow()`, `load_dataframe()`, `fetch_arrow()`, `fetch_dataframe()`
+
+pyarrow and pandas are optional. Install `pip install 'smartwire[arrow]'` or
+`pip install 'smartwire[pandas]'`. `import smartwire` works without them. A
+function that needs a missing package raises `ImportError` with the pip
+command.
+
+```python
+import smartwire, pyarrow as pa
+
+smartwire.load_arrow(table, "SALES", conn)            # pyarrow Table, RecordBatch or RecordBatchReader
+smartwire.load_dataframe(df, "SALES", conn)           # pandas DataFrame
+
+cur.execute("SELECT * FROM SALES")
+table = cur.fetch_arrow()                             # pyarrow Table, one typed column per column
+cur.execute("SELECT * FROM SALES")
+df = cur.fetch_dataframe()                            # pandas DataFrame, Arrow-backed dtypes
+```
+
+Both loads use the bulk load of `load_rows()` (same `schema`, `create` and
+`max_errors` keywords, same result, same rules). A new table gets the NPS
+type of each Arrow type. An existing table keeps its own types.
+
+| Arrow type | NPS type |
+|---|---|
+| int8, int16, int32, int64 | BYTEINT, SMALLINT, INTEGER, BIGINT |
+| float32, float64 | REAL, DOUBLE PRECISION |
+| decimal128(p, s) | NUMERIC(p, s), p up to 38, s 0 or more |
+| string, large_string | NVARCHAR(n), n from the longest value (NVARCHAR(255) when no value) |
+| bool | BOOLEAN |
+| date32 | DATE |
+| time64[us] | TIME |
+| timestamp[us], with or without a time zone | TIMESTAMP (a zone-aware value is stored as its UTC time) |
+| timestamp[s], timestamp[ms] | TIMESTAMP (widened to microseconds, no loss) |
+| timestamp[ns] | TIMESTAMP only when every value is a whole number of microseconds |
+| binary, large_binary | VARBINARY(n) (a 0x00 byte cannot load: the bulk load refuses it) |
+
+The load refuses, with a `ProgrammingError` that names the column and the
+type and before it sends a row: unsigned integers, float16, decimal256 and
+decimal precision above 38, date64, time32, duration, interval, dictionary
+(cast it to its value type), list, struct, map, null and fixed-size binary
+types, NaN in a float column, a timestamp that has nanoseconds, and a value
+that Python cannot hold. The driver never rounds, widens, truncates or
+turns a value into text to make it fit.
+
+`load_dataframe()` does not load the index (call `df.reset_index()` first).
+As everywhere in pandas, NaN in a float column is a missing value and loads
+as NULL. Column names must be strings.
+
+`fetch_arrow()` and `fetch_dataframe()` read the rest of the result set. The
+Arrow types are: BYTEINT int8, SMALLINT int16, INTEGER int32, BIGINT int64,
+REAL float32, DOUBLE PRECISION float64, NUMERIC decimal128(38, s) with s the
+largest scale among the values (NPS sends no scale), BOOLEAN bool, DATE
+date32, TIME time64[us], TIMESTAMP timestamp[us] (no zone), binary types
+binary. Character types and any other type (such as INTERVAL) are string.
+`fetch_dataframe()` uses Arrow-backed dtypes, so an integer column with NULL
+stays an exact integer and no value turns into a float.
+
 ## JSON values (#1063)
 
 NPS 11.2 sends a JSON, JSONB or JSONPATH value with no fixed encoding.
