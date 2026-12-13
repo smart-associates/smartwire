@@ -3433,6 +3433,11 @@ no_verbatim(p::AbstractString) =
 # The real path in its normal form: the prefix goes before the resolve (so
 # the resolve removes a '..') and again after it.
 norm_real(p::AbstractString) = no_verbatim(realpath(no_verbatim(p)))
+# True when two stat results name the same file. An inode of 0 means that the
+# file system gave no identity (some Windows file systems), so it never
+# proves the same file: the open is refused rather than trusted.
+same_file(a, b) = a.inode != 0 && b.inode != 0 && a.device == b.device && a.inode == b.inode
+
 # The separators of a path on this platform (Windows takes both).
 is_sep(ch::Char) = ch == '/' || (Sys.iswindows() && ch == '\\')
 trim_sep(p::AbstractString) = (q = rstrip(p, Sys.iswindows() ? ['/', '\\'] : ['/']); isempty(q) ? String(p[1:1]) : String(q))
@@ -3668,7 +3673,7 @@ function ext_open_replace(path::AbstractString)
         st = stat(io)
         if pre !== nothing || nofollow == 0
             post = try lstat(path) catch; nothing end
-            (post === nothing || islink(post) || post.inode != st.inode || post.device != st.device) &&
+            (post === nothing || islink(post) || !same_file(post, st)) &&
                 throw(ext_link_refusal(path))
         end
         ispath_fifo(st) && return io
@@ -3746,8 +3751,8 @@ function open_ext_file(c::Connection, path::AbstractString, write::Bool, check_r
         if nofollow == 0
             post = try (s = lstat(path); ispath(s) ? s : nothing) catch; nothing end
             if post === nothing || islink(post) || post.device != st.device ||
-               post.inode != st.inode ||
-               (pre !== nothing && (pre.device != st.device || pre.inode != st.inode))
+               !same_file(post, st) ||
+               (pre !== nothing && !same_file(pre, st))
                 throw(ExtPathRefused("external-table path refused: \"$path\" changed " *
                     "between the check and the open (symbolic link or swapped file)"))
             end

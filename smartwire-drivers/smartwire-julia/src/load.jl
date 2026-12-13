@@ -260,23 +260,26 @@ end
 # '.': SQL reads sales.orders as two names, but the load quotes it as ONE
 # name. The catalog fold (Catalog.fold_name) is the only name parser; this
 # check only refuses. Blanks around a name are not part of it (NAME TRIM).
-function check_load_name(label, what, name)
+function check_load_name(label, what, name; pos::Union{Int,Nothing}=nothing)
     name isa Symbol && (name = String(name))
+    # A CSV header name is file content: a message names its position only.
+    shown = pos === nothing ? "$what $(repr(name))" : "$what in column $pos"
     (name isa AbstractString && !isempty(name) && !occursin('\0', name)) ||
-        throw(ArgumentError("$label: $what must be a non-empty name with no NUL character (got $(repr(name)))"))
+        throw(ArgumentError("$label: $what must be a non-empty name with no NUL character" *
+                            (pos === nothing ? " (got $(repr(name)))" : " (column $pos)")))
     t = Catalog.trim_name(name)
-    isempty(t) && throw(ArgumentError("$label: $what must be a name, not only blanks"))
+    isempty(t) && throw(ArgumentError("$label: $shown must be a name, not only blanks"))
     if startswith(t, '"')
         inner = length(t) >= 2 && endswith(t, '"') ? chop(t; head=1, tail=1) : nothing
         (inner === nothing || occursin('"', replace(inner, "\"\"" => ""))) &&
-            throw(ArgumentError("$label: $what $(repr(name)): a quoted name must start and end with a " *
+            throw(ArgumentError("$label: $shown: a quoted name must start and end with a " *
                                 "double quote, with \"\" for a double quote inside"))
-        isempty(inner) && throw(ArgumentError("$label: $what $(repr(name)): a quoted name must not be empty"))
+        isempty(inner) && throw(ArgumentError("$label: $shown: a quoted name must not be empty"))
     elseif occursin('"', t)
-        throw(ArgumentError("$label: $what $(repr(name)): a plain name must not hold a double quote; write " *
+        throw(ArgumentError("$label: $shown: a plain name must not hold a double quote; write " *
                             "the name in double quotes, with \"\" for a double quote inside"))
     elseif occursin('.', t)
-        throw(ArgumentError("$label: $what $(repr(name)): a plain name must not hold '.'; write the name " *
+        throw(ArgumentError("$label: $shown: a plain name must not hold '.'; write the name " *
                             "in double quotes if '.' is part of it" *
                             (what == "table" ? ", or pass the schema in schema=" : "")))
     end
@@ -837,7 +840,7 @@ end
 # returns the number of rows; pass2(cols, writer, out, spill) writes the
 # records and returns their number.
 function run_load(c::Connection, label, table, schema, create, max_errors, given, names,
-                  pass1, pass2, conflict_kind, line_map)
+                  pass1, pass2, conflict_kind, line_map; header::Bool=false)
     c.closed && throw(SmartWireError("connection is closed"))
     doc = LOAD_DOC[]
     version = Catalog.server_version(c)
@@ -852,17 +855,22 @@ function run_load(c::Connection, label, table, schema, create, max_errors, given
     # #1110, N3): the CSV header a,a and the names a and A are refused here,
     # before any temporary file, CREATE or INSERT.
     given_by = Dict{String,String}()
-    function column(n)
+    pos_of = Dict{String,Int}()
+    function column(n, k)
         r = fold(n)
-        haskey(given_by, r) && throw(ArgumentError("$label: the column names $(repr(given_by[r])) and " *
-            "$(repr(n)) are the same name \"$r\""))
-        given_by[r] = String(n)
+        if haskey(given_by, r)
+            # A CSV header name is file content: name the positions only.
+            header && throw(ArgumentError("$label: the CSV header columns $(pos_of[r]) and $k are the same name"))
+            throw(ArgumentError("$label: the column names $(repr(given_by[r])) and $(repr(n)) are the same " *
+                "name \"$r\""))
+        end
+        given_by[r] = String(n); pos_of[r] = k
         r
     end
     if given !== nothing
-        given = [(column(n), t) for (n, t) in given]
+        given = [(column(n, k), t) for (k, (n, t)) in enumerate(given)]
     elseif names !== nothing
-        names = [column(n) for n in names]
+        names = [column(n, k) for (k, n) in enumerate(names)]
     end
     if schema === nothing
         r = query(c, load_statement(doc, "current_schema", version, Dict{String,String}()))
@@ -887,9 +895,10 @@ function run_load(c::Connection, label, table, schema, create, max_errors, given
     cols = if existing !== nothing
         by_name = Dict(existing)
         names === nothing && (names = [n for (n, _) in existing])
-        map(names) do n
-            haskey(by_name, n) || throw(ArgumentError("$label: $schema.$table has no column $(repr(n)) (a " *
-                "plain name folds to the case of the server; the columns are $(join(first.(existing), ", ")))"))
+        map(enumerate(names)) do (k, n)
+            haskey(by_name, n) || throw(ArgumentError("$label: $schema.$table has no column " *
+                (header ? "for the CSV header column $k" : repr(n)) * " (a plain name folds " *
+                "to the case of the server; the columns are $(join(first.(existing), ", ")))"))
             LoadCol(n, by_name[n])         # the type of the table decides
         end
     else
@@ -1000,6 +1009,7 @@ function execute_load(c::Connection, doc, version, label, qualified, cols, creat
     own_tx = !c.in_tx
     created = false
     bad = BadRow[]
+    insert_sent = Ref(false)
     function body()
         if create_sql !== nothing
             query(c, create_sql)
@@ -1008,7 +1018,8 @@ function execute_load(c::Connection, doc, version, label, qualified, cols, creat
         sent == 0 && return 0              # a load of no rows sends no INSERT
         c.load_file = data; c.load_dir = work; c.load_served = false
         served = false
-        try
+        insert_sent[] = true
+        res = try
             query(c, insert_sql)
         catch e
             e isa SmartWireError || rethrow()
@@ -1032,11 +1043,11 @@ function execute_load(c::Connection, doc, version, label, qualified, cols, creat
         # A count from a file that the driver did not send is no proof of a load.
         served || throw(SmartWireError("$label: the server did not read the client file of the load" *
             kept(own_tx), Result[], nothing, nothing, BadRow[], sent))
-        tag = something(c.status_tag, "")
-        m = match(r"^INSERT [0-9]+ ([0-9]+)$", tag)
-        m === nothing && throw(SmartWireError("$label: the INSERT gave the command tag $(repr(tag)), not " *
-            "'INSERT 0 <rows>'" * kept(own_tx), Result[], nothing, nothing, BadRow[], sent))
-        inserted = parse(Int, m[1])
+        # The count of THIS statement, from the Result that query() gave
+        # (c.status_tag could belong to another task's call after the lock).
+        res.update_count >= 0 || throw(SmartWireError("$label: the INSERT gave no row count (the server's " *
+            "command tag is not 'INSERT 0 <rows>')" * kept(own_tx), Result[], nothing, nothing, BadRow[], sent))
+        inserted = res.update_count
         inserted > sent && throw(SmartWireError("$label: the server inserted $inserted rows, but $sent were " *
             "sent" * kept(own_tx), Result[], nothing, nothing, BadRow[], sent))
         bad = read_bad_rows(work, cols, line_map)
@@ -1050,6 +1061,11 @@ function execute_load(c::Connection, doc, version, label, qualified, cols, creat
     inserted = try
         own_tx ? transaction(body, c) : body()
     catch
+        # FAILED LOAD IN CALLER TX (coordinator rule): once the INSERT went
+        # out, the server may have loaded rows in the caller's transaction,
+        # whatever check failed after it. That transaction must not commit:
+        # mark it failed, so only ROLLBACK runs and COMMIT throws.
+        !own_tx && insert_sent[] && c.in_tx && (c.tx_failed = true)
         created && !own_tx && drop_created(c, label, load_statement(doc, "drop_table", version,
                                                                     Dict("table" => qualified)), qualified)
         rethrow()
@@ -1226,8 +1242,9 @@ function load_csv(c::Connection, table, path; header::Bool=true, delimiter=',', 
             line, fields = hdr[]
             names = String[]
             for n in fields
-                (n === nothing || n == "") && throw(ArgumentError("load_csv: the header on line $line has an empty name"))
-                push!(names, check_load_name(label, "the CSV header name", n))
+                (n === nothing || n == "") && throw(ArgumentError("load_csv: the header on line $line has an empty " *
+                    "name in column $(length(names) + 1)"))
+                push!(names, check_load_name(label, "the CSV header name", n; pos=length(names) + 1))
             end
         end
     end
@@ -1270,7 +1287,7 @@ function load_csv(c::Connection, table, path; header::Bool=true, delimiter=',', 
         n
     end
     run_load(c, label, table, schema, create, max_errors, given, names, pass1, pass2,
-             rules["conflict_kind"], line_map)
+             rules["conflict_kind"], line_map; header=(header && given === nothing))
 end
 
 # Ends the read of the CSV file after the header record.

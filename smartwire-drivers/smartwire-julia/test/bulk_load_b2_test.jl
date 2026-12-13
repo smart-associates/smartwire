@@ -161,6 +161,20 @@ function handle_insert(f::Fake, s, take!, sql)
                       tagf("INSERT 0 0"), frame('Z')))
         return
     end
+    if f.mode == :late_l
+        # A server that asks for the client file only after the cancel.
+        push!(f.events, "waiting")
+        t0 = time()
+        while !("cancel" in f.events) && time() - t0 < 15
+            sleep(0.02)
+        end
+        write(s, vcat(UInt8['l', 0, 0, 0, 0], zeros(UInt8, 4), cstr(file), i32(1), i32(0), i32(64))); flush(s)
+        take!(4)                                   # the client version
+        ans = take!(12)                            # the EXTAB_ERROR frame, no data
+        push!(f.events, "late-l " * bytes2hex(ans))
+        write(s, vcat(frame('E', cstr("ERROR:  Query was cancelled.\n")), frame('Z')))
+        return
+    end
     req = f.mode == :other_file ? f.other : file
     write(s, vcat(UInt8['l', 0, 0, 0, 0], zeros(UInt8, 4), cstr(req), i32(1), i32(0), i32(64))); flush(s)
     take!(4)                                       # the client version
@@ -445,7 +459,7 @@ check(e isa SW.SmartWireError && occursin("inserted 99 rows, but 1 were sent", e
 f4 = fake(mode=:bad_tag); c4 = conn(f4)
 f4.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER")], [])
 e = threw(() -> SW.load_rows(c4, "ICX_M", [(1,)]))
-check(e isa SW.SmartWireError && occursin("gave the command tag \"COPY 1\"", e.msg) && "ROLLBACK" in f4.seen &&
+check(e isa SW.SmartWireError && occursin("gave no row count", e.msg) && "ROLLBACK" in f4.seen &&
       isempty(f4.tables[("ADMIN", "ICX_M")].rows), "4: a tag that is not INSERT fails and rolls back: $(emsg(e))")
 
 # ---- 5. the file guard: only the load's own file, no unload, logs only in the work dir ---------
@@ -472,15 +486,24 @@ check(e isa SW.SmartWireError && occursin("did not read the client file", e.msg)
       "5: a count from a file the server never read fails the load: $(emsg(e))")
 check(no_new_dirs(), "5: no work directory is left after the refusals")
 
-# ---- 6. the caller's transaction: never commit; a created table is dropped on failure ----------
+# ---- 6. the caller's transaction: never commit; a failed load marks it failed ----------------------
 SW.query(c7, "BEGIN")
 n0 = length(f7.seen)
-e = threw(() -> SW.load_rows(c7, "ICX_G", [(1,)]; columns=["id"]))
+l6 = Test.TestLogger(min_level=Base.CoreLogging.Warn)
+e = Base.CoreLogging.with_logger(l6) do
+    threw(() -> SW.load_rows(c7, "ICX_G", [(1,)]; columns=["id"]))
+end
 seen6 = f7.seen[n0+1:end]
 check(e isa SW.SmartWireError && occursin("send ROLLBACK", e.msg), "6: the error in the caller's transaction names ROLLBACK: $(emsg(e))")
-check(!("COMMIT" in seen6) && !("BEGIN" in seen6) && any(x -> startswith(x, "DROP TABLE"), seen6), "6: no BEGIN, no COMMIT, and the created table is dropped: $seen6")
-check(c7.in_tx && !c7.tx_failed, "6: the caller's transaction stays open")
+check(!("COMMIT" in seen6) && !("BEGIN" in seen6), "6: no BEGIN and no COMMIT: $seen6")
+# FAILED LOAD IN CALLER TX: the INSERT went out, so the transaction is failed.
+check(c7.in_tx && c7.tx_failed, "6: the caller's transaction is marked failed after the failed load")
+n1 = length(f7.seen)
+e = threw(() -> SW.query(c7, "COMMIT"))
+check(e isa SW.SmartWireError && !("COMMIT" in f7.seen[n1+1:end]), "6: COMMIT then throws and is not sent: $(emsg(e))")
 SW.query(c7, "ROLLBACK")
+check(!c7.in_tx && !c7.tx_failed && !haskey(f7.tables, ("ADMIN", "ICX_G")) && is42(c7),
+      "6: ROLLBACK works and removes the created table")
 f8 = fake(); c8 = conn(f8)
 SW.query(c8, "BEGIN")
 n0 = length(f8.seen)
@@ -576,6 +599,11 @@ e = threw(() -> SW.load_rows(c9, "icx_r", [(1.0e-7, 1.0e-4), (NaN32, 2.5)]))
 check(e isa SW.SmartWireError && e.bad_rows !== nothing && length(e.bad_rows) == 1 && e.bad_rows[1].column == "F",
       "8: NaN is left to the server, which refuses it as a bad row: $(emsg(e))")
 check(occursin("0.0001", String(copy(f9.bytes))) && !occursin("1.0e-4", String(copy(f9.bytes))), "8: a float into NUMERIC goes positional")
+n0 = length(f9.seen)
+e = threw(() -> SW.load_rows(c9, "icx_tn", [(Time(1, 2, 3),), (Time(1, 2, 3, 0, 0, 5),)]; columns=["t"]))
+check(e isa SW.SmartWireError && occursin("row 2", e.msg) && occursin("nanoseconds", e.msg) &&
+      !any(x -> startswith(x, "CREATE") || startswith(x, "INSERT"), f9.seen[n0+1:end]),
+      "8: a Time with nanoseconds is refused on the client and names the row; nothing is sent: $(emsg(e))")
 
 # ---- 9. load_csv: header, every row, quoted line breaks, the line map ----------------------------
 dir = mktempdir()
@@ -599,15 +627,24 @@ check(e isa SW.SmartWireError && e.bad_rows !== nothing && length(e.bad_rows) ==
 m = SW.CsvLineMap(); for l in 2:100_001 SW.add_line!(m, l) end
 check(length(m.records) == 1 && SW.line_of(m, 100_000) == 100_001, "9: the line map keeps one entry for 100000 plain records (SPARSE CSV LINE MAP)")
 n0 = length(fc.seen)
-for (what, text, frag) in [("header a,a", "a,a\n1,2\n", "same name"), ("header a,A", "a,A\n1,2\n", "same name"),
-                           ("dotted header", "a.b\n1\n", "'.'"), ("empty header name", "a,\n1,2\n", "empty name"),
+for (what, text, frag) in [("header a,a", "qq,qq\n1,2\n", "CSV header columns 1 and 2 are the same name"),
+                           ("header a,A", "qq,QQ\n1,2\n", "CSV header columns 1 and 2 are the same name"),
+                           ("dotted header", "qq.zz\n1\n", "the CSV header name in column 1: a plain name must not hold '.'"),
+                           ("quote in a header name", "id,q\"z\n1,2\n", "the CSV header name in column 2: a plain name must not hold a double quote"),
+                           ("empty header name", "a,\n1,2\n", "empty name in column 2"),
                            ("short record", "a,b\n1\n", "line 2 has 1 fields"),
                            ("text after a closing quote", "a\n\"x\"y\n", "follows a closing quote"),
                            ("no closing quote", "a\n\"x\n", "no closing quote")]
     p = joinpath(dir, "bad.csv"); write(p, text)
     local e = threw(() -> SW.load_csv(cc, "icx_bad", p))
     check(e isa ArgumentError && occursin(frag, e.msg), "9: $what is refused: $(emsg(e))")
+    # A CSV header name is file content: the message names its position only.
+    e isa ArgumentError && check(!occursin("qq", lowercase(e.msg)) && !occursin("zz", e.msg), "9: $what: no header text in the message")
 end
+p = joinpath(dir, "nocol.csv"); write(p, "id,qqx\n1,2\n")
+e = threw(() -> SW.load_csv(cc, "icx_csv2", p))
+check(e isa ArgumentError && occursin("has no column for the CSV header column 2", e.msg) && !occursin("QQX", uppercase(e.msg)),
+      "9: a header name with no table column is named by its position: $(emsg(e))")
 check(!any(x -> startswith(x, "CREATE") || startswith(x, "INSERT"), fc.seen[n0+1:end]), "9: the CSV refusals send no CREATE or INSERT")
 p = joinpath(dir, "latin.csv"); write(p, UInt8[0x61, 0x0a, 0xe9, 0x0a])
 e = threw(() -> SW.load_csv(cc, "icx_bad", p))
@@ -649,6 +686,28 @@ wait(watch)
 check(res isa InterruptException, "10: the interrupt reaches the caller: $res")
 check(!cd.closed && "cancel" in fd.events && is42(cd), "10: the drain reads 'x' and 'e' on to 'Z' and keeps the connection (PARSER ABORT)")
 check(no_new_dirs() && "ROLLBACK" in fd.seen, "10: the work directory is removed after the drain; the load rolled back")
+# A file request ('l') that comes only after the cancel: the drain answers
+# with the 12-byte EXTAB_ERROR frame and sends no byte of the file.
+fl = fake(mode=:late_l); cl = conn(fl)
+fl.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER")], [])
+task = current_task()
+watch = @async begin
+    t0 = time()
+    while !("waiting" in fl.events) && time() - t0 < 10
+        sleep(0.01)
+    end
+    sleep(0.3)
+    istaskdone(task) || schedule(task, InterruptException(); error=true)
+end
+e = within(30, "10: the late file request") do
+    try SW.load_rows(cl, "ICX_M", [(1,), (2,)]) catch err; err end
+end
+wait(watch)
+late = filter(x -> startswith(x, "late-l "), fl.events)
+check(e isa InterruptException && "cancel" in fl.events, "10: an interrupt during the load: the cancel goes out: $e")
+check(length(late) == 1 && late[1] == "late-l " * bytes2hex(SW.EXT_LOAD_ERROR_FRAME) && fl.blocks == 0,
+      "10: the drain answers the late 'l' with the error frame and sends no data: $late")
+check(!cl.closed && is42(cl) && no_new_dirs(), "10: the connection works and no work directory is left")
 
 # ---- 11. TRANSACTION GUARD: the driver's own ROLLBACK passes the guard -----------------------------
 fg = fake(); cg = conn(fg)
@@ -681,6 +740,10 @@ finally
 end
 
 # ---- 13. Windows path rules (no \\?\ in SQL, containment on the normal form) ---------------------
+# File identity: an inode of 0 (no identity on some Windows file systems) is never the same file.
+fid(dev, ino) = (device=dev, inode=ino)
+check(SW.same_file(fid(1, 5), fid(1, 5)) && !SW.same_file(fid(1, 5), fid(1, 6)) && !SW.same_file(fid(1, 5), fid(2, 5)) &&
+      !SW.same_file(fid(1, 0), fid(1, 0)) && !SW.same_file(fid(1, 0), fid(1, 5)), "13: same_file: inode 0 is never the same file")
 check(SW.no_verbatim("\\\\?\\C:\\Users\\a") == "C:\\Users\\a" && SW.no_verbatim("\\\\?\\UNC\\srv\\share\\x") == "\\\\srv\\share\\x" &&
       SW.no_verbatim("/tmp/x") == "/tmp/x", "13: the \\\\?\\ prefix goes")
 check(SW.path_inside("/a/b/c", "/a/b") && !SW.path_inside("/a/bc", "/a/b") && !SW.path_inside("/a/b", "/a/b") &&
@@ -696,8 +759,18 @@ for (what, from, to) in [("csv_rules key", "\"strip_bom\": true,", "\"strip_bom\
                          ("csv encoding", "\"encoding\": \"utf-8\",\n    \"strip_bom\"", "\"encoding\": \"latin1\",\n    \"strip_bom\""),
                          ("column encoding", "\"encoding\": \"ascii\"", "\"encoding\": \"ebcdic\""),
                          ("float form", "\"form\": \"shortest\"", "\"form\": \"engineering\""),
-                         ("escape key", "\"null_marker\": \"\\\\N\",", "\"null_marker\": \"\\\\N\", \"quote\": \"x\",")]
-    occursin(from, src) || (check(false, "14: the test text for $what is in the file"); continue)
+                         ("escape key", "\"null_marker\": \"\\\\N\",", "\"null_marker\": \"\\\\N\", \"quote\": \"x\","),
+                         # RULE KEYS DETAIL (review of PR #1123): one bad copy for each check.
+                         ("type limit stat", "\"stat\": \"min_value\", \"min\": -9223372036854775808",
+                                             "\"stat\": \"min_valu\", \"min\": -9223372036854775808"),
+                         ("type limit key", "\"stat\": \"min_value\", \"min\": -9223372036854775808",
+                                            "\"stat\": \"min_value\", \"min\": -9223372036854775808, \"step\": 1"),
+                         ("template placeholder", "\"template\": \"NUMERIC({precision},0)\"",
+                                                  "\"template\": \"NUMERIC({precison},0)\""),
+                         ("option placeholder", "\"value\": \"{logdir}\"", "\"value\": \"{log_dir}\""),
+                         ("ignore_case value", "\"ignore_case\": true", "\"ignore_case\": \"yes\""),
+                         ("two-character escape", "\"escape\": \"\\\\\"", "\"escape\": \"\\\\\\\\\"")]
+    occursin(from, src) && count(from, src) == 1 || (check(false, "14: the test text for $what is in the file once"); continue)
     local e = threw(() -> SW.parse_load_document(replace(src, from => to; count=1)))
     check(e isa SW.SmartWireError && occursin("does not implement", e.msg), "14: an unknown $what is refused: $(emsg(e))")
 end
@@ -709,6 +782,12 @@ off = replace(src, "{\"rule_order\": 1000, \"is_active\": true, \"format_type_pa
 check(off != src, "14: the test text for the inactive row is in the file")
 e = threw(() -> SW.parse_load_document(off))
 check(e === nothing, "14: an inactive row with an unknown encoding is accepted: $(emsg(e))")
+refusal_on = "\"is_active\": true, \"status\": \"enabled\", \"min_nps\": \"7.2\", \"max_nps\": null, \"format_type_pattern\": \"^REAL\""
+check(count(refusal_on, src) == 1 && count("\"ignore_case\": true", src) == 1, "14: the test text for the inactive value refusal is in the file once")
+off2 = replace(replace(src, refusal_on => replace(refusal_on, "\"is_active\": true" => "\"is_active\": false"); count=1),
+               "\"ignore_case\": true" => "\"ignore_case\": \"yes\""; count=1)
+e = threw(() -> SW.parse_load_document(off2))
+check(e === nothing, "14: an inactive value refusal with a bad ignore_case is not checked: $(emsg(e))")
 # csv_rules.strip_bom is honoured for both values.
 function first_field(strip)
     rules = copy(SW.LOAD_DOC[]["csv_rules"]); rules["strip_bom"] = strip
