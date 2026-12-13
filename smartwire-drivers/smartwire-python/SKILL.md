@@ -237,11 +237,16 @@ README.md, "Catalog API and DDL reconstruction", has the full list.
   `synonyms()`, `sequences()`, `table_sizes()`, `sessions()`,
   `running_queries()`, `query_history()`, `users()`, `groups()`,
   `group_members()`, `functions()`, `aggregates()`, `objects()`,
-  `external_table()`.
+  `plain_views()`, `external_table()`.
 - DDL of one object: `ddl_statements(conn, kind, name, schema)` with `kind`
   `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`.
 - DDL of one schema: `export_ddl(conn, schema, database=None, objects=None)`
-  gives the statements in the order to run them.
+  gives the statements in the order to run them. It exports six kinds:
+  sequences, tables, external tables, views, procedures and synonyms. It
+  does not export functions, aggregates, libraries or materialized views.
+- A schema that does not exist (or a name in the wrong case, for example
+  "admin" for ADMIN) raises `ObjectNotFoundError`. `objects` must be a
+  non-empty list of kinds; a plain string raises `CatalogError`.
 - A failed read raises. A refused or missing object raises an error that
   names it. No call returns an empty or partial answer for a failure.
 - A user without ADMIN sees only some rows of the session, user, group and

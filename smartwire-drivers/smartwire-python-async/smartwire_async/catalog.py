@@ -762,6 +762,13 @@ def _format(template, lookup, composed=(), ends_statement=False):
     def sub(m):
         name = m.group(1)
         value = lookup(name)
+        if value is None and m.group(2) is not None:
+            # A NULL must never become a quoted name or an empty literal in
+            # DDL. A rule that can meet a NULL uses if_set and leaves the
+            # clause out.
+            raise CatalogError("DDL field %r is NULL and cannot be %s" % (
+                name, "an identifier" if m.group(2) == "ident"
+                else "a literal"))
         if m.group(2) == "ident":
             return quote_identifier(value)
         if m.group(2) == "literal":
