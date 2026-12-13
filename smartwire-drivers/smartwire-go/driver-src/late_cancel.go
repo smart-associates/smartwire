@@ -214,7 +214,7 @@ func (cn *conn) cancelNowOrWait() (run bool, wake chan struct{}) {
 func (cn *conn) claimCancel() (gen uint64, ok bool) {
 	cn.cancelMu.Lock()
 	defer cn.cancelMu.Unlock()
-	if !cn.stmtRunning.Load() || cn.cancelSent {
+	if !cn.stmtRunning.Load() || cn.cancelSent || cn.rollingBack.Load() {
 		return 0, false
 	}
 	cn.cancelSent = true

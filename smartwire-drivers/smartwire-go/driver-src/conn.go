@@ -1370,7 +1370,10 @@ func (cn *conn) Commit() (err error) {
 
 func (cn *conn) Rollback() (err error) {
 	defer cn.closeTxn()
-	return cn.rollback()
+	// The cancel watcher never cancels this ROLLBACK (rollingBack), so a
+	// deadline is the only bound: a server that never answers must not hang
+	// the caller for ever. On expiry rollback marks the connection bad.
+	return cn.rollbackWithin(cancelDrainTimeout)
 }
 
 // rollback sends ROLLBACK. Commit of a failed transaction uses it too, so
