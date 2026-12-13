@@ -205,6 +205,13 @@ struct smartwire_conn {
     int ext_load_failed;
     char ext_load_local[512];
     char ext_load_srv[256];
+    /* (B2) The load guard (smartwire_load_guard_begin). While guard_file is
+     * set, the server may read only that one file (same device and inode),
+     * may not unload, and its log files go only into guard_dir. */
+    char *guard_file, *guard_dir;
+    dev_t guard_dev;
+    ino_t guard_ino;
+    int guard_served;          /* the server read the guard file to its end */
     /* (#29) Set when the server ended the session after our load ERROR
      * frame; every later call fails at once instead of hanging or reading
      * a dead socket. */
@@ -216,6 +223,7 @@ struct smartwire_conn {
      * tag "*ABORT STATE*" and no error, and COMMIT with the tag "COMMIT" while
      * it rolls back. Only the client can know that the transaction failed. */
     int in_tx;
+    int in_tx_block;   /* (B1) inside smartwire_transaction(): the caller may not end the transaction */
     int tx_failed;
 
     /* (#153) One result per statement of the last call, in order. A multi-
@@ -304,6 +312,10 @@ struct smartwire_conn {
      * by the first catalog call; nps_nver = 0 means not read yet. */
     int nps_ver[8];
     int nps_nver;
+    /* The identifier_case of the server ("UPPERCASE" on NPS), read once by
+     * the first named catalog call that gets a plain name; "" = not read
+     * yet. A plain name folds with it (CATALOG-AND-LOAD.md section 5.1). */
+    char ident_case[24];
 };
 #define SW_MAX_NOTICES 100
 
@@ -344,6 +356,10 @@ typedef struct {
      * that comes next ends the late answer, not the answer of this
      * statement. */
     int late_first, seen_msg, late_skip_z;
+    /* (B2) An 'x' parser abort was read. The server ends the statement
+     * itself ('e', 'E', 'Z'): the reader goes on to 'Z' and keeps the
+     * connection; no cancel goes out for it. */
+    int parser_abort;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -2866,7 +2882,14 @@ static FILE *ext_unload_init(smartwire_conn *c)
     path[fn_len] = 0;                                   /* NUL may be counted in len */
     clean_path(path);
     FILE *f;
-    if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
+    if (c->guard_file) {
+        /* (B2) A load never unloads: refuse, discard the bytes. */
+        nz_set_err(c, "load guard: the server asked to write a data file during "
+                      "a load; nothing was written");
+        ext_refuse(c);
+        f = fopen("/dev/null", "ab");
+        if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
+    } else if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
         /* Refused. Keep speaking the protocol -- ack and stream as usual -- but
          * send the bytes to /dev/null so nothing lands outside the allowlist.
          * The statement fails at 'Z'. POSIX-only, like the rest of this file. */
@@ -3010,6 +3033,45 @@ static int ext_read_cname(smartwire_conn *c, nz_buf *name, const char *what)
     }
 }
 
+/* (B2) The server asks for a file while the answer is being drained (after a
+ * cancel or an error). Read the whole request and answer with the ERROR frame,
+ * so the server ends the statement and the drain reads on to 'Z'. No file is
+ * opened. Returns 0, or -1 on an I/O error. */
+static int ext_late_file_request(smartwire_conn *c)
+{
+    unsigned char pad[4];
+    if (read_n(c, pad, 4)) return -1;
+    nz_buf name = {0};
+    if (ext_read_cname(c, &name, "load file")) { free(name.p); return -1; }
+    free(name.p);
+    if (read_n(c, pad, 4)) return -1;                   /* host version */
+    unsigned char one[4]; put_i32(one, 1);
+    if (raw_write(c, one, 4)) return -1;
+    if (read_n(c, pad, 4)) return -1;                   /* format */
+    if (read_n(c, pad, 4)) return -1;                   /* block size */
+    return raw_write(c, EXT_ERROR_FRAME, sizeof EXT_ERROR_FRAME);
+}
+
+/* (B2) Open the file that the server names while the load guard is set. The
+ * name must lead to the guard file itself: it is opened with no symlink
+ * follow and compared by device and inode. Any other file is refused with
+ * a fixed text that holds no path. Returns the stream or NULL (c->err set). */
+static FILE *ext_guard_open(smartwire_conn *c, const char *name)
+{
+    int fd = open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != c->guard_dev || st.st_ino != c->guard_ino) {
+        if (fd >= 0) close(fd);
+        nz_set_err(c, "load guard: the server asked for a file that is not the "
+                      "file of this load; nothing was served");
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); nz_set_err(c, "load guard: cannot read the load file"); }
+    return f;
+}
+
 static int ext_load_file(smartwire_conn *c)
 {
     unsigned char pad[4];
@@ -3022,6 +3084,41 @@ static int ext_load_file(smartwire_conn *c)
     if (read_n(c, pad, 4)) { free(name.p); return -1; } /* format (unused) */
     int32_t block;
     if (read_i32(c, &block)) { free(name.p); return -1; }
+    if (c->guard_file) {
+        /* (B2) A load with a guard: only the load's own file may go out. */
+        FILE *gf = ext_guard_open(c, name.p ? name.p : "");
+        free(name.p);
+        if (!gf) return ext_load_error(c);
+        /* The server must get the ERROR frame, or it waits for ever (#29). */
+        if (block <= 0 || block > (1 << 24)) { fclose(gf); nz_set_err(c, "load: bad block size %d", block); return ext_load_error(c); }
+        unsigned char *gb = malloc((size_t)block);
+        if (!gb) { fclose(gf); nz_set_err(c, "out of memory"); return ext_load_error(c); }
+        sw_set_ext_loading(c, 1);
+        for (;;) {
+            size_t got = fread(gb, 1, (size_t)block, gf);
+            if (got > 0) {
+                unsigned char hdr[8];
+                put_i32(hdr, EXTAB_DATA); put_i32(hdr + 4, (uint32_t)got);
+                if (raw_write(c, hdr, 8) || raw_write(c, gb, got)) {
+                    sw_set_ext_loading(c, 0); free(gb); fclose(gf); return -1;
+                }
+            }
+            if (got < (size_t)block) {
+                if (ferror(gf)) {
+                    nz_set_err(c, "load: read error on the load file");
+                    sw_set_ext_loading(c, 0); free(gb); fclose(gf);
+                    return ext_load_error(c);
+                }
+                break;
+            }
+        }
+        free(gb); fclose(gf);
+        unsigned char gdone[4]; put_i32(gdone, EXTAB_DONE);
+        int grc = raw_write(c, gdone, 4);
+        sw_set_ext_loading(c, 0);
+        if (grc == 0) c->guard_served = 1;
+        return grc;
+    }
     if (ext_path_allowed(c, name.p ? name.p : "") != 0) {   /* GH #5 */
         /* Refused. Answer with the 12-byte EXTAB error frame, never DONE: DONE reads as
          * an empty file and an autocommit load would commit 0 rows. The frame
@@ -3151,7 +3248,38 @@ static int ext_receive_log(smartwire_conn *c)
                        : type == 3 ? ".nzstats" : ".log";
     char path[PATH_MAX + 64];
     FILE *f = NULL;
-    if (c->local_data_dir) {
+    if (c->guard_file) {
+        /* (B2) A load with a guard: the log goes into the load's own work
+         * directory, with mode 0600, exclusive, no link followed. A log
+         * that cannot be written is skipped with a warning; a log problem
+         * never fails the load (#513, #516). */
+        const char *base = name.p ? name.p : "";
+        const char *sl = strrchr(base, '/');
+        if (sl) base = sl + 1;
+        char why[256] = "";
+        for (int n = 1; n <= 100 && !f; n++) {
+            int w = n == 1 ? snprintf(path, sizeof path, "%s/%s%s", c->guard_dir, base, suffix)
+                           : snprintf(path, sizeof path, "%s/%s%s.%d", c->guard_dir, base, suffix, n);
+            if (!*base || w < 0 || w >= (int)sizeof path) {
+                snprintf(why, sizeof why, "the log file name is empty or too long");
+                break;
+            }
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                if (errno == EEXIST) continue;
+                snprintf(why, sizeof why, "%s", strerror(errno));
+                break;
+            }
+            if (!(f = fdopen(fd, "wb"))) { snprintf(why, sizeof why, "%s", strerror(errno)); close(fd); }
+        }
+        if (!f) {
+            char msg[384];
+            snprintf(msg, sizeof msg, "load log file skipped: %s", why[0] ? why : "too many log files");
+            notice_add(c, msg);
+            fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+        }
+        free(dir); free(name.p);
+    } else if (c->local_data_dir) {
         /* #516: the server names its own log directory (default /tmp), which
          * is never inside local_data_dir. Refusing it failed a load that the
          * server had already committed, and a caller that retried loaded the
@@ -3223,13 +3351,56 @@ static int ext_receive_log(smartwire_conn *c)
         int32_t n;
         if (read_i32(c, &n)) { if (f) fclose(f); return -1; }
         if (n == 0) break;                              /* zero length = end */
-        unsigned char *blk = malloc((size_t)n);
-        if (!blk || read_n(c, blk, (size_t)n)) { free(blk); if (f) fclose(f); return -1; }
-        if (f) fwrite(blk, 1, (size_t)n, f);
-        free(blk);
+        /* The block length is the server's word: cap it, and read through
+         * one fixed buffer, never a malloc of that length. */
+        if (n < 0 || n > (1 << 24)) {
+            if (f) fclose(f);
+            nz_set_err(c, "external table: bad log block length %d", n);
+            return -1;
+        }
+        unsigned char blk[4096];
+        for (int left = n; left > 0; ) {
+            int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+            if (read_n(c, blk, (size_t)take)) { if (f) fclose(f); return -1; }
+            if (f) fwrite(blk, 1, (size_t)take, f);
+            left -= take;
+        }
     }
     if (f) fclose(f);
     return 0;                  /* refusal reported at 'Z', not here */
+}
+
+/* (B2) Read one 'e' log message of the server and throw it away: nothing is
+ * opened, nothing is written. The drain after a cancel or an error uses it,
+ * because a log that the server names there (any directory) must never be
+ * written. Same layout and caps as ext_receive_log. Returns 0, or -1. */
+static int ext_skip_log(smartwire_conn *c)
+{
+    int32_t dl;
+    if (read_i32(c, &dl)) return -1;
+    if (dl < 0 || dl > 65536) { nz_set_err(c, "external table: bad log-dir length %d", dl); return -1; }
+    unsigned char blk[4096];
+    for (int left = dl; left > 0; ) {
+        int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+        if (read_n(c, blk, (size_t)take)) return -1;
+        left -= take;
+    }
+    nz_buf name = {0};
+    if (ext_read_cname(c, &name, "log file")) { free(name.p); return -1; }
+    free(name.p);
+    int32_t type;
+    if (read_i32(c, &type)) return -1;
+    for (;;) {
+        int32_t n;
+        if (read_i32(c, &n)) return -1;
+        if (n == 0) return 0;
+        if (n < 0 || n > (1 << 24)) { nz_set_err(c, "external table: bad log block length %d", n); return -1; }
+        for (int left = n; left > 0; ) {
+            int take = left < (int)sizeof blk ? left : (int)sizeof blk;
+            if (read_n(c, blk, (size_t)take)) return -1;
+            left -= take;
+        }
+    }
 }
 
 /* ---- query channel ------------------------------------------------------------ */
@@ -3436,6 +3607,23 @@ static int sw_recover(smartwire_conn *c)
         if (r < 0) break;
         unsigned char marker[4];
         if (read_n(c, marker, 4)) break;
+        /* (B2) The frames of a load that the server may still send: 'x' parser
+         * abort, 'e' log file (read and thrown away, never written), 'l' a late
+         * file request (answered with the ERROR frame). Read each to its
+         * end: a close in the middle of an answer restarts NPS 7.2 (#188). */
+        if (r == 'x') {
+            unsigned char sk[4];
+            if (read_n(c, sk, 4)) break;
+            continue;
+        }
+        if (r == 'e') {
+            if (ext_skip_log(c)) break;
+            continue;
+        }
+        if (r == 'l') {
+            if (ext_late_file_request(c)) break;
+            continue;
+        }
         if (!sw_is_framed_type(r)) {
             nz_set_err(c, "unexpected message type 0x%02x while draining", r);
             break;
@@ -3502,6 +3690,24 @@ static int results_push(smartwire_conn *c, smartwire_result *r)
     return 0;
 }
 
+/* NPS block comments NEST (proven live 2026-12-13 on 7.2 and 11.2): the first
+ * comment end does not close a comment that holds another comment. A scanner that stops at the first
+ * end reads the rest of the comment as SQL, and a bound value or a keyword
+ * check then differs from what the server runs. s points at the opening
+ * slash-star. Returns the pointer after the matching end, or NULL when the
+ * comment has no end. */
+static const char *sw_block_comment_end(const char *s)
+{
+    int depth = 0;
+    do {
+        if (!*s) return NULL;
+        if (s[0] == '/' && s[1] == '*') { s += 2; depth++; }
+        else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
+        else s++;
+    } while (depth > 0);
+    return s;
+}
+
 /* (#153) The first keyword of the SQL text, after blanks, ';', -- comments and
  * slash-star comments, matched without regard to case. Used only to let
  * ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
@@ -3512,11 +3718,15 @@ static int sw_first_keyword_is(const char *s, const char *kw)
         /* ';' too: "; ROLLBACK" is an empty statement and then ROLLBACK. */
         while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v' ||
                *s == ';') s++;
-        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n') s++; continue; }
+        /* NPS ends a "--" comment at the first CR or LF (proven live on 7.2
+         * and 11.2: "SELECT 1 AS a --x<CR>, 2 AS b" gives two columns). A
+         * scanner that waits for LF only reads text as a comment that the
+         * server reads as SQL. */
+        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n' && *s != '\r') s++; continue; }
         if (s[0] == '/' && s[1] == '*') {
-            const char *e = strstr(s + 2, "*/");
+            const char *e = sw_block_comment_end(s);
             if (!e) return 0;
-            s = e + 2;
+            s = e;
             continue;
         }
         break;
@@ -3979,6 +4189,13 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 load_failed_now = rd->have_err = 1;
                 if (c->in_tx) c->tx_failed = 1;
             }
+            /* (B2) An 'x' with no 'E': the statement was stopped and must not
+             * read as success. */
+            if (rd->parser_abort && !rd->have_err) {
+                nz_set_err(c, "external table: cancelled by server (parser abort)");
+                rd->have_err = 1;
+                if (c->in_tx) c->tx_failed = 1;
+            }
             /* (#816) The row set of a stream stays with the stream. */
             if (rd->res && rd->res == rd->sres) rd->res = NULL;
             /* A statement with rows but no tag still counts (not seen live). */
@@ -3995,7 +4212,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
              * the statement's failure. */
             if (c->ext_refused) {
                 c->ext_refused = 0;
-                if (load_failed_now) {
+                if (load_failed_now || rd->parser_abort) {
                     char ref[256];
                     snprintf(ref, sizeof ref, "%.250s", c->ext_refused_err);
                     sw_err_append(c, "; also: %s", ref);
@@ -4533,9 +4750,14 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             /* (#292) The answer to our load ERROR frame is 'x', 'e', 'E',
              * 'Z': read on, the session stays open. */
             if (c->ext_load_failed) continue;
-            nz_set_err(c, "external table: cancelled by server (parser abort)");
-            rd->at_boundary = 1;           /* (#264) the abort was read whole */
-            goto fail;
+            /* (B2) The server ends the statement itself: 'e' (logs), 'E' (the
+             * reason), 'Z'. Read on to 'Z', keep the server's error and the
+             * connection. No cancel: a cancel after the end of the answer
+             * would hit the next statement (#1065). A silent server still
+             * gets the drain deadline (cancel at half, close at the end). */
+            rd->parser_abort = 1;
+            if (c->q && !c->q->drain_at) c->q->drain_at = sw_now_ms() + sw_drain_ms;
+            continue;
         } else if (r == 'e') {
             if (ext_receive_log(c)) goto fail;
         } else if (sw_is_framed_type(r)) {
@@ -4602,8 +4824,8 @@ static size_t sw_skip_blank(const char *q, size_t i, size_t n)
 {
     while (i < n) {
         if (isspace((unsigned char)q[i]) || q[i] == ';') i++;
-        else if (q[i] == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
-        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else if (q[i] == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
+        else if (q[i] == '/' && q[i + 1] == '*') { const char *e = sw_block_comment_end(q + i); i = e ? (size_t)(e - q) : n; }
         else break;
     }
     return i;
@@ -4621,24 +4843,41 @@ static size_t sw_word(const char *q, size_t i, size_t n, char *w, size_t wl)
     return i;
 }
 
-/* 1 when a statement of q is SET [SESSION | LOCAL] DATESTYLE. Statements
- * split at a ';' outside literals, quoted identifiers and comments. */
-static int sw_sets_datestyle(const char *q)
+/* The parameter name after SET: a plain word, or a double-quoted name read by
+ * its content ("" is one quote). NPS accepts SET "DATESTYLE" and SET
+ * "datestyle" (live, 7.2 and 11.2), so the guard reads the content, not the
+ * spelling. w is upper case. */
+static size_t sw_word_q(const char *q, size_t i, size_t n, char *w, size_t wl)
+{
+    i = sw_skip_blank(q, i, n);
+    if (i < n && q[i] == '"') {
+        size_t k = 0;
+        i++;
+        while (i < n) {
+            if (q[i] == '"') { if (i + 1 < n && q[i + 1] == '"') { i++; } else { i++; break; } }
+            if (k + 1 < wl) w[k++] = (char)toupper((unsigned char)q[i]);
+            i++;
+        }
+        w[k] = 0;
+        return i;
+    }
+    return sw_word(q, i, n, w, wl);
+}
+
+/* Runs test(q, i, n) at the start of each statement of q. Statements split
+ * at a ';' outside literals, quoted identifiers and comments. Returns 1 when
+ * test returns 1 for a statement. */
+typedef int (*sw_stmt_test)(const char *q, size_t i, size_t n);
+static int sw_any_statement(const char *q, sw_stmt_test test)
 {
     size_t n = strlen(q), i = 0;
     int start = 1;
-    char w[16];
     while (i < n) {
         if (start) {
             i = sw_skip_blank(q, i, n);
             if (i >= n) return 0;
             start = 0;
-            size_t j = sw_word(q, i, n, w, sizeof w);
-            if (strcmp(w, "SET") == 0) {
-                j = sw_word(q, j, n, w, sizeof w);
-                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word(q, j, n, w, sizeof w);
-                if (strcmp(w, "DATESTYLE") == 0) return 1;
-            }
+            if (test(q, i, n)) return 1;
         }
         char ch = q[i];
         if (ch == '\'' || ch == '"') {
@@ -4649,12 +4888,36 @@ static int sw_sets_datestyle(const char *q)
             }
             i = j + 1;
         } else if (ch == ';') { start = 1; i++; }
-        else if (ch == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
-        else if (ch == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
+        else if (ch == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
+        else if (ch == '/' && q[i + 1] == '*') { const char *e = sw_block_comment_end(q + i); i = e ? (size_t)(e - q) : n; }
         else i++;
     }
     return 0;
 }
+
+/* The statement at q[i] is SET [SESSION | LOCAL] DATESTYLE. */
+static int sw_test_datestyle(const char *q, size_t i, size_t n)
+{
+    char w[16];
+    size_t j = sw_word(q, i, n, w, sizeof w);
+    if (strcmp(w, "SET") == 0) {
+        j = sw_word_q(q, j, n, w, sizeof w);
+        if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word_q(q, j, n, w, sizeof w);
+        if (strcmp(w, "DATESTYLE") == 0) return 1;
+    }
+    return 0;
+}
+static int sw_sets_datestyle(const char *q) { return sw_any_statement(q, sw_test_datestyle); }
+
+/* The statement at q[i] ends the transaction: COMMIT, END, ROLLBACK, ABORT. */
+static int sw_test_tx_end(const char *q, size_t i, size_t n)
+{
+    char w[16];
+    sw_word(q, i, n, w, sizeof w);
+    return strcmp(w, "COMMIT") == 0 || strcmp(w, "END") == 0 ||
+           strcmp(w, "ROLLBACK") == 0 || strcmp(w, "ABORT") == 0;
+}
+static int sw_ends_transaction(const char *q) { return sw_any_statement(q, sw_test_tx_end); }
 
 #define SW_STREAM_BUSY "a stream is open on this connection: read it to the end " \
                        "or call smartwire_stream_close() first; nothing was sent"
@@ -4670,6 +4933,14 @@ static int sw_begin_call(smartwire_conn *c, const char *sql)
     results_clear(c);
     notices_clear(c);
     if (!sql) { nz_set_err(c, "SQL text is NULL: nothing was sent"); return -1; }
+    /* (B1) Inside smartwire_transaction() only the library ends the transaction.
+     * A COMMIT or ROLLBACK of the caller would end it under the block, and
+     * the block would then report a commit that never happened. */
+    if (c->in_tx_block && sw_ends_transaction(sql)) {
+        nz_set_err(c, "the transaction of smartwire_transaction() ends only when the block "
+                      "returns: COMMIT, ROLLBACK, END and ABORT are refused inside it; nothing was sent");
+        return -1;
+    }
     if (sql != SW_ISO_DATESTYLE && sw_sets_datestyle(sql)) {
         nz_set_err(c, "SET DATESTYLE is refused: the library reads DATE and TIMESTAMP text in "
                    "the ISO style only, and another DateStyle makes it decode dates wrongly "
@@ -4845,6 +5116,90 @@ static int sw_tx_call(smartwire_conn *c, const char *sql)
 int smartwire_begin(smartwire_conn *c) { return sw_tx_call(c, "BEGIN"); }
 int smartwire_commit(smartwire_conn *c) { return sw_tx_call(c, "COMMIT"); }
 int smartwire_rollback(smartwire_conn *c) { return sw_tx_call(c, "ROLLBACK"); }
+
+/* (CATALOG-AND-LOAD.md section 6) A transaction block. BEGIN, run fn, then
+ * COMMIT when fn returned 0 and the transaction is not failed; else ROLLBACK.
+ * BEGIN refuses an open transaction with 25001, so the block cannot nest and
+ * cannot start inside a transaction of the caller (NPS has no savepoints).
+ * While fn runs, in_tx_block makes sw_begin_call() refuse every statement that
+ * ends the transaction, so the commit that the block reports is its own. */
+int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg)
+{
+    if (!c) return -1;
+    if (!fn) { nz_set_err(c, "smartwire_transaction: the block function is NULL; nothing was sent"); return -1; }
+    if (c->in_tx_block) {
+        nz_set_err(c, "smartwire_transaction: nested block refused (SQLSTATE 25001); nothing was sent");
+        return -1;
+    }
+    if (smartwire_begin(c)) return -1;
+    c->in_tx_block = 1;
+    int frc = fn(c, arg);
+    c->in_tx_block = 0;
+    if (frc != 0) {
+        char why[256];
+        snprintf(why, sizeof why, "smartwire_transaction: the block returned %d, the transaction is rolled back", frc);
+        if (smartwire_rollback(c)) {
+            /* The block failed first; say that, and say that ROLLBACK failed too. */
+            fprintf(stderr, "smartwire WARNING: ROLLBACK after a failed transaction block failed: %s\n",
+                    smartwire_error(c));
+            nz_set_err(c, "%s; the ROLLBACK also failed", why);
+        } else nz_set_err(c, "%s", why);
+        return -1;
+    }
+    if (c->tx_failed) {
+        /* The block caught a statement error and went on. NPS rolls such a
+         * transaction back; a COMMIT of it would read as success. */
+        int had = smartwire_rollback(c);
+        nz_set_err(c, "smartwire_transaction: a statement of the block failed, the transaction is "
+                      "rolled back, not committed (SQLSTATE 40000)%s", had ? "; the ROLLBACK also failed" : "");
+        return -1;
+    }
+    return smartwire_commit(c);
+}
+
+/* (section 6) CALL name(?, ...) with bound values. The name goes into the SQL
+ * text, so it must be a name and nothing more: NAME or SCHEMA.NAME, each part
+ * a plain name or a double-quoted name ("" is one quote, no NUL). */
+static const char *sw_proc_part(const char *s)
+{
+    if (*s == '"') {
+        const char *p = s + 1;
+        int len = 0;
+        for (;;) {
+            if (!*p) return NULL;
+            if (*p == '"') { if (p[1] == '"') { p += 2; len++; continue; } break; }
+            p++; len++;
+        }
+        return len ? p + 1 : NULL;
+    }
+    if (!(isalpha((unsigned char)*s) || *s == '_')) return NULL;
+    while (isalnum((unsigned char)*s) || *s == '_' || *s == '$') s++;
+    return s;
+}
+
+smartwire_result *smartwire_callproc(smartwire_conn *c, const char *name, int nparams,
+                                     const char *const *params)
+{
+    if (!c) return NULL;
+    const char *e = name ? sw_proc_part(name) : NULL;
+    if (e && *e == '.') e = sw_proc_part(e + 1);
+    if (!e || *e || nparams < 0 || (nparams > 0 && !params)) {
+        nz_set_err(c, "smartwire_callproc: %s; nothing was sent",
+                   (!e || *e) ? "the procedure name is not NAME or SCHEMA.NAME (a quoted part may hold "
+                                "any character except NUL)"
+                              : "the parameter count or the parameter array is wrong");
+        return NULL;
+    }
+    size_t cap = strlen(name) + 8 + (size_t)nparams * 3 + 2;
+    char *sql = malloc(cap);
+    if (!sql) { nz_set_err(c, "out of memory"); return NULL; }
+    int k = snprintf(sql, cap, "CALL %s(", name);
+    for (int i = 0; i < nparams; i++) { if (i) sql[k++] = ','; sql[k++] = '?'; }
+    sql[k++] = ')'; sql[k] = 0;
+    smartwire_result *r = smartwire_query_params(c, sql, nparams, params);
+    free(sql);
+    return r;
+}
 
 /* ---- streams (#816) -------------------------------------------------------
  *
@@ -5063,22 +5418,11 @@ static int sw_scan_sql(smartwire_conn *c, const char *sql, sw_scan *sc)
                 s++;
             }
         } else if (s[0] == '-' && s[1] == '-') {
-            while (*s && *s != '\n') s++;
+            while (*s && *s != '\n' && *s != '\r') s++;     /* CR or LF ends it */
         } else if (s[0] == '/' && s[1] == '*') {
-            int depth = 0;
-            do {
-                if (!*s) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
-                if (s[0] == '/' && s[1] == '*') {
-                    if (depth > 0) {
-                        nz_set_err(c, "nested block comment in SQL text (refused: the server's nesting rule is not assumed)");
-                        sw_scan_free(sc);
-                        return -1;
-                    }
-                    s += 2; depth++;
-                }
-                else if (s[0] == '*' && s[1] == '/') { s += 2; depth--; }
-                else s++;
-            } while (depth > 0);
+            const char *e = sw_block_comment_end(s);
+            if (!e) { nz_set_err(c, "unterminated block comment in SQL text"); sw_scan_free(sc); return -1; }
+            s = e;
         } else if (*s == '?') {
             if (sc->n == sc->cap) {
                 int cap = sc->cap ? sc->cap * 2 : 8;
@@ -8895,6 +9239,8 @@ void smartwire_close(smartwire_conn *c)
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
     ext_unl_forget(c);
+    free(c->guard_file);
+    free(c->guard_dir);
     free(c->local_data_dir);
     free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
@@ -11738,6 +12084,18 @@ static int sw_ver_cmp(const int *ver, int nver, const char *bound)
     return 0;
 }
 
+/* A row of the catalog file is in use when it is active, has a rule_order
+ * and its version range holds ver (nver = 0 takes no range). */
+static int sw_row_applies(const sw_json *row, const int *ver, int nver)
+{
+    const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+    if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) return 0;
+    const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
+    if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) return 0;
+    if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) return 0;
+    return 1;
+}
+
 /* The first active row of rows[] whose field `kf` is `key` and whose version
  * range holds ver, in rule_order. nver = 0 takes no version range (only for
  * the version query itself). NULL with c->err when there is none. */
@@ -11752,11 +12110,8 @@ static const sw_json *sw_cq_pick(smartwire_conn *c, const sw_json *rows, const c
         const char *k = sw_cq_str(row, kf);
         if (!k || strcmp(k, key) != 0) continue;
         known = 1;
-        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
-        if (!act || act->t != SWJ_BOOL || !act->b || !ord || ord->t != SWJ_NUM) continue;
-        const char *lo = sw_cq_str(row, "min_nps"), *hi = sw_cq_str(row, "max_nps");
-        if (nver && lo && sw_ver_cmp(ver, nver, lo) < 0) continue;
-        if (nver && hi && sw_ver_cmp(ver, nver, hi) > 0) continue;
+        if (!sw_row_applies(row, ver, nver)) continue;
+        const sw_json *ord = swj_get(row, "rule_order");
         if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
     }
     if (!best) {
@@ -12057,6 +12412,184 @@ static int sw_cq_begin(smartwire_conn *c)
     return sw_begin_call(c, "catalog") ? -1 : 0;
 }
 
+/* ---- names (CATALOG-AND-LOAD.md section 5.1) ----
+ * A named catalog function reads a name the way an SQL statement reads it:
+ * a plain name folds to the case of the server, a name in double quotes
+ * keeps its case. The rows of the section identifier_folds hold the rule. */
+
+/* The fold ("upper" or "lower") of the first active row of identifier_folds
+ * for the identifier_case of the server. An unknown case is an error, never
+ * a guess. NULL with c->err on an error. */
+static const char *sw_fold_of(smartwire_conn *c, const sw_json *doc, const char *icase)
+{
+    const sw_json *rows = swj_get(swj_get(doc, "identifier_folds"), "rows");
+    const sw_json *best = NULL;
+    double best_order = 0;
+    for (int i = 0; rows && rows->t == SWJ_ARR && i < rows->n; i++) {
+        const sw_json *row = rows->items[i];
+        const char *k = sw_cq_str(row, "identifier_case");
+        const sw_json *act = swj_get(row, "is_active"), *ord = swj_get(row, "rule_order");
+        if (!k || strcmp(k, icase) != 0 || !act || act->t != SWJ_BOOL || !act->b ||
+            !ord || ord->t != SWJ_NUM) continue;
+        if (!best || ord->num < best_order) { best = row; best_order = ord->num; }
+    }
+    char shown[64];
+    sw_utf8_cut(shown, sizeof shown, icase);
+    if (!best) {
+        nz_set_err(c, "catalog: no active identifier_folds row for identifier_case \"%s\"; "
+                      "nothing was sent", shown);
+        return NULL;
+    }
+    const char *fold = sw_cq_str(best, "fold");
+    if (!fold || (strcmp(fold, "upper") != 0 && strcmp(fold, "lower") != 0)) {
+        nz_set_err(c, "catalog: the identifier_folds row \"%s\" has an unknown fold", shown);
+        return NULL;
+    }
+    return fold;
+}
+
+/* The fold of the server. The query identifier_case runs once for each
+ * connection. NULL with c->err on an error. */
+static const char *sw_ident_fold(smartwire_conn *c, const sw_json *doc)
+{
+    if (c->ident_case[0]) return sw_fold_of(c, doc, c->ident_case);
+    const char *qkey = sw_cq_str(swj_get(doc, "identifier_folds"), "query");
+    if (!qkey) {
+        nz_set_err(c, "catalog: the catalog file has no identifier_folds section");
+        return NULL;
+    }
+    smartwire_result *r = sw_cq_run(c, qkey, NULL);
+    if (!r) return NULL;
+    const char *v = smartwire_nrows(r) == 1 && smartwire_ncols(r) >= 1 ? smartwire_value(r, 0, 0) : NULL;
+    if (!v) {
+        int n = smartwire_nrows(r);
+        smartwire_result_free(r);
+        nz_set_err(c, "catalog: the server gave %d identifier_case rows with a value, not 1", n);
+        return NULL;
+    }
+    const char *fold = sw_fold_of(c, doc, v);       /* an unknown case is an error now */
+    if (fold) {
+        if (strlen(v) >= sizeof c->ident_case) {
+            nz_set_err(c, "catalog: the identifier_case of the server is too long");
+            fold = NULL;
+        } else {
+            memcpy(c->ident_case, v, strlen(v) + 1);
+        }
+    }
+    smartwire_result_free(r);
+    return fold;
+}
+
+/* One name or LIKE pattern as an SQL statement reads it. *out is a new
+ * string. A plain name folds. A name in double quotes keeps its case: the
+ * quotes go and "" is one quote; it needs no identifier_case. A name that
+ * starts with a double quote must end with one, with every quote inside
+ * doubled. Returns 0, or -1 with c->err. */
+static int sw_fold_name(smartwire_conn *c, const sw_json *doc, const char *text, char **out)
+{
+    size_t n = strlen(text);
+    if (text[0] == '"') {
+        int ok = n >= 2 && text[n - 1] == '"';
+        char *o = ok ? malloc(n) : NULL;
+        if (ok && !o) { nz_set_err(c, "out of memory"); return -1; }
+        size_t k = 0;
+        for (size_t i = 1; ok && i + 1 < n; i++) {
+            if (text[i] != '"') o[k++] = text[i];
+            else if (i + 2 < n && text[i + 1] == '"') { o[k++] = '"'; i++; }   /* "" is one quote */
+            else ok = 0;                                                       /* a single quote inside */
+        }
+        if (!ok) {
+            free(o);
+            char shown[64];
+            sw_utf8_cut(shown, sizeof shown, text);
+            nz_set_err(c, "catalog: the quoted name %s is not complete: it must end with a double "
+                          "quote and every quote inside must be doubled; nothing was sent", shown);
+            return -1;
+        }
+        o[k] = 0;
+        *out = o;
+        return 0;
+    }
+    const char *fold = sw_ident_fold(c, doc);
+    if (!fold) return -1;
+    char *o = strdup(text);
+    if (!o) { nz_set_err(c, "out of memory"); return -1; }
+    int up = strcmp(fold, "upper") == 0;
+    for (char *q = o; *q; q++)
+        if (up ? (*q >= 'a' && *q <= 'z') : (*q >= 'A' && *q <= 'Z')) *q = (char)(*q ^ 0x20);
+    *out = o;
+    return 0;
+}
+
+static int sw_str_in(const sw_json *list, const char *s)
+{
+    for (int i = 0; list && list->t == SWJ_ARR && i < list->n; i++)
+        if (list->items[i]->t == SWJ_STR && strcmp(list->items[i]->s, s) == 0) return 1;
+    return 0;
+}
+
+static void sw_pairs_free(char **p)
+{
+    for (size_t i = 0; p && p[i]; i += 2) free(p[i + 1]);
+    free(p);
+}
+
+/* A copy of a NULL-ended list of name, value pairs. Each value of a name
+ * parameter and of a pattern parameter (the lists name_params and
+ * pattern_params of identifier_folds) is folded. A number, an object type,
+ * the arguments of a procedure and a NULL value stay as they are. The names
+ * are borrowed, the values are new strings: free with sw_pairs_free().
+ * NULL with c->err on an error. */
+static char **sw_fold_params(smartwire_conn *c, const sw_json *doc, const char *const *params)
+{
+    size_t np = 0;
+    while (params && params[np]) np += 2;
+    char **out = calloc(np + 1, sizeof *out);
+    if (!out) { nz_set_err(c, "out of memory"); return NULL; }
+    const sw_json *spec = swj_get(doc, "identifier_folds");
+    for (size_t i = 0; i < np; i += 2) {
+        out[i] = (char *)params[i];
+        const char *v = params[i + 1];
+        if (!v) continue;
+        int fold = sw_str_in(swj_get(spec, "name_params"), params[i]) ||
+                   sw_str_in(swj_get(spec, "pattern_params"), params[i]);
+        int bad = 0;
+        if (fold) bad = sw_fold_name(c, doc, v, &out[i + 1]);
+        else if (!(out[i + 1] = strdup(v))) { nz_set_err(c, "out of memory"); bad = -1; }
+        if (bad) {
+            /* the entries after this one are still NULL: the list ends here */
+            sw_pairs_free(out);
+            return NULL;
+        }
+    }
+    return out;
+}
+
+
+/* The start of a catalog call that takes names: refuse like a query call,
+ * then fold the names. A plain name needs the identifier_case of the server
+ * (one query for each connection). Returns the folded pairs, or NULL with
+ * c->err. */
+static char **sw_named_begin(smartwire_conn *c, const sw_json **doc, const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    *doc = sw_cq(c);
+    if (!*doc) return NULL;
+    return sw_fold_params(c, *doc, params);
+}
+
+/* Run a catalog query for a named function: a plain name folds first. The
+ * generic smartwire_catalog_query() does not fold. */
+static smartwire_result *sw_cq_named(smartwire_conn *c, const char *key, const char *const *params)
+{
+    const sw_json *doc;
+    char **fp = sw_named_begin(c, &doc, params);
+    if (!fp) return NULL;
+    smartwire_result *r = sw_cq_run(c, key, (const char *const *)fp);
+    sw_pairs_free(fp);
+    return r;
+}
+
 smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
                                           const char *const *params)
 {
@@ -12068,7 +12601,7 @@ smartwire_result *smartwire_catalog_query(smartwire_conn *c, const char *key,
 smartwire_result *smartwire_catalog_databases(smartwire_conn *c, const char *database_pattern)
 {
     const char *p[] = { "database_pattern", database_pattern, NULL };
-    return smartwire_catalog_query(c, "databases", p);
+    return sw_cq_named(c, "databases", p);
 }
 
 static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const char *database,
@@ -12078,7 +12611,7 @@ static smartwire_result *sw_cq_list(smartwire_conn *c, const char *key, const ch
     /* name_param NULL (schemas) ends the list after the schema pattern */
     const char *p[] = { "database", database, "schema_pattern", schema_pattern,
                         name_param, name_pattern, NULL };
-    return smartwire_catalog_query(c, key, p);
+    return sw_cq_named(c, key, p);
 }
 
 smartwire_result *smartwire_catalog_schemas(smartwire_conn *c, const char *database,
@@ -12100,11 +12633,78 @@ smartwire_result *smartwire_catalog_sequences(smartwire_conn *c, const char *dat
                                               const char *schema_pattern, const char *sequence_pattern)
 { return sw_cq_list(c, "sequences", database, schema_pattern, "sequence_pattern", sequence_pattern); }
 
+/* (CATALOG-AND-LOAD.md section 3) The lists that the extension adds. */
+smartwire_result *smartwire_catalog_plain_views(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *view_pattern)
+{ return sw_cq_list(c, "plain_views", database, schema_pattern, "view_pattern", view_pattern); }
+smartwire_result *smartwire_catalog_table_sizes(smartwire_conn *c, const char *database,
+                                                const char *schema_pattern, const char *table_pattern)
+{ return sw_cq_list(c, "table_sizes", database, schema_pattern, "table_pattern", table_pattern); }
+smartwire_result *smartwire_catalog_functions(smartwire_conn *c, const char *database,
+                                              const char *schema_pattern, const char *function_pattern)
+{ return sw_cq_list(c, "functions", database, schema_pattern, "function_pattern", function_pattern); }
+smartwire_result *smartwire_catalog_aggregates(smartwire_conn *c, const char *database,
+                                               const char *schema_pattern, const char *aggregate_pattern)
+{ return sw_cq_list(c, "aggregates", database, schema_pattern, "aggregate_pattern", aggregate_pattern); }
+
+smartwire_result *smartwire_catalog_objects(smartwire_conn *c, const char *database,
+                                            const char *schema_pattern, const char *object_pattern,
+                                            const char *objtype_pattern)
+{
+    const char *p[] = { "database", database, "schema_pattern", schema_pattern,
+                        "object_pattern", object_pattern, "objtype_pattern", objtype_pattern, NULL };
+    return sw_cq_named(c, "objects", p);
+}
+
+smartwire_result *smartwire_catalog_sessions(smartwire_conn *c, const char *user_pattern,
+                                             const char *database_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, "database_pattern", database_pattern, NULL };
+    return sw_cq_named(c, "sessions", p);
+}
+
+smartwire_result *smartwire_catalog_running_queries(smartwire_conn *c)
+{ return sw_cq_named(c, "running_queries", NULL); }
+
+smartwire_result *smartwire_catalog_query_history(smartwire_conn *c, const char *user_pattern,
+                                                  const char *database_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, "database_pattern", database_pattern, NULL };
+    return sw_cq_named(c, "query_history", p);
+}
+
+smartwire_result *smartwire_catalog_users(smartwire_conn *c, const char *user_pattern)
+{
+    const char *p[] = { "user_pattern", user_pattern, NULL };
+    return sw_cq_named(c, "users", p);
+}
+
+smartwire_result *smartwire_catalog_groups(smartwire_conn *c, const char *group_pattern)
+{
+    const char *p[] = { "group_pattern", group_pattern, NULL };
+    return sw_cq_named(c, "groups", p);
+}
+
+smartwire_result *smartwire_catalog_group_members(smartwire_conn *c, const char *group_pattern,
+                                                  const char *user_pattern)
+{
+    const char *p[] = { "group_pattern", group_pattern, "user_pattern", user_pattern, NULL };
+    return sw_cq_named(c, "group_members", p);
+}
+
 smartwire_result *smartwire_catalog_columns(smartwire_conn *c, const char *database,
                                             const char *schema, const char *relation)
 {
     const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
-    return smartwire_catalog_query(c, "columns", p);
+    return sw_cq_named(c, "columns", p);
+}
+
+/* The options of ONE external table. No such external table is an error. */
+smartwire_result *smartwire_catalog_external_table(smartwire_conn *c, const char *database,
+                                                   const char *schema, const char *relation)
+{
+    const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
+    return sw_cq_named(c, "external_table", p);
 }
 
 smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, const char *database,
@@ -12116,7 +12716,7 @@ smartwire_result *smartwire_catalog_keys(smartwire_conn *c, const char *kind, co
     };
     const char *p[] = { "database", database, "schema", schema, "relation", relation, NULL };
     for (size_t i = 0; kind && i < sizeof kinds / sizeof kinds[0]; i++)
-        if (strcmp(kind, kinds[i].kind) == 0) return smartwire_catalog_query(c, kinds[i].key, p);
+        if (strcmp(kind, kinds[i].kind) == 0) return sw_cq_named(c, kinds[i].key, p);
     if (sw_cq_begin(c)) return NULL;
     nz_set_err(c, "catalog: the key kind must be primary, unique, foreign or referencing; "
                   "nothing was sent");
@@ -12350,13 +12950,14 @@ static int sw_ddl_row_passes(const sw_json *clause, const smartwire_result *r, i
 }
 
 #define SW_DDL_MAX_SRC 16
-smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
-                                        const char *const *params)
+
+/* The DDL rule of one object kind, checked before anything is sent: the rule
+ * is complete, and every parameter in params is one that the rule knows (a
+ * wrong name would be dropped in silence and change the lookup). NULL with
+ * c->err on an error. */
+static const sw_json *sw_ddl_prepare(smartwire_conn *c, const sw_json *doc, const char *object,
+                                     const char *const *params)
 {
-    if (sw_cq_begin(c)) return NULL;
-    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
-    const sw_json *doc = sw_cq(c);
-    if (!doc || sw_cq_version(c)) return NULL;
     const sw_json *ddl = swj_get(doc, "ddl");
     const sw_json *obj = sw_cq_pick(c, swj_get(ddl, "objects"), "object", object,
                                     c->nps_ver, c->nps_nver, "DDL object");
@@ -12370,8 +12971,6 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
         nz_set_err(c, "catalog: the DDL rule of \"%s\" is not complete", object);
         return NULL;
     }
-    /* A parameter that the rule does not know is a mistake of the caller
-     * (a wrong name would be dropped in silence and change the lookup). */
     for (int i = 0; params && params[i]; i += 2)
         if (!sw_cq_def(obj, params[i], strlen(params[i]))) {
             char shown[64];
@@ -12380,6 +12979,44 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
                        object, shown);
             return NULL;
         }
+    return obj;
+}
+
+/* A result with the one column "DDL". NULL when out of memory. */
+static smartwire_result *sw_ddl_result_new(void)
+{
+    smartwire_result *out = result_new();
+    if (!out) return NULL;
+    out->names = calloc(1, sizeof(char *));
+    out->oids = calloc(1, sizeof(int32_t));
+    if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
+    if (out->ncols != 1) { smartwire_result_free(out); return NULL; }
+    return out;
+}
+
+/* Add a copy of one statement as the last row of a DDL result. 0, or -1 when out of memory. */
+static int sw_ddl_result_add(smartwire_result *out, const char *text, size_t len)
+{
+    char **row = calloc(1, sizeof(char *));
+    size_t *lens = calloc(1, sizeof(size_t));
+    char *copy = malloc(len + 1);
+    if (!row || !lens || !copy) { free(row); free(lens); free(copy); return -1; }
+    memcpy(copy, text, len); copy[len] = 0;
+    row[0] = copy; lens[0] = len;
+    if (result_add_row(out, row, lens)) { free(row); free(lens); free(copy); return -1; }
+    return 0;
+}
+
+/* The DDL of one object by its rule `obj` (from sw_ddl_prepare). The names in
+ * params are used as they are: the caller folds them. */
+static smartwire_result *sw_ddl_render(smartwire_conn *c, const sw_json *doc, const sw_json *obj,
+                                       const char *object, const char *const *params)
+{
+    const sw_json *ddl = swj_get(doc, "ddl");
+    const char *term = sw_cq_str(ddl, "statement_terminator");
+    const sw_json *sources = swj_get(obj, "sources"), *order = swj_get(obj, "clause_order");
+    const sw_json *clauses = swj_get(obj, "clauses");
+    const char *osrc = sw_cq_str(obj, "object_source");
 
     smartwire_result *res[SW_DDL_MAX_SRC] = {0};
     smartwire_result *out = NULL;
@@ -12556,13 +13193,8 @@ smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
     if (!nstmts) { nz_set_err(c, "no DDL of the %s: the rule rendered no statement", object); goto done; }
 
     /* One row for each statement, each with the terminator. */
-    out = result_new();
-    if (out) {
-        out->names = calloc(1, sizeof(char *));
-        out->oids = calloc(1, sizeof(int32_t));
-        if (out->names && out->oids && (out->names[0] = strdup("DDL"))) { out->ncols = 1; out->oids[0] = 1043; }
-    }
-    if (!out || out->ncols != 1) { nz_set_err(c, "out of memory"); goto done; }
+    out = sw_ddl_result_new();
+    if (!out) { nz_set_err(c, "out of memory"); goto done; }
     size_t tl = strlen(term);
     for (int i = 0; i < nstmts; i++) {
         nz_buf *b = &stmts[i];
@@ -12590,6 +13222,381 @@ done:
     return out;
 }
 
+smartwire_result *smartwire_catalog_ddl(smartwire_conn *c, const char *object,
+                                        const char *const *params)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!object) { nz_set_err(c, "catalog: the DDL object kind is NULL; nothing was sent"); return NULL; }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    /* The kind of the file is lower case; the case of the call does not matter. */
+    char kind[48];
+    size_t kl = strlen(object);
+    if (kl >= sizeof kind) kl = sizeof kind - 1;    /* a longer text is no kind: the pick refuses it */
+    for (size_t i = 0; i < kl; i++)
+        kind[i] = object[i] >= 'A' && object[i] <= 'Z' ? (char)(object[i] ^ 0x20) : object[i];
+    kind[kl] = 0;
+    const sw_json *obj = sw_ddl_prepare(c, doc, kind, params);
+    if (!obj) return NULL;
+    /* The names fold like an SQL statement reads them (section 5.1). The
+     * parameter check came first: a refused call sends nothing. */
+    char **fp = sw_fold_params(c, doc, params);
+    if (!fp) return NULL;
+    smartwire_result *r = sw_ddl_render(c, doc, obj, kind, (const char *const *)fp);
+    sw_pairs_free(fp);
+    return r;
+}
+
+/* ---- DDL export of one schema (CATALOG-AND-LOAD.md section 5) ---- */
+
+#define SW_EXP_MAX 16
+/* The parameters of one catalog query of the export, as name, value pairs. */
+typedef struct {
+    const char *kv[2 * SW_EXP_MAX + 1];
+    int n;                              /* the pairs */
+    char *own[SW_EXP_MAX];              /* the escaped patterns */
+    int nown;
+    char num[SW_EXP_MAX][24];           /* the numbers of list_values */
+} sw_exp_args;
+
+static void sw_exp_args_free(sw_exp_args *a)
+{
+    for (int i = 0; i < a->nown; i++) free(a->own[i]);
+    a->nown = 0;
+}
+
+/* The parameters of the list query of an export row, or of the schema_check:
+ * the fixed list_values, then the arguments of list_args. An argument that
+ * is NULL is not given. A schema that goes to a LIKE parameter is escaped
+ * (parameter_contract.like_escape), so that MY_S does not also list the
+ * objects of MYXS. Returns 0, or -1 with c->err. */
+static int sw_exp_list_params(smartwire_conn *c, const sw_json *doc, const sw_json *row,
+                              const char *schema, const char *database, sw_exp_args *a)
+{
+    memset(a, 0, sizeof *a);
+    const char *lq = sw_cq_str(row, "list_query");
+    const sw_json *qrow = lq ? sw_cq_pick(c, swj_get(doc, "queries"), "key", lq, c->nps_ver,
+                                          c->nps_nver, "query") : NULL;
+    if (!qrow) {
+        if (!lq) nz_set_err(c, "catalog: a DDL export row has no list_query");
+        return -1;
+    }
+    const sw_json *vals = swj_get(row, "list_values"), *args = swj_get(row, "list_args");
+    for (int i = 0; vals && vals->t == SWJ_OBJ && i < vals->n; i++) {
+        const sw_json *v = vals->items[i];
+        if (a->n >= SW_EXP_MAX) goto toomany;
+        if (v->t == SWJ_STR) a->kv[2 * a->n + 1] = v->s;
+        else if (v->t == SWJ_NUM) {
+            snprintf(a->num[a->n], sizeof a->num[0], "%.0f", v->num);
+            a->kv[2 * a->n + 1] = a->num[a->n];
+        } else {
+            nz_set_err(c, "catalog: list_values \"%s\" of the DDL export is not text or a number",
+                       vals->keys[i]);
+            return -1;
+        }
+        a->kv[2 * a->n] = vals->keys[i];
+        a->n++;
+    }
+    const char *esc = sw_cq_str(swj_get(doc, "parameter_contract"), "like_escape");
+    for (int i = 0; args && args->t == SWJ_OBJ && i < args->n; i++) {
+        const char *arg = args->items[i]->t == SWJ_STR ? args->items[i]->s : "";
+        const char *v = strcmp(arg, "schema") == 0 ? schema : strcmp(arg, "database") == 0 ? database : NULL;
+        if (strcmp(arg, "schema") && strcmp(arg, "database")) {
+            nz_set_err(c, "catalog: list_args \"%s\" of the DDL export names the unknown argument "
+                          "\"%s\"", args->keys[i], arg);
+            return -1;
+        }
+        if (!v) continue;
+        if (a->n >= SW_EXP_MAX) goto toomany;
+        const sw_json *def = sw_cq_def(qrow, args->keys[i], strlen(args->keys[i]));
+        const char *dk = def ? sw_cq_str(def, "kind") : NULL;
+        if (!dk) {
+            nz_set_err(c, "catalog: list_args \"%s\" of the DDL export is not a parameter of the "
+                          "query \"%s\"", args->keys[i], lq);
+            return -1;
+        }
+        if (strcmp(dk, "like") == 0) {
+            if (!esc || strlen(esc) != 1) {
+                nz_set_err(c, "catalog: parameter_contract.like_escape is not one character");
+                return -1;
+            }
+            size_t n = strlen(v);
+            char *e = malloc(2 * n + 1), *w = e;
+            if (!e) { nz_set_err(c, "out of memory"); return -1; }
+            for (const char *q = v; *q; q++) {
+                if (*q == '_' || *q == '%' || *q == esc[0]) *w++ = esc[0];
+                *w++ = *q;
+            }
+            *w = 0;
+            a->own[a->nown++] = e;
+            v = e;
+        }
+        a->kv[2 * a->n] = args->keys[i];
+        a->kv[2 * a->n + 1] = v;
+        a->n++;
+    }
+    a->kv[2 * a->n] = NULL;
+    return 0;
+toomany:
+    nz_set_err(c, "catalog: the DDL export row for \"%s\" has too many parameters", lq);
+    return -1;
+}
+
+/* Two values of a sort_field: numbers by value (OBJID), else by text. NULL first. */
+static int sw_exp_cmp(const char *a, const char *b)
+{
+    if (!a || !b) return a ? 1 : b ? -1 : 0;
+    char *ea, *eb;
+    long long x = strtoll(a, &ea, 10), y = strtoll(b, &eb, 10);
+    if (*a && !*ea && *b && !*eb) return x < y ? -1 : x > y;
+    return strcmp(a, b);
+}
+
+/* The rows of ddl.export.order that apply on the server version, in
+ * rule_order, limited to the kinds in `objects` (a NULL-ended list, or NULL
+ * for every kind). An empty list is a caller error, not an empty schema. A
+ * kind with no row is an error: the export must not leave a kind out in
+ * silence. On success *sel is a new array of *nsel rows. */
+static int sw_exp_rows(smartwire_conn *c, const sw_json *order, const char *const *objects,
+                       const sw_json ***sel, int *nsel)
+{
+    if (objects && !objects[0]) {
+        nz_set_err(c, "catalog: objects is empty: give at least one DDL kind, or NULL for every "
+                      "kind; nothing was sent");
+        return -1;
+    }
+    const sw_json **rows = calloc((size_t)(order->n ? order->n : 1), sizeof *rows);
+    if (!rows) { nz_set_err(c, "out of memory"); return -1; }
+    int n = 0;
+    for (int i = 0; i < order->n; i++)
+        if (sw_row_applies(order->items[i], c->nps_ver, c->nps_nver)) {
+            /* an insertion sort by rule_order: stable, and the list is short */
+            const sw_json *row = order->items[i];
+            int k = n++;
+            while (k > 0 && swj_get(rows[k - 1], "rule_order")->num > swj_get(row, "rule_order")->num) {
+                rows[k] = rows[k - 1];
+                k--;
+            }
+            rows[k] = row;
+        }
+    if (objects) {
+        char missing[200] = "";
+        for (int o = 0; objects[o]; o++) {
+            int found = 0;
+            for (int i = 0; i < n && !found; i++) {
+                const char *kind = sw_cq_str(rows[i], "object");
+                found = kind && sw_ascii_ieq(kind, objects[o]);
+            }
+            if (!found) {
+                char shown[48];
+                sw_utf8_cut(shown, sizeof shown, objects[o]);
+                size_t l = strlen(missing);
+                snprintf(missing + l, sizeof missing - l, "%s%s", l ? ", " : "", shown);
+            }
+        }
+        if (missing[0]) {
+            free(rows);
+            nz_set_err(c, "catalog: the DDL export has no active row for %s on this NPS version; "
+                          "nothing was sent", missing);
+            return -1;
+        }
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const char *kind = sw_cq_str(rows[i], "object");
+            for (int o = 0; kind && objects[o]; o++)
+                if (sw_ascii_ieq(kind, objects[o])) { rows[m++] = rows[i]; break; }
+        }
+        n = m;
+    }
+    *sel = rows;
+    *nsel = n;
+    return 0;
+}
+
+smartwire_result *smartwire_catalog_export_ddl(smartwire_conn *c, const char *database,
+                                               const char *schema, const char *const *objects)
+{
+    if (sw_cq_begin(c)) return NULL;
+    if (!schema || !*schema) {
+        nz_set_err(c, "catalog: the DDL export needs a schema name; nothing was sent");
+        return NULL;
+    }
+    const sw_json *doc = sw_cq(c);
+    if (!doc || sw_cq_version(c)) return NULL;
+    const sw_json *exp_sec = swj_get(swj_get(doc, "ddl"), "export");
+    const sw_json *order = swj_get(exp_sec, "order"), *check = swj_get(exp_sec, "schema_check");
+    if (!order || order->t != SWJ_ARR) { nz_set_err(c, "catalog: the catalog file has no ddl.export order"); return NULL; }
+    if (!check || check->t != SWJ_OBJ) { nz_set_err(c, "catalog: the catalog file has no ddl.export schema_check"); return NULL; }
+    const sw_json **sel = NULL;
+    int nsel = 0;
+    if (sw_exp_rows(c, order, objects, &sel, &nsel)) return NULL;
+
+    smartwire_result *out = NULL, *found = NULL, *listed = NULL;
+    char **names = NULL;
+    sw_exp_args a = {0};
+    int ok = 0;
+    const char *const pn[] = { "database", database, "schema", schema, NULL };
+    names = sw_fold_params(c, doc, pn);         /* names[1] database, names[3] schema */
+    if (!names) goto done;
+    const char *dbname = names[1], *scname = names[3];
+
+    out = sw_ddl_result_new();
+    if (!out) { nz_set_err(c, "out of memory"); goto done; }
+
+    /* The list query matches with LIKE, and the check needs the exact name,
+     * so that an empty export never stands for a schema that is not there. */
+    if (sw_exp_list_params(c, doc, check, scname, dbname, &a)) goto done;
+    found = sw_cq_run(c, sw_cq_str(check, "list_query"), a.kv);
+    sw_exp_args_free(&a);
+    if (!found) goto done;
+    const char *mf = sw_cq_str(check, "match_field");
+    int mcol = mf ? sw_res_col(found, mf) : -1;
+    if (mcol < 0) { nz_set_err(c, "catalog: the DDL export schema_check has no match_field in the list"); goto done; }
+    int hit = 0;
+    for (int i = 0; i < smartwire_nrows(found) && !hit; i++) {
+        const char *v = smartwire_value(found, i, mcol);
+        hit = v && strcmp(v, scname) == 0;
+    }
+    if (!hit) {
+        char shown[64], shown_db[64];
+        sw_utf8_cut(shown, sizeof shown, scname);
+        sw_utf8_cut(shown_db, sizeof shown_db, dbname ? dbname : "");
+        nz_set_err(c, "catalog: the DDL export found no schema \"%s\"%s%s%s: no such schema (NPS keeps "
+                      "names in upper case unless they were quoted)", shown,
+                   dbname ? " in database \"" : "", shown_db, dbname ? "\"" : "");
+        goto done;
+    }
+    smartwire_result_free(found); found = NULL;
+
+    for (int s = 0; s < nsel; s++) {
+        const sw_json *row = sel[s];
+        const char *kind = sw_cq_str(row, "object"), *sort = sw_cq_str(row, "sort_field");
+        const sw_json *dp = swj_get(row, "ddl_params");
+        if (!kind || !dp || dp->t != SWJ_OBJ || dp->n > SW_EXP_MAX) {
+            nz_set_err(c, "catalog: a DDL export row has no object or no ddl_params");
+            goto done;
+        }
+        if (sw_exp_list_params(c, doc, row, scname, dbname, &a)) goto done;
+        listed = sw_cq_run(c, sw_cq_str(row, "list_query"), a.kv);
+        sw_exp_args_free(&a);
+        if (!listed) goto done;
+        int nr = smartwire_nrows(listed);
+        int *idx = malloc(sizeof(int) * (size_t)(nr ? nr : 1));
+        if (!idx) { nz_set_err(c, "out of memory"); goto done; }
+        int scol = sort ? sw_res_col(listed, sort) : -1;
+        if (sort && scol < 0) {
+            free(idx);
+            nz_set_err(c, "catalog: the DDL export sort_field \"%s\" is not a column of the list", sort);
+            goto done;
+        }
+        for (int i = 0; i < nr; i++) {
+            /* a stable insertion sort: equal values keep the order of the list */
+            int k = i;
+            while (scol >= 0 && k > 0 &&
+                   sw_exp_cmp(smartwire_value(listed, idx[k - 1], scol), smartwire_value(listed, i, scol)) > 0) {
+                idx[k] = idx[k - 1];
+                k--;
+            }
+            idx[k] = i;
+        }
+        for (int q = 0; q < nr; q++) {
+            const char *kv[2 * SW_EXP_MAX + 1];
+            int nk = 0;
+            for (int d = 0; d < dp->n; d++) {
+                int col = dp->items[d]->t == SWJ_STR ? sw_res_col(listed, dp->items[d]->s) : -1;
+                if (col < 0) {
+                    free(idx);
+                    nz_set_err(c, "catalog: the DDL export row for \"%s\" names a column that the "
+                                  "list does not hold", kind);
+                    goto done;
+                }
+                kv[nk++] = dp->keys[d];
+                kv[nk++] = smartwire_value(listed, idx[q], col);
+            }
+            kv[nk] = NULL;
+            smartwire_result *one = NULL;
+            const sw_json *obj = sw_ddl_prepare(c, doc, kind, kv);
+            if (obj) one = sw_ddl_render(c, doc, obj, kind, kv);
+            if (!one) {
+                /* A refused or vanished object stops the export and names the
+                 * object: a skip would give a schema with a hole. */
+                char was[400], what[200] = "";
+                sw_utf8_cut(was, sizeof was, c->err);
+                for (int d = 0; d < nk; d += 2) {
+                    size_t l = strlen(what);
+                    if (l + 2 >= sizeof what) break;
+                    snprintf(what + l, sizeof what - l, "%s%s=%s", l ? ", " : "", kv[d], kv[d + 1] ? kv[d + 1] : "NULL");
+                }
+                free(idx);
+                nz_set_err(c, "DDL export of %s (%s): %s", kind, what, was);
+                goto done;
+            }
+            for (int i = 0; i < smartwire_nrows(one); i++)
+                if (sw_ddl_result_add(out, smartwire_value(one, i, 0), (size_t)smartwire_value_len(one, i, 0))) {
+                    smartwire_result_free(one);
+                    free(idx);
+                    nz_set_err(c, "out of memory");
+                    goto done;
+                }
+            smartwire_result_free(one);
+        }
+        free(idx);
+        smartwire_result_free(listed); listed = NULL;
+    }
+    c->err[0] = 0;
+    ok = 1;
+done:
+    sw_exp_args_free(&a);
+    smartwire_result_free(found);
+    smartwire_result_free(listed);
+    sw_pairs_free(names);
+    free(sel);
+    if (!ok) { smartwire_result_free(out); out = NULL; }
+    return out;
+}
+
 /* See smartwire.h — deliberately a function, not a macro, so it survives into
  * the built library and can be probed after installation. */
 const char *smartwire_libversion(void) { return SMARTWIRE_VERSION; }
+
+/* ---- (B2) load guard ----------------------------------------------------- */
+
+int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir)
+{
+    if (!c) return -1;
+    if (!file || !*file || !workdir || !*workdir) {
+        nz_set_err(c, "load guard: file and work directory are required");
+        return -1;
+    }
+    if (c->guard_file) {
+        nz_set_err(c, "load guard: a guard is set already");
+        return -1;
+    }
+    struct stat st, sd;
+    if (lstat(file, &st) != 0 || !S_ISREG(st.st_mode)) {
+        nz_set_err(c, "load guard: the load file is not a regular file");
+        return -1;
+    }
+    if (stat(workdir, &sd) != 0 || !S_ISDIR(sd.st_mode)) {
+        nz_set_err(c, "load guard: the work directory is not a directory");
+        return -1;
+    }
+    char *f = strdup(file), *d = strdup(workdir);
+    if (!f || !d) { free(f); free(d); nz_set_err(c, "out of memory"); return -1; }
+    c->guard_file = f;
+    c->guard_dir = d;
+    c->guard_dev = st.st_dev;
+    c->guard_ino = st.st_ino;
+    c->guard_served = 0;
+    return 0;
+}
+
+int smartwire_load_guard_end(smartwire_conn *c)
+{
+    if (!c || !c->guard_file) return -1;
+    int served = c->guard_served;
+    free(c->guard_file); free(c->guard_dir);
+    c->guard_file = c->guard_dir = NULL;
+    c->guard_served = 0;
+    return served;
+}

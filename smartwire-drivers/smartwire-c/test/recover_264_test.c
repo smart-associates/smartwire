@@ -170,7 +170,8 @@ static void serve_main(int fd, const unsigned char *h)
         if (strcmp(sql, "XABORT") == 0) {
             /* 'x' + marker + 4 bytes: the parser abort, read whole */
             unsigned char x[9] = { 'x', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 };
-            if (wr(fd, x, 9) || cancelled_tail(fd, slow(fd, 3000))) return;
+            /* (B2) The server ends the statement itself: 'E', 'Z'. No cancel. */
+            if (wr(fd, x, 9) || frame_s(fd, 'E', "ERROR:  External table aborted\n")) return;
         } else if (strcmp(sql, "KFRAME") == 0) {
             /* a whole frame of a type that has no place in a query answer */
             if (frame(fd, 'K', k, 8) || cancelled_tail(fd, slow(fd, 3000))) return;
@@ -198,7 +199,7 @@ static void serve_main(int fd, const unsigned char *h)
             unsigned char ack[4];
             unsigned char x[9] = { 'x', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0 };
             if (wr(fd, u, 35 + sizeof path - 1) || rd(fd, ack, 4) || wr(fd, x, 9) ||
-                cancelled_tail(fd, slow(fd, 3000))) return;
+                frame_s(fd, 'E', "ERROR:  External table aborted\n")) return;
         } else if (strcmp(sql, "LONGNAME") == 0) {
             /* (review S2) a load request whose file name has no end */
             static unsigned char l[9 + 65537];
@@ -338,6 +339,26 @@ static void boundary_case(const char *sql, const char *want)
     CHECK(log_count("CLOSE mid-statement") == 0, "%s: no close while the statement ran", sql);
 }
 
+/* (B2) 'x', 'E', 'Z': the server ends the statement itself. The library
+ * reads on to 'Z', raises the server error, sends NO cancel (a cancel after
+ * the end of the answer would hit the next statement) and keeps the
+ * connection. */
+static void test_x_abort_ends_itself(void)
+{
+    char v[600];
+    fake_start();
+    smartwire_conn *c = open_conn();
+    one_value(c, "XABORT", v, sizeof v);
+    CHECK(strstr(v, "External table aborted") && !strstr(v, "connection closed"),
+          "XABORT: the server error is raised and the connection stays [%s]", v);
+    CHECK(strcmp(one_value(c, "SELECT 42", v, sizeof v), "42") == 0,
+          "XABORT: the next query returns its own answer (%s)", v);
+    smartwire_close(c);
+    fake_stop();
+    CHECK(log_count("CANCEL ok") == 0, "XABORT: no CancelRequest for an answer that ends by itself");
+    CHECK(log_count("CLOSE mid-statement") == 0, "XABORT: no close while the statement ran");
+}
+
 static void test_x_abort_in_tx_marks_failed(void)
 {
     char v[600];
@@ -386,13 +407,13 @@ static void test_drain_fails_cancel_then_close(void)
     long long t0 = now_ms();
     one_value(c, "XTRICKLE", v, sizeof v);
     long long dt = now_ms() - t0;
-    CHECK(strstr(v, "parser abort") && strstr(v, "connection closed"),
+    CHECK(strstr(v, "did not end the statement") && strstr(v, "connection closed"),
           "drain fails: the call fails and closes [%s]", v);
     CHECK(dt >= 650 && dt < 2500, "drain fails: one drain deadline (%lld ms)", dt);
     fake_stop();                                   /* BEFORE smartwire_close */
     smartwire_close(c);
     int n = log_count("CANCEL ok");
-    CHECK(n == 3, "drain fails: cancel, cancel at half the deadline, cancel before the close (%d)", n);
+    CHECK(n == 2, "drain fails: cancel at half the deadline, cancel before the close (%d)", n);
     CHECK(log_count("CLOSE mid-statement") == 1 &&
           log_pos("CANCEL ok", 1) < log_pos("CLOSE mid-statement", 0),
           "drain fails: the last cancel came before the close [%s]", fake_log);
@@ -432,7 +453,7 @@ static void test_refusal_then_x_does_not_leak(void)
     if (!c) fprintf(stderr, "connect: %s\n", err);
     assert(c);
     one_value(c, "REFUSEX", v, sizeof v);
-    CHECK(strstr(v, "parser abort") && strstr(v, "also:") && !strstr(v, "connection closed"),
+    CHECK(strstr(v, "External table aborted") && strstr(v, "also:") && !strstr(v, "connection closed"),
           "refusal + 'x': one error names both, the connection stays [%s]", v);
     CHECK(strcmp(one_value(c, "SELECT 42", v, sizeof v), "42") == 0,
           "refusal + 'x': the next query returns its own answer, not the old refusal (%s)", v);
@@ -486,7 +507,7 @@ static void test_write_failure_cancels_before_close(void)
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
-    boundary_case("XABORT", "parser abort");
+    test_x_abort_ends_itself();
     boundary_case("KFRAME", "unexpected message type 0x4b");
     test_x_abort_in_tx_marks_failed();
     test_garbage_cancels_before_close();

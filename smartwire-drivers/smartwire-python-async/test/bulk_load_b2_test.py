@@ -302,7 +302,7 @@ class LoadNps:
             for c, ((_name, t), raw) in enumerate(zip(defs, rec), 1):
                 v, why = check_value(t, raw)
                 if why:
-                    bad.append((k, c, t, why))
+                    bad.append((k, c, t, why, raw))
                     break
                 row.append(v)
             if not why:
@@ -310,8 +310,11 @@ class LoadNps:
         out = b""
         if bad:
             log = "Found bad records\n\nbad #: input row #(byte offset)\n----\n"
-            for n, (k, c, t, why) in enumerate(bad, 1):
-                log += '%d: %d(1) [%d, %s] %s, "x"[|]\n' % (n, k, c, t, why)
+            for n, (k, c, t, why, raw) in enumerate(bad, 1):
+                # NPS quotes the field content in the reason: 'month greater
+                # than 12, "2024-13-45"'. The privacy tests rely on it.
+                log += '%d: %d(1) [%d, %s] %s, "%s"[|]\n' % (
+                    n, k, c, t, why, (raw or b"").decode("utf-8", "replace"))
             d = (self.log_dir_override or logdir).encode() + b"\0"
             body = log.encode()
             out += (b"e" + MARK + i32(len(d)) + d + b"T.ADMIN.DB1.nzlog\0"
@@ -549,10 +552,13 @@ async def test_caller_transaction_drops_created_table_on_failure(env):
     exc = await _raises(load.OperationalError, load.load_rows(
         c, "ICX_TX", [(1,)], columns=["I"]))
     assert "did not read the client file" in str(exc), exc
-    assert ("ADMIN", "ICX_TX") not in nps.tables, nps.tables.keys()
-    assert nps.sent[-1].startswith('DROP TABLE "ADMIN"."ICX_TX"'), nps.sent[-1]
+    # FAILED LOAD IN CALLER TX (7.5 rule 18): the driver marks the
+    # transaction failed, so no DROP can run; rollback() removes the table
+    # and COMMIT throws.
+    assert c.transaction_failed and not nps.sent[-1].startswith("DROP"), nps.sent
     assert "commit" not in _words(nps)
     await c.rollback()
+    assert ("ADMIN", "ICX_TX") not in nps.tables, nps.tables.keys()
     # A server error aborts the transaction: no DROP can run, and the
     # caller's rollback() removes the table.
     nps2, c2 = await env.conn()
@@ -795,6 +801,121 @@ async def test_log_file_open_error_is_a_warning(env):
         shutil.rmtree(tmp)
     print("ok   a log file that cannot be opened goes to os.devnull with a "
           "WARNING (no local_data_dir)")
+
+
+class _Logs(logging.Handler):
+    """Collects the records of the smartwire_async loggers (main() turns
+    logging off for the other tests)."""
+
+    def __init__(self):
+        logging.Handler.__init__(self, logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+    def __enter__(self):
+        logging.disable(logging.NOTSET)
+        self.logger = logging.getLogger("smartwire_async")
+        self.level = self.logger.level
+        self.logger.setLevel(logging.DEBUG)
+        self.logger.addHandler(self)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self)
+        self.logger.setLevel(self.level)
+        logging.disable(logging.CRITICAL)
+
+    def texts(self, level=None):
+        return [r.getMessage() for r in self.records
+                if level is None or r.levelno == level]
+
+
+class _FailingLog(object):
+    """A log file whose write or close fails as a full disk does."""
+
+    def __init__(self, on):
+        self.on, self.name, self.closed = on, "T.nzlog", False
+
+    def write(self, data):
+        if self.on == "write":
+            raise OSError(28, "No space left on device")
+        return len(data)
+
+    def close(self):
+        self.closed = True
+        if self.on == "close":
+            raise OSError(5, "Input/output error")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+async def test_log_write_error_never_stops_the_read(env):
+    # CANCEL CLEANUP RULE (review of python-async #1112): a log file that
+    # cannot be written (disk full, an I/O error at close) is a WARNING. The
+    # read goes on to 'Z'. Before, the OSError left the answer half read and
+    # the driver closed the socket mid-answer (on NPS 7.2 a close
+    # mid-query can restart the appliance), and a good load failed.
+    before = _leftovers()
+    for on in ("write", "close"):
+        nps, c = await env.conn()
+        nps.add_table("ADMIN", "ICX_LW", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        opened = []
+
+        def failing(asked, res, on=on):
+            opened.append(_FailingLog(on))
+            return opened[-1]
+        c._open_log_file = failing
+        with _Logs() as logs:
+            res = await load.load_rows(c, "ICX_LW", [(1, "a"), (2, "toolong"), (3, "c")],
+                                       max_errors=1)
+        assert opened and opened[0].closed, on
+        assert (res.sent, res.inserted, res.rejected) == (3, 2, 1), (on, res)
+        assert not c._closed, "the connection closed mid-answer: " + on
+        warned = logs.texts(logging.WARNING)
+        assert any("log file" in w and "discarded" in w for w in warned), (on, warned)
+        assert (await c.query("select current_schema")).rows == [["ADMIN"]], on
+        assert sorted(nps.data[("ADMIN", "ICX_LW")]) == [(1, "a"), (3, "c")]
+    assert _leftovers() == before, "a smartwire-load-* directory is left"
+    print("ok   a log write or close error is a WARNING: the read goes on to "
+          "'Z', the load reports the server result")
+
+
+async def test_log_open_error_in_the_work_dir_is_a_warning(env):
+    # The work directory is gone when the log frame comes (with and without
+    # local_data_dir): a WARNING, the log goes to the null device, and the
+    # load gives the server result.
+    tmp = tempfile.mkdtemp()
+    try:
+        for root in (None, tmp):
+            nps, c = await env.conn(root=root)
+            nps.add_table("ADMIN", "ICX_LO", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+            orig = nps._insert
+
+            async def gone(m, reader, writer, orig=orig):
+                out = await orig(m, reader, writer)
+                shutil.rmtree(_unlit(re.search(r"LOGDIR " + LIT, m.group(6)).group(1)))
+                return out
+            nps._insert = gone
+            with _Logs() as logs:
+                res = await load.load_rows(c, "ICX_LO", [(1, "a"), (2, "toolong")],
+                                           max_errors=1)
+            label = "root=%s" % (root is not None)
+            assert (res.inserted, res.rejected) == (1, 1), (label, res)
+            assert not c._closed, label
+            warned = logs.texts(logging.WARNING)
+            assert any("not written" in w for w in warned), (label, warned)
+            assert (await c.query("select current_schema")).rows == [["ADMIN"]], label
+        assert os.listdir(tmp) == [], os.listdir(tmp)
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   a log file that cannot be opened in a removed work directory is "
+          "a WARNING (local_data_dir set or not)")
 
 
 async def test_load_writes_only_into_its_work_directory(env):
@@ -1158,6 +1279,160 @@ async def test_windows_paths_rules(env):
           "never /dev/null")
 
 
+class _WindowsOs(object):
+    """The os module as the driver sees it on Windows: ntpath (backslash
+    paths, \\\\?\\ verbatim prefix) and sep '\\'. ntpath.realpath off Windows
+    is abspath, and it leaves a \\\\?\\ path unchanged ('..' stays), as the
+    Windows realpath does for a verbatim path that does not exist."""
+
+    def __init__(self):
+        import ntpath
+        self.__dict__.update(vars(os))
+        self.path = ntpath
+        self.sep = "\\"
+
+
+async def test_windows_containment_strips_the_prefix_before_resolve(env):
+    # WINDOWS CONTAINMENT (review of #1126): strip \\?\ BEFORE the resolve
+    # and again after it. realpath leaves '..' inside a \\?\ path; a strip
+    # only after the resolve gave C:\root\..\..\evil, which starts with
+    # C:\root\ and passed the inside-root check.
+    nps, c = await env.conn()
+    real_os = sa._os
+    sa._os = _WindowsOs()
+    try:
+        assert sa._realpath("\\\\?\\C:\\root\\..\\..\\evil") == "C:\\evil"
+        assert sa._realpath("\\\\?\\UNC\\srv\\share\\a\\..\\b") == "\\\\srv\\share\\b"
+        assert sa._realpath("\\\\?\\C:\\root") == "C:\\root"
+        for root in ("\\\\?\\C:\\root", "C:\\root"):
+            c._local_data_dir = root
+            for asked in ("\\\\?\\C:\\root\\..\\..\\evil\\x.txt",
+                          "\\\\?\\C:\\root\\..\\evil.txt",
+                          "C:\\root\\..\\evil.txt"):
+                c._ext_refused = None
+                assert c._checked_ext_path(asked) is None, (root, asked)
+                assert "outside the configured" in c._ext_refused, c._ext_refused
+            c._ext_refused = None
+            got = c._checked_ext_path("\\\\?\\C:\\root\\sub\\..\\in.txt")
+            assert got == "C:\\root\\in.txt" and c._ext_refused is None, got
+            assert c._inside_root("C:\\root\\in.txt")
+        # The load file rule compares the server's request in the same form.
+        token = c._ext_expect("\\\\?\\C:\\root\\w\\rows.txt")
+        assert c._ext_expected_load == "C:\\root\\w\\rows.txt", c._ext_expected_load
+        assert c._ext_expected_dir == "C:\\root\\w", c._ext_expected_dir
+        assert c._in_expected_dir("C:\\root\\w\\T.nzlog")
+        assert c._in_expected_dir("\\\\?\\C:\\root\\w\\T.nzlog")
+        assert not c._in_expected_dir("\\\\?\\C:\\root\\w\\..\\T.nzlog")
+        c._ext_expect_end(token)
+    finally:
+        sa._os = real_os
+        c._local_data_dir = None
+        c._ext_refused = None
+    print("ok   Windows containment: \\\\?\\ is stripped before and after the "
+          "resolve; '..' in a \\\\?\\ path cannot leave local_data_dir")
+
+
+class _NoWalkOs(object):
+    """The os module as on Windows for the secure open: no O_NOFOLLOW and
+    no dir_fd, so _open_contained takes its lstat-and-compare branch."""
+
+    def __init__(self):
+        self.__dict__.update(vars(os))
+        self.__dict__.pop("O_NOFOLLOW", None)
+        self.supports_dir_fd = set()
+
+
+async def test_local_data_dir_logs_without_the_secure_walk(env):
+    # LOCAL_DATA_DIR LOGS OFF LINUX (review of jdbc #1117): with
+    # local_data_dir set, the server's .nzlog must still be written on
+    # Windows and macOS, where the driver has no openat walk and no kernel
+    # path of a descriptor. Then the bad rows still read back: one bad row
+    # with max_errors 0 gives the bad-rows error that names that row.
+    tmp = tempfile.mkdtemp()
+    real_os, real_fd_path = sa._os, sa.Connection.__dict__["_fd_real_path"]
+    sa._os = _NoWalkOs()
+    sa.Connection._fd_real_path = staticmethod(lambda fd: None)
+    try:
+        nps, c = await env.conn(root=tmp)
+        nps.add_table("ADMIN", "ICX_NW", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+        with _Logs() as logs:
+            exc = await _raises(load.BadRowsError, load.load_rows(
+                c, "ICX_NW", [(1, "a"), (2, "toolong"), (3, "c")]))
+        assert [(b["row"], b["column"]) for b in exc.bad_rows] == [(2, "T")], exc.bad_rows
+        assert "row 2" in str(exc), exc
+        assert not [m for m in logs.texts(logging.WARNING) if "not written" in m], logs.texts()
+        res = await load.load_rows(c, "ICX_NW", [(1, "a"), (2, "toolong")], max_errors=1)
+        assert [b["row"] for b in res.bad_rows] == [2], res.bad_rows
+        assert os.listdir(tmp) == [], os.listdir(tmp)
+    finally:
+        sa._os, sa.Connection._fd_real_path = real_os, real_fd_path
+        shutil.rmtree(tmp)
+    print("ok   local_data_dir without the secure walk (Windows, macOS): the "
+          ".nzlog is written and the bad row is named")
+
+
+async def test_no_field_value_in_warnings_or_exception_texts(env):
+    # LOG PRIVACY and EXCEPTION PRIVACY (security review of jdbc #1117): a
+    # WARNING or INFO line and an exception text name the row, the line,
+    # the column, the type and the error class, never a field value. The
+    # NPS reason quotes the field ('value too long, "SECRET-1"'): the full
+    # reason stays in bad_rows and in DEBUG.
+    secret = "SECRET-1"
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_P", [("I", "INTEGER"), ("T", "VARCHAR(1)")])
+    with _Logs() as logs:
+        exc = await _raises(load.BadRowsError, load.load_rows(
+            c, "ICX_P", [(1, "a"), (2, secret)]))
+    text = str(exc)
+    assert secret not in text, text
+    assert "row 2" in text and "column T" in text and "refused by the server" in text, text
+    assert "value too long" not in text, text
+    assert secret in exc.bad_rows[0]["reason"], exc.bad_rows
+    assert not [m for m in logs.texts() if secret in m], logs.texts()
+    with _Logs() as logs:
+        res = await load.load_rows(c, "ICX_P", [(1, "a"), (2, secret)], max_errors=1)
+    assert res.rejected == 1 and secret in res.bad_rows[0]["reason"], res.bad_rows
+    loud = [m for r in logs.records if r.levelno >= logging.INFO
+            for m in [r.getMessage()]]
+    assert any("row 2" in m and "column T" in m for m in loud), loud
+    assert not [m for m in loud if secret in m], loud
+    assert [m for m in logs.texts(logging.DEBUG) if secret in m], logs.texts()
+    # The server ignores MAXERRORS: the client check names no value either.
+    nps.honour_maxerrors = False
+    exc = await _raises(load.BadRowsError, load.load_rows(c, "ICX_P", [(2, secret)]))
+    assert secret not in str(exc) and "row 1" in str(exc), exc
+    nps.honour_maxerrors = True
+    # Client-side refusals: the code point and the position, not the text.
+    nps.add_table("ADMIN", "ICX_Q", [("V", "VARCHAR(20)"), ("R", "REAL")])
+    exc = await _raises(load.DataError, load.load_rows(c, "ICX_Q", [("ab\u4f60", 1.0)]))
+    assert "\u4f60" not in str(exc) and "U+4F60" in str(exc), exc
+    assert "row 1" in str(exc) and "column V" in str(exc), exc
+    tmp, path = _csv("V,R\nok,Infinity\n")
+    try:
+        exc = await _raises(load.DataError, load.load_csv(c, "ICX_Q", path))
+        assert "Infinity" not in str(exc) and "column R" in str(exc), exc
+        assert "0.0" in str(exc), exc        # the reason of the rule row
+    finally:
+        shutil.rmtree(tmp)
+    tmp, path = _csv('V,R\n"a"Z-SECRET,1\n')
+    try:
+        exc = await _raises(load.ProgrammingError, load.load_csv(c, "ICX_Q", path))
+        assert "Z-SECRET" not in str(exc) and "'Z'" not in str(exc), exc
+        assert "line 2" in str(exc) and "U+005A" in str(exc), exc
+    finally:
+        shutil.rmtree(tmp)
+    reader = load._TextRules({"text_rules": [
+        {"rule_order": 1, "is_active": True, "kind": "integer",
+         "pattern": "^[0-9]+$"}]}, (11, 2))
+    try:
+        reader.kind(secret)
+        raise AssertionError("no text rule must raise")
+    except load.LoadRulesError as e:
+        assert secret not in str(e) and "8 characters" in str(e), e
+    print("ok   no field value in a WARNING or INFO line or an exception text; "
+          "the full reason is in bad_rows and DEBUG")
+
+
 async def test_duplicate_column_names_are_refused_before_the_file(env):
     nps, c = await env.conn()
     nps.add_table("ADMIN", "ICX_D", [("A", "INTEGER"), ("B", "INTEGER")])
@@ -1374,6 +1649,341 @@ async def test_cancel_waits_for_the_thread_and_removes_the_file(env):
     assert nps.inserts == [], "nothing is sent after a cancel"
     print("ok   a cancel during the file write stops the thread and removes "
           "the temporary directory; nothing is sent")
+
+
+# ----------------------------------------- rules 8, 11, 13-19 of section 7.5
+# The cases of the sync Python reference test load_rules_8_19_test.py.
+
+async def test_rule8_letters_only_reason_is_in_no_message(env):
+    # SERVER REASON CLASS (7.5 rule 8): even a letters-only reason ("Bad
+    # numeric value Smith in column 3") can hold a name, so no part of it
+    # goes into a WARNING, an INFO line or an exception text.
+    reason = "Bad numeric value Smith in column 3"
+    orig = globals()["check_value"]
+
+    def letters(sql_type, raw):
+        v, why = orig(sql_type, raw)
+        return v, (why and reason)
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "FU_R8", [("ID", "INTEGER")])
+    globals()["check_value"] = letters
+    try:
+        with _Logs() as logs:
+            res = await load.load_rows(c, "FU_R8", [(1,), ("x",)], max_errors=1)
+            exc = await _raises(load.BadRowsError,
+                                load.load_rows(c, "FU_R8", [(1,), ("x",)]))
+    finally:
+        globals()["check_value"] = orig
+    assert reason in res.bad_rows[0]["reason"] and reason in exc.bad_rows[0]["reason"]
+    loud = [r.getMessage() for r in logs.records if r.levelno >= logging.INFO]
+    assert loud and not [m for m in loud if "Smith" in m], loud
+    assert "Smith" not in str(exc), exc
+    print("ok   rule 8: a letters-only reason is in no WARNING or exception")
+
+
+def _doc_changed(change):
+    with open(load._file_path(), encoding="utf-8") as f:
+        doc = json.load(f)
+    change(doc)
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "bulk-load.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(doc, f)
+    return tmp, path
+
+
+async def test_rule11_five_checks_and_inactive_rows(env):
+    # RULE KEYS AND is_active (7.5 rule 11): a bad value in an active row
+    # is an error when the file loads; a row that is switched off may name
+    # a value that this driver does not implement.
+    def refused(change, want):
+        tmp, path = _doc_changed(change)
+        try:
+            try:
+                load.document(path)
+            except load.LoadRulesError as e:
+                assert want in str(e), (want, str(e))
+                return
+            raise AssertionError("no LoadRulesError for %s" % want)
+        finally:
+            shutil.rmtree(tmp)
+
+    def stat(doc):
+        doc["type_rules"][0]["limits"][0]["stat"] = "min_valu"
+
+    def tmpl(doc):
+        doc["type_rules"][0]["template"] = "NUMERIC({precison},0)"
+
+    def opt(doc):
+        doc["using_options"][0]["value"] = "{log_dir}"
+
+    def icase(doc):
+        doc["value_refusals"][0]["ignore_case"] = "yes"
+
+    def esc(doc):
+        doc["escape_rules"]["escape"] = "ab"
+    refused(stat, "min_valu")
+    refused(tmpl, "precison")
+    refused(opt, "log_dir")
+    refused(icase, "ignore_case")
+    refused(esc, "escape")
+
+    def off(doc):
+        doc["type_rules"][0]["limits"][0]["stat"] = "min_valu"
+        doc["type_rules"][0]["is_active"] = False
+        doc["column_encodings"][0]["encoding"] = "ebcdic"
+        doc["column_encodings"][0]["is_active"] = False
+    tmp, path = _doc_changed(off)
+    try:
+        load.document(path)
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   rule 11: five checks refuse a bad copy; inactive rows pass")
+
+
+async def test_rule13_17_same_file_needs_a_real_inode(env):
+    import types
+    from unittest import mock
+
+    def st(dev, ino):
+        return types.SimpleNamespace(st_dev=dev, st_ino=ino)
+    assert sa._same_file(st(1, 5), st(1, 5)) is True
+    assert sa._same_file(st(1, 0), st(1, 0)) is False
+    assert sa._same_file(st(1, 5), st(2, 5)) is False
+    assert sa._same_file(st(1, 5), st(1, 6)) is False
+    # An unload file whose name now gives inode 0 is never removed.
+    with tempfile.TemporaryDirectory() as d:
+        name = os.path.join(d, "u.txt")
+        fh = open(name, "wb")
+        s = os.fstat(fh.fileno())
+        _nps, c = await env.conn()
+        c._unload_created = [(name, fh, s, None)]
+        zero = types.SimpleNamespace(st_mode=s.st_mode, st_dev=s.st_dev, st_ino=0)
+        with _Logs() as logs, mock.patch.object(os, "stat", return_value=zero):
+            c._remove_failed_unloads(RuntimeError("x"))
+        assert [m for m in logs.texts() if "cannot prove same file: inode 0" in m], logs.texts()
+        assert os.path.exists(name), "a file of inode 0 was removed"
+    print("ok   rules 13/17: inode 0 never proves the same file")
+
+
+async def test_rule15_value_checks_for_each_kind(env):
+    import datetime
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "FU_R15", [("R", "REAL")])
+    # '1,5' for a REAL is a data error of the server, never 1.
+    exc = await _raises(load.BadRowsError, load.load_rows(c, "FU_R15", [("1,5",)]))
+    assert exc.bad_rows[0]["row"] == 1
+    assert nps.data[("ADMIN", "FU_R15")] == []
+    tmp, path = _csv('r\n"1,5"\n')
+    try:
+        await _raises(load.BadRowsError, load.load_csv(c, "FU_R15", path))
+    finally:
+        shutil.rmtree(tmp)
+    assert nps.data[("ADMIN", "FU_R15")] == []
+
+    class Ts(datetime.datetime):
+        nanosecond = 123
+    nps.add_table("ADMIN", "FU_R15T", [("T", "TIMESTAMP")])
+    exc = await _raises(load.DataError, load.load_rows(
+        c, "FU_R15T", [(Ts(2024, 1, 2, 3, 4, 5, 6),)]))
+    assert "nanoseconds" in str(exc), exc
+    assert nps.data[("ADMIN", "FU_R15T")] == []
+    print("ok   rule 15: 1,5 for a float is an error; sub-microsecond refused")
+
+
+async def test_rule18_failed_load_in_caller_tx_allows_only_rollback(env):
+    other = tempfile.mkdtemp()
+    try:
+        cases = [("count above rows sent", dict(extra_count=1), [(1,), (2,)], 0),
+                 ("file never read", dict(read_file=False), [(1,)], 0),
+                 ("log outside the work dir",
+                  dict(log_dir_override=os.path.realpath(other)), [(1,), ("x",)], 1)]
+        for what, attrs, rows, max_errors in cases:
+            nps, c = await env.conn()
+            nps.add_table("ADMIN", "FU_R18", [("I", "INTEGER")])
+            for k, v in attrs.items():
+                setattr(nps, k, v)
+            await c.begin()
+            try:
+                await load.load_rows(c, "FU_R18", rows, max_errors=max_errors)
+            except sa.SmartWireError:
+                pass
+            else:
+                raise AssertionError("the load must fail: " + what)
+            sent = len(nps.sent)
+            await _raises(sa.SmartWireError, c.commit())
+            assert "commit" not in [w for w in _words(nps)[sent:]], (what, nps.sent)
+            await c.rollback()
+            assert not c.in_transaction and not c.transaction_failed, what
+    finally:
+        shutil.rmtree(other)
+    print("ok   rule 18: a failed load in the caller's tx: COMMIT throws, "
+          "ROLLBACK works")
+
+
+def _e_frame(logdir=b"/w", cname=b"T", data=b"LOG"):
+    return (b"e" + MARK + i32(len(logdir) + 1) + logdir + b"\0" + cname
+            + b"\0" + i32(1) + i32(len(data)) + data + i32(0))
+
+
+X_FRAME = b"x" + MARK + i32(7)
+
+
+class FramesNps(LoadNps):
+    """The reply to 'select 1' is the error and then `frames`, then 'Z'."""
+
+    def __init__(self, frames):
+        LoadNps.__init__(self)
+        self.frames = frames
+
+    async def _run(self, sql, reader, writer):
+        if sql.lower().strip() == "select 1":
+            return self._fail("load failed") + self.frames
+        return await LoadNps._run(self, sql, reader, writer)
+
+
+async def test_rule16_drain_after_e_error_reads_e_and_x(env):
+    # DRAIN AFTER 'E': E, e, Z and E, x (non-zero field), Z drain to 'Z'.
+    for frames in (_e_frame(), X_FRAME):
+        nps, c = await env.conn(FramesNps(frames))
+        exc = await _raises(sa.SmartWireError, c.query("select 1"))
+        assert "load failed" in str(exc), exc
+        assert not c._closed, "the drain closed the connection"
+        res = await c.query("select current_schema")
+        assert res.rows == [["ADMIN"]] or res.rows == [("ADMIN",)], res.rows
+    print("ok   rule 16: E, e, Z and E, x, Z drain to Z, connection usable")
+
+
+class LateFramesNps(LoadNps):
+    """Holds the INSERT until the cancel request, then sends `frames`
+    (frames of 'e', 'x' and a late 'l'), the cancel error and 'Z'. The
+    status words that the driver sends for the 'l' are in `answers`."""
+
+    def __init__(self, frames, ask):
+        LoadNps.__init__(self)
+        self.cancel_seen = asyncio.Event()
+        self.frames, self.ask, self.answers = frames, ask, []
+
+    async def serve(self, reader, writer):
+        first = await reader.readexactly(1)
+        if first == b"\0":
+            await reader.readexactly(15)
+            self.cancel_seen.set()
+            writer.close()
+            return
+        await LoadNps.serve(self, reader, writer, head=first)
+
+    async def _insert(self, m, reader, writer):
+        path = _unlit(m.group(4))
+        await self.cancel_seen.wait()
+        writer.write(self.frames)
+        if self.ask:
+            writer.write(b"l" + MARK + MARK + path.encode() + b"\0" + i32(1)
+                         + i32(0) + i32(self.block))
+            await writer.drain()
+            await reader.readexactly(4)                     # client version
+            while True:
+                status = struct.unpack(">i", await reader.readexactly(4))[0]
+                self.answers.append(status)
+                if status == 1:
+                    n = struct.unpack(">i", await reader.readexactly(4))[0]
+                    await reader.readexactly(n)
+                elif status == 3:
+                    break
+                else:
+                    await reader.readexactly(8)
+                    break
+        return self._fail("Query was cancelled.")
+
+
+async def test_rule14_19_drain_after_cancel_reads_e_x_and_late_l(env):
+    for frames, ask in ((_e_frame() + X_FRAME, False), (b"", True)):
+        nps = LateFramesNps(frames, ask)
+        nps.add_table("ADMIN", "FU_R19", [("T", "NVARCHAR(30)")])
+        nps, c = await env.conn(nps)
+        task = asyncio.ensure_future(load.load_rows(c, "FU_R19", [("x",)]))
+        while not nps.inserts:
+            await asyncio.sleep(0.001)
+        await asyncio.sleep(0.01)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await asyncio.wait_for(c._wait_recovery(), 30)
+        assert nps.cancel_seen.is_set()
+        assert not c._closed, "the drain closed the connection (frames %r)" % frames[:1]
+        if ask:
+            assert nps.answers and nps.answers[0] not in (1, 3), \
+                "a late 'l' got data or DONE: %r" % nps.answers
+        assert nps.data[("ADMIN", "FU_R19")] == []
+    print("ok   rules 14/19: the cancel drain reads e, x and a late l to Z; "
+          "the late l gets the error frame")
+
+
+class LateAskAfterErrorNps(LoadNps):
+    """The reply to 'select 1' is the error, then a late 'l' file request,
+    then 'Z'. What the driver writes for the request goes to `got`."""
+
+    def __init__(self):
+        LoadNps.__init__(self)
+        self.got = None
+
+    async def _run(self, sql, reader, writer):
+        if sql.lower().strip() != "select 1":
+            return await LoadNps._run(self, sql, reader, writer)
+        writer.write(self._fail("load failed") + b"l" + MARK + MARK
+                     + b"/tmp/late\0" + i32(1))
+        await writer.drain()
+        version = await reader.readexactly(4)               # client version
+        writer.write(i32(0) + i32(self.block))              # format, block
+        await writer.drain()
+        self.got = version + await reader.readexactly(len(sa._EXTAB_ERROR_FRAME))
+        return b""
+
+
+async def test_rule19_late_l_after_an_e_error_gets_the_error_frame(env):
+    # A late 'l' in the drain after 'E': the driver sends its client
+    # version, then the error frame, never data, and reads on to 'Z'.
+    nps, c = await env.conn(LateAskAfterErrorNps())
+    exc = await _raises(sa.SmartWireError, c.query("select 1"))
+    assert "load failed" in str(exc), exc
+    assert nps.got == i32(1) + sa._EXTAB_ERROR_FRAME, nps.got
+    assert not c._closed, "the drain closed the connection"
+    res = await c.query("select current_schema")
+    assert [list(r) for r in res.rows] == [["ADMIN"]], res.rows
+    print("ok   rule 19: a late l after an E error gets the error frame; "
+          "the connection stays usable")
+
+
+async def test_rule18_cancel_of_the_load_in_the_caller_tx(env):
+    # FAILED LOAD IN CALLER TX, cancel path: the caller cancels the load
+    # task after the INSERT started. The recovery drains the answer; the
+    # transaction then allows only ROLLBACK.
+    nps = CancelLogNps(False)
+    nps.add_table("ADMIN", "FU_R18C", [("I", "INTEGER")])
+    nps, c = await env.conn(nps)
+    await c.begin()
+    task = asyncio.ensure_future(load.load_rows(c, "FU_R18C", [(1,)]))
+    while not nps.inserts:
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.01)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    await asyncio.wait_for(c._wait_recovery(), 30)
+    assert not c._closed
+    sent = len(nps.sent)
+    exc = await _raises(sa.SmartWireError, c.commit())
+    assert getattr(exc, "sqlstate", None) in ("40000", None), exc
+    assert "40000" in str(exc) or getattr(exc, "sqlstate", None) == "40000", exc
+    assert "commit" not in _words(nps)[sent:], nps.sent
+    await c.rollback()
+    assert not c.in_transaction and not c.transaction_failed
+    print("ok   rule 18: a cancelled load in the caller's tx: COMMIT throws "
+          "40000, no COMMIT is sent, ROLLBACK works")
 
 
 async def main():
