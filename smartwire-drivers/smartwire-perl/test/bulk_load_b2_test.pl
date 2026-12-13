@@ -1,0 +1,424 @@
+#!/usr/bin/env perl
+# Batch B2: the bulk load (CATALOG-AND-LOAD.md section 7), offline. A forked
+# loopback fake appliance plays NPS: the catalog 'columns' query, CURRENT_SCHEMA,
+# BEGIN/COMMIT/ROLLBACK/CREATE/DROP, and the INSERT from an external table
+# with the client-file exchange, MAXERRORS, the parser abort and the .nzlog.
+# The cases port bulk_load_test.py and load_review_1110_test.py of the Python
+# reference, plus the review rules of Rust #1118, JDBC #1117 and Go #1113.
+use strict;
+use warnings;
+use FindBin;
+use lib "$FindBin::Bin/../lib";
+use Cwd ();
+use DBI;
+use File::Temp qw(tempdir);
+use JSON::PP;
+use Math::BigFloat;
+use Math::BigInt;
+use Smart::Wire::Client;
+use Smart::Wire::Load;
+require "$FindBin::Bin/fake_nps_b2.pl";
+
+$| = 1;
+my $failed = 0;
+sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
+my $J = JSON::PP->new->canonical;
+my $L = 'Smart::Wire::Load';
+my $SEED = { catalog_nps_version => [11, 2, 1, 10], catalog_identifier_case => 'UPPERCASE' };
+
+# Run $code->($client) against a fake load server; returns (\@report, $error, $result, \@warnings).
+sub run {
+    my ($opts, $code, %x) = @_;
+    my $f = FakeNPS::start(FakeNPS::load_handler(%$opts), client => { %$SEED, %{ $x{client} // {} } });
+    my @warn;
+    local $SIG{__WARN__} = sub { push @warn, $_[0] };
+    my $res = eval { $code->($f->{client}) };
+    my $err = $@;
+    my @rep = $f->finish;
+    return (\@rep, $err, $res, \@warn);
+}
+sub sqls { my ($rep) = @_; return [ map { /^sql (.*)/s ? $1 : () } @$rep ] }
+sub sql_like { my ($rep, $re) = @_; return scalar grep { $_ =~ $re } @{ sqls($rep) } }
+sub rows_of { my ($rep) = @_; my ($r) = map { /^rows (.*)/ ? $J->decode($1) : () } @$rep; return $r }
+sub tmp_left { my @l = glob(File::Spec->catfile(File::Spec->tmpdir, 'smartwire-load-*')); return scalar @l }
+my $tmp_before = tmp_left();
+
+# ---- 1. a new table from every kind ----------------------------------------------------
+{
+    my @rows = (
+        [1, 1.5, Math::BigFloat->new('12.50'), JSON::PP::true, { type => 'date', value => '2024-01-02' },
+         { type => 'timestamp', value => '2024-01-02 03:04:05.123456' }, { type => 'time', value => '23:59:59' },
+         "caf\x{e9} \x{20ac}", { type => 'bytes', value => "\x01|\\\n\xff" }, Math::BigInt->new('123456789012345678901234')],
+        [-2, -0.25, Math::BigFloat->new('-3.125'), JSON::PP::false, undef, undef, undef, '', undef, 5],
+        [undef, 1e-07, undef, undef, { type => 'date', value => '1999-12-31' }, undef, undef, "a\r\nb\\N|", undef, undef],
+    );
+    my ($rep, $err, $res) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'icx_every', \@rows,
+            columns => [qw(i f d b dt ts tm t by big)]);
+    });
+    check($res && !$err, 'every kind: the load works (' . ($err || 'ok') . ')');
+    my ($create) = grep { /^CREATE TABLE/ } @{ sqls($rep) };
+    check(($create // '') eq 'CREATE TABLE "ADMIN"."ICX_EVERY" ("I" BIGINT, "F" DOUBLE PRECISION, "D" NUMERIC(5,3), '
+        . '"B" BOOLEAN, "DT" DATE, "TS" TIMESTAMP, "TM" TIME, "T" NVARCHAR(7), "BY" VARBINARY(5), "BIG" NUMERIC(24,0)) DISTRIBUTE ON RANDOM',
+        "every kind: the CREATE TABLE types come from type_rules (got " . ($create // 'none') . ')');
+    my @s = @{ sqls($rep) };
+    check("@s[-4 .. -1]" =~ /\ABEGIN CREATE TABLE .* INSERT INTO .* COMMIT\z/s, 'every kind: BEGIN, CREATE, INSERT, COMMIT in one transaction');
+    my ($ins) = grep { /^INSERT/ } @s;
+    check($ins =~ /MAXERRORS 1 / && $ins =~ /REMOTESOURCE 'odbc'/ && $ins =~ /BOOLSTYLE '1_0'/, 'every kind: MAXERRORS is max_errors + 1, the USING options of the file');
+    my $got = rows_of($rep);
+    my $want = [
+        ['1', '1.5', '12.5', '1', '2024-01-02', '2024-01-02 03:04:05.123456', '23:59:59', "caf\xc3\xa9 \xe2\x82\xac", "\x01|\\\n\xff", '123456789012345678901234'],
+        ['-2', '-0.25', '-3.125', '0', undef, undef, undef, '', undef, '5'],
+        [undef, '1e-07', undef, undef, '1999-12-31', undef, undef, "a\r\nb\\N|", undef, undef],
+    ];
+    check($J->encode($got // []) eq $J->encode($want), 'every kind: the file holds the escaped values, NULL as \N (got ' . $J->encode($got // []) . ')');
+    check((grep { $_ eq 'perm f=600 d=700' } @$rep) == 1, 'every kind: the file is 0600 in a 0700 directory (' . join(',', grep { /^perm/ } @$rep) . ')');
+    check($res && $res->inserted == 3 && $res->sent == 3 && $res->rejected == 0 && $res->created, 'every kind: inserted 3 from the tag, created');
+    check($res && $res->table eq '"ADMIN"."ICX_EVERY"', 'every kind: the table is "ADMIN"."ICX_EVERY"');
+}
+check(tmp_left() == $tmp_before, 'no temporary directory is left');
+
+# ---- 2. an existing table: VARCHAR in LATIN9, NVARCHAR in UTF-8, the table types win ------
+{
+    my $tables = { 'ADMIN.ICX_EXIST' => [['ID', 'INTEGER'], ['V', 'CHARACTER VARYING(20)'], ['N', 'NATIONAL CHARACTER VARYING(20)'], ['R', 'NUMERIC(10,7)']] };
+    my ($rep, $err, $res) = run({ tables => $tables }, sub {
+        $L->can('load_rows')->($_[0], 'ICX_EXIST', [[1, "\x{20ac}\x{160}", "\x{20ac}\x{160}", 1e-07]], columns => [['id', 'TEXT'], 'v', 'n', 'r']);
+    });
+    check($res && !$err && !sql_like($rep, qr/^CREATE/), 'existing: no CREATE (' . ($err || 'ok') . ')');
+    my $got = rows_of($rep);
+    check($got && $got->[0][1] eq "\xa4\xa6" && $got->[0][2] eq "\xe2\x82\xac\xc5\xa0", 'existing: VARCHAR gets LATIN9 bytes, NVARCHAR UTF-8 bytes');
+    check($got && $got->[0][3] eq '0.0000001', 'existing: a float into NUMERIC is positional (got ' . ($got ? $got->[0][3] : '') . ')');
+}
+
+# ---- 3. a value that LATIN9 cannot hold: the row and the column, no value, nothing sent ----
+{
+    my $tables = { 'ADMIN.ICX_L9' => [['V', 'CHARACTER VARYING(20)']] };
+    my ($rep, $err) = run({ tables => $tables }, sub {
+        $L->can('load_rows')->($_[0], 'ICX_L9', [['ok'], ["secret \x{4e2d}"]]);
+    });
+    check($err && "$err" =~ /row 2, column V: LATIN9 cannot hold the character at position 8/, "latin9: the error names row 2 and column V ($err)");
+    check("$err" !~ /secret|\x{4e2d}/, 'latin9: the error holds no field value');
+    check(!sql_like($rep, qr/^(?:INSERT|BEGIN)/), 'latin9: no BEGIN and no INSERT was sent');
+}
+
+# ---- 4. max_errors 0: one bad row fails the load; the table does not stay --------------
+{
+    my ($rep, $err, $res, $warn) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'ICX_BAD', [['1'], ['BAD'], ['3']], columns => [['v', 'BIGINT']]);
+    });
+    check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError'), 'max_errors 0: a BadRowsError (' . ref($err) . ": $err)");
+    check(ref $err && @{ $err->bad_rows } == 1 && $err->bad_rows->[0]{row} == 2 && $err->bad_rows->[0]{column} eq 'V'
+          && $err->bad_rows->[0]{reason} =~ /BAD/, 'max_errors 0: bad_rows names row 2, column V and keeps the server reason');
+    check("$err" =~ /row 2 \(column V, INT8\)/ && "$err" !~ /"BAD"/ && "$err" =~ /the load is rolled back/, 'max_errors 0: the text names row, column and type, no value');
+    my @s = @{ sqls($rep) };
+    check($s[-1] eq 'ROLLBACK' && !grep({ $_ eq 'COMMIT' } @s), 'max_errors 0: ROLLBACK, no COMMIT (the CREATE goes with it)');
+}
+
+# ---- 5. max_errors 1: the bad row is counted; the WARNING holds no value -------------------
+{
+    my ($rep, $err, $res, $warn) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'ICX_BAD1', [['1'], ['BAD'], ['3']], columns => [['v', 'BIGINT']], max_errors => 1);
+    });
+    check($res && $res->inserted == 2 && $res->rejected == 1 && @{ $res->bad_rows } == 1, 'max_errors 1: inserted 2, rejected 1 (' . ($err || 'ok') . ')');
+    my ($ins) = grep { /^INSERT/ } @{ sqls($rep) };
+    check($ins =~ /MAXERRORS 2 /, 'max_errors 1: MAXERRORS 2');
+    my $w = join '', @$warn;
+    check($w =~ /1 rows rejected \(max_errors 1\): row 2 \(column V, INT8\)/ && $w !~ /"BAD"|expected an integer/, "max_errors 1: the WARNING names row and column, no value or reason ($w)");
+}
+
+# ---- 6. a server that ignores MAXERRORS is caught; inserted > sent; a strange tag ---------
+{
+    my (undef, $err) = run({ inserted => 1 }, sub { $L->can('load_rows')->($_[0], 'ICX_X', [[1], [2]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /inserted 1 of 2 rows, and max_errors is 0/, "ignored MAXERRORS: caught ($err)");
+    (undef, $err) = run({ inserted => 5 }, sub { $L->can('load_rows')->($_[0], 'ICX_X', [[1], [2]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /inserted 5 rows, but 2 were sent/, "inserted > sent: an error ($err)");
+    (undef, $err) = run({ tag => 'SELECT 2' }, sub { $L->can('load_rows')->($_[0], 'ICX_X', [[1], [2]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /command tag 'SELECT 2'/, "a tag that is not INSERT: an error ($err)");
+    (undef, $err) = run({ no_read => 1, inserted => 2 }, sub { $L->can('load_rows')->($_[0], 'ICX_X', [[1], [2]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /did not read the client file/, "a count with no file read: an error ($err)");
+}
+
+# ---- 7. the caller's transaction: never COMMIT; a created table is dropped ----------------
+{
+    my ($rep, $err, $res) = run({}, sub {
+        my $c = shift;
+        $c->query('BEGIN');
+        my $r = $L->can('load_rows')->($c, 'ICX_TX', [[1]], columns => [['v', 'BIGINT']]);
+        return $r;
+    });
+    check($res && !grep({ $_ eq 'COMMIT' || $_ eq 'ROLLBACK' } @{ sqls($rep) }), 'caller tx: no COMMIT and no ROLLBACK (' . ($err || 'ok') . ')');
+    ($rep, $err) = run({ no_read => 1, inserted => 1 }, sub {
+        my $c = shift;
+        $c->query('BEGIN');
+        $L->can('load_rows')->($c, 'ICX_TX2', [[1]], columns => [['v', 'BIGINT']]);
+    });
+    check($err && "$err" =~ /call rollback\(\)/, "caller tx: the text names rollback() ($err)");
+    check(sql_like($rep, qr/^DROP TABLE "ADMIN"\."ICX_TX2"\z/) && !sql_like($rep, qr/^(?:COMMIT|ROLLBACK)/), 'caller tx: the created table is dropped, no COMMIT');
+    # The server failed the INSERT: the transaction is aborted, no DROP, a WARNING.
+    my $warn;
+    ($rep, $err, undef, $warn) = run({ insert_error => 'disk full' }, sub {
+        my $c = shift;
+        $c->query('BEGIN');
+        $L->can('load_rows')->($c, 'ICX_TX3', [[1]], columns => [['v', 'BIGINT']]);
+    });
+    check(!sql_like($rep, qr/^DROP/) && "@$warn" =~ /transaction is aborted; rollback\(\) removes the table/, 'caller tx: after a server error no DROP, a WARNING');
+}
+
+# ---- 8. DBI: AutoCommit off sends BEGIN and never COMMIT; sw_load_rows and sw_load_csv -------
+{
+    my $dir = tempdir(CLEANUP => 1);
+    open my $fh, '>', "$dir/a.csv" or die; print {$fh} "id,name\n1,x\n"; close $fh;
+    my ($rep, $err, $res) = run({}, sub {
+        my $c = shift;
+        no warnings 'redefine';
+        local *Smart::Wire::Client::connect = sub { $c };
+        my $dbh = DBI->connect('dbi:SmartWire:host=x;database=D', 'u', 'p', { RaiseError => 0, PrintError => 0, AutoCommit => 0 });
+        my $r = $dbh->func('icx_dbi', [[1]], columns => [['v', 'BIGINT']], 'sw_load_rows');
+        my $r2 = $dbh->func('icx_dbi2', "$dir/a.csv", 'sw_load_csv');
+        my $r3 = $dbh->func('a"b', [[1]], 'sw_load_rows');
+        return [$r, $r2, $r3, $dbh->errstr];
+    });
+    my @s = @{ sqls($rep) };
+    check($res && $res->[0] && $res->[0]->inserted == 1 && $res->[1] && $res->[1]->inserted == 1, 'DBI: sw_load_rows and sw_load_csv work (' . ($err || 'ok') . ')');
+    check($s[0] eq 'BEGIN' || grep({ $_ eq 'BEGIN' } @s) == 1, 'DBI AutoCommit off: one BEGIN');
+    check(!grep({ $_ eq 'COMMIT' } @s), 'DBI AutoCommit off: no COMMIT');
+    check($res && !defined $res->[2] && ($res->[3] // '') =~ /plain name must not hold a double quote/, 'DBI: an error sets errstr');
+}
+
+# ---- 9. the file guard: another file, an unload, a log outside the work directory --------
+{
+    my $dir = tempdir(CLEANUP => 1);
+    open my $fh, '>', "$dir/secret.txt" or die; print {$fh} "secret\n"; close $fh;
+    my ($rep, $err) = run({ ask_for => "$dir/secret.txt" }, sub { $L->can('load_rows')->($_[0], 'ICX_G', [[1]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /server asked for another file/, "guard: another file is refused ($err)");
+    check((grep { $_ eq 'load error frame' } @$rep) && !grep({ /^rows/ } @$rep), 'guard: the ERROR frame, no byte of the other file');
+    check((sqls($rep))->[-1] eq 'ROLLBACK', 'guard: the load rolls back');
+    my $target = "$dir/unloaded.txt";
+    my $unload = sub {
+        my ($io) = @_;
+        $io->send(FakeNPS::unload_request($target));
+        $io->read(4);    # the ack of the client
+        $io->send(FakeNPS::unload_data("stolen\n") . FakeNPS::tag('INSERT 0 1'));
+        return 1;
+    };
+    ($rep, $err) = run({ on_insert => $unload },
+        sub { $L->can('load_rows')->($_[0], 'ICX_G', [[1]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /unload refused/ && !-e $target, "guard: an unload is refused and writes no file ($err)");
+    check((sqls($rep))->[-1] eq 'ROLLBACK', 'guard: the unload load rolls back');
+    ($rep, $err) = run({ log_dir => $dir }, sub { $L->can('load_rows')->($_[0], 'ICX_G', [['BAD']], columns => [['v', 'BIGINT']], max_errors => 1) });
+    check($err && "$err" =~ /log file outside the work directory/ && !glob("$dir/load*"), "guard: a log outside the work directory is refused, nothing written ($err)");
+}
+
+# ---- 9b. the guard checks the opened file: a file swapped after the write is refused ----
+{
+    no warnings 'redefine';
+    my $orig = \&Smart::Wire::Client::_load_expect;
+    local *Smart::Wire::Client::_load_expect = sub { my $r = $orig->(@_); $_[0]{load_expect}{ino}++; $r };
+    my ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_SW', [[1]], columns => [['v', 'BIGINT']]) });
+    check($err && "$err" =~ /not the file that the load helper wrote/ && !grep({ /^rows/ } @$rep), "guard: a swapped file is refused, no byte sent ($err)");
+}
+
+# ---- 10. ERROR CODE: a server error keeps its SQLSTATE when the bad rows do not explain it --
+{
+    my ($rep, $err) = run({ insert_error => 'Query was cancelled.' }, sub {
+        $L->can('load_rows')->($_[0], 'ICX_C', [['1'], ['BAD']], columns => [['v', 'BIGINT']], max_errors => 5);
+    });
+    check(ref $err && $err->can('sqlstate') && ($err->sqlstate // '') eq '57014' && !$err->isa('Smart::Wire::Load::BadRowsError'),
+          'error code: one logged bad row, max_errors 5, a cancel: the caller sees 57014 (' . (ref $err ? $err->sqlstate // 'undef' : 'none') . ')');
+    check(ref $err && ref $err->{bad_rows} eq 'ARRAY' && @{ $err->{bad_rows} } == 1, 'error code: the logged bad row goes with the error');
+}
+
+# ---- 11. CANCEL CLEANUP and TRANSACTION GUARD: a cancel mid-INSERT -------------------------
+{
+    my $work_seen;
+    my $on_insert = sub {
+        my ($io, $sql, $file) = @_;
+        $io->wait_cancel(10);
+        my ($logdir) = $sql =~ /LOGDIR '([^']*)'/;
+        $io->report("work $logdir");
+        $io->send(FakeNPS::log_frame($logdir, 'load', 1, "Found bad records\n") . FakeNPS::error('Query was cancelled.'));
+        return 1;
+    };
+    my ($rep, $err, $res) = run({ on_insert => $on_insert }, sub {
+        my $c = shift;
+        local $SIG{ALRM} = sub { $c->cancel };
+        Time::HiRes::alarm(0.5);
+        my $ok = eval { $L->can('load_rows')->($c, 'ICX_CAN', [[1]], columns => [['v', 'BIGINT']]); 1 };
+        my $e = $@;
+        Time::HiRes::alarm(0);
+        my $after = eval { $c->query('SELECT 42') };
+        return [$ok, $e, $after, $c->{s} ? 1 : 0, $c->transaction_status];
+    });
+    my ($work) = map { /^work (.*)/ ? $1 : () } @$rep;
+    check($res && !$res->[0] && "$res->[1]" =~ /cancelled/i, 'cancel: the load fails with the cancel (' . ($res ? $res->[1] : $err) . ')');
+    check(grep({ $_ eq 'cancel' } @$rep) == 1, 'cancel: one cancel request went out');
+    check((sqls($rep))->[-2] eq 'ROLLBACK', 'cancel: the helper sends its ROLLBACK (the guard does not refuse it)');
+    check($res && $res->[3] && $res->[4] eq 'idle' && $res->[2], 'cancel: the connection stays open and usable');
+    check(defined $work && !-e $work, 'cancel: the work directory is gone after the drain');
+}
+
+# ---- 12. LOCAL_DATA_DIR LOGS OFF LINUX: no secure walk, the .nzlog still gives the bad row ---
+{
+    my $root = tempdir(CLEANUP => 1);
+    no warnings 'redefine';
+    local *Smart::Wire::Client::_ext_walk_open = sub { (0) };
+    local *Smart::Wire::Client::_ext_fd_real_path = sub { undef };
+    my ($rep, $err) = run({}, sub {
+        $L->can('load_rows')->($_[0], 'ICX_LDD', [['1'], ['BAD']], columns => [['v', 'BIGINT']]);
+    }, client => { local_data_dir => $root });
+    check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError') && $err->bad_rows->[0]{row} == 2,
+          "local_data_dir with no descriptor walk: the bad-rows error names row 2 ($err)");
+    my ($ins) = grep { /^INSERT/ } @{ sqls($rep) };
+    my $real = Cwd::realpath($root);
+    check($ins && index($ins, "'$real") >= 0, 'local_data_dir: the work directory is inside it');
+    check(!glob("$root/*"), 'local_data_dir: nothing is left inside it');
+}
+
+# ---- 13. names: the fold, the four refusals before any statement, duplicates -------------
+{
+    for my $bad ('""', 'a"b', 'abc"', '"abc', '"a"b"', 'sales.orders', '   ') {
+        my ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], $bad, [[1]], columns => [['v', 'BIGINT']]) });
+        check($err && !@{ sqls($rep) }, "names: '$bad' is refused before any statement ($err)");
+    }
+    my ($rep, $err, $res) = run({}, sub { $L->can('load_rows')->($_[0], '"a.b"', [[1]], columns => [['v', 'BIGINT']]) });
+    check($res && $res->table eq '"ADMIN"."a.b"', 'names: a quoted "a.b" is one name');
+    ($rep, $err, $res) = run({}, sub { $L->can('load_rows')->($_[0], "icx_stra\x{df}e", [[1]], columns => [[' v ', 'BIGINT']], schema => 'admin') });
+    check($res && $res->table eq qq{"ADMIN"."ICX_STRA\x{df}E"} && sql_like($rep, qr/\("V" BIGINT\)/), 'names: a plain lower-case name with the sharp s folds per character; spaces go');
+    ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_D', [[1, 2]], columns => ['id', 'ID']) });
+    check($err && "$err" =~ /same name "ID"/ && !@{ sqls($rep) } || ($err && "$err" =~ /same name/), "names: id and ID are one column, refused ($err)");
+    check(!sql_like($rep, qr/^(?:BEGIN|CREATE|INSERT)/), 'names: the duplicate sends no statement');
+    my $dir = tempdir(CLEANUP => 1);
+    open my $fh, '>', "$dir/d.csv" or die; print {$fh} "a,A\n1,2\n"; close $fh;
+    ($rep, $err) = run({ tables => { 'ADMIN.ICX_D' => [['A', 'INTEGER']] } }, sub { $L->can('load_csv')->($_[0], 'ICX_D', "$dir/d.csv") });
+    check($err && "$err" =~ /same name/ && !sql_like($rep, qr/^(?:BEGIN|INSERT)/), "names: the CSV header a,A is refused before the file ($err)");
+    ($rep, $err) = run({ relation_type => 'VIEW', tables => { 'ADMIN.ICX_V' => [['A', 'INTEGER']] } }, sub { $L->can('load_rows')->($_[0], 'ICX_V', [[1]]) });
+    check($err && "$err" =~ /is a VIEW, not a table/, "names: a view is refused ($err)");
+    ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_N', [[1]], columns => ['v'], create => 'never') });
+    check($err && "$err" =~ /does not exist and create is never/ && !sql_like($rep, qr/^CREATE/), "create never: no CREATE ($err)");
+}
+
+# ---- 14. empty loads -----------------------------------------------------------------
+{
+    my ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_E', [], columns => ['v']) });
+    check($err && "$err" =~ /no row, so column V has no value/ && !sql_like($rep, qr/^CREATE/), "empty: an untyped column is an error ($err)");
+    my $res;
+    ($rep, $err, $res) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_E', [], columns => [['v', 'INTEGER']]) });
+    check($res && $res->inserted == 0 && sql_like($rep, qr/^CREATE/) && !sql_like($rep, qr/^INSERT/), 'empty: with a type the table is created and no INSERT runs');
+}
+
+# ---- 15. argument and shape errors (no statement) ------------------------------------
+{
+    my @cases = (
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1]], create => 'always') }, qr/create must be/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1]], max_errors => -1) }, qr/max_errors must be/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1]], colums => ['a']) }, qr/unknown option colums/],
+        [sub { $L->can('load_rows')->($_[0], 'T', 'x') }, qr/rows must be an array/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1]], columns => ['a', 'a']) }, qr/given twice/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1]], columns => [['a', 'INT; DROP']]) }, qr/not a column type/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1, 2]], columns => ['a']) }, qr/row 1 has 2 values/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [{ a => 1 }, { a => 1, b => 2 }]) }, qr/row 2 has the keys/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[[1]]], columns => ['a']) }, qr/row 1, column A: a ARRAY reference cannot load/],
+        [sub { $L->can('load_rows')->($_[0], 'T', [[1], ['x']], columns => ['a']) }, qr/column A holds integer and text values/],
+        [sub { $L->can('load_csv')->($_[0], 'T', '/nonexistent/x.csv', delimiter => ',,') }, qr/delimiter must be one character/],
+    );
+    for my $case (@cases) {
+        my ($rep, $err) = run({}, $case->[0]);
+        check($err && "$err" =~ $case->[1] && !sql_like($rep, qr/^(?:BEGIN|CREATE|INSERT)/), "arguments: $case->[1] ($err)");
+    }
+}
+
+# ---- 16. values: refusals on the client --------------------------------------------------
+{
+    my $tables = { 'ADMIN.ICX_R' => [['R', 'REAL'], ['N', 'NUMERIC(10,2)'], ['B', 'BINARY VARYING(10)'], ['V', 'CHARACTER VARYING(10)']] };
+    my @cases = (
+        [[9**9**9, undef, undef, undef], qr/row 1, column R: the value cannot load into REAL: NPS stores 0.0/],
+        [[undef, 9**9**9, undef, undef], qr/column N: NaN or infinity cannot load into a NUMERIC column/],
+        [[undef, undef, 'text', undef], qr/column B: the column type BINARY VARYING\(10\) takes bytes, not text/],
+        [[undef, undef, { type => 'bytes', value => "a\0b" }, undef], qr/column B: the byte 0x00 cannot load/],
+        [[undef, undef, undef, "a\0b"], qr/column V: the character U\+0000 cannot load/],
+        [[undef, undef, undef, { type => 'date', value => '2024-02-30' }], qr/column V: the value is not a date/],
+    );
+    for my $case (@cases) {
+        my ($rep, $err) = run({ tables => $tables }, sub { $L->can('load_rows')->($_[0], 'ICX_R', [$case->[0]]) });
+        check($err && "$err" =~ $case->[1] && !sql_like($rep, qr/^INSERT/), "values: $case->[1] ($err)");
+    }
+}
+
+# ---- 17. CSV: every row decides the type, the line of a bad row, the CSV rules ------------
+{
+    my $dir = tempdir(CLEANUP => 1);
+    my $csv = "\x{feff}id, name ,amount,code,when\r\n"
+            . "1,\"x, \"\"quoted\"\"\",1.50,00123,2024-01-02\r\n"
+            . "\r\n"
+            . "2,\"multi\nline\",2,7,2024-13-45\r\n"
+            . "3,,,\"\",\n"
+            . "BAD,ok,3.25,8,2024-01-03";
+    open my $fh, '>:raw:encoding(UTF-8)', "$dir/a.csv" or die; print {$fh} $csv; close $fh;
+    my ($rep, $err, $res) = run({}, sub { $L->can('load_csv')->($_[0], 'icx_csv', "$dir/a.csv", max_errors => 1) });
+    my ($create) = grep { /^CREATE/ } @{ sqls($rep) };
+    check(($create // '') eq 'CREATE TABLE "ADMIN"."ICX_CSV" ("ID" NVARCHAR(3), "NAME" NVARCHAR(11), "AMOUNT" NUMERIC(3,2), "CODE" NVARCHAR(5), "WHEN" NVARCHAR(10)) DISTRIBUTE ON RANDOM',
+          'csv: the types come from every row, header names trimmed and folded (got ' . ($create // $err) . ')');
+    my $got = rows_of($rep);
+    check($got && $J->encode($got) eq $J->encode([['1', 'x, "quoted"', '1.50', '00123', '2024-01-02'], ['2', "multi\nline", '2', '7', '2024-13-45'],
+          ['3', undef, undef, '', undef], ['BAD', 'ok', '3.25', '8', '2024-01-03']]),
+          'csv: BOM stripped, empty line skipped, quoted delimiter and quote, unquoted empty NULL, quoted empty "" (got ' . $J->encode($got // []) . ')');
+    check($res && $res->rejected == 1 && $res->bad_rows->[0]{row} == 4 && $res->bad_rows->[0]{line} == 7,
+          'csv: the bad row 4 names CSV line 7 (got line ' . ($res ? $res->bad_rows->[0]{line} // 'undef' : $err) . ')');
+    # A text column of an existing BIGINT table: the server refuses BAD; max_errors 0 names the line.
+    ($rep, $err) = run({}, sub { $L->can('load_csv')->($_[0], 'icx_csv2', "$dir/a.csv", columns => [['id', 'BIGINT'], 'name', 'amount', 'code', 'when']) });
+    check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError') && "$err" =~ /row 4 line 7 \(column ID, INT8\)/, "csv: max_errors 0 names row 4 line 7 ($err)");
+    # A broken CSV: an open quote, a character after a closing quote, a wrong field count, bad UTF-8.
+    for my $case (["a\n\"x\n", qr/no closing quote/], ["a\n\"x\"y\n", qr/line 2: a character follows a closing quote/],
+                  ["a,b\n1\n", qr/line 2 has 1 fields, and 2 columns/], ["a\n\xff\n", qr/line 2 of the file is not UTF-8/]) {
+        open my $b, '>:raw', "$dir/b.csv" or die; print {$b} $case->[0]; close $b;
+        my ($rep2, $err2) = run({}, sub { $L->can('load_csv')->($_[0], 'icx_b', "$dir/b.csv") });
+        check($err2 && "$err2" =~ $case->[1] && !sql_like($rep2, qr/^INSERT/), "csv: $case->[1] ($err2)");
+    }
+}
+
+# ---- 18. RULE KEYS and METADATA: the file decides; an unknown key or value is an error -----
+{
+    my $path = Smart::Wire::Load::_file_path();
+    my $orig = $J->decode(do { local $/; open my $f, '<:raw', $path or die; <$f> });
+    my $try = sub {
+        my ($change) = @_;
+        my $d = $J->decode($J->encode($orig));
+        $change->($d);
+        my $p = File::Temp->new(SUFFIX => '.json');
+        print {$p} $J->encode($d); close $p;
+        my $doc = eval { Smart::Wire::Load::document("$p") };
+        return ($doc, $@);
+    };
+    for my $case ([sub { $_[0]{csv_rules}{new_key} = 1 }, qr/does not know the key 'new_key'/],
+                  [sub { $_[0]{csv_rules}{encoding} = 'utf-16' }, qr/csv_rules.encoding 'utf-16' is not known/],
+                  [sub { $_[0]{csv_rules}{unquoted_empty} = 'zero' }, qr/unquoted_empty 'zero' is not known/],
+                  [sub { $_[0]{csv_rules}{record_ends} = ["\x1e"] }, qr/record_ends/],
+                  [sub { $_[0]{column_encodings}[0]{encoding} = 'utf-16' }, qr/the encoding 'utf-16' is not known/],
+                  [sub { $_[0]{escape_rules}{quote} = '"' }, qr/escape_rules: this driver does not know the key 'quote'/],
+                  [sub { $_[0]{float_text_rules}[0]{form} = 'hex' }, qr/form 'hex' is not known/],
+                  [sub { $_[0]{text_rules}[0]{kind} = 'money' }, qr/the kind 'money' cannot come from CSV text/]) {
+        my (undef, $e) = $try->($case->[0]);
+        check($e && "$e" =~ $case->[1], "rule keys: $case->[1] ($e)");
+    }
+    # A row change changes the behaviour with no code change: a type rule for
+    # integer with a lower rule_order gives INTEGER.
+    my ($doc) = $try->(sub { unshift @{ $_[0]{type_rules} }, { %{ $_[0]{type_rules}[0] }, rule_order => 5, template => 'INTEGER', limits => [] } });
+    local $Smart::Wire::Load::DOC_CACHE{ $path } = $doc;
+    my ($rep) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_M', [[1]], columns => ['v']) });
+    check(sql_like($rep, qr/^CREATE TABLE "ADMIN"\."ICX_M" \("V" INTEGER\)/), 'metadata: an added type_rules row changes CREATE TABLE');
+}
+
+# ---- 19. WINDOWS PATHS: no verbatim prefix; strip, resolve, strip ---------------------------
+{
+    my $S = \&Smart::Wire::Client::_strip_verbatim;
+    check($S->('\\\\?\\C:\\Temp\\x') eq 'C:\\Temp\\x', 'windows: \\\\?\\C:\\x gives C:\\x');
+    check($S->('\\\\?\\UNC\\srv\\share\\x') eq '\\\\srv\\share\\x', 'windows: \\\\?\\UNC\\srv gives \\\\srv');
+    check($S->('/tmp/x') eq '/tmp/x', 'windows: a POSIX path is unchanged');
+    my $d = tempdir(CLEANUP => 1);
+    mkdir "$d/sub";
+    check(Smart::Wire::Client::_load_norm_path("$d/sub/../sub") eq Cwd::realpath("$d/sub"), 'paths: a .. is resolved before the compare');
+}
+
+check(tmp_left() == $tmp_before, 'no temporary directory is left at the end');
+print $failed ? "$failed checks FAILED\n" : "all checks passed\n";
+exit($failed ? 1 : 0);

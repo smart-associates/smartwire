@@ -16,6 +16,7 @@ use warnings;
 use IO::Socket::INET;
 use IO::Select;
 use Time::HiRes ();
+use File::Basename ();
 
 use constant { PID => 4242, KEY => 77 };
 
@@ -109,6 +110,101 @@ sub load_file {
 }
 
 package FakeNPS;
+
+# Unescape one record of a load file (escape_rules of bulk-load.json): the
+# fields, with undef for the NULL marker \N.
+sub parse_records {
+    my ($data) = @_;
+    my (@recs, @f, $cur, $esc, $raw);
+    ($cur, $raw) = ('', '');
+    for my $ch (split //, $data) {
+        if ($esc) { $cur .= $ch; $raw .= "\\$ch"; $esc = 0; next }
+        if ($ch eq "\\") { $esc = 1; next }
+        if ($ch eq '|' || $ch eq "\n") {
+            push @f, $raw eq "\\N" ? undef : $cur;
+            ($cur, $raw) = ('', '');
+            if ($ch eq "\n") { push @recs, [@f]; @f = () }
+            next;
+        }
+        $cur .= $ch;
+        $raw .= $ch;
+    }
+    return \@recs;
+}
+
+# A handler that plays NPS for the bulk load. %o:
+#   tables  => { 'SCHEMA.TABLE' => [[name, format_type], ...] } (existing tables)
+#   relation_type => 'TABLE' (of the existing tables)
+#   bad     => a field value that makes a row bad (default 'BAD')
+#   ask_for => a file name to ask for in place of the one of the SQL
+#   no_read => 1: answer the INSERT with a tag and never ask for the file
+#   inserted => a count for the INSERT tag in place of the real one
+#   tag     => a tag in place of the INSERT tag
+#   insert_error => an error text for the INSERT (after the file is read)
+#   before_end => bytes to send after the file is read and before the end
+#   log_dir => a directory for the log frame in place of the LOGDIR of the SQL
+#   on_insert => sub { my ($io, $sql, $file) = @_ } (runs after the file is read; true = done)
+# Reports: 'sql ...' (start), 'rows <json>' of the loaded file, 'perm f=.. d=..'.
+sub load_handler {
+    my (%o) = @_;
+    require JSON::PP;
+    my $json = JSON::PP->new->canonical;
+    my $bad = $o{bad} // 'BAD';
+    return sub {
+        my ($sql, $io) = @_;
+        if ($sql =~ /\ASELECT CURRENT_SCHEMA\z/) { $io->send(rowset(['CURRENT_SCHEMA'], [['ADMIN']])); return }
+        if ($sql =~ /WHERE schema = '((?:[^']|'')*)' AND name = '((?:[^']|'')*)'/) {
+            my ($sch, $rel) = ($1, $2);
+            s/''/'/g for $sch, $rel;
+            my $cols = $o{tables}{"$sch.$rel"};
+            my @names = qw(DATABASE SCHEMA RELATION RELATION_TYPE ATTNUM ATTNAME FORMAT_TYPE ATTNOTNULL COLDEFAULT DESCRIPTION ATTTYPID ATTCOLLENG);
+            my $n = 0;
+            $io->send(rowset(\@names, [ map { ['DB', $sch, $rel, $o{relation_type} // 'TABLE', ++$n, $_->[0], $_->[1], 'f', undef, undef, 0, 0] } @{ $cols // [] } ]));
+            return;
+        }
+        if ($sql =~ /\A(BEGIN|COMMIT|ROLLBACK|CREATE TABLE|DROP TABLE)/) {
+            my $t = $1;
+            $io->send(tag($t eq 'CREATE TABLE' ? 'CREATE TABLE' : $t eq 'DROP TABLE' ? 'DROP TABLE' : $t));
+            return;
+        }
+        if ($sql =~ /\AINSERT INTO .* FROM EXTERNAL '((?:[^']|'')*)'/s) {
+            (my $file = $1) =~ s/''/'/g;
+            my ($maxerr) = $sql =~ /MAXERRORS (\d+)/;
+            my ($logdir) = $sql =~ /LOGDIR '((?:[^']|'')*)'/;
+            $logdir =~ s/''/'/g if defined $logdir;
+            $logdir = $o{log_dir} if defined $o{log_dir};
+            if ($o{no_read}) { $io->send(tag('INSERT 0 ' . ($o{inserted} // 0))); return }
+            my @fst = stat $file;
+            my @dst = stat File::Basename::dirname($file);
+            $io->report(sprintf('perm f=%o d=%o', $fst[2] & 07777, $dst[2] & 07777)) if @fst && @dst;
+            my $data = $io->load_file($o{ask_for} // $file);
+            if (!defined $data) { $io->send(parser_abort() . error('Transaction rolled back by client')); return }
+            my $recs = parse_records($data);
+            $io->report('rows ' . $json->encode($recs));
+            return if $o{on_insert} && $o{on_insert}->($io, $sql, $file);
+            my ($log, $nbad) = ('', 0);
+            for my $i (0 .. $#$recs) {
+                for my $j (0 .. $#{ $recs->[$i] }) {
+                    next unless defined $recs->[$i][$j] && $recs->[$i][$j] eq $bad;
+                    $nbad++;
+                    $log .= sprintf("  %d: %d(1) [%d, INT8] expected an integer, \"%s\"\n", $nbad, $i + 1, $j + 1, $bad);
+                    last;
+                }
+            }
+            my $out = $o{before_end} // '';
+            $out .= log_frame($logdir, 'load', 1, "Found bad records\n\n$log") if $nbad && defined $logdir;
+            if ($o{insert_error}) { $io->send($out . error($o{insert_error})); return }
+            if ($maxerr && $nbad >= $maxerr) {
+                $io->send(parser_abort() . $out . error('External Table : count of bad input rows reached maxerrors limit'));
+                return;
+            }
+            $io->send($out . tag($o{tag} // 'INSERT 0 ' . ($o{inserted} // (@$recs - $nbad))));
+            return;
+        }
+        if ($sql eq 'SELECT 42') { $io->send(rowset(['N'], [['42']])); return }
+        $io->send(error("fake: no answer for $sql"));
+    };
+}
 
 # start($handler) forks the fake server. $handler->($sql, $io) answers one
 # query. Returns { client => Smart::Wire::Client, finish => sub }.

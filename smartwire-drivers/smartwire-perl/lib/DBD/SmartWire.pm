@@ -422,6 +422,33 @@ for my $fn (qw(databases schemas tables views columns procedures synonyms sequen
 }
 sub sw_catalog_query { my $dbh = shift; return _catalog($dbh, 'query', @_) }
 
+# CATALOG-AND-LOAD.md section 7: the bulk load through DBI func.
+#   my $res = $dbh->func('orders', \@rows, columns => ['id', 'name'], 'sw_load_rows');
+#   my $res = $dbh->func('orders', '/data/orders.csv', 'sw_load_csv');
+# Each takes the arguments of the function of the same name in
+# Smart::Wire::Load (after the connection) and returns its result, or undef
+# with the DBI error set (the state is the SQLSTATE of the error, when it
+# has one). The load runs in the DBI transaction: with AutoCommit off it
+# never commits. $DBI::err is set, and the error object with its bad_rows
+# is in $dbh->{sw_load_error}.
+for my $fn (qw(load_rows load_csv)) {
+    no strict 'refs';
+    *{"sw_$fn"} = sub {
+        my ($dbh, @args) = @_;
+        require Smart::Wire::Load;
+        $dbh->{sw_load_error} = undef;
+        return $dbh->set_err($DBI::stderr, 'connection is closed') unless $dbh->{sw_client};
+        my $outer = $dbh->{sw_outer} // $dbh;
+        my $r = eval { Smart::Wire::Load->can($fn)->($outer, @args) };
+        return $r if $r;
+        my $raw = $@;
+        $dbh->{sw_load_error} = $raw;
+        (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
+        $e =~ s/\s+\z//;
+        return _set_err($dbh, $e, $raw);
+    };
+}
+
 # As _catalog, but an object that does not exist gives an empty list. The DBI
 # standard methods pass names as NPS stores them (a catalog list gave them),
 # so nothing folds here: 'MixedCase' stays MixedCase. The sw_ driver methods

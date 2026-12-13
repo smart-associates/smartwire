@@ -90,6 +90,9 @@ use constant {
     EXTAB_SOCK_ERROR   => 2,
     EXTAB_SOCK_DONE    => 3,
     EXT_MAX_BLOCK_SIZE => 16 * 1024 * 1024,   # largest accepted load block (#44)
+    # The largest .nzlog of a load (Smart::Wire::Load) that the driver keeps
+    # in memory. A larger log is cut, and the load says so with a WARNING.
+    LOAD_LOG_MAX       => 64 * 1024 * 1024,
 };
 
 # dbos field type codes (the DBOS engine enum, not PG OIDs)
@@ -3085,8 +3088,20 @@ sub _ext_unload_init {
     # Refused: keep speaking the protocol -- ack and stream as usual -- but send
     # the bytes to the null device so nothing lands outside the allowlist and no
     # temp litter is left. The statement fails at 'Z'.
-    my $target = $self->_checked_ext_path($path);
-    my $fh = $self->_open_ext_write($target, 'unload');
+    my $fh;
+    if ($self->{load_expect}) {
+        # Review of PR #1110 (N1): a load from the driver's own temporary
+        # file writes no client file. An unload request in that statement
+        # is refused: the data goes to the null device and the statement
+        # fails at 'Z', so the load rolls back.
+        $self->_ext_refuse('unload refused: the server asked to write a client file during a '
+            . "load from the driver's own temporary file; that statement writes no client file");
+        $fh = $self->_open_ext_write(undef, 'unload');
+    }
+    else {
+        my $target = $self->_checked_ext_path($path);
+        $fh = $self->_open_ext_write($target, 'unload');
+    }
     my $s = $self->{s};
     print {$s} "\0\0\0\0";  # ack: file open, start sending
     $s->flush;
@@ -3147,7 +3162,32 @@ sub _ext_load_file {
         return $self->_ext_load_fail($name,
             "invalid block size $block_size from the server (must be 1.." . EXT_MAX_BLOCK_SIZE . ")");
     }
-    my $load_from = $self->_checked_ext_path($name);
+    my $load_from;
+    my $fh;
+    if (my $x = $self->{load_expect}) {
+        # CATALOG-AND-LOAD.md section 7 (review of PR #1110, N1): during a
+        # load from the driver's own temporary file the server may read
+        # only that file. Any other name is refused, also with no
+        # local_data_dir: a server must not read other client files
+        # through the load helper. The opened file must be the file that
+        # the helper created (device and inode), so a swapped name fails.
+        my $want = $x->{file};
+        my $got  = _load_norm_path($name);
+        return $self->_ext_load_fail($name, "external-table path refused: the load helper sent "
+            . "its own temporary file, and the server asked for another file")
+            unless defined $got && $got eq $want;
+        sysopen($fh, $want, O_RDONLY | $self->_ext_nofollow_flag)
+            or return $self->_ext_load_fail($name, "cannot open the load file: $!");
+        my @st = stat $fh;
+        unless (@st && -f _ && $st[0] == $x->{dev} && $st[1] == $x->{ino}) {
+            close $fh;
+            return $self->_ext_load_fail($name, 'external-table path refused: the load file '
+                . 'is not the file that the load helper wrote');
+        }
+        binmode $fh;
+    }
+    else {
+    $load_from = $self->_checked_ext_path($name);
     unless (defined $load_from) {
         # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
         # DONE (DONE reads as an empty file) and never the detail (the resolved
@@ -3156,11 +3196,13 @@ sub _ext_load_file {
         my $detail = delete $self->{ext_refused};
         return $self->_ext_load_fail($name, $detail);
     }
-    my ($fh, $why) = $self->_open_ext_file($load_from, 0, 1);
+    (my $ofh, my $why) = $self->_open_ext_file($load_from, 0, 1);
     # A file that cannot be opened, or that breaks the local_data_dir rules (#51),
     # is answered with the EXTAB_ERROR frame, never DONE (#292).
-    unless ($fh) {
+    unless ($ofh) {
         return $self->_ext_load_fail($name, $why);
+    }
+    $fh = $ofh;
     }
     local $SIG{PIPE} = 'IGNORE';    # a closed peer gives EPIPE, not a dead process
     # #1066: while the file goes to the server, the server sends no answer:
@@ -3186,6 +3228,8 @@ sub _ext_load_file {
     close $fh;
     print {$s} pack('N', EXTAB_SOCK_DONE) and $s->flush
         or do { $self->{link_lost} = 1; Carp::croak("write: $!") };
+    # The load helper checks that the server read its whole file.
+    $self->{load_expect}{served} = 1 if $self->{load_expect};
 }
 
 # (#44, #292) Answer a load request that the client cannot finish with the
@@ -3296,6 +3340,33 @@ sub _ext_receive_log_file {
     # A refusal must NOT return early: the log stream is already in flight and
     # abandoning it mid-message desyncs the connection. Drain to the terminator
     # either way and write nothing.
+    if (my $x = $self->{load_expect}) {
+        # CATALOG-AND-LOAD.md section 7: during a load from the driver's own
+        # file, the server writes its log files only into the work directory
+        # of the load (its LOGDIR). The driver keeps the .nzlog in memory
+        # (review of JDBC #1117: no file-system write, so no platform without
+        # a safe directory walk loses it) and drops the other log files (the
+        # .nzbad holds row data, and the work directory goes at the end). A
+        # path outside the work directory is refused: the stream is read to
+        # nowhere and the statement fails at 'Z'. A log never stops the read
+        # before 'Z' (#513).
+        my $inside = (_load_norm_path($dir) // "\0") eq $x->{dir};
+        $self->_ext_refuse('external table: the server asked to write a log file outside '
+            . 'the work directory of the load; the driver refuses it') unless $inside;
+        my $keep = $inside && $type == 1;
+        while (1) {
+            my $n = $self->_i32;
+            last if $n == 0;
+            my $part = $self->_read($n);
+            next unless $keep;
+            if (length($x->{nzlog} //= '') + length $part > LOAD_LOG_MAX) {
+                $x->{nzlog_cut} = 1;
+                next;
+            }
+            $x->{nzlog} .= $part;
+        }
+        return;
+    }
     my $fh = $self->_open_log_write($dir, $name, $suffix);
     while (1) {
         my $n = $self->_i32;
@@ -3304,6 +3375,41 @@ sub _ext_receive_log_file {
     }
     close $fh;
 }
+
+
+# A path as the load guard compares it: with no Windows verbatim prefix
+# (\\?\), resolved (so '..' and links are gone), then again with no prefix
+# (WINDOWS CONTAINMENT rule: strip, resolve, strip). undef when the path does
+# not resolve.
+sub _strip_verbatim {
+    my ($p) = @_;
+    return $p unless defined $p;
+    return "\\\\$1" if $p =~ /\A\\\\\?\\UNC\\(.*)\z/s;
+    return $1 if $p =~ /\A\\\\\?\\([A-Za-z]:.*)\z/s;
+    return $p;
+}
+sub _load_norm_path {
+    my ($p) = @_;
+    return undef unless defined $p && length $p;
+    require Cwd;
+    my $r = Cwd::realpath(_strip_verbatim($p));
+    return defined $r ? _strip_verbatim($r) : undef;
+}
+
+# The load guard of Smart::Wire::Load (CATALOG-AND-LOAD.md section 7). From
+# _load_expect until _load_expect_end the server may read only $file (the
+# device and inode that the helper created) and write logs only into $dir.
+sub _load_expect {
+    my ($self, $file, $dir) = @_;
+    my @st = stat $file or Carp::croak("load: cannot stat the load file: $!");
+    my $f = _load_norm_path($file);
+    my $d = _load_norm_path($dir);
+    Carp::croak('load: the load file or its directory cannot be resolved') unless defined $f && defined $d;
+    $self->{load_expect} = { file => $f, dir => $d, dev => $st[0], ino => $st[1], served => 0 };
+    return;
+}
+# End the guard. Returns { served, nzlog, nzlog_cut }.
+sub _load_expect_end { my $self = shift; return delete($self->{load_expect}) // {} }
 
 # ---- dbos tuple decoding -------------------------------------------------------
 # DBOS is the appliance's storage/execution engine. Its tuples are
