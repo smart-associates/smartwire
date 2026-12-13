@@ -1,2 +1,2 @@
 #!/bin/sh
-rm -f src/Makevars src/*.o src/*.so src/*.dylib
+rm -f src/Makevars src/Makevars.win src/*.o src/*.so src/*.dylib src/*.dll

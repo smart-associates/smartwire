@@ -215,8 +215,8 @@ STREAM_SCRIPT <- '
     watch(10)'
 slow_reader <- function(expr) {
   fast <- .sw_msg
-  # Slow only in the hold: the drain after the cancel has a deadline.
-  .sw_msg <<- function(con) { if (is.null(con$deadline)) Sys.sleep(0.002); fast(con) }
+  # Slow only in the hold (con$gate_read), not in the drain after the cancel.
+  .sw_msg <<- function(con) { if (isTRUE(con$gate_read)) Sys.sleep(0.002); fast(con) }
   on.exit(.sw_msg <<- fast)
   expr
 }

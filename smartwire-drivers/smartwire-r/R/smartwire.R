@@ -321,10 +321,10 @@ sw_connect <- function(host, database, user, password = NULL,
 # and .sw_sock_close(), so the cancel, timeout and drain rules are the same
 # code on both transports.
 #
-# A build with no OpenSSL or no krb5 (see the configure script), Windows, and
-# a source()d file have no such feature. The driver then refuses it here,
-# before any network I/O. It never gives an unsecured session to a caller
-# who asked for a secured one.
+# A build with no OpenSSL or no krb5 (see the configure script), the Windows
+# build for Kerberos, and a source()d file have no such feature. The driver
+# then refuses it here, before any network I/O. It never gives an unsecured
+# session to a caller who asked for a secured one.
 
 # What the compiled code of this build can do.
 .sw_caps <- function() {
@@ -341,9 +341,16 @@ sw_connect <- function(host, database, user, password = NULL,
     return(paste0("this R session uses the driver without its compiled code ",
                   "(R/smartwire.R was loaded with source()); install the smartwire ",
                   "package on a host with ", libs))
-  if (.Platform$OS.type == "windows")
-    return(paste0("the Windows build of the smartwire package has no ", what,
-                  "; use Linux or macOS, or another SmartWire driver"))
+  # Windows: TLS uses the static OpenSSL of Rtools. Rtools has no GSS-API
+  # library, so a Windows build has no Kerberos.
+  if (.Platform$OS.type == "windows") {
+    if (identical(what, "TLS"))
+      return(paste0("the smartwire package was built without TLS; install Rtools ",
+                    "(it has OpenSSL), then install the package again from source"))
+    return(paste0("the Windows build of the smartwire package has no Kerberos ",
+                  "(Rtools has no GSS-API library); use Linux or macOS for Kerberos login, ",
+                  "or another SmartWire driver"))
+  }
   paste0("the smartwire package was built without ", what, "; install ", libs,
          ", then install the package again")
 }
@@ -414,7 +421,11 @@ sw_connect <- function(host, database, user, password = NULL,
        root_cert = ssl_root_cert, require_fs = fs, kerberos = krb)
 }
 
-.SW_IO_SECS <- 60                      # the limit of one read, write or handshake
+# The limit of one read, write or handshake. Inside the answer of a
+# statement a read that reaches it is no error: .sw_read_stalled() goes on
+# while the socket is alive. Tests lower it with the option
+# smartwire.io_seconds.
+.sw_io_secs <- function() getOption("smartwire.io_seconds", 60)
 
 # Steps 1 to 3 of the login on a new socket: version negotiation, database,
 # secure session. The handshake version; NULL when the base R socket cannot
@@ -424,10 +435,10 @@ sw_connect <- function(host, database, user, password = NULL,
   con$sock_closed <- NULL; con$s <- NULL; con$nio <- NULL; con$tls <- NULL
   if (native)
     con$nio <- .Call("sw_r_io_connect", .sw_cancel_target(con), con$port,
-                     .SW_IO_SECS * 1000L, PACKAGE = "smartwire")
+                     .sw_io_secs() * 1000L, PACKAGE = "smartwire")
   else
     con$s <- socketConnection(.sw_cancel_target(con), con$port, open = "r+b",
-                              blocking = TRUE, timeout = .SW_IO_SECS)
+                              blocking = TRUE, timeout = .sw_io_secs())
 
   # 1. version negotiation: propose 6, walk down on 'M' + ASCII digit
   version <- 6L
@@ -465,7 +476,7 @@ sw_connect <- function(host, database, user, password = NULL,
     # check. A failure stops here; there is no fallback to cleartext at any
     # level, because the server already switched to TLS.
     info <- .Call("sw_r_io_tls", con$nio, con$host, con$port, tls$verify, tls$root_cert,
-                  .SW_IO_SECS * 1000L, PACKAGE = "smartwire")
+                  .sw_io_secs() * 1000L, PACKAGE = "smartwire")
     con$tls <- info
     if (tls$verify == 0L) .sw_warn_unverified_tls()
     # (#134) Forward secrecy, checked HERE: after the handshake and before
@@ -851,11 +862,58 @@ sw_close <- function(con) {
   nio <- con$nio; ms <- ceiling(max(0, timeout) * 1000)
   allowInterrupts(.Call("sw_r_io_wait", nio, ms, PACKAGE = "smartwire"))
 }
+# The seconds left to con$deadline (a POSIXct). The reads and the wait run it
+# for each message: plain numbers cost about 2 us a call, a difftime with
+# units = "secs" about 34 us (PR #1105, measured with R 4.6.2).
+.sw_left <- function(con) unclass(con$deadline) - unclass(Sys.time())
+
+# (PR #1105 review, LOW-5) The socket timeout of the base R socket. A call of
+# socketTimeout() on each read made a fetch with a query_timeout 3 to 4
+# times slower (262,144 rows on NPS 11.2: 22 s, then 59 s to 96 s). So the
+# driver sets it only when the deadline is nearer than smartwire.io_seconds,
+# and again at most each .SW_BASE_TIMEOUT_STEP s: a read can stop that much
+# after the deadline. With no deadline, and before each write, the timeout
+# goes back to smartwire.io_seconds (a short timeout must not cut a write).
+.SW_BASE_TIMEOUT_STEP <- 0.25
+.sw_base_timeout <- function(con, write = FALSE) {
+  if (!write && !is.null(con$deadline)) {
+    now <- unclass(Sys.time())
+    left <- unclass(con$deadline) - now
+    if (left < .sw_io_secs()) {
+      if (is.null(con$sock_to_at) || now - con$sock_to_at >= .SW_BASE_TIMEOUT_STEP) {
+        socketTimeout(con$s, max(0.01, left))
+        con$sock_to_at <- now
+      }
+      return(invisible())
+    }
+  }
+  if (!is.null(con$sock_to_at)) {
+    socketTimeout(con$s, .sw_io_secs())
+    con$sock_to_at <- NULL
+  }
+  invisible()
+}
 .sw_rd <- function(con, n) {
-  if (is.null(con$nio)) return(readBin(con$s, "raw", n))
-  b <- .Call("sw_r_io_read", con$nio, n, 1000L, PACKAGE = "smartwire")
+  # The base R socket: readBin() waits for all n bytes, up to the socket
+  # timeout (smartwire.io_seconds). (PR #1105 review, LOW-5) A deadline
+  # (query_timeout, drain, cancel gate) nearer than that sets the socket
+  # timeout to the time left, so a pause inside a message ends at the
+  # deadline as on the compiled transport. Then readBin() gives the bytes it
+  # has, and .sw_read_stalled() raises the timeout.
+  if (is.null(con$nio)) {
+    .sw_base_timeout(con)
+    return(readBin(con$s, "raw", n))
+  }
+  first <- 1000L
+  if (!is.null(con$deadline))
+    first <- as.integer(max(0, min(1000, ceiling(.sw_left(con) * 1000))))
+  b <- .Call("sw_r_io_read", con$nio, n, first, PACKAGE = "smartwire")
   if (length(b) == n) return(b)
-  end <- Sys.time() + .SW_IO_SECS
+  end <- Sys.time() + .sw_io_secs()
+  # A deadline (query_timeout, drain, cancel gate) ends the wait earlier:
+  # then the caller sees no byte and raises the timeout (see
+  # .sw_read_stalled()).
+  if (!is.null(con$deadline) && con$deadline < end) end <- con$deadline
   while (length(b) == 0L && !isTRUE(attr(b, "eof"))) {
     left <- as.numeric(end - Sys.time(), units = "secs")
     if (left <= 0) break
@@ -866,8 +924,11 @@ sw_close <- function(con) {
   b
 }
 .sw_wr <- function(con, bytes) {
-  if (is.null(con$nio)) return(writeBin(bytes, con$s))
-  .Call("sw_r_io_write", con$nio, bytes, .SW_IO_SECS * 1000L, PACKAGE = "smartwire")
+  if (is.null(con$nio)) {
+    .sw_base_timeout(con, write = TRUE)
+    return(writeBin(bytes, con$s))
+  }
+  .Call("sw_r_io_write", con$nio, bytes, .sw_io_secs() * 1000L, PACKAGE = "smartwire")
   invisible()
 }
 .sw_fl <- function(con) if (is.null(con$nio)) flush(con$s)
@@ -937,15 +998,31 @@ sw_close <- function(con) {
 .SW_HOLD_PROBE_SECS <- 0.005
 .SW_HOLD_MAX_BYTES <- 8 * 1048576
 .SW_HOLD_MAX_SECS <- 1
+#
+# (PR #1105 review, MEDIUM-3) The bound holds inside a message too. The gate
+# sets its own deadline for the reads of step(): the 1 s of the gate plus
+# .SW_HOLD_GRACE_SECS. The 1 s bound applies between messages; the grace
+# lets a message that began before it end, because a cut in the middle of a
+# message that still arrives would lose the position for no reason. A
+# message that stops in the middle and stays stopped past the deadline ends
+# the gate with FALSE (not complete). Then con$framing_ok is FALSE: the
+# position is lost, so the caller must cancel, drain without the framing and
+# close (#188). con$gate_read marks the reads of the gate.
+.SW_HOLD_GRACE_SECS <- 1
 .sw_cancel_gate <- function(con, step) {
   if (!isTRUE(con$framing_ok) || isTRUE(con$sock_closed) || isTRUE(con$closed)) return(FALSE)
   t0 <- Sys.time(); rx0 <- if (is.null(con$rx)) 0 else con$rx
+  old_deadline <- con$deadline; old_gate <- con$gate_read
+  con$deadline <- t0 + .SW_HOLD_MAX_SECS + .SW_HOLD_GRACE_SECS; con$gate_read <- TRUE
+  on.exit({ con$deadline <- old_deadline; con$gate_read <- old_gate })
   repeat {
     rx <- if (is.null(con$rx)) 0 else con$rx
     if (rx - rx0 >= .SW_HOLD_MAX_BYTES ||
         as.numeric(Sys.time() - t0, units = "secs") >= .SW_HOLD_MAX_SECS) return(FALSE)
     if (!isTRUE(.sw_sel(con, .SW_HOLD_PROBE_SECS))) return(FALSE)
-    if (identical(step(), "Z")) return(TRUE)
+    r <- tryCatch(step(), smartwire_timeout = function(e) NULL)
+    if (is.null(r)) return(FALSE)
+    if (identical(r, "Z")) return(TRUE)
     if (!isTRUE(con$framing_ok)) return(FALSE)
   }
 }
@@ -1132,7 +1209,9 @@ sw_close <- function(con) {
   b[b >= as.raw(0x80) | b == as.raw(0)] <- as.raw(0x5F)  # one ASCII char per byte
   s <- rawToChar(b)
   if (grepl("begin_proc", s, ignore.case = TRUE)) return(NULL)
-  m <- gregexpr("'|\"|/\\*|\\*/|--|;|\n", s, perl = TRUE)[[1]]
+  # (PR #1105, CR-1) NPS ends a "--" comment at a bare CR too (live on
+  # NPS 7.2 and 11.2), so "\r" is a token as "\n" is.
+  m <- gregexpr("'|\"|/\\*|\\*/|--|;|\n|\r", s, perl = TRUE)[[1]]
   pos <- if (m[1] == -1L) integer(0) else as.integer(m)
   tok <- if (length(pos)) regmatches(s, list(m))[[1]] else character(0)
   kws <- character(0)
@@ -1168,7 +1247,7 @@ sw_close <- function(con) {
         seg(p - 1L); state <- "block"; depth <- 1L
       }                                  # "*/" or a new line in code: no change
     } else if (state == "line") {
-      if (t == "\n") { state <- "code"; from <- p + 1L }
+      if (t == "\n" || t == "\r") { state <- "code"; from <- p + 1L }
     } else if (state == "block") {
       if (t == "/*") depth <- depth + 1L
       else if (t == "*/") {
@@ -1427,12 +1506,19 @@ print.smartwire_result <- function(x, ...) {
   stop(.sw_error(paste0("the connection failed in the middle of the stream: ", why), sqlstate = sqlstate))
 }
 
-# (#816) Wait for the server with the timeout budget. Only the time spent in
-# this wait counts.
-.sw_stream_wait <- function(res) {
+# (#816) Wait for the server with the timeout budget, then read one message.
+# Only the time spent in the wait and the read counts. (PR #1105 review,
+# MEDIUM-2) The deadline holds through the read of the message too: a pause
+# in the middle of a row must reach the timeout, as a pause between rows
+# does. The message comes back for the caller to handle.
+.sw_stream_read_msg <- function(res) {
   con <- res$con
   con$resend_at <- NULL
-  if (is.null(res$budget)) { con$deadline <- NULL; return(.sw_wait(con)) }
+  if (is.null(res$budget)) {
+    con$deadline <- NULL
+    .sw_wait(con)
+    return(suspendInterrupts(.sw_msg(con)))
+  }
   t0 <- Sys.time()
   con$deadline <- t0 + res$budget
   on.exit({
@@ -1440,6 +1526,7 @@ print.smartwire_result <- function(x, ...) {
     con$deadline <- NULL
   })
   .sw_wait(con)
+  suspendInterrupts(.sw_msg(con))
 }
 
 # (#1069) One message of a streamed answer for .sw_cancel_gate(). keep =
@@ -1460,9 +1547,8 @@ print.smartwire_result <- function(x, ...) {
     if (isTRUE(con$closed) || !identical(con$stream, res))
       .sw_stream_fail(res, "the connection was closed before the end of the stream")
     why <- tryCatch({
-      .sw_stream_wait(res)
+      m <- .sw_stream_read_msg(res)
       suspendInterrupts({
-        m <- .sw_msg(con)
         if (is.null(m$body))
           stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
         .sw_stream_handle(res, m$type, m$body)
@@ -1479,9 +1565,13 @@ print.smartwire_result <- function(x, ...) {
     if (identical(why, "interrupted")) {
       # (PR #836 review, as Julia) A Ctrl-C is an early end: read the rest
       # with NO cancel, under the drain limit, then signal the interrupt again.
+      # (PR #1105 review, HIGH-1) A Ctrl-C in the middle of a message: the
+      # position is lost, so .sw_stream_drain() cancels first.
       .sw_stream_drain(res, cancel = FALSE)
       res$state <- "failed"; res$st$rows <- list()
-      res$why <- if (is.null(res$drain_err)) "the fetch was interrupted" else res$drain_err
+      res$why <- if (!is.null(res$drain_err)) res$drain_err
+                 else if (!is.null(res$lost_why)) res$lost_why
+                 else "the fetch was interrupted"
       res$why_sqlstate <- if (is.null(res$drain_err)) NULL else "08006"
       if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
       signalCondition(structure(class = c("interrupt", "condition"),
@@ -1569,7 +1659,25 @@ print.smartwire_result <- function(x, ...) {
     g <- tryCatch(.sw_cancel_gate(con, function() .sw_stream_step(res, keep = FALSE)),
                   interrupt = function(i) FALSE, error = function(e) e)
     if (isTRUE(g)) { st$rows <- list(); return(TRUE) }
-    if (inherits(g, "error")) return(.sw_stream_drain_broken(res, g))
+    if (inherits(g, "error") && (isTRUE(con$sock_closed) || isTRUE(con$framing_ok)))
+      return(.sw_stream_drain_broken(res, g))
+  }
+  # (PR #1105 review, HIGH-1) The stream stopped in the middle of a message
+  # (a Ctrl-C, a timeout or the cancel gate during a pause there). The rest
+  # cannot be read as messages: row bytes would read as a message type. The
+  # statement may still run, so the #188 order holds: cancel, drain to end
+  # of file or the deadline without the framing, then close. Also for an
+  # early end (cancel = FALSE): with the position lost, only a cancel ends
+  # the statement before the close.
+  if (!isTRUE(con$framing_ok)) {
+    st$rows <- list()
+    .sw_lost_position_close(con)
+    res$lost_why <- paste0("the stream stopped in the middle of a message; the driver ",
+                           "cancelled the statement and closed the connection")
+    con$broken <- res$lost_why
+    con$in_tx <- FALSE; con$tx_failed <- FALSE
+    if (identical(con$stream, res)) con$stream <- NULL
+    return(FALSE)
   }
   if (cancel) {
     if (isTRUE(con$in_tx))
@@ -1622,6 +1730,18 @@ print.smartwire_result <- function(x, ...) {
     if (inherits(r, "error")) return(.sw_stream_drain_broken(res, r))
   }
 })
+
+# The stream position is lost and the statement may still run: cancel, drain
+# without the framing to end of file or the deadline, then close (#188).
+.sw_lost_position_close <- function(con) {
+  .sw_start_drain(con)
+  .sw_cancel_hold(con)
+  ok <- .sw_drain_hold(con)               # framing_ok is FALSE: the quiet drain
+  .sw_sock_close(con)
+  con$closed <- TRUE; con$busy <- FALSE
+  con$deadline <- NULL; con$resend_at <- NULL; con$draining <- FALSE
+  ok
+}
 
 # (PR #836 review) A reset or a broken message in the drain is an error for
 # the caller, never a clean clear. The stream position is lost, so the socket
@@ -1955,7 +2075,12 @@ print.smartwire_result <- function(x, ...) {
           .sw_cancel(con)                # cut by an interrupt: the resend covers it
         }
       }
-      if (complete) "complete" else { .sw_answer(con, st); NULL }
+      # (PR #1105 review, MEDIUM-3) The gate stopped in the middle of a
+      # message: the position is lost. The branch below drains without the
+      # framing and closes; the reason stays the first stop (st$cancelled).
+      if (complete) "complete"
+      else if (!isTRUE(con$framing_ok)) "the position in the answer was lost"
+      else { .sw_answer(con, st); NULL }
     }, interrupt = function(i) "interrupted",
        smartwire_timeout = function(e)
          if (isTRUE(st$cancel_sent)) "the drain deadline passed"
@@ -2459,7 +2584,12 @@ sw_query_params <- function(con, sql, params) {
       }
       i <- j + 1L
     } else if (ch == "-" && nxt(i) == "-") {
-      while (i <= n && chars[i] != "\n") i <- i + 1L
+      # (PR #1105, CR-1) NPS ends a "--" comment at a bare CR as well as at
+      # LF (live on NPS 7.2 and 11.2). A scanner that ends it only at LF
+      # takes code after the CR for comment: a '?' there would not be
+      # replaced, and a '?' that it sees as code could sit inside a string
+      # literal of the server, where the bound literal becomes SQL.
+      while (i <= n && chars[i] != "\n" && chars[i] != "\r") i <- i + 1L
       i <- i + 1L
     } else if (ch == "/" && nxt(i) == "*") {
       j <- i + 2L
@@ -2580,7 +2710,7 @@ sw_query_params <- function(con, sql, params) {
     }
     step <- 1
     if (!is.null(con$deadline)) {
-      left <- as.numeric(con$deadline - Sys.time(), units = "secs")
+      left <- .sw_left(con)
       if (left <= 0)
         stop(structure(class = c("smartwire_timeout", "error", "condition"),
                        list(message = "smartwire: no answer before the deadline",
@@ -2655,16 +2785,66 @@ sw_query_params <- function(con, sql, params) {
 
 .sw_read <- function(con, n) {
   # (#318) While a cancelled statement drains, the deadline holds inside one
-  # message too. The plain read below waits up to the 60 s socket timeout for
-  # the rest of a message that stopped in the middle.
+  # message too.
   if (isTRUE(con$draining) && !is.null(con$deadline)) return(.sw_read_to_deadline(con, n))
   buf <- raw(0)
   while (length(buf) < n) {
     chunk <- .sw_rd(con, n - length(buf))
-    if (length(chunk) == 0) stop("connection closed mid-message")
+    if (length(chunk) == 0) chunk <- .sw_read_stalled(con, n - length(buf))
     buf <- c(buf, chunk)
   }
   buf
+}
+
+# A read inside a message gave no byte within .sw_io_secs(). That is end of
+# file only when the socket is readable and a read still gives nothing. Else
+# the server paused: NPS can stall for minutes in the middle of a row, and
+# to read that as "closed" failed long fetches with a false error. While a
+# statement runs (con$busy), wait as .sw_wait() does between messages: as
+# long as the socket is alive, in steps of at most 1 s, with interrupts
+# allowed and con$deadline honoured. An interrupt or a timeout here leaves
+# con$framing_ok FALSE, so the caller cancels and drains before it closes
+# (#188). Outside a statement (the login) a pause is an error that says
+# "no answer", never "closed".
+.sw_read_stalled <- function(con, n) {
+  repeat {
+    if (isTRUE(.sw_sel(con, 0))) {
+      if (is.null(con$nio)) {
+        b <- .sw_rd(con, n)
+        if (length(b) > 0L) return(b)
+      } else {
+        # (PR #1105 review, LOW-4) Only the "eof" mark of the compiled read
+        # proves the end of file. A socket can wake up readable and then
+        # have no byte (a TLS record that is not complete yet): that is a
+        # pause, and a close here would close under a running statement.
+        b <- .Call("sw_r_io_read", con$nio, n, 0L, PACKAGE = "smartwire")
+        if (length(b) > 0L) { attributes(b) <- NULL; return(b) }
+        if (!isTRUE(attr(b, "eof"))) {
+          if (!isTRUE(con$busy))
+            stop(sprintf("no answer from the server within %s s", format(.sw_io_secs())),
+                 call. = FALSE)
+          .sw_wait_pause(con)
+          next
+        }
+      }
+      # End of file: nothing runs on the server any more, so a close is safe.
+      con$busy <- FALSE; con$closed <- TRUE
+      con$broken <- "the server closed the connection in the middle of a message"
+      .sw_sock_close(con)
+      stop("the server closed the connection in the middle of a message", call. = FALSE)
+    }
+    if (!isTRUE(con$busy))
+      stop(sprintf("no answer from the server within %s s", format(.sw_io_secs())), call. = FALSE)
+    .sw_wait(con)
+  }
+}
+# A readable socket with no whole record: wait a short time, with the
+# deadline of .sw_wait(), so the loop does not spin.
+.sw_wait_pause <- function(con) {
+  if (!is.null(con$deadline) && Sys.time() >= con$deadline)
+    stop(structure(class = c("smartwire_timeout", "error", "condition"),
+                   list(message = "smartwire: no answer before the deadline", call = NULL)))
+  allowInterrupts(Sys.sleep(0.01))
 }
 # (#95) A NUL-terminated server-chosen name, capped at .SW_EXT_MAX_NAME bytes.
 # The buffer doubles, so a long name costs linear time, not one copy per byte.

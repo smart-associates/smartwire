@@ -80,6 +80,24 @@ await conn.execute("UPDATE ...")
 await conn.commit()                     # or await conn.rollback()
 ```
 
+`conn.transaction()` (0.3.30) follows these rules:
+
+- NPS has no savepoints. A nested block raises `SmartWireError`
+  (`sqlstate` `25001`). So does a block that starts while a transaction is
+  open or failed: its `COMMIT` would commit the work of the caller too.
+  Nothing is sent.
+- Inside the block, `commit()`, `rollback()` and SQL text with a `COMMIT`,
+  `END`, `ROLLBACK` or `ABORT` statement raise. Only the end of the block
+  ends the transaction. SQL text that has these words only in a literal,
+  a comment or a name runs.
+- When a statement of the block failed and the block swallowed the error,
+  the end of the block rolls back and raises `TransactionRolledBackError`
+  (`sqlstate` `40000`, a subclass of `SmartWireError`).
+- When the block raises, the driver rolls back and the error of the block
+  propagates. A `ROLLBACK` that fails then is a WARNING in the log; it does
+  not replace the error of the block.
+- On a pooled connection the block gives the pooled connection itself.
+
 Without `begin()` each statement commits on its own. SQL text `BEGIN`,
 `COMMIT` and `ROLLBACK` share the state of the API (`conn.in_transaction`).
 After an error inside a transaction, NPS ignores later statements and
@@ -299,6 +317,15 @@ async with smartwire_async.create_pool(host="nps-host", database="DEV", user="et
   statement that changes the session in a way the driver cannot see (a
   procedure called inside a `SELECT`), call `conn.mark_session_dirty()`.
   Use `session=` for settings that every connection needs.
+- `pool.stats()` (0.3.30) gives one dict: `size`, `idle`, `in_use`,
+  `min_size`, `max_size`, `waits` (calls of `acquire()` that had to wait),
+  `timeouts` (calls that raised the pool timeout), `discarded`
+  (connections that `release()` closed instead of keeping) and `closed`.
+  The counts only grow.
+- `on_connect=` goes through `create_pool()` to `connect()` and runs for
+  each new connection (see "Small API items" below). Its statements are the
+  base state of the connection: the pool does not count them as a session
+  change.
 - Do not use a connection after you released it: the pool gives the same
   object to the next caller.
 - `close()` (the end of `async with`) closes the idle connections at
@@ -387,6 +414,21 @@ actual `kerberos=True` connect attempt fails there, with a clear message.
 auth without it (or vice versa), you get an actionable error rather than
 a silent fallback.
 
+## Behaviour changes in 0.3.30
+
+- **The named catalog functions fold a plain name.** `tables()`,
+  `columns()`, `ddl()` and the other functions that take a name now fold a
+  plain name and a plain LIKE pattern to the `identifier_case` of the
+  server, as SQL does. Before, they used the name as it was. A caller that
+  passes a stored mixed-case name (for example `MixedCase` from a list)
+  must now put it in double quotes: `'"MixedCase"'`, with `""` for a double
+  quote inside. This also applies to a pattern from
+  `catalog.escape_like()`: write `'"' + catalog.escape_like(name).replace('"', '""') + '"'`.
+  An upper-case stored name works with no change.
+- **conn.transaction() refuses COMMIT and ROLLBACK in the SQL text.** A
+  procedure body (`AS BEGIN_PROC ... END_PROC`) is exempt; the statements
+  around it are not.
+
 ## Behaviour changes in 0.2.9
 
 - **VARBINARY, BINARY and ST_GEOMETRY return `bytes` (#449).** Before, they
@@ -431,6 +473,16 @@ NCHAR(n) is padded to n characters. A BC DATE or TIMESTAMP raises
 `SmartWireError` (sqlstate 22008), because Python dates cannot hold it; the
 connection stays usable. `connect(..., text_values=True)` gives every value
 as `str`, the form of 0.3.8 and older. This is a breaking change.
+
+## Row decode speed (0.3.30, #1112)
+
+A table row is now decoded straight to its Python values. Before, each
+value went through text (a number was printed and parsed again, a date went
+through the calendar code and a regular expression), and each row cost four
+socket reads. The values, the types and the errors do not change.
+Measured on 1.5 million rows of 9 column types (median of 3 runs, NPS 7.2
+hardware): SELECT * took 64 s and now takes 23 s (client CPU 63 s, now 19 s);
+SELECT id of one column took 15 s and now takes 11 s (client CPU 13 s, now 11 s).
 
 ## Text encoding of CHAR and VARCHAR (#945)
 
@@ -514,15 +566,27 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 | `synonyms(conn, pattern=None, schema_pattern=None, database=None)` | The synonyms. |
 | `sequences(conn, pattern=None, schema_pattern=None, database=None, include_system=False)` | The sequences. |
 | `keys(conn, relation, schema, database=None)` | A dict with the lists `primary_key`, `unique_keys`, `foreign_keys` and `referencing_keys`. |
-| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL text of a `table`, `view`, `procedure`, `synonym` or `sequence`. |
+| `ddl(conn, kind, name, schema, database=None, **more)` | The DDL text of a `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. |
 | `ddl_statements(...)` | The same DDL as a list of statements, in run order. |
 | `query(conn, key, **params)` | The rows of any query row of the file. |
 | `server_version(conn)` | The NPS version as a tuple, for example `(11, 2, 1, 10)`. |
 
 - All functions are coroutines. Each row is a `dict`; its keys are the
   lower-case column names of the query row in the file.
-- A name is the name as NPS stores it: an unquoted name is upper case, and
-  a quoted name keeps its case. The module does not fold the case.
+- A name follows the rule of an SQL statement (0.3.30). The functions that
+  take a name (the lists, `columns`, `keys`, `external_table`, `ddl`,
+  `ddl_statements` and `export_ddl`) fold a plain name, and a plain LIKE
+  pattern, to the `identifier_case` of the server. NPS stores an unquoted
+  name in upper case, so `columns(conn, "orders", "admin")` finds
+  `ADMIN.ORDERS`. A name in double quotes keeps its case, with `""` as one
+  quote: `'"MixedCase"'` finds `MixedCase`. A single quote inside is a
+  normal character (`'"O'Brien"'`). The driver reads `identifier_case` once
+  for each connection; a call with only quoted names reads nothing. The fold
+  works on each character on its own: `icx_straße` becomes `ICX_STRAßE`, as
+  NPS stores it. A server with an `identifier_case` that the file does not
+  know raises `CatalogError`. `query()` is the generic call: it does not
+  fold. A tool that lists objects and then asks for the DDL of each one must
+  put each stored name in double quotes.
 - A pattern is a LIKE pattern, and `None` matches every name.
   `catalog.escape_like(name)` gives the pattern that matches one name.
 - A value goes through the literal rules of `query_params()`. The module
@@ -531,8 +595,9 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
   not exist raises `catalog.ObjectNotFoundError`. A call never returns an
   empty list for a failed read.
 - The table DDL has the columns, types, NOT NULL, DEFAULT, the constraints,
-  `DISTRIBUTE ON` and `ORGANIZE ON`, then the comments. The rules refuse an
-  external table and a temporary table with `catalog.CatalogError`.
+  `DISTRIBUTE ON` and `ORGANIZE ON`, then the comments. The rules refuse a
+  temporary table with `catalog.CatalogError`. The `external_table` kind
+  refuses a fixed-length or compressed external table in the same way.
 - A procedure needs `arguments=`, the ARGUMENTS text of `procedures()`, for
   example `"(INTEGER, CHARACTER VARYING(20))"`. A sequence needs
   `database=`.
@@ -540,6 +605,171 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
   body of a procedure holds `;` characters.
 - A catalog call runs its queries one after the other on your connection.
   Do not use that connection in another task at the same time.
+
+### Catalog extension: monitoring lists and DDL export (CATALOG-AND-LOAD.md)
+
+New coroutines in `smartwire_async.catalog`. Each runs one query row of
+`catalog-queries.json` and gives a list of `dict` rows.
+
+```python
+await catalog.table_sizes(conn, "ORD%", schema_pattern="ADMIN")   # ALLOCATED_BYTES, USED_BYTES, SKEW
+await catalog.sessions(conn, user_pattern="ADM%")
+await catalog.running_queries(conn)
+await catalog.query_history(conn, user_pattern="ADM%")             # newest first
+await catalog.users(conn)
+await catalog.groups(conn)
+await catalog.group_members(conn, group_pattern="ANALYSTS")
+await catalog.functions(conn, "F%", schema_pattern="ADMIN")        # user-defined functions
+await catalog.aggregates(conn, "A%", schema_pattern="ADMIN")
+await catalog.objects(conn, "ORD%", objtype_pattern="VIEW")        # a search over all object types
+await catalog.external_table(conn, "EXT1", "ADMIN")                # the options of one external table
+print(await catalog.ddl(conn, "external_table", "EXT1", "ADMIN"))
+statements = await catalog.export_ddl(conn, "ADMIN", objects=["table", "view"])
+statements = await catalog.export_ddl(conn, "admin")               # a plain name folds: ADMIN
+```
+
+- `external_table()` raises `ObjectNotFoundError` when there is no such
+  external table. The other lists may give an empty list.
+- A user without the ADMIN privilege sees only some rows of the session,
+  user and query history lists. That is a valid answer, not an error.
+- `export_ddl(conn, schema, database=None, objects=None)` gives the DDL of
+  one schema as a list of statements, in run order. The order comes from the
+  `ddl.export` rows of the file, not from the code.
+- `export_ddl` first reads the schema. A schema that does not exist raises
+  `ObjectNotFoundError`. An empty `objects` list, or a text instead of a
+  list, raises `CatalogError`. `objects` matches the kinds in any letter
+  case.
+- A rule that refuses an object (for example a fixed-length external table)
+  stops the export with an error that names the object. The export never
+  skips an object.
+- `export_ddl` covers six kinds: `sequence`, `table`, `external_table`,
+  `view`, `procedure` and `synonym`. It does not export functions,
+  aggregates, libraries or materialized views.
+
+## Small API items (0.3.30, CATALOG-AND-LOAD.md section 6)
+
+```python
+async def setup(conn):                       # a function or an async function
+    await conn.execute("SET SCHEMA etl")
+
+conn = await smartwire_async.connect(..., on_connect=setup)
+r = await conn.callproc("etl.load_day", [date.today()])    # CALL etl.load_day(?)
+async with conn.stream("SELECT * FROM t") as rows:
+    async for row in rows:
+        print(rows.rownumber, row)           # the index of the next row
+print(pool.stats())
+```
+
+- `connect(on_connect=callable)`: the driver calls it with the new connection
+  after the login and the session settings, and before `connect()` returns.
+  A coroutine is awaited. A value that is not callable raises
+  `SmartWireError` before any network I/O. When the callable raises, the
+  driver closes the connection and the error goes to the caller. When it
+  leaves a transaction open, `connect()` closes the connection and raises:
+  call `commit()` or `rollback()` in it.
+- `conn.callproc(name, params=None)` runs `CALL name(?, ...)` with the
+  values bound by `query_params()`. The name is `NAME` or `SCHEMA.NAME`; a
+  part in double quotes may hold any character except NUL. Any other text
+  raises before anything is sent. It returns the `Result`. NPS has no OUT
+  parameters.
+- `RowStream.rownumber` is the 0-based index of the next row: the number of
+  rows that you read. It is `None` while the result set is not known (before
+  the first row or the end arrives) and for a statement that failed.
+- `Result.command_tag` is the status message of a statement, for example
+  `INSERT 0 5`. The async driver has no cursor object, so it has no
+  `statusmessage`. A stream gives its tag in `rows.result.command_tag` after
+  the last row. When a later statement of a SQL text fails, `e.results`
+  holds the results of the statements before it.
+- `pool.stats()` and `conn.transaction()`: see "Connection pool" and
+  "Statements, notices and transactions".
+
+## Statement scanners and nested comments (0.3.30)
+
+NPS nests block comments: `SELECT 1 /* a /* b */ c */` gives one row, and
+`SELECT 2 /* a /* b */` is an unterminated comment (checked on NPS 7.2 and
+11.2). Every scanner of the driver counts the depth of `/* */`: the
+placeholder scan, the COMMIT and ROLLBACK count, the pool session rule,
+the SET DATESTYLE guard and the checks of the catalog text. A `;`, a `?`
+or a COMMIT inside a nested comment is no statement end, no placeholder and
+no COMMIT. Before 0.3.30 a nested comment raised an error. smartwire_arrow
+reads the ORDER BY of an unload the same way.
+
+A `--` comment ends at the first CR or LF, as on NPS (checked on NPS 7.2
+and 11.2: `SELECT 1 AS a --x` CR `, 2 AS b` gives two columns). Every
+scanner uses this rule. So a `?` after `--c` CR is bound, and the text
+`SELECT 1 --'` CR `, '` LF ` ?` is refused before the send: after the CR
+the server reads an unterminated literal, and the driver does too. The SET
+DATESTYLE guard reads the words of each statement with the same scanner,
+so `SET /* c */ DATESTYLE` and `SET --c` CR `DATESTYLE` are refused before
+the send.
+
+## Bulk load: load_rows() and load_csv() (0.3.30, CATALOG-AND-LOAD.md section 7)
+
+```python
+from smartwire_async import load
+
+res = await load.load_rows(conn, "orders", [(1, "a"), (2, "b")],
+                           columns=["id", "name"])
+print(res.inserted, res.rejected)            # 2 0
+
+res = await load.load_csv(conn, "orders", "/data/orders.csv", max_errors=5)
+for bad in res.bad_rows:                     # up to 5 bad rows are left out
+    print(bad["line"], bad["column"], bad["reason"])
+```
+
+- Each call runs ONE statement, `INSERT INTO t SELECT * FROM EXTERNAL
+  '<file>' (...) USING (...)`, from a private temporary file with
+  `REMOTESOURCE 'odbc'`. It works on NPS 7.2 and 11.2. The rules (the SQL,
+  the USING options, the type of a new column, the CSV reading, the
+  encoding and the escaping of a value) are rows of `bulk-load.json` in the
+  package.
+- `inserted` comes from the INSERT command tag, never from the rows sent.
+  `rejected` is `sent - inserted`. With `max_errors=0` (the default) one bad
+  row fails the load and nothing is inserted (`BadRowsError`, with
+  `bad_rows`). With `max_errors=n` up to n bad rows are left out, and the
+  result counts and names them. A row is never dropped in silence. A
+  failed INSERT raises `BadRowsError` only when the server logged more bad
+  rows than `max_errors`. Another server error (a cancel, 57014) keeps its
+  own SQLSTATE, and its `bad_rows` lists the rows that the server logged.
+- A table that does not exist is created (`create="if_missing"`, the
+  default; `create="never"` raises). The type of each column comes from
+  `columns=[("id", "INTEGER"), ...]` or from every value of the rows or the
+  file. For an existing table, the table's types decide. A view is refused.
+- Names: a plain name folds to the `identifier_case` of the server, so
+  `orders` loads ORDERS. A name in double quotes keeps its case. An empty
+  quoted name, a plain name with a double quote, a lone quote and a plain
+  name with a dot (`sales.orders`) are refused before any statement. Give
+  the schema with `schema=`, or write `'"a.b"'` when the dot is part of the
+  name. Two column names that are one name are refused before any file is
+  written.
+- Transactions: with no open transaction, the helper runs CREATE TABLE and
+  the INSERT in one transaction of its own. In your transaction (`begin()`
+  or `async with conn.transaction()`) it never commits. A table that the
+  helper created does not stay after a failed load.
+- Values: CHAR and VARCHAR go as LATIN9, NCHAR, NVARCHAR and JSON as UTF-8.
+  A character that LATIN9 cannot hold, a NUL, an infinite REAL and a
+  datetime with a time zone raise `DataError` with the row and the column;
+  nothing is sent. In a CSV file an unquoted empty field is NULL and `""`
+  is the empty string.
+- Files: the temporary directory (mode 0700) and file (mode 0600) are
+  inside `local_data_dir` when it is set, and are deleted in every case.
+  During the load the driver serves only that file, takes the server's log
+  files only into that directory, and refuses any other file and any
+  unload; the load then fails. When you cancel the load during the INSERT,
+  this rule stays until the driver has read the rest of the server answer.
+- The event loop: the rows (also a generator) and the CSV file are read,
+  and the temporary file is written, in a worker thread
+  (`asyncio.to_thread`). An iterable that is not a list or a tuple must
+  allow a read from another thread. A database cursor (for example
+  `sqlite3`) often does not: pass `list(cursor)`. Otherwise the load raises
+  `load.ProgrammingError`. The driver
+  sends the file one server block at a time and gives the other tasks a
+  turn after each block. Do not change the list of rows until the call
+  returns.
+- Errors: `load.ProgrammingError`, `load.DataError`, `load.BadRowsError`,
+  `load.OperationalError`, `load.ClientFileError` and `load.LoadRulesError`.
+  Each one is a `SmartWireError`. A refusal of a server file request and a
+  server error are `SmartWireError`.
 
 ## Column sizes (0.3.14, #577)
 

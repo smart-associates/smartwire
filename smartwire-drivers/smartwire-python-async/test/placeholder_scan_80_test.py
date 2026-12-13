@@ -38,13 +38,21 @@ def test_issue_payloads():
 
 
 def test_unterminated_refused():
+    # NPS nests block comments (B1): "/* /* */" does not end.
     for q in ("SELECT 'abc WHERE a = ?", 'SELECT "abc WHERE a = ?',
-              "SELECT /* abc WHERE a = ?", "SELECT /* /* */ ? */ WHERE a = ?"):
+              "SELECT /* abc WHERE a = ?", "SELECT /* /* */ WHERE a = ?"):
         try:
             _render(q, 1)
         except sa.SmartWireError:
             continue
         raise AssertionError(q)
+
+
+def test_nested_comment_hides_its_placeholder():
+    # NPS nests block comments (B1): the '?' inside "/* /* */ ? */" is
+    # comment text, and only the '?' after the comment is bound.
+    q = "SELECT /* /* */ ? */ 1 WHERE a = ?"
+    assert _render(q, 7) == q[:-1] + " 7"
 
 
 def test_ordinary_sql_unchanged():

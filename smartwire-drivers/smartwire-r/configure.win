@@ -1,0 +1,5 @@
+#!/bin/sh
+# configure.win: Windows (Rtools). It runs the configure script of the
+# package in its Windows mode, so that both platforms use the same checks
+# and the same switches. See the head of configure.
+SMARTWIRE_R_WINDOWS=1 exec sh ./configure

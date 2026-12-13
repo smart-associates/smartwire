@@ -719,6 +719,11 @@ mod tests {
 
     /// Precedence: machine < user < environment < connection, and the
     /// target section wins over [default] in the same file.
+    // Unix only: this test writes the machine file as the test user. On
+    // Windows the driver refuses a machine file in a folder that this user
+    // can write (S-1-5-... may write or change it), and that is the rule, so
+    // an ordinary user cannot build a trusted machine file in a temp folder.
+    #[cfg(unix)]
     #[test]
     fn precedence_of_the_sources_980() {
         let t = TmpDir::new("prec");
