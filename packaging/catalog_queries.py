@@ -302,7 +302,16 @@ def render_ddl(doc, name, version, params, fetch):
 
 # ---------------------------------------------------------------- identifier_folds
 
-FOLDS = {"upper": str.upper, "lower": str.lower}
+def _fold_each(fold):
+    """A fold that works on one character at a time. NPS folds each character on its own and keeps a
+    character that has no single-character form: it stores icx_straße as ICX_STRAßE, while Python's
+    str.upper() gives ICX_STRASSE (the same for the lower case of a dotted capital I)."""
+    def apply(text):
+        return "".join(c if len(fold(c)) != 1 else fold(c) for c in text)
+    return apply
+
+
+FOLDS = {"upper": _fold_each(str.upper), "lower": _fold_each(str.lower)}
 
 
 def fold_row(doc, identifier_case):
@@ -320,7 +329,7 @@ def fold_row(doc, identifier_case):
 def fold_name(doc, identifier_case, text):
     """A plain name folds with the row of identifier_case. A name in double quotes keeps its case: the
     quotes go and a doubled quote is one quote. A name that starts with '"' must end with one and hold
-    no single quote inside."""
+    no lone double quote inside (a doubled "" is one quote, an apostrophe is a normal character)."""
     if not isinstance(text, str):
         raise CatalogError("a name must be text, not %s" % type(text).__name__)
     if text.startswith('"'):

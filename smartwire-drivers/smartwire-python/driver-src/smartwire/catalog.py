@@ -496,7 +496,18 @@ def _folds(doc):
     return spec
 
 
-_FOLDS = {"upper": str.upper, "lower": str.lower}
+def _fold_each(fold):
+    """A fold that works on one character at a time. NPS folds each
+    character on its own and keeps a character that has no
+    single-character form: it stores icx_straße as ICX_STRAßE, while
+    Python's str.upper() gives ICX_STRASSE (the same for the lower case of
+    a dotted capital I)."""
+    def apply(text):
+        return "".join(c if len(fold(c)) != 1 else fold(c) for c in text)
+    return apply
+
+
+_FOLDS = {"upper": _fold_each(str.upper), "lower": _fold_each(str.lower)}
 
 
 def _fold_row(doc, case):
