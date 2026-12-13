@@ -688,6 +688,115 @@ async def test_cancel_keeps_the_file_guard_until_the_drain_ends(env):
           "ends: a file request in the drained answer is refused")
 
 
+class CancelLogNps(LoadNps):
+    """Review round 2 of PR #1112 (the reviewer's probe): holds the INSERT
+    until the cancel request, then (optionally) reads the helper's file,
+    writes a .nzlog into LOGDIR, and fails as cancelled."""
+
+    def __init__(self, read_file_too):
+        LoadNps.__init__(self)
+        self.cancel_seen = asyncio.Event()
+        self.read_file_too = read_file_too
+        self.dir_at_drain = None
+
+    async def serve(self, reader, writer):
+        first = await reader.readexactly(1)
+        if first == b"\0":                  # the 16-byte cancel request
+            await reader.readexactly(15)
+            self.cancel_seen.set()
+            writer.close()
+            return
+        await LoadNps.serve(self, reader, writer, head=first)
+
+    async def _insert(self, m, reader, writer):
+        path = _unlit(m.group(4))
+        logdir = _unlit(re.search(r"LOGDIR " + LIT, m.group(6)).group(1))
+        await self.cancel_seen.wait()
+        await asyncio.sleep(0.05)
+        self.dir_at_drain = os.path.isdir(logdir)
+        if self.read_file_too:
+            writer.write(b"l" + MARK + MARK + path.encode() + b"\0" + i32(1) +
+                         i32(0) + i32(self.block))
+            await writer.drain()
+            await reader.readexactly(4)                     # client version
+            while True:
+                status = struct.unpack(">i", await reader.readexactly(4))[0]
+                if status == 1:
+                    n = struct.unpack(">i", await reader.readexactly(4))[0]
+                    await reader.readexactly(n)
+                elif status == 3:
+                    break
+                else:
+                    await reader.readexactly(8)
+                    break
+        d = logdir.encode() + b"\0"
+        body = b"log text\n"
+        out = (b"e" + MARK + i32(len(d)) + d + b"T.ADMIN.DB1.nzlog\0" + i32(1)
+               + i32(len(body)) + body + i32(0))
+        return out + self._fail("Query was cancelled.")
+
+
+async def test_cancel_during_insert_keeps_the_work_dir_until_the_drain_ends(env):
+    # Review round 2 of PR #1112, blocker 1: a cancel (or a wait_for
+    # timeout) during the INSERT. The drained answer still has the .nzlog
+    # frame for LOGDIR. The work directory must exist until the drain ends,
+    # or the log open failed and the driver closed the socket before 'Z'
+    # (a close mid-query can restart NPS 7.2).
+    before = _leftovers()
+    tmp = tempfile.mkdtemp()
+    try:
+        for read_file_too, root in ((False, None), (True, None), (True, tmp)):
+            nps = CancelLogNps(read_file_too)
+            nps.add_table("ADMIN", "ICX_C", [("T", "NVARCHAR(30)")])
+            nps, c = await env.conn(nps, root=root)
+            task = asyncio.ensure_future(
+                asyncio.wait_for(load.load_rows(c, "ICX_C", [("x",)]), 0.3))
+            try:
+                await task
+            except asyncio.TimeoutError:
+                pass
+            else:
+                raise AssertionError("the load must time out")
+            await asyncio.wait_for(c._wait_recovery(), 30)
+            label = "read_file_too=%s root=%s" % (read_file_too, root is not None)
+            assert nps.cancel_seen.is_set(), label
+            assert nps.dir_at_drain is True, "the work directory was gone at drain time: " + label
+            assert not c._closed, "the connection closed mid-query: " + label
+            assert not any("not written" in n for n in c.notices), (label, c.notices)
+            assert c._ext_expected_load is None, label
+            assert (await c.query("select current_schema")).rows == [["ADMIN"]], label
+            assert _leftovers() == before, "a smartwire-load-* directory is left: " + label
+            if root is not None:
+                assert os.listdir(tmp) == [], os.listdir(tmp)
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   a timeout during the INSERT keeps the work directory until the "
+          "drain ends: the log frame is written, the connection stays open, "
+          "nothing is left")
+
+
+async def test_log_file_open_error_is_a_warning(env):
+    # #513 and review round 2 of PR #1112: with no local_data_dir, a log
+    # file in a directory that does not exist (or cannot be written) goes
+    # to os.devnull with a WARNING and a notice. It never raises in the
+    # middle of the answer (the driver then closed the socket before 'Z').
+    nps, c = await env.conn()
+    tmp = tempfile.mkdtemp()
+    try:
+        asked = os.path.join(tmp, "gone", "T.ADMIN.DB1.nzlog")
+        f = c._open_log_file(asked, None)
+        try:
+            assert f.name == os.devnull, f.name
+        finally:
+            f.close()
+        assert any("was not written" in n for n in c.notices), c.notices
+        assert not os.path.exists(os.path.dirname(asked))
+    finally:
+        shutil.rmtree(tmp)
+    print("ok   a log file that cannot be opened goes to os.devnull with a "
+          "WARNING (no local_data_dir)")
+
+
 async def test_load_writes_only_into_its_work_directory(env):
     # A log file outside the work directory: refused, nothing written, the
     # own transaction rolls back.
@@ -1247,6 +1356,11 @@ async def test_cancel_waits_for_the_thread_and_removes_the_file(env):
 
 async def main():
     logging.disable(logging.CRITICAL)
+    # A private temp root: other test runs on the host also create
+    # smartwire-load-* directories in the shared temp directory, and the
+    # leftover checks must see only the directories of this run.
+    private_tmp = tempfile.mkdtemp(prefix="pyasync-load-test-")
+    tempfile.tempdir = private_tmp
     sa._login = no_login          # the fake server has no handshake
     tests = [v for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
@@ -1263,6 +1377,8 @@ async def main():
         finally:
             await env.close()
             load._doc_cache.clear()
+    tempfile.tempdir = None
+    shutil.rmtree(private_tmp, ignore_errors=True)
     if failed:
         print("%d of %d bulk-load tests FAILED" % (failed, len(tests)))
         sys.exit(1)

@@ -3908,8 +3908,16 @@ class Connection:
             flags = (_os.O_WRONLY | _os.O_CREAT | _os.O_EXCL
                      | getattr(_os, "O_NOFOLLOW", 0) | getattr(_os, "O_CLOEXEC", 0)
                      | getattr(_os, "O_BINARY", 0))
-            f, name = _open_unique(
-                asked, lambda n: _os.fdopen(_os.open(n, flags, 0o666), "ab"))
+            try:
+                f, name = _open_unique(
+                    asked, lambda n: _os.fdopen(_os.open(n, flags, 0o666), "ab"))
+            except OSError as exc:
+                # #513: a log problem is never an error. A missing or
+                # read-only directory raised here, mid-answer, and the
+                # driver closed the socket before 'Z' (a close mid-query
+                # can restart NPS 7.2). Read the log to nowhere and go on.
+                _notify(f"the external-table log file {asked!r} was not written: {exc}")
+                return open(_os.devnull, "ab")
             if name != asked:
                 _notify(f"the external-table log file {asked!r} exists; the driver"
                         f" wrote the new log to {name!r} (#656)")

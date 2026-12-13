@@ -1000,12 +1000,27 @@ async def _load(conn, label, table, schema, create, max_errors, given, names,
                                 create_sql, data, work, sent, max_errors,
                                 line_of)
     finally:
-        try:
-            shutil.rmtree(work)
-        except OSError as exc:
-            _log.warning("%s: cannot remove the temporary directory %r: %s",
-                         label, work, exc)
+        rec = conn._recovery
+        if rec is not None and not rec.done():
+            # Review round 2 of PR #1112: the task was cancelled while a
+            # statement ran, and the cancel-and-drain task still reads the
+            # server answer. That answer can hold the .nzlog frame for
+            # LOGDIR (this directory). A directory removed now makes the log
+            # open fail during the drain. So remove it when the drain ends
+            # (after the file rule ends: that callback was added first).
+            rec.add_done_callback(lambda _f: _remove_work(label, work))
+        else:
+            _remove_work(label, work)
     return result
+
+
+def _remove_work(label, work):
+    """Delete the temporary directory of a load; a failure is a WARNING."""
+    try:
+        shutil.rmtree(work)
+    except OSError as exc:
+        _log.warning("%s: cannot remove the temporary directory %r: %s",
+                     label, work, exc)
 
 
 async def _execute(conn, doc, version, label, qualified, cols, create_sql,
