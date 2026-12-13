@@ -1018,14 +1018,21 @@ pub(crate) struct ReadBuf<S> {
     buf: Vec<u8>,
     pos: usize,
     end: usize,
+    /// Bytes held in the buffer, shared with the deadline stream. The
+    /// socket looks idle to poll(2) while the buffer still holds a late
+    /// 'E', so every "is input waiting" test must add this count.
+    held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 const READ_BUF_SIZE: usize = 64 * 1024;
 
 impl<S> ReadBuf<S> {
     pub(crate) fn new(inner: S) -> Self {
-        ReadBuf { inner, buf: vec![0u8; READ_BUF_SIZE], pos: 0, end: 0 }
+        ReadBuf { inner, buf: vec![0u8; READ_BUF_SIZE], pos: 0, end: 0, held: Default::default() }
     }
+    /// The shared count of buffered bytes.
+    pub(crate) fn held(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> { self.held.clone() }
+    fn sync_held(&self) { self.held.store(self.end - self.pos, std::sync::atomic::Ordering::Release); }
 }
 
 impl<S: Read> Read for ReadBuf<S> {
@@ -1041,6 +1048,7 @@ impl<S: Read> Read for ReadBuf<S> {
         let n = out.len().min(self.end - self.pos);
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
+        self.sync_held();
         Ok(n)
     }
 }
@@ -2999,10 +3007,17 @@ impl Connection {
     pub(crate) fn install_timer(&mut self, ctl: Option<Box<dyn cancel::SockCtl>>) {
         let mut ts = cancel::TimerState::new(self.cancel_target, ctl);
         ts.run = Some(self.run_state.clone());
-        ts.pending = self.tls_pending.take();
         let st = cancel::SharedTimer::new(ts);
         let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
-        self.s = Box::new(ReadBuf::new(cancel::Timed { inner: Box::new(inner), st: st.clone() }));
+        let rb = ReadBuf::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
+        // The probe counts the TLS layer and the read buffer: bytes in
+        // either are input that poll(2) on the socket cannot see.
+        let held = rb.held();
+        let tls = self.tls_pending.take();
+        st.borrow_mut().pending = Some(Box::new(move || {
+            held.load(std::sync::atomic::Ordering::Acquire) + tls.as_ref().map_or(0, |p| p())
+        }));
+        self.s = Box::new(rb);
         self.timer = Some(st);
     }
 
@@ -8297,6 +8312,44 @@ mod tests {
             assert!(eof, "{level}: the refusal must close the socket");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Bytes that arrived in the same read as an earlier message sit in the
+    /// read buffer, where poll(2) on the socket cannot see them. A late 'E'
+    /// and the idle check must still find them.
+    #[cfg(unix)]
+    fn buffered_pair() -> (std::os::unix::net::UnixStream, Connection) {
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.in_tx = true;
+        (srv, c)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_error_in_the_read_buffer_is_found_1143() {
+        use std::io::Write;
+        let (mut srv, mut c) = buffered_pair();
+        let mut all = frame(b'C', b"SELECT\0");
+        all.extend(frame(b'E', b"late\0"));
+        all.extend(frame(b'Z', b""));
+        srv.write_all(&all).unwrap();   // one write: one read fills the buffer
+        c.read_byte().unwrap(); c.read_n(4).unwrap(); c.read_body().unwrap();
+        c.late_cancel = true;
+        assert!(c.take_late_error().is_some(), "the late 'E' in the buffer must be found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_check_sees_bytes_in_the_read_buffer_1143() {
+        use std::io::Write;
+        let (mut srv, mut c) = buffered_pair();
+        let mut all = frame(b'C', b"SELECT\0");
+        all.extend(frame(b'N', b"stray\0"));
+        srv.write_all(&all).unwrap();
+        c.read_byte().unwrap(); c.read_n(4).unwrap(); c.read_body().unwrap();
+        assert!(c.idle_check().is_err(), "unread bytes mean the session is not idle");
     }
 
     // ---- (#188) cancel and drain, never a socket close mid-query ------------
