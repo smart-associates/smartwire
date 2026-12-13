@@ -233,11 +233,31 @@ const LOAD_DATA_STATE = "22000"
 row_error(label, where_, col, msg) =
     SmartWireError("$label: $where_, column $col: $msg", Result[], LOAD_DATA_STATE, nothing)
 
-# The error class of an NPS bad-row reason: the text before the quoted field
-# ('month greater than 12, "2024-13-45"' gives 'month greater than 12').
+# The error class of an NPS bad-row reason, for messages and INFO or WARNING
+# logs (LOG PRIVACY, EXCEPTION PRIVACY; security review of the B2 port). A
+# reason can hold the field value with no quotes ('Bad numeric value 12345abc
+# in column 3'), so the class keeps only the leading run of ASCII letters and
+# spaces: it stops at the first digit or punctuation. A word that runs into
+# that stop is part of a value ('value abc123'), so it is dropped, except
+# before a separator or a quote (', : ; ( " \' [') that ends prose. The class
+# is at most ERROR_CLASS_MAX characters. With no class: "refused by the
+# server". The full reason stays in BadRow.reason and at DEBUG.
+const ERROR_CLASS_MAX = 60
 function error_class(reason::AbstractString)
-    k = findfirst(ch -> ch in ('"', '\'', '['), reason)
-    rstrip(k === nothing ? reason : reason[1:prevind(reason, k)], [' ', ',', ':'])
+    m = match(r"^[A-Za-z ]*", reason)
+    run = m.match
+    stop = ncodeunits(run) < ncodeunits(reason)
+    if stop && !isempty(run) && run[end] != ' ' && !(reason[ncodeunits(run)+1] in (',', ':', ';', '(', '"', '\'', '['))
+        k = findlast(' ', run)
+        run = k === nothing ? "" : run[1:k]
+    end
+    cls = strip(run)
+    if length(cls) > ERROR_CLASS_MAX
+        cls = cls[1:ERROR_CLASS_MAX]
+        k = findlast(' ', cls)
+        cls = k === nothing ? cls : cls[1:k-1]
+    end
+    isempty(cls) ? "refused by the server" : String(cls)
 end
 
 # The first 10 bad rows as text. LOG PRIVACY and EXCEPTION PRIVACY (security

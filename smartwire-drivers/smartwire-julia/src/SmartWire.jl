@@ -3963,15 +3963,37 @@ function unl_cleanup!(c::Connection)
     note
 end
 
+# Write all of `data` to a client file. Returns `nothing`, or the reason of
+# the failure. An IOStream write that fails (disk full) returns a short count
+# and does not throw, so the count is checked: a lost block must never read
+# as a written file.
+function ext_write_all(io, data)::Union{Nothing,String}
+    nw = try
+        write(io, data)
+    catch e
+        e isa InterruptException && rethrow()
+        return sprint(showerror, e)
+    end
+    nw == length(data) ? nothing : "only $nw of $(length(data)) bytes were written"
+end
+
 function ext_unload_data(c::Connection, io)
     read_n(c, 4)                       # leading pad, per reference impl
+    lost = nothing
     try
         while true
             status = read_i32(c)
             if status == EXTAB_DATA
-                write(io, read_n(c, read_i32(c)))
+                data = read_n(c, read_i32(c))
+                if lost === nothing && (why = ext_write_all(io, data)) !== nothing
+                    # The file is incomplete: read the rest of the stream to
+                    # DONE (a message boundary) and fail the statement then.
+                    lost = "external table unload failed: the client file could not be written: $why"
+                    try Base.close(io) catch end
+                    io = null_sink()
+                end
             elseif status == EXTAB_DONE
-                return nothing
+                return lost
             elseif status == EXTAB_ERROR
                 # (two u16-length-prefixed strings: message + object). The
                 # old l1 parse used only the FIRST byte of the u16 and OR'd a
@@ -3986,7 +4008,7 @@ function ext_unload_data(c::Connection, io)
                 # read whole, so the stream is at a message boundary.
                 return "external table unload failed: $emsg ($eobj)"
             else
-                return nothing         # unknown status ends the stream
+                return lost            # unknown status ends the stream
             end
         end
     finally
@@ -4175,12 +4197,10 @@ function ext_receive_log(c::Connection)
             n = read_i32(c)
             n == 0 && break            # zero length = end of file stream
             data = read_n(c, n)
-            try
-                write(io, data)
-            catch e
-                e isa InterruptException && rethrow()
+            why = ext_write_all(io, data)
+            if why !== nothing
                 @warn "smartwire: the server's log file \"$log_path\" could not be written: " *
-                      "$(sprint(showerror, e)); the rest of the log is discarded"
+                      "$why; the rest of the log is discarded"
                 try Base.close(io) catch end
                 io = null_sink()
             end

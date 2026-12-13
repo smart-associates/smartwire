@@ -187,7 +187,8 @@ function handle_insert(f::Fake, s, take!, sql)
         for (j, raw) in enumerate(rec)
             v, w = check_value(defs[j][2], raw)
             if w !== nothing
-                why = (k, j, defs[j][2], "$w, \"$(String(copy(raw)))\"")
+                why = (k, j, defs[j][2], f.mode == :unquoted ? "Bad numeric value $(String(copy(raw))) in column $j" :
+                                         "$w, \"$(String(copy(raw)))\"")
                 break
             end
             push!(row, v)
@@ -249,6 +250,14 @@ function answer(f::Fake, s, take!, sql)
     elseif sql == "ROLLBACK"
         f.snap === nothing || (f.tables = f.snap); f.snap = nothing
         write(s, vcat(tagf("ROLLBACK"), frame('Z')))
+    elseif sql == "UNLOAD_FULL"
+        # An unload of 4 blocks of 64 KiB to the client file.
+        name = "/tmp/icx_unload_full.dat"
+        write(s, vcat(UInt8['u', 0, 0, 0, 0], zeros(UInt8, 26), i32(length(name) + 1), cstr(name))); flush(s)
+        take!(4)
+        blk = fill(UInt8('a'), 65536)
+        write(s, vcat(UInt8['U', 0, 0, 0, 0], zeros(UInt8, 4), (vcat(i32(1), i32(length(blk)), blk) for _ in 1:4)...,
+                      i32(3), tagf("INSERT 0 4"), frame('Z')))
     elseif sql == "SELECT 42"
         write(s, rowset(["A"], [["42"]]))
     elseif sql == "SLOW"
@@ -694,6 +703,81 @@ check(e isa SW.SmartWireError && occursin("no type rule fits", e.msg) && occursi
       "15: a 40-digit integer: the error names the precision, not the value: $(emsg(e))")
 check(isempty(loads(ft)) && no_new_dirs(), "15: nothing was sent and no work dir is left")
 check(read(SW.LOAD_FILE) == read(joinpath(@__DIR__, "..", "..", "bulk-load.json")), "14: src/bulk-load.json is a byte-equal copy of the master file")
+
+# ---- 18. LOG PRIVACY: a server reason with an UNQUOTED field value -----------------------------------
+fq = fake(mode=:unquoted); cq = conn(fq)
+fq.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER"), ("V", "CHARACTER VARYING(5)")], [])
+e = threw(() -> SW.load_rows(cq, "ICX_M", [(1, "ok"), (2, "12345abc")]))
+check(e isa SW.SmartWireError && e.bad_rows !== nothing && length(e.bad_rows) == 1 &&
+      occursin("12345abc", e.bad_rows[1].reason), "18: the full server reason stays in bad_rows: $(emsg(e))")
+check(e isa SW.SmartWireError && !occursin("12345", e.msg) && !occursin("abc", e.msg) && occursin("Bad numeric value", e.msg),
+      "18: the exception text holds no part of the unquoted value: $(emsg(e))")
+lq = Test.TestLogger(min_level=Base.CoreLogging.Debug)
+rq = Base.CoreLogging.with_logger(lq) do
+    SW.load_rows(cq, "ICX_M", [(1, "ok"), (2, "12345abc")]; max_errors=1)
+end
+loud = [string(l.message) for l in lq.logs if l.level >= Base.CoreLogging.Info]
+check(rq.rejected == 1 && !isempty(loud) && !any(m -> occursin("12345", m) || occursin("abc", m), loud),
+      "18: no INFO or WARNING line holds a part of the unquoted value: $loud")
+check(any(l -> l.level == Base.CoreLogging.Debug && occursin("12345abc", string(l.message)), lq.logs),
+      "18: the full reason is at DEBUG")
+for (reason, cls) in [("Bad numeric value 12345abc in column 3", "Bad numeric value"), ("value abc123 bad", "value"),
+                      ("text field too long for column, \"too\"[l]", "text field too long for column"),
+                      ("12345", "refused by the server"), ("", "refused by the server")]
+    check(SW.error_class(reason) == cls, "18: error_class($(repr(reason))) is $(repr(cls)): $(repr(SW.error_class(reason)))")
+end
+check(length(SW.error_class(repeat("word ", 40))) <= SW.ERROR_CLASS_MAX, "18: the error class has a length cap")
+
+# ---- 16. CANCEL CLEANUP: a log write that fails is a WARNING; the read goes on to 'Z' --------------
+if Sys.islinux() && ispath("/dev/full")
+    fw = fake(); cw = conn(fw)
+    fw.tables[("ADMIN", "ICX_M")] = Tbl("TABLE", [("ID", "INTEGER"), ("V", "CHARACTER VARYING(5)")], [])
+    # The log file is /dev/full: every write fails with "no space left".
+    # The replaced method stays for the rest of the run: keep this section near the end.
+    SW.eval(:(load_log_open(c::Connection, p::AbstractString) = open("/dev/full", "w")))
+    wl = Test.TestLogger(min_level=Base.CoreLogging.Warn)
+    rw = try
+        Base.CoreLogging.with_logger(wl) do
+            SW.load_rows(cw, "ICX_M", [(1, "ok"), (2, "toolong"), (3, "ok")]; max_errors=1)
+        end
+    catch err
+        err
+    end
+    msgs = [string(l.message) for l in wl.logs]
+    check(rw isa SW.LoadResult && rw.inserted == 2 && rw.rejected == 1,
+          "16: a failed log write does not stop the load: $(rw isa Exception ? emsg(rw) : rw)")
+    check(any(m -> occursin("could not be", m) && occursin("log file", m), msgs), "16: the failed log write is a WARNING: $msgs")
+    check(!cw.closed && is42(cw) && no_new_dirs(), "16: the connection works and no work dir is left")
+    # A log larger than the stream buffer: the write itself fails.
+    wl2 = Test.TestLogger(min_level=Base.CoreLogging.Warn)
+    many = [(k, isodd(k) ? "ok" : "toolong") for k in 1:6000]
+    rw2 = try
+        Base.CoreLogging.with_logger(wl2) do
+            SW.load_rows(cw, "ICX_M", many; max_errors=3000)
+        end
+    catch err
+        err
+    end
+    msgs2 = [string(l.message) for l in wl2.logs]
+    check(rw2 isa SW.LoadResult && rw2.inserted == 3000 && rw2.rejected == 3000,
+          "16: a large failed log write does not stop the load: $(rw2 isa Exception ? emsg(rw2) : rw2)")
+    check(any(m -> occursin("could not be written", m), msgs2), "16: the failed write is a WARNING: $(first.(msgs2, 120))")
+    check(!cw.closed && is42(cw) && no_new_dirs(), "16: the connection works after the large failed log")
+end
+
+# ---- 17. an unload whose client file cannot be written fails; it never reads as a success ----------
+if Sys.islinux() && ispath("/dev/full")
+    fu = fake(); cu = conn(fu; unload_overwrite=true)
+    # The client file is /dev/full: every write fails with "no space left".
+    SW.eval(:(open_ext_write(c::Connection, target; excl::Bool=false) = open("/dev/full", "w")))
+    e = within(30, "17: the unload") do
+        threw(() -> SW.query(cu, "UNLOAD_FULL"))
+    end
+    check(e isa SW.SmartWireError && occursin("client file could not be written", e.msg),
+          "17: a failed write of the unload file fails the statement: $(emsg(e))")
+    check(!cu.closed && is42(cu), "17: the connection works after the failed unload")
+end
+
 
 if failures > 0
     println(stderr, "$failures failure(s)")
