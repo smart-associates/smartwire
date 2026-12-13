@@ -37,6 +37,12 @@ internal static class RemoteSource107
         Eq(qid, qid);
         const string cm = "-- REMOTESOURCE 'jdbc'\nCREATE EXTERNAL TABLE '/x' USING (REMOTESOURCE 'odbc') /* remotesource jdbc */ AS SELECT 1";
         Eq(cm, cm);
+        // Batch B1: NPS block comments nest. The word inside the nested comment stays a comment; the
+        // option after the comment is still rewritten.
+        const string nested = "/* a /* b */ remotesource jdbc */ CREATE EXTERNAL TABLE '/x' USING (REMOTESOURCE ";
+        Eq(nested + "'jdbc') AS SELECT 1", nested + "'odbc') AS SELECT 1");
+        const string nestedOnly = "CREATE EXTERNAL TABLE '/x' USING (DELIMITER '|') /* a /* b */ REMOTESOURCE 'jdbc' */ AS SELECT 1";
+        Eq(nestedOnly, nestedOnly);
         Eq("SELECT * FROM EXTERNAL 'a' WHERE my_remotesource 'jdbc'", "SELECT * FROM EXTERNAL 'a' WHERE my_remotesource 'jdbc'");
         Eq("SELECT t.remotesource FROM EXTERNAL 'a' (remotesource varchar(9))", "SELECT t.remotesource FROM EXTERNAL 'a' (remotesource varchar(9))");
         Eq("SELECT remotesource.jdbc FROM EXTERNAL 'a'", "SELECT remotesource.jdbc FROM EXTERNAL 'a'");
