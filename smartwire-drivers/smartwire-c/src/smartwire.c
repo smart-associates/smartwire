@@ -205,6 +205,13 @@ struct smartwire_conn {
     int ext_load_failed;
     char ext_load_local[512];
     char ext_load_srv[256];
+    /* (B2) The load guard (smartwire_load_guard_begin). While guard_file is
+     * set, the server may read only that one file (same device and inode),
+     * may not unload, and its log files go only into guard_dir. */
+    char *guard_file, *guard_dir;
+    dev_t guard_dev;
+    ino_t guard_ino;
+    int guard_served;          /* the server read the guard file to its end */
     /* (#29) Set when the server ended the session after our load ERROR
      * frame; every later call fails at once instead of hanging or reading
      * a dead socket. */
@@ -348,6 +355,10 @@ typedef struct {
      * that comes next ends the late answer, not the answer of this
      * statement. */
     int late_first, seen_msg, late_skip_z;
+    /* (B2) An 'x' parser abort was read. The server ends the statement
+     * itself ('e', 'E', 'Z'): the reader goes on to 'Z' and keeps the
+     * connection; no cancel goes out for it. */
+    int parser_abort;
 } sw_rd;
 #define SW_MAX_NOTICE_BYTES (1024 * 1024)
 
@@ -2870,7 +2881,14 @@ static FILE *ext_unload_init(smartwire_conn *c)
     path[fn_len] = 0;                                   /* NUL may be counted in len */
     clean_path(path);
     FILE *f;
-    if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
+    if (c->guard_file) {
+        /* (B2) A load never unloads: refuse, discard the bytes. */
+        nz_set_err(c, "load guard: the server asked to write a data file during "
+                      "a load; nothing was written");
+        ext_refuse(c);
+        f = fopen("/dev/null", "ab");
+        if (!f) nz_set_err(c, "unload refused and /dev/null unavailable: %s", strerror(errno));
+    } else if (ext_path_allowed(c, path) != 0) {      /* GH #5 */
         /* Refused. Keep speaking the protocol -- ack and stream as usual -- but
          * send the bytes to /dev/null so nothing lands outside the allowlist.
          * The statement fails at 'Z'. POSIX-only, like the rest of this file. */
@@ -3014,6 +3032,45 @@ static int ext_read_cname(smartwire_conn *c, nz_buf *name, const char *what)
     }
 }
 
+/* (B2) The server asks for a file while the answer is being drained (after a
+ * cancel or an error). Read the whole request and answer with the ERROR frame,
+ * so the server ends the statement and the drain reads on to 'Z'. No file is
+ * opened. Returns 0, or -1 on an I/O error. */
+static int ext_late_file_request(smartwire_conn *c)
+{
+    unsigned char pad[4];
+    if (read_n(c, pad, 4)) return -1;
+    nz_buf name = {0};
+    if (ext_read_cname(c, &name, "load file")) { free(name.p); return -1; }
+    free(name.p);
+    if (read_n(c, pad, 4)) return -1;                   /* host version */
+    unsigned char one[4]; put_i32(one, 1);
+    if (raw_write(c, one, 4)) return -1;
+    if (read_n(c, pad, 4)) return -1;                   /* format */
+    if (read_n(c, pad, 4)) return -1;                   /* block size */
+    return raw_write(c, EXT_ERROR_FRAME, sizeof EXT_ERROR_FRAME);
+}
+
+/* (B2) Open the file that the server names while the load guard is set. The
+ * name must lead to the guard file itself: it is opened with no symlink
+ * follow and compared by device and inode. Any other file is refused with
+ * a fixed text that holds no path. Returns the stream or NULL (c->err set). */
+static FILE *ext_guard_open(smartwire_conn *c, const char *name)
+{
+    int fd = open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != c->guard_dev || st.st_ino != c->guard_ino) {
+        if (fd >= 0) close(fd);
+        nz_set_err(c, "load guard: the server asked for a file that is not the "
+                      "file of this load; nothing was served");
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) { close(fd); nz_set_err(c, "load guard: cannot read the load file"); }
+    return f;
+}
+
 static int ext_load_file(smartwire_conn *c)
 {
     unsigned char pad[4];
@@ -3026,6 +3083,40 @@ static int ext_load_file(smartwire_conn *c)
     if (read_n(c, pad, 4)) { free(name.p); return -1; } /* format (unused) */
     int32_t block;
     if (read_i32(c, &block)) { free(name.p); return -1; }
+    if (c->guard_file) {
+        /* (B2) A load with a guard: only the load's own file may go out. */
+        FILE *gf = ext_guard_open(c, name.p ? name.p : "");
+        free(name.p);
+        if (!gf) return ext_load_error(c);
+        if (block <= 0 || block > (1 << 24)) { fclose(gf); nz_set_err(c, "load: bad block size %d", block); return -1; }
+        unsigned char *gb = malloc((size_t)block);
+        if (!gb) { fclose(gf); nz_set_err(c, "out of memory"); return -1; }
+        sw_set_ext_loading(c, 1);
+        for (;;) {
+            size_t got = fread(gb, 1, (size_t)block, gf);
+            if (got > 0) {
+                unsigned char hdr[8];
+                put_i32(hdr, EXTAB_DATA); put_i32(hdr + 4, (uint32_t)got);
+                if (raw_write(c, hdr, 8) || raw_write(c, gb, got)) {
+                    sw_set_ext_loading(c, 0); free(gb); fclose(gf); return -1;
+                }
+            }
+            if (got < (size_t)block) {
+                if (ferror(gf)) {
+                    nz_set_err(c, "load: read error on the load file");
+                    sw_set_ext_loading(c, 0); free(gb); fclose(gf);
+                    return ext_load_error(c);
+                }
+                break;
+            }
+        }
+        free(gb); fclose(gf);
+        unsigned char gdone[4]; put_i32(gdone, EXTAB_DONE);
+        int grc = raw_write(c, gdone, 4);
+        sw_set_ext_loading(c, 0);
+        if (grc == 0) c->guard_served = 1;
+        return grc;
+    }
     if (ext_path_allowed(c, name.p ? name.p : "") != 0) {   /* GH #5 */
         /* Refused. Answer with the 12-byte EXTAB error frame, never DONE: DONE reads as
          * an empty file and an autocommit load would commit 0 rows. The frame
@@ -3155,7 +3246,38 @@ static int ext_receive_log(smartwire_conn *c)
                        : type == 3 ? ".nzstats" : ".log";
     char path[PATH_MAX + 64];
     FILE *f = NULL;
-    if (c->local_data_dir) {
+    if (c->guard_file) {
+        /* (B2) A load with a guard: the log goes into the load's own work
+         * directory, with mode 0600, exclusive, no link followed. A log
+         * that cannot be written is skipped with a warning; a log problem
+         * never fails the load (#513, #516). */
+        const char *base = name.p ? name.p : "";
+        const char *sl = strrchr(base, '/');
+        if (sl) base = sl + 1;
+        char why[256] = "";
+        for (int n = 1; n <= 100 && !f; n++) {
+            int w = n == 1 ? snprintf(path, sizeof path, "%s/%s%s", c->guard_dir, base, suffix)
+                           : snprintf(path, sizeof path, "%s/%s%s.%d", c->guard_dir, base, suffix, n);
+            if (!*base || w < 0 || w >= (int)sizeof path) {
+                snprintf(why, sizeof why, "the log file name is empty or too long");
+                break;
+            }
+            int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                if (errno == EEXIST) continue;
+                snprintf(why, sizeof why, "%s", strerror(errno));
+                break;
+            }
+            if (!(f = fdopen(fd, "wb"))) { snprintf(why, sizeof why, "%s", strerror(errno)); close(fd); }
+        }
+        if (!f) {
+            char msg[384];
+            snprintf(msg, sizeof msg, "load log file skipped: %s", why[0] ? why : "too many log files");
+            notice_add(c, msg);
+            fprintf(stderr, "smartwire: WARNING - %s\n", msg);
+        }
+        free(dir); free(name.p);
+    } else if (c->local_data_dir) {
         /* #516: the server names its own log directory (default /tmp), which
          * is never inside local_data_dir. Refusing it failed a load that the
          * server had already committed, and a caller that retried loaded the
@@ -3440,6 +3562,23 @@ static int sw_recover(smartwire_conn *c)
         if (r < 0) break;
         unsigned char marker[4];
         if (read_n(c, marker, 4)) break;
+        /* (B2) The frames of a load that the server may still send: 'x' parser
+         * abort, 'e' log file (to the guard dir or a null sink), 'l' a late
+         * file request (answered with the ERROR frame). Read each to its
+         * end: a close in the middle of an answer restarts NPS 7.2 (#188). */
+        if (r == 'x') {
+            unsigned char sk[4];
+            if (read_n(c, sk, 4)) break;
+            continue;
+        }
+        if (r == 'e') {
+            if (ext_receive_log(c)) break;
+            continue;
+        }
+        if (r == 'l') {
+            if (ext_late_file_request(c)) break;
+            continue;
+        }
         if (!sw_is_framed_type(r)) {
             nz_set_err(c, "unexpected message type 0x%02x while draining", r);
             break;
@@ -3516,7 +3655,11 @@ static int sw_first_keyword_is(const char *s, const char *kw)
         /* ';' too: "; ROLLBACK" is an empty statement and then ROLLBACK. */
         while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || *s == '\f' || *s == '\v' ||
                *s == ';') s++;
-        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n') s++; continue; }
+        /* NPS ends a "--" comment at the first CR or LF (proven live on 7.2
+         * and 11.2: "SELECT 1 AS a --x<CR>, 2 AS b" gives two columns). A
+         * scanner that waits for LF only reads text as a comment that the
+         * server reads as SQL. */
+        if (s[0] == '-' && s[1] == '-') { while (*s && *s != '\n' && *s != '\r') s++; continue; }
         if (s[0] == '/' && s[1] == '*') {
             const char *e = strstr(s + 2, "*/");
             if (!e) return 0;
@@ -3983,6 +4126,13 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
                 load_failed_now = rd->have_err = 1;
                 if (c->in_tx) c->tx_failed = 1;
             }
+            /* (B2) An 'x' with no 'E': the statement was stopped and must not
+             * read as success. */
+            if (rd->parser_abort && !rd->have_err) {
+                nz_set_err(c, "external table: cancelled by server (parser abort)");
+                rd->have_err = 1;
+                if (c->in_tx) c->tx_failed = 1;
+            }
             /* (#816) The row set of a stream stays with the stream. */
             if (rd->res && rd->res == rd->sres) rd->res = NULL;
             /* A statement with rows but no tag still counts (not seen live). */
@@ -3999,7 +4149,7 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
              * the statement's failure. */
             if (c->ext_refused) {
                 c->ext_refused = 0;
-                if (load_failed_now) {
+                if (load_failed_now || rd->parser_abort) {
                     char ref[256];
                     snprintf(ref, sizeof ref, "%.250s", c->ext_refused_err);
                     sw_err_append(c, "; also: %s", ref);
@@ -4537,9 +4687,14 @@ static int sw_read_answer(smartwire_conn *c, sw_rd *rd)
             /* (#292) The answer to our load ERROR frame is 'x', 'e', 'E',
              * 'Z': read on, the session stays open. */
             if (c->ext_load_failed) continue;
-            nz_set_err(c, "external table: cancelled by server (parser abort)");
-            rd->at_boundary = 1;           /* (#264) the abort was read whole */
-            goto fail;
+            /* (B2) The server ends the statement itself: 'e' (logs), 'E' (the
+             * reason), 'Z'. Read on to 'Z', keep the server's error and the
+             * connection. No cancel: a cancel after the end of the answer
+             * would hit the next statement (#1065). A silent server still
+             * gets the drain deadline (cancel at half, close at the end). */
+            rd->parser_abort = 1;
+            if (c->q && !c->q->drain_at) c->q->drain_at = sw_now_ms() + sw_drain_ms;
+            continue;
         } else if (r == 'e') {
             if (ext_receive_log(c)) goto fail;
         } else if (sw_is_framed_type(r)) {
@@ -4606,7 +4761,7 @@ static size_t sw_skip_blank(const char *q, size_t i, size_t n)
 {
     while (i < n) {
         if (isspace((unsigned char)q[i]) || q[i] == ';') i++;
-        else if (q[i] == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
+        else if (q[i] == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
         else if (q[i] == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
         else break;
     }
@@ -4625,6 +4780,27 @@ static size_t sw_word(const char *q, size_t i, size_t n, char *w, size_t wl)
     return i;
 }
 
+/* The parameter name after SET: a plain word, or a double-quoted name read by
+ * its content ("" is one quote). NPS accepts SET "DATESTYLE" and SET
+ * "datestyle" (live, 7.2 and 11.2), so the guard reads the content, not the
+ * spelling. w is upper case. */
+static size_t sw_word_q(const char *q, size_t i, size_t n, char *w, size_t wl)
+{
+    i = sw_skip_blank(q, i, n);
+    if (i < n && q[i] == '"') {
+        size_t k = 0;
+        i++;
+        while (i < n) {
+            if (q[i] == '"') { if (i + 1 < n && q[i + 1] == '"') { i++; } else { i++; break; } }
+            if (k + 1 < wl) w[k++] = (char)toupper((unsigned char)q[i]);
+            i++;
+        }
+        w[k] = 0;
+        return i;
+    }
+    return sw_word(q, i, n, w, wl);
+}
+
 /* 1 when a statement of q is SET [SESSION | LOCAL] DATESTYLE. Statements
  * split at a ';' outside literals, quoted identifiers and comments. */
 static int sw_sets_datestyle(const char *q)
@@ -4639,8 +4815,8 @@ static int sw_sets_datestyle(const char *q)
             start = 0;
             size_t j = sw_word(q, i, n, w, sizeof w);
             if (strcmp(w, "SET") == 0) {
-                j = sw_word(q, j, n, w, sizeof w);
-                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word(q, j, n, w, sizeof w);
+                j = sw_word_q(q, j, n, w, sizeof w);
+                if (strcmp(w, "SESSION") == 0 || strcmp(w, "LOCAL") == 0) sw_word_q(q, j, n, w, sizeof w);
                 if (strcmp(w, "DATESTYLE") == 0) return 1;
             }
         }
@@ -4653,7 +4829,7 @@ static int sw_sets_datestyle(const char *q)
             }
             i = j + 1;
         } else if (ch == ';') { start = 1; i++; }
-        else if (ch == '-' && q[i + 1] == '-') { const char *e = strchr(q + i, '\n'); i = e ? (size_t)(e - q) + 1 : n; }
+        else if (ch == '-' && q[i + 1] == '-') { i += strcspn(q + i, "\r\n"); }   /* CR or LF ends it */
         else if (ch == '/' && q[i + 1] == '*') { const char *e = strstr(q + i + 2, "*/"); i = e ? (size_t)(e - q) + 2 : n; }
         else i++;
     }
@@ -5067,7 +5243,7 @@ static int sw_scan_sql(smartwire_conn *c, const char *sql, sw_scan *sc)
                 s++;
             }
         } else if (s[0] == '-' && s[1] == '-') {
-            while (*s && *s != '\n') s++;
+            while (*s && *s != '\n' && *s != '\r') s++;     /* CR or LF ends it */
         } else if (s[0] == '/' && s[1] == '*') {
             int depth = 0;
             do {
@@ -8899,6 +9075,8 @@ void smartwire_close(smartwire_conn *c)
     results_clear(c);                                   /* (#153) */
     notices_clear(c);
     ext_unl_forget(c);
+    free(c->guard_file);
+    free(c->guard_dir);
     free(c->local_data_dir);
     free(c->srv_err);                                   /* (#817) */
     pthread_cond_destroy(&c->cancel_cv);
@@ -13216,3 +13394,45 @@ done:
 /* See smartwire.h — deliberately a function, not a macro, so it survives into
  * the built library and can be probed after installation. */
 const char *smartwire_libversion(void) { return SMARTWIRE_VERSION; }
+
+/* ---- (B2) load guard ----------------------------------------------------- */
+
+int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir)
+{
+    if (!c) return -1;
+    if (!file || !*file || !workdir || !*workdir) {
+        nz_set_err(c, "load guard: file and work directory are required");
+        return -1;
+    }
+    if (c->guard_file) {
+        nz_set_err(c, "load guard: a guard is set already");
+        return -1;
+    }
+    struct stat st, sd;
+    if (lstat(file, &st) != 0 || !S_ISREG(st.st_mode)) {
+        nz_set_err(c, "load guard: the load file is not a regular file");
+        return -1;
+    }
+    if (stat(workdir, &sd) != 0 || !S_ISDIR(sd.st_mode)) {
+        nz_set_err(c, "load guard: the work directory is not a directory");
+        return -1;
+    }
+    char *f = strdup(file), *d = strdup(workdir);
+    if (!f || !d) { free(f); free(d); nz_set_err(c, "out of memory"); return -1; }
+    c->guard_file = f;
+    c->guard_dir = d;
+    c->guard_dev = st.st_dev;
+    c->guard_ino = st.st_ino;
+    c->guard_served = 0;
+    return 0;
+}
+
+int smartwire_load_guard_end(smartwire_conn *c)
+{
+    if (!c || !c->guard_file) return -1;
+    int served = c->guard_served;
+    free(c->guard_file); free(c->guard_dir);
+    c->guard_file = c->guard_dir = NULL;
+    c->guard_served = 0;
+    return served;
+}

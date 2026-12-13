@@ -447,6 +447,31 @@ int smartwire_tls_forward_secret(const smartwire_conn *c);
 void smartwire_set_query_timeout(smartwire_conn *c, int timeout_ms);
 
 /*
+ * (B2) Load guard. A bulk load runs "INSERT ... FROM EXTERNAL '<file>' ...
+ * USING (REMOTESOURCE ...)": the server asks the client for the file. Call
+ * smartwire_load_guard_begin() before that statement, with the load file
+ * (it must exist, a regular file) and the load's own private work
+ * directory. Until smartwire_load_guard_end() the library:
+ *   - serves only that file (same device and inode; a link or another file
+ *     is refused, nothing is read, and the statement fails),
+ *   - refuses every unload (the bytes go to a null sink; the statement fails),
+ *   - writes the server's log files (.nzlog, .nzbad) only into the work
+ *     directory, with mode 0600, never overwriting; local_data_dir is not
+ *     used for them. A log that cannot be written is skipped with a warning.
+ * The guard replaces the local_data_dir check for the guarded statement.
+ * Returns 0, or -1 with smartwire_error() set.
+ */
+int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir);
+
+/*
+ * (B2) End the guard. Returns 1 when the server read the load file to its
+ * end, 0 when it never did (the caller must treat a load whose count comes
+ * from a file that the server never read as an error), -1 when no guard was
+ * set.
+ */
+int smartwire_load_guard_end(smartwire_conn *c);
+
+/*
  * (#188) Cancel the statement that runs on c. Thread-safe: call it from
  * ANOTHER thread while the query thread waits. It does not touch the
  * connection's socket and never waits for the query thread: it takes only a

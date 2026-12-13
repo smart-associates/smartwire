@@ -530,6 +530,34 @@ refuses it), it sends the fixed 12-byte ERROR frame (no path, no errno text),
 reads the answer of the server to its end and keeps the connection. The error
 holds the local reason and the server text.
 
+## Parser abort and the load guard (batch B2)
+
+A load that reaches its `MAXERRORS` limit gets `x` (parser abort), `e` (log
+files), `E` (the reason) and `Z` from the server. The library reads on to `Z`,
+raises the server error and keeps the connection. It sends no cancel for an
+answer that ends by itself. The drain after a cancel or an error also reads
+`x`, `e` and a late `l` file request (answered with the ERROR frame) to `Z`.
+
+A bulk load that a binding builds on this library calls:
+
+```c
+int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir);
+int smartwire_load_guard_end(smartwire_conn *c);
+```
+
+Between the two calls the server may read only `file` (same device and inode;
+a link or any other file is refused and the statement fails), may not unload,
+and its `.nzlog` and `.nzbad` files go only into `workdir` (mode 0600, never
+replaced, never into `local_data_dir`). A log that cannot be written is
+skipped with a warning; the load stays a success. `smartwire_load_guard_end()`
+returns 1 when the server read the file to its end, 0 when it never did (the
+caller must treat that as an error), and -1 when no guard was set.
+
+A `--` comment ends at the first CR or LF in every scanner of the library
+(placeholders, first keyword, statement separators, DDL text check, SET
+DATESTYLE guard), as NPS reads it. The SET DATESTYLE guard also reads a
+double-quoted parameter name by its content.
+
 ## Float text (#308)
 
 DOUBLE PRECISION and REAL values come back as the shortest text that reads
