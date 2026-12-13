@@ -111,7 +111,7 @@ defmodule B1Live do
           Catalog.keys(c, schema: low, relation: "icx_elixir_b1_t") == %{primary_key: [], unique_keys: [], foreign_keys: [], referencing_keys: []})
   end
 
-  # SWTEST is shared with other test runs. An export reads every object of the
+  # The test database is shared with other test runs. An export reads every object of the
   # schema, so an object that another run drops while the export runs makes a
   # correct error. Retry such an error a few times; any other error is a failure.
   def export(c, schema, opts, tries \\ 5) do
