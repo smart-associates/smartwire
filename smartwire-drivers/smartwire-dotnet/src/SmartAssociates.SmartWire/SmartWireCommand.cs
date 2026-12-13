@@ -636,7 +636,10 @@ public sealed class SmartWireCommand : DbCommand
             }
             else if (ch == '-' && i + 1 < n && sql[i + 1] == '-')
             {
-                while (i < n && sql[i] != '\n') i++;
+                // NPS ends a "--" comment at the first CR or LF. A scan to LF
+                // only would bind an @name that the server reads after a
+                // bare CR inside a literal (an injection).
+                i = SqlText.LineCommentEnd(sql, i);
                 outp.Append(sql, start, i - start);
             }
             else if (ch == '/' && i + 1 < n && sql[i + 1] == '*')

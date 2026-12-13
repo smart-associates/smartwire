@@ -27,6 +27,22 @@ internal static class SqlText
         return -1;
     }
 
+    /// <summary>The index after the "--" comment that starts at
+    /// <paramref name="i"/>: after its first CR or LF, or the end of the
+    /// text. NPS ends a "--" comment at a bare CR too (proven live on NPS 7.2
+    /// and 11.2: 'SELECT 1 AS a --x' CR ', 2 AS b' gives two columns). A
+    /// scanner that waits for LF alone reads code as comment: a ';' after
+    /// the CR escapes the fragment check, and a quote after the CR starts a
+    /// literal that the server reads but the @name scanner does not. Every
+    /// scanner of the driver uses this method.</summary>
+    internal static int LineCommentEnd(string s, int i)
+    {
+        int k = s.IndexOfAny(LineEnds, i);
+        return k < 0 ? s.Length : k + 1;
+    }
+
+    private static readonly char[] LineEnds = { '\r', '\n' };
+
     /// <summary>The indexes of the code characters of the text: every
     /// non-blank character outside comments. A literal or a quoted name
     /// counts once, at its opening quote. A literal, a quoted name or a
@@ -54,8 +70,7 @@ internal static class SqlText
             }
             else if (c == '-' && i + 1 < n && text[i + 1] == '-')
             {
-                int k = text.IndexOf('\n', i);
-                i = k < 0 ? n : k + 1;
+                i = LineCommentEnd(text, i);
             }
             else if (c == '/' && i + 1 < n && text[i + 1] == '*')
             {

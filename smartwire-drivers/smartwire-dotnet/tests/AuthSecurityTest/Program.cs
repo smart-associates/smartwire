@@ -72,5 +72,8 @@ CatalogNames.Run();
 Render944.Run();
 Api6B1.Run();
 
+// Batch B2: a "--" comment ends at the first CR or LF in every scanner
+LineEndB2.Run();
+
 Console.WriteLine($"AuthSecurityTest: {T.Checks} checks, {T.Failures} failures");
 return T.Failures == 0 ? 0 : 1;

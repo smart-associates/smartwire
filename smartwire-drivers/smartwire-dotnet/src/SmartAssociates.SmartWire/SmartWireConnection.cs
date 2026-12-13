@@ -561,8 +561,8 @@ public sealed class SmartWireConnection : DbConnection
             }
             else if (string.CompareOrdinal(part, i, "--", 0, 2) == 0)
             {
-                int e = part.IndexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                // A "--" comment ends at the first CR or LF (NPS rule).
+                i = SqlText.LineCommentEnd(part, i);
             }
             else if (string.CompareOrdinal(part, i, "/*", 0, 2) == 0)
             {
@@ -1251,8 +1251,8 @@ public sealed class SmartWireConnection : DbConnection
             }
             else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
             {
-                int e = sql.IndexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                // A "--" comment ends at the first CR or LF (NPS rule).
+                i = SqlText.LineCommentEnd(sql, i);
             }
             else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
             {
@@ -1294,7 +1294,7 @@ public sealed class SmartWireConnection : DbConnection
         while (i < n)
         {
             if (char.IsWhiteSpace(p[i])) i++;
-            else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) { int e = p.IndexOf('\n', i); i = e < 0 ? n : e + 1; }
+            else if (string.CompareOrdinal(p, i, "--", 0, 2) == 0) i = SqlText.LineCommentEnd(p, i);   // ends at CR or LF
             else if (string.CompareOrdinal(p, i, "/*", 0, 2) == 0) { int e = SkipBlockComment(p, i); i = e < 0 ? n : e; }
             else return false;
         }
@@ -1406,8 +1406,8 @@ public sealed class SmartWireConnection : DbConnection
             if (char.IsWhiteSpace(sql[i])) i++;
             else if (string.CompareOrdinal(sql, i, "--", 0, 2) == 0)
             {
-                int e = sql.IndexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                // A "--" comment ends at the first CR or LF (NPS rule).
+                i = SqlText.LineCommentEnd(sql, i);
             }
             else if (string.CompareOrdinal(sql, i, "/*", 0, 2) == 0)
             {
