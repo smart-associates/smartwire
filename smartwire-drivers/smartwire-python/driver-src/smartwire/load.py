@@ -35,6 +35,9 @@ Rules:
 * ``max_errors=0`` (the default): one bad row fails the whole load and
   nothing is inserted. ``max_errors=n``: up to n bad rows are left out, and
   the result counts and names them. A row is never dropped in silence.
+  BadRowsError comes only when the logged bad rows are more than
+  max_errors. Any other server error of the INSERT keeps its own class and
+  SQLSTATE, with the logged bad rows in its ``bad_rows`` attribute.
 * The load runs in the caller's transaction. With autocommit off the helper
   never commits. Under autocommit the helper runs CREATE TABLE and the
   INSERT in one transaction of its own. A table that the helper created
@@ -54,6 +57,7 @@ import os
 import re
 import shutil
 import tempfile
+import bisect
 import threading
 from array import array
 
@@ -146,7 +150,112 @@ def _check_document(doc, path):
     for name in ("escape_rules", "csv_rules"):
         if not isinstance(doc.get(name), dict):
             raise LoadRulesError("%s: %r must be an object" % (path, name))
+    _check_rule_keys(doc, path)
     return doc
+
+
+# RULE KEYS: what this reader implements. A key or a value of bulk-load.json
+# that is not here is an error when the file loads.
+_CSV_KEYS = frozenset(("encoding", "strip_bom", "unquoted_empty",
+                       "quoted_empty", "record_ends", "skip_empty_lines",
+                       "conflict_kind", "about"))
+_ESCAPE_KEYS = frozenset(("delimiter", "escape", "null_marker", "record_end",
+                          "escaped_characters", "refused_characters", "about",
+                          "proof"))
+_RECORD_ENDS = frozenset(("\r\n", "\n", "\r"))
+_FLOAT_FORMS = frozenset(("positional", "shortest"))
+_STATS = frozenset(("min_value", "max_value", "precision", "scale",
+                    "max_chars", "max_bytes"))
+_OPTION_PLACEHOLDERS = frozenset(("maxerrors", "logdir"))
+
+
+def _check_rule_keys(doc, path):
+    """RULE KEYS (review of jdbc #1117): every key of csv_rules and
+    escape_rules, and every encoding, form, kind, limit and placeholder of
+    the rule rows, is one that this reader implements. Any other key or
+    value is a LoadRulesError when the file loads. Before, the reader read
+    an unknown value with a hard-coded behaviour in silence (for example a
+    csv_rules.unquoted_empty other than null still gave NULL)."""
+    def bad(what):
+        return LoadRulesError("%s: %s; this driver does not implement it"
+                              % (path, what))
+    csv = doc["csv_rules"]
+    for key in csv:
+        if key not in _CSV_KEYS:
+            raise bad("csv_rules has the key %r" % key)
+    # The reader opens the file as UTF-8 and reads the record ends of
+    # _csv_records only.
+    if csv.get("encoding") != "utf-8":
+        raise bad("csv_rules.encoding is %r (only utf-8 is known)"
+                  % (csv.get("encoding"),))
+    if csv.get("unquoted_empty") != "null":
+        raise bad("csv_rules.unquoted_empty is %r (only null is known)"
+                  % (csv.get("unquoted_empty"),))
+    if csv.get("quoted_empty") != "empty_string":
+        raise bad("csv_rules.quoted_empty is %r (only empty_string is known)"
+                  % (csv.get("quoted_empty"),))
+    for key in ("strip_bom", "skip_empty_lines"):
+        if not isinstance(csv.get(key), bool):
+            raise bad("csv_rules.%s is not true or false" % key)
+    ends = csv.get("record_ends")
+    if not isinstance(ends, list) or set(ends) != _RECORD_ENDS or \
+            len(ends) != len(_RECORD_ENDS):
+        raise bad("csv_rules.record_ends is not [CR LF, LF, CR] (the only "
+                  "record ends that the reader knows)")
+    kinds = set(r.get("kind") for r in doc.get("value_kinds") or ()
+                if isinstance(r, dict))
+    for where, kind in (("csv_rules.conflict_kind", csv.get("conflict_kind")),
+                        ("null_kind", doc.get("null_kind"))):
+        if kind not in kinds:
+            raise bad("%s is %r, not a value kind" % (where, kind))
+    esc = doc["escape_rules"]
+    for key in esc:
+        if key not in _ESCAPE_KEYS:
+            raise bad("escape_rules has the key %r" % key)
+    for key in ("delimiter", "escape", "null_marker", "record_end"):
+        v = esc.get(key)
+        if not isinstance(v, str) or not v or not v.isascii():
+            raise bad("escape_rules.%s is not an ASCII text" % key)
+    if len(esc["escape"]) != 1:
+        raise bad("escape_rules.escape is not one character")
+    for key in ("escaped_characters", "refused_characters"):
+        v = esc.get(key)
+        if not isinstance(v, list) or not all(
+                isinstance(c, str) and len(c) == 1 for c in v):
+            raise bad("escape_rules.%s is not a list of single characters"
+                      % key)
+    for row in doc["column_encodings"]:
+        if row.get("encoding") not in _CODECS and \
+                row.get("encoding") != "binary":
+            raise bad("column_encodings has the encoding %r (known: %s, "
+                      "binary)" % (row.get("encoding"),
+                                   ", ".join(sorted(_CODECS))))
+    for row in doc["float_text_rules"]:
+        if row.get("form") not in _FLOAT_FORMS:
+            raise bad("float_text_rules has the form %r (known: %s)"
+                      % (row.get("form"), ", ".join(sorted(_FLOAT_FORMS))))
+    for row in doc["text_rules"]:
+        if row.get("kind") not in _TEXT_CHECKS:
+            raise bad("text_rules has the kind %r, which cannot come from "
+                      "CSV text" % (row.get("kind"),))
+    for row in doc["value_refusals"]:
+        if not isinstance(row.get("ignore_case"), bool):
+            raise bad("value_refusals.ignore_case is not true or false")
+    for row in doc["type_rules"]:
+        for lim in row.get("limits") or ():
+            if not isinstance(lim, dict) or lim.get("stat") not in _STATS or \
+                    not set(lim) <= {"stat", "min", "max"}:
+                raise bad("type_rules has the limit %r (known stats: %s; "
+                          "keys stat, min, max)"
+                          % (lim, ", ".join(sorted(_STATS))))
+        for name in _PLACEHOLDER_RE.findall(row.get("template") or ""):
+            if name not in _STATS:
+                raise bad("type_rules has the template placeholder {%s}"
+                          % name)
+    for row in doc["using_options"]:
+        for name in _PLACEHOLDER_RE.findall(str(row.get("value", ""))):
+            if name not in _OPTION_PLACEHOLDERS:
+                raise bad("using_options has the placeholder {%s}" % name)
 
 
 def document(path=None):
@@ -214,7 +323,9 @@ def _first_match(rows, version, field, text, what):
 # ---------------------------------------------------------------- names and SQL
 
 def _check_name(what, name):
-    if not isinstance(name, str) or not name or "\x00" in name:
+    # NAME TRIM: a name of blanks only is empty, as in SQL.
+    if not isinstance(name, str) or not catalog._trim_name(name) or \
+            "\x00" in name:
         raise core.ProgrammingError(
             "%s must be a non-empty name with no NUL character (got %r)"
             % (what, name))
@@ -247,6 +358,12 @@ def _resolve_name(what, name, fold):
     a name for each of the first two. The SQL then quotes the result with
     _ident()."""
     _check_name(what, name)
+    _check_dotted(what, name)
+    # NAME TRIM (review of jdbc #1117): the three refusals below read the
+    # name as fold_name reads it, without the blanks around it. fold_name
+    # trims again; the fold gets the name as the caller gave it.
+    given = name
+    name = catalog._trim_name(name)
     if name.startswith('"'):
         inner = name[1:-1] if len(name) >= 2 and name.endswith('"') else None
         if inner is None or inner.replace('""', "").count('"'):
@@ -261,15 +378,11 @@ def _resolve_name(what, name, fold):
             "%s %r: a plain name must not hold a double quote; write the "
             "name in double quotes, with \"\" for a double quote inside"
             % (what, name))
-    return fold(name)
+    return fold(given)
 
 
 def _ident(name):
     return '"' + name.replace('"', '""') + '"'
-
-
-def _literal(text):
-    return "'" + text.replace("'", "''") + "'"
 
 
 def _parse_columns(columns):
@@ -291,6 +404,7 @@ def _parse_columns(columns):
             raise core.ProgrammingError(
                 "columns: %r is not a name or a (name, type) pair" % (item,))
         _check_name("a column name", name)
+        _check_dotted("a column name", name)
         if sql_type is not None:
             sql_type = " ".join(sql_type.split())
             if not _SQL_TYPE_RE.match(sql_type):
@@ -414,7 +528,10 @@ class _TextRules(object):
                 except (ValueError, ArithmeticError, KeyError):
                     continue
                 return kind
-        raise LoadRulesError("text_rules: no rule reads the value %r" % text)
+        # EXCEPTION PRIVACY: the message never holds the value.
+        raise LoadRulesError("text_rules: no rule reads a CSV value of %d "
+                             "characters (the last rule must read any text)"
+                             % len(text))
 
 
 # ---------------------------------------------------------------- columns
@@ -564,22 +681,36 @@ class _Writer(object):
                              % col.sql_type)
         for c in self.refused:
             if c in value:
-                raise ValueError("the character U+%04X cannot load (the "
-                                 "server refuses it)" % ord(c))
+                raise ValueError("the character U+%04X at character %d of "
+                                 "the value cannot load (the server refuses "
+                                 "it)" % (ord(c), value.index(c) + 1))
         for pattern, reason in col.refusals:
             if pattern.fullmatch(value):
-                raise ValueError("%r cannot load into %s: %s"
-                                 % (value, col.sql_type, reason))
-        text = self.text_sub(value)
+                # EXCEPTION PRIVACY (review of jdbc #1117): the message
+                # names the rule, never the value; the caller has the row.
+                raise ValueError("the value cannot load into %s: %s"
+                                 % (col.sql_type, reason))
         try:
-            return text.encode(_CODECS[col.encoding])
-        except UnicodeEncodeError as exc:
-            # Never replace a character: the caller must see the value.
-            bad = exc.object[exc.start:exc.end]
+            return self.text_sub(value).encode(_CODECS[col.encoding])
+        except UnicodeEncodeError:
+            # Never replace a character. EXCEPTION PRIVACY: the code point
+            # and its place in the value name the problem, not the value.
+            # The place is found in the value, not in the escaped text.
+            codec = _CODECS[col.encoding]
+            at = next(i for i, ch in enumerate(value)
+                      if not _encodes(ch, codec))
             raise ValueError(
-                "%s cannot hold the character %s (U+%04X)"
-                % (col.encoding.upper(), bad[:1], ord(bad[:1])
-                   if bad else 0)) from None
+                "%s cannot hold the character U+%04X at character %d of the "
+                "value" % (col.encoding.upper(), ord(value[at]), at + 1)) \
+                from None
+
+
+def _encodes(ch, codec):
+    try:
+        ch.encode(codec)
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 # ---------------------------------------------------------------- CSV reader
@@ -636,18 +767,21 @@ def _csv_records(path, delimiter, quote, rules):
                             rec_line = line_no + 1
                         continue
                     if state == after_quote:
+                        # EXCEPTION PRIVACY: the code point, not the text.
                         raise core.ProgrammingError(
-                            "load_csv: line %d: the character %r follows a "
-                            "closing quote" % (line_no, ch))
+                            "load_csv: line %d: the character U+%04X follows "
+                            "a closing quote" % (line_no, ord(ch)))
                     if state == start_field and ch == quote:
                         state, was_quoted = quoted, True
                         continue
                     state = unquoted
                     buf.append(ch)
         except UnicodeDecodeError as exc:
-            raise core.DataError("load_csv: line %d of %r is not %s: %s"
+            # EXCEPTION PRIVACY: the reason of the codec, not its text with
+            # the bytes of the field.
+            raise core.DataError("load_csv: line %d of %r is not %s (%s)"
                                  % (line_no + 1, path, rules["encoding"],
-                                    exc)) from None
+                                    exc.reason)) from None
         if state == quoted:
             raise core.ProgrammingError(
                 "load_csv: the quoted field that starts on line %d has no "
@@ -660,10 +794,66 @@ def _csv_records(path, delimiter, quote, rules):
 
 # ---------------------------------------------------------------- the load
 
+class _LineMap(object):
+    """SPARSE CSV LINE MAP (review of jdbc #1117): the CSV line of each
+    record that the load sent, for the bad rows. One entry per record costs
+    8 bytes a row (1.6 GB for 200 million rows). The map keeps only the
+    records where the step from record to line changes: the first record,
+    and a record after a skipped empty line or after a quoted line break.
+    Every other record is its last entry plus the record distance."""
+
+    __slots__ = ("count", "records", "lines")
+
+    def __init__(self):
+        self.count = 0
+        # The 1-based record of each kept entry and its CSV line. array("q")
+        # keeps the worst case (a line break in every record) at 16 bytes an
+        # entry, not a Python int object each.
+        self.records = array("q")
+        self.lines = array("q")
+
+    def add(self, line):
+        """Record count + 1 starts on line."""
+        self.count += 1
+        if self.records and \
+                self.lines[-1] + (self.count - self.records[-1]) == line:
+            return
+        self.records.append(self.count)
+        self.lines.append(line)
+
+    def line(self, record):
+        """The line of the 1-based record, or None when it is unknown."""
+        if not 0 < record <= self.count or not self.records:
+            return None
+        k = bisect.bisect_right(self.records, record) - 1
+        return self.lines[k] + (record - self.records[k])
+
+
+def _check_dotted(what, name):
+    """Review of the Rust port #1118 (the fourth load refusal of
+    CATALOG-AND-LOAD.md 7.2), in every name position: the table, the
+    schema, a column name, a mapping key and a CSV header name. SQL reads
+    the plain name sales.orders as the schema SALES and the table ORDERS,
+    but the load quotes a name as ONE name. It would look for, or create,
+    the table "SALES.ORDERS" in the current schema, or a column
+    "PRICE.USD". A plain SQL name cannot hold a dot, so a plain name with
+    '.' is a programming error, before any statement (and before the
+    temporary file). A quoted name ("price.usd") is one name and stays
+    allowed. A name that is not a str is left to _check_name."""
+    if isinstance(name, str) and not catalog._trim_name(name).startswith('"') \
+            and "." in name:
+        raise core.ProgrammingError(
+            "%s %r: a plain name must not hold '.'; write the name in double "
+            "quotes if '.' is part of it (for a table, or pass the schema in "
+            "schema=)" % (what, name))
+
+
 def _check_common(table, schema, create, max_errors):
     _check_name("table", table)
+    _check_dotted("table", table)
     if schema is not None:
         _check_name("schema", schema)
+        _check_dotted("schema", schema)
     if create not in _CREATE_VALUES:
         raise core.ProgrammingError("create must be one of %s (got %r)"
                                     % (", ".join(_CREATE_VALUES), create))
@@ -769,17 +959,27 @@ def _bad_rows(work, cols, line_of):
                                        if 0 < colno <= len(cols) else colno),
                             "type": hit.group(3).strip(),
                             "reason": hit.group(4).strip()}
-                    if line_of is not None and 0 < row <= len(line_of):
-                        item["line"] = line_of[row - 1]
+                    line = None if line_of is None else line_of.line(row)
+                    if line is not None:
+                        item["line"] = line
                     bad.append(item)
     return bad
 
 
-def _describe_bad(bad):
+def _describe_bad(bad, reasons=False):
+    """The first 10 bad rows as text: row, line, column, type and the error
+    class. The server reason can quote the field content (a bad row line
+    ends with the field, as "2024-13-45"[|]). LOG PRIVACY and EXCEPTION
+    PRIVACY (security review of jdbc #1117) keep it out of a WARNING or
+    INFO line and out of an exception message. reasons=True gives the full
+    reason, for a DEBUG line only; the caller has it in bad_rows."""
+    def tail(b):
+        text = b["reason"] if reasons else core._bad_row_error_class(b["reason"])
+        return ": " + text if text else ""
     shown = "; ".join(
-        "row %d%s (column %s, %s): %s" % (
+        "row %d%s (column %s, %s)%s" % (
             b["row"], " line %d" % b["line"] if "line" in b else "",
-            b["column"], b["type"], b["reason"]) for b in bad[:10])
+            b["column"], b["type"], tail(b)) for b in bad[:10])
     return shown + ("; and %d more" % (len(bad) - 10) if len(bad) > 10 else "")
 
 
@@ -883,12 +1083,13 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
         # A private directory (mode 0700), inside local_data_dir when it
         # is set, so that the driver's containment checks pass unchanged.
         work = tempfile.mkdtemp(prefix="smartwire-load-",
-                                dir=os.path.realpath(root) if root else None)
+                                dir=core._realpath(root) if root else None)
     except OSError as exc:
         raise core.ClientFileError("%s: cannot create the temporary "
                                    "directory: %s" % (label, exc), exc) from exc
     try:
-        data = os.path.join(os.path.realpath(work), "rows.txt")
+        work = core._realpath(work)
+        data = os.path.join(work, "rows.txt")
         try:
             fd = os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                          getattr(os, "O_NOFOLLOW", 0) |
@@ -910,21 +1111,37 @@ def _load(conn, label, table, schema, create, max_errors, given, names,
     return result
 
 
-def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
-             work, sent, max_errors, line_of):
-    insert_sql = _statement(doc, "insert", version, {
+def _sql_path(path):
+    """A client path as an SQL literal. Review of the Rust port #1118: on
+    Windows os.path.realpath can give a path with the verbatim prefix
+    \\\\?\\. The prefix must not go into the SQL; the driver's file guard
+    compares the server's file request in the same form
+    (core._no_verbatim_prefix)."""
+    return "'" + core._sql_literal_path(path) + "'"
+
+
+def _insert_sql(doc, version, qualified, cols, data, work, max_errors):
+    """The INSERT of the load. data is the file and work its directory,
+    both already resolved (core._realpath) by _load."""
+    return _statement(doc, "insert", version, {
         "table": qualified,
         "target_columns": ", ".join(_ident(c.name) for c in cols),
-        "file": _literal(data),
+        "file": _sql_path(data),
         "external_columns": ", ".join(_ident(c.name) + " " + c.sql_type
                                       for c in cols),
         "options": " ".join(
             "%s %s" % (r["option"], _PLACEHOLDER_RE.sub(
                 lambda m: {"maxerrors": str(max_errors + 1),
-                           "logdir": _literal(os.path.realpath(work))}[m.group(1)],
+                           "logdir": _sql_path(work)}[m.group(1)],
                 r["value"]))
             for r in _first_per_option(doc["using_options"], version)),
     })
+
+
+def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
+             work, sent, max_errors, line_of):
+    insert_sql = _insert_sql(doc, version, qualified, cols, data, work,
+                             max_errors)
     # Under autocommit the helper owns one transaction for CREATE TABLE and
     # the INSERT, so that a failure leaves neither a table nor rows. With
     # autocommit off it runs in the caller's transaction and never commits.
@@ -946,7 +1163,15 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
                         cur.execute(insert_sql)
                     except core.DatabaseError as exc:
                         bad = _bad_rows(work, cols, line_of)
-                        if bad:
+                        # Review of the Rust port #1118: the server fails
+                        # the INSERT for the bad rows only when they reach
+                        # MAXERRORS (max_errors + 1). With fewer logged bad
+                        # rows the statement failed for another reason (a
+                        # cancel, a full disk, ...): the caller must see
+                        # that error with its own SQLSTATE, not "max_errors
+                        # reached". The bad rows go with it.
+                        exc.bad_rows = bad
+                        if len(bad) > max_errors:
                             raise BadRowsError(
                                 "%s: the server refused %d of %d rows, and "
                                 "max_errors is %d, so nothing is loaded: %s"
@@ -995,9 +1220,14 @@ def _execute(conn, doc, version, label, qualified, cols, create_sql, data,
     conn.log.info("%s: %s: %d rows sent, %d inserted, %d rejected", label,
                   qualified, sent, inserted, result.rejected)
     if result.rejected:
+        # Row number, column and type only at WARNING; the server reason
+        # can quote the field, so it goes to DEBUG (LOG PRIVACY).
         conn.log.warning("%s: %s: %d rows rejected (max_errors %d): %s",
                          label, qualified, result.rejected, max_errors,
                          _describe_bad(bad) or "no bad row is logged")
+        if bad:
+            conn.log.debug("%s: %s: the server reasons: %s", label,
+                           qualified, _describe_bad(bad, reasons=True))
     return result
 
 
@@ -1042,6 +1272,8 @@ def load_rows(conn, table, rows, columns=None, schema=None,
     names = None
     if mapping and not given:
         names = list(rows[0].keys())
+        for n in names:
+            _check_dotted("a column name", n)
 
     def values_of(k, row, cols):
         if mapping:
@@ -1155,7 +1387,8 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
                     raise core.ProgrammingError("load_csv: the header on line "
                                                 "%d has an empty name"
                                                 % first[0])
-    line_of = array("q")
+                _check_dotted("the CSV header name", n)
+    line_of = _LineMap()
     text_rules = []
 
     def checked(line, fields, cols):
@@ -1192,7 +1425,7 @@ def load_csv(conn, table, path, header=True, delimiter=",", quote='"',
                     raise _row_error(label, "row %d (line %d)" % (n + 1, line),
                                      col.name, exc) from None
             out.write(writer.delim.join(row) + writer.end)
-            line_of.append(line)
+            line_of.add(line)
             n += 1
         return n
 
