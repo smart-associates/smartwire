@@ -15,7 +15,10 @@ sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"
 my $G = \&Smart::Wire::Client::_sets_datestyle;
 
 for my $sql (q{SET "DATESTYLE" TO 'SQL'}, q{SET "datestyle" TO 'SQL'}, q{set "DateStyle" to 'SQL'},
-             q{SELECT 1; SET SESSION "datestyle" TO 'SQL'}, q{SET DATESTYLE TO 'SQL'}) {
+             q{SELECT 1; SET SESSION "datestyle" TO 'SQL'}, q{SET DATESTYLE TO 'SQL'},
+             # Comments are blanks (review of Node #1114 and .NET #1122).
+             q{SET/**/DATESTYLE TO 'SQL'}, qq{SET --x\n"DATESTYLE" TO 'SQL'}, qq{SET --x\r"datestyle" TO 'SQL'},
+             q{SET/* a /* nested */ b */"DateStyle" TO 'SQL'}, q{/**/SET/**/SESSION/**/DATESTYLE/**/TO 'SQL'}) {
     check($G->($sql), "refused: $sql");
 }
 for my $sql (q{SELECT "datestyle" FROM t}, q{SET "DATE""STYLE" TO 'SQL'}, q{SELECT 'SET "datestyle" TO 1'},

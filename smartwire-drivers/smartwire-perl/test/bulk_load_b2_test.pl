@@ -18,6 +18,7 @@ use Math::BigInt;
 use Smart::Wire::Client;
 use Smart::Wire::Load;
 require "$FindBin::Bin/fake_nps_b2.pl";
+FakeNPS::watchdog(300);
 
 $| = 1;
 my $failed = 0;
@@ -36,6 +37,21 @@ sub run {
     my $err = $@;
     my @rep = $f->finish;
     return (\@rep, $err, $res, \@warn);
+}
+# Replace driver subs for the time of $body, then put the originals back.
+# A 'local *glob' that is open while the fake server forks crashes the
+# Windows fork emulation ("Free to wrong pool"), so this assigns and restores.
+sub override {
+    my ($subs, $body) = @_;
+    no strict 'refs';
+    no warnings 'redefine';
+    my %orig = map { ($_ => \&{$_}) } keys %$subs;
+    *{$_} = $subs->{$_} for keys %$subs;
+    my @r = eval { $body->() };
+    my $e = $@;
+    *{$_} = $orig{$_} for keys %orig;
+    die $e if $e;
+    return @r;
 }
 sub sqls { my ($rep) = @_; return [ map { /^sql (.*)/s ? $1 : () } @$rep ] }
 sub sql_like { my ($rep, $re) = @_; return scalar grep { $_ =~ $re } @{ sqls($rep) } }
@@ -72,7 +88,9 @@ my $tmp_before = tmp_left();
         [undef, '1e-07', undef, undef, '1999-12-31', undef, undef, "a\r\nb\\N|", undef, undef],
     ];
     check($J->encode($got // []) eq $J->encode($want), 'every kind: the file holds the escaped values, NULL as \N (got ' . $J->encode($got // []) . ')');
-    check((grep { $_ eq 'perm f=600 d=700' } @$rep) == 1, 'every kind: the file is 0600 in a 0700 directory (' . join(',', grep { /^perm/ } @$rep) . ')');
+    # Windows has no POSIX modes (stat gives 666 and 777); there the ACL of
+    # the user profile protects the temporary directory.
+    check($^O eq 'MSWin32' || (grep { $_ eq 'perm f=600 d=700' } @$rep) == 1, 'every kind: the file is 0600 in a 0700 directory (' . join(',', grep { /^perm/ } @$rep) . ')');
     check($res && $res->inserted == 3 && $res->sent == 3 && $res->rejected == 0 && $res->created, 'every kind: inserted 3 from the tag, created');
     check($res && $res->table eq '"ADMIN"."ICX_EVERY"', 'every kind: the table is "ADMIN"."ICX_EVERY"');
 }
@@ -211,10 +229,9 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
 
 # ---- 9b. the guard checks the opened file: a file swapped after the write is refused ----
 {
-    no warnings 'redefine';
     my $orig = \&Smart::Wire::Client::_load_expect;
-    local *Smart::Wire::Client::_load_expect = sub { my $r = $orig->(@_); $_[0]{load_expect}{ino}++; $r };
-    my ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_SW', [[1]], columns => [['v', 'BIGINT']]) });
+    my ($rep, $err) = override({ 'Smart::Wire::Client::_load_expect' => sub { my $r = $orig->(@_); $_[0]{load_expect}{ino}++; $r } },
+        sub { run({}, sub { $L->can('load_rows')->($_[0], 'ICX_SW', [[1]], columns => [['v', 'BIGINT']]) }) });
     check($err && "$err" =~ /not the file that the load helper wrote/ && !grep({ /^rows/ } @$rep), "guard: a swapped file is refused, no byte sent ($err)");
 }
 
@@ -239,16 +256,22 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
         $io->send(FakeNPS::log_frame($logdir, 'load', 1, "Found bad records\n") . FakeNPS::error('Query was cancelled.'));
         return 1;
     };
+    # The cancel alarm takes the place of the test limit for this case: after
+    # the cancel, the rest of the case has 30 s, then the limit is set again.
+    my $limit_left = alarm 0;
     my ($rep, $err, $res) = run({ on_insert => $on_insert }, sub {
         my $c = shift;
-        local $SIG{ALRM} = sub { $c->cancel };
-        Time::HiRes::alarm(0.5);
+        my $fired = 0;
+        local $SIG{ALRM} = sub { if ($fired++) { FakeNPS::on_limit() } $c->cancel; alarm 30 };
+        # Windows has no Time::HiRes::alarm; the core alarm takes whole seconds.
+        eval { Time::HiRes::alarm(0.5); 1 } or alarm 1;
         my $ok = eval { $L->can('load_rows')->($c, 'ICX_CAN', [[1]], columns => [['v', 'BIGINT']]); 1 };
         my $e = $@;
-        Time::HiRes::alarm(0);
+        alarm 0;
         my $after = eval { $c->query('SELECT 42') };
         return [$ok, $e, $after, $c->{s} ? 1 : 0, $c->transaction_status];
     });
+    alarm($limit_left > 1 ? $limit_left : 1);
     my ($work) = map { /^work (.*)/ ? $1 : () } @$rep;
     check($res && !$res->[0] && "$res->[1]" =~ /cancelled/i, 'cancel: the load fails with the cancel (' . ($res ? $res->[1] : $err) . ')');
     check(grep({ $_ eq 'cancel' } @$rep) == 1, 'cancel: one cancel request went out');
@@ -260,12 +283,10 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
 # ---- 12. LOCAL_DATA_DIR LOGS OFF LINUX: no secure walk, the .nzlog still gives the bad row ---
 {
     my $root = tempdir(CLEANUP => 1);
-    no warnings 'redefine';
-    local *Smart::Wire::Client::_ext_walk_open = sub { (0) };
-    local *Smart::Wire::Client::_ext_fd_real_path = sub { undef };
-    my ($rep, $err) = run({}, sub {
-        $L->can('load_rows')->($_[0], 'ICX_LDD', [['1'], ['BAD']], columns => [['v', 'BIGINT']]);
-    }, client => { local_data_dir => $root });
+    my ($rep, $err) = override({ 'Smart::Wire::Client::_ext_walk_open' => sub { (0) }, 'Smart::Wire::Client::_ext_fd_real_path' => sub { undef } },
+        sub { run({}, sub {
+            $L->can('load_rows')->($_[0], 'ICX_LDD', [['1'], ['BAD']], columns => [['v', 'BIGINT']]);
+        }, client => { local_data_dir => $root }) });
     check(ref $err && $err->isa('Smart::Wire::Load::BadRowsError') && $err->bad_rows->[0]{row} == 2,
           "local_data_dir with no descriptor walk: the bad-rows error names row 2 ($err)");
     my ($ins) = grep { /^INSERT/ } @{ sqls($rep) };
@@ -400,12 +421,53 @@ check(tmp_left() == $tmp_before, 'no temporary directory is left');
         my (undef, $e) = $try->($case->[0]);
         check($e && "$e" =~ $case->[1], "rule keys: $case->[1] ($e)");
     }
+    # RULE KEYS AND is_active: a switched-off row may name a value that the
+    # driver does not implement; the same row switched on is an error.
+    for my $case ([sub { $_[0]{text_rules}[0]{kind} = 'money' }, 'text_rules kind money'],
+                  [sub { $_[0]{column_encodings}[0]{encoding} = 'utf-16' }, 'column_encodings utf-16'],
+                  [sub { $_[0]{float_text_rules}[0]{form} = 'hex' }, 'float_text_rules form hex'],
+                  [sub { $_[0]{type_rules}[0]{kind} = 'interval' }, 'type_rules kind interval']) {
+        my ($doc, $e) = $try->($case->[0]);
+        check(!$doc && $e, "is_active: an active row with $case->[1] is an error");
+        ($doc, $e) = $try->(sub {
+            my $d = $_[0];
+            my ($list) = grep { ref $d->{$_} eq 'ARRAY' } split / /, $case->[1];
+            my $row = { %{ $d->{$list}[0] }, is_active => JSON::PP::false, rule_order => 999 };
+            $case->[0]->({ $list => [$row] });
+            push @{ $d->{$list} }, $row;
+        });
+        check($doc && !$e, "is_active: a switched-off row with $case->[1] loads" . ($e ? " ($e)" : ''));
+    }
+    # csv_rules.strip_bom is honoured for both values.
+    {
+        my $dir = tempdir(CLEANUP => 1);
+        open my $fh, '>:raw', "$dir/bom.csv" or die; print {$fh} "\xef\xbb\xbfa\n"; close $fh;
+        my ($nobom) = $try->(sub { $_[0]{csv_rules}{strip_bom} = JSON::PP::false });
+        my %got;
+        for my $case ([with => undef], [without => $nobom]) {
+            local $Smart::Wire::Load::DOC_CACHE{ $path } = $case->[1] if $case->[1];
+            my ($rep, $err) = run({}, sub { $L->can('load_csv')->($_[0], 'ICX_BOM', "$dir/bom.csv", header => 0, columns => [['v', 'NVARCHAR(10)']]) });
+            $got{ $case->[0] } = (rows_of($rep) // [[$err]])->[0][0];
+        }
+        check(($got{with} // '') eq 'a', 'strip_bom true: the BOM is removed (' . ($got{with} // 'undef') . ')');
+        check(($got{without} // '') eq "\xef\xbb\xbfa", 'strip_bom false: the BOM stays as data');
+    }
     # A row change changes the behaviour with no code change: a type rule for
     # integer with a lower rule_order gives INTEGER.
     my ($doc) = $try->(sub { unshift @{ $_[0]{type_rules} }, { %{ $_[0]{type_rules}[0] }, rule_order => 5, template => 'INTEGER', limits => [] } });
     local $Smart::Wire::Load::DOC_CACHE{ $path } = $doc;
     my ($rep) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_M', [[1]], columns => ['v']) });
     check(sql_like($rep, qr/^CREATE TABLE "ADMIN"\."ICX_M" \("V" INTEGER\)/), 'metadata: an added type_rules row changes CREATE TABLE');
+}
+
+# ---- 18b. TYPE-RULE MESSAGE: the sizes of the values, never a value -------------------------
+{
+    my $big = '9' x 40;
+    my ($rep, $err) = run({}, sub { $L->can('load_rows')->($_[0], 'ICX_BIG', [[Math::BigInt->new($big)]], columns => ['v']) });
+    check($err && "$err" =~ /no type rule of bulk-load\.json fits the integer values of column V \(precision 40\)/,
+          "type rule: a 40-digit integer fits no rule; the text names precision 40 ($err)");
+    check("$err" !~ /9999/ && "$err" !~ /min_value|max_value/, 'type rule: the text holds no value and no min_value or max_value');
+    check(!sql_like($rep, qr/^(?:BEGIN|CREATE|INSERT)/), 'type rule: nothing was sent');
 }
 
 # ---- 19. WINDOWS PATHS: no verbatim prefix; strip, resolve, strip ---------------------------

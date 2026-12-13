@@ -196,19 +196,22 @@ sub _check_document {
     _rules('escape_rules.escaped_characters must hold the escape, the delimiter and the record end')
         unless !grep { my $c = $_; !grep { $_ eq $c } @{ $esc->{escaped_characters} } }
                      $esc->{escape}, $esc->{delimiter}, split //, $esc->{record_end};
-    for my $r (@{ $doc->{text_rules} }) {
+    # The strict value checks read only active rows: a switched-off row may name
+    # a value that this driver does not implement yet (team rule: keep unused
+    # rows, switched off).
+    for my $r (grep { $_->{is_active} } @{ $doc->{text_rules} }) {
         _rules("text_rules: the kind '" . ($r->{kind} // 'none') . "' cannot come from CSV text")
             unless defined $r->{kind} && $KINDS{ $r->{kind} } && $r->{kind} ne 'bytes';
     }
-    for my $r (@{ $doc->{column_encodings} }) {
+    for my $r (grep { $_->{is_active} } @{ $doc->{column_encodings} }) {
         _rules("column_encodings: the encoding '" . ($r->{encoding} // 'none') . "' is not known")
             unless defined $r->{encoding} && exists $ENCODINGS{ $r->{encoding} };
     }
-    for my $r (@{ $doc->{float_text_rules} }) {
+    for my $r (grep { $_->{is_active} } @{ $doc->{float_text_rules} }) {
         _rules("float_text_rules: the form '" . ($r->{form} // 'none') . "' is not known")
             unless defined $r->{form} && $FLOAT_FORMS{ $r->{form} };
     }
-    for my $r (@{ $doc->{type_rules} }, @{ $doc->{kind_merge} }) {
+    for my $r (grep { $_->{is_active} } @{ $doc->{type_rules} }, @{ $doc->{kind_merge} }) {
         for my $k (grep { defined } $r->{kind}, $r->{result}, @{ $r->{kinds} // [] }) {
             _rules("the kind '$k' is not known") unless $KINDS{$k};
         }
@@ -608,8 +611,12 @@ sub _type_for {
         $t =~ s{\{([a-z_]+)\}}{ exists $stats->{$1} ? "$stats->{$1}" : _rules("type_rules: unknown placeholder {$1}") }ge;
         return $t;
     }
-    _err("$label: no type rule of bulk-load.json fits the $kind values of column $col->{name}; give its type in columns",
-         kind => 'rules');
+    # The text names the sizes of the values, never min_value or max_value:
+    # those are field values (review of Node #1114 and .NET #1122).
+    my %size = (integer => [qw(precision)], decimal => [qw(precision scale)], text => [qw(max_chars)], bytes => [qw(max_bytes)]);
+    my $sizes = join ', ', map { "$_ $stats->{$_}" } @{ $size{$kind} // [] };
+    _err("$label: no type rule of bulk-load.json fits the $kind values of column $col->{name}"
+         . (length $sizes ? " ($sizes)" : '') . '; give its type in columns', kind => 'rules');
 }
 
 # ---- the writer ------------------------------------------------------------------

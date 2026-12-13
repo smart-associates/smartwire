@@ -13,6 +13,7 @@ use lib "$FindBin::Bin/../lib";
 use File::Temp qw(tempdir);
 use Smart::Wire::Client;
 require "$FindBin::Bin/fake_nps_b2.pl";
+FakeNPS::watchdog(120);
 
 $| = 1;
 my $failed = 0;

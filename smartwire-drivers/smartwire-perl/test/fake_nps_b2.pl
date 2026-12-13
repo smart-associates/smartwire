@@ -17,9 +17,25 @@ use IO::Socket::INET;
 use IO::Select;
 use Time::HiRes ();
 use File::Basename ();
+use File::Temp ();
 
 use constant { PID => 4242, KEY => 77 };
 
+# GUARD TESTS NEVER HANG (review of Node #1114 and .NET #1122): a test that
+# uses this fake has a time limit for the whole run. When a guard that ends
+# a wait (a cancel, a drain, a timeout) is gone, the test fails at the limit
+# and does not hang CI. SMARTWIRE_TEST_TIMEOUT sets another limit in seconds.
+# The limit uses alarm, so on Windows (no alarm in a blocking read) it is
+# only a limit between statements.
+our $LIMIT;
+sub on_limit { print "FAILED - the test ran past its time limit; a guard that ends a wait is gone\n"; POSIX::_exit(1) }
+sub watchdog {
+    my ($secs) = @_;
+    require POSIX;
+    $LIMIT = $ENV{SMARTWIRE_TEST_TIMEOUT} || $secs;
+    $SIG{ALRM} = \&on_limit;
+    alarm $LIMIT;
+}
 sub msg { my ($t, $b) = @_; $b //= ''; return $t . "\xff\xff\xff\xff" . pack('N', length $b) . $b }
 sub ready { msg('Z') }
 # A CommandComplete tag and ReadyForQuery.
@@ -212,10 +228,14 @@ sub start {
     my ($handler, %o) = @_;
     my $ls = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0, Listen => 5, ReuseAddr => 1) or die $!;
     my $port = $ls->sockport;
-    pipe(my $r, my $w) or die $!;
+    # The child writes its report lines to a file, not to a pipe: the
+    # parent reads them only at the end, and a Windows pipe holds about
+    # 4 KB, so a pipe would block the child (and the test) on a long SQL text.
+    my ($rfh, $rpath) = File::Temp::tempfile('fake-nps-b2-XXXXXX', TMPDIR => 1, UNLINK => 0);
+    close $rfh;
     my $pid = fork // die $!;
     if (!$pid) {
-        close $r;
+        open my $w, '>>', $rpath or die "report file: $!";
         select((select($w), $| = 1)[0]);
         my $main = $ls->accept;
         my $io = FakeNPS::IO->new(s => $main, w => $w, ls => $ls);
@@ -240,7 +260,6 @@ sub start {
         close $w;
         exit 0;
     }
-    close $w;
     close $ls;
     my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port, Proto => 'tcp') or die $!;
     require Smart::Wire::Client;
@@ -250,9 +269,12 @@ sub start {
     my $finish = sub {
         close $c->{s} if $c->{s};
         $c->{s} = undef;
-        my @rep = <$r>;
-        chomp @rep;
         waitpid $pid, 0;
+        open my $r, '<', $rpath or die "report file: $!";
+        my @rep = <$r>;
+        close $r;
+        unlink $rpath;
+        chomp @rep;
         return @rep;
     };
     return bless { client => $c, finish => $finish, pid => $pid }, 'FakeNPS::Run';
