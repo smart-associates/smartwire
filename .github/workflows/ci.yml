@@ -1093,6 +1093,24 @@ jobs:
       # (#1039) the catalog API and the DDL: the SQL and the DDL of the reference reader
       - run: elixir test/catalog_1039_test.exs
         working-directory: smartwire-drivers/smartwire-elixir
+      # (batch B1) catalog names, DDL rendering, the catalog API, the external-table name cap, the pinned host name
+      - run: elixir test/catalog_names_b1_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/catalog_render_b1_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/api_b1_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/ext_name_cap_95_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/pinned_hostname_85_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      # (batch B2) a '--' comment ends at CR; the bulk load and its guards (contract section 7)
+      - run: elixir test/line_end_b2_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/bulk_load_b2_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
+      - run: elixir test/load_guard_b2_test.exs
+        working-directory: smartwire-drivers/smartwire-elixir
       # (#988) The R driver is a package: DBI, bit64, blob and hms are its
       # imports, testthat runs its tests in R CMD check.
       # (#988) TLS and Kerberos are compiled code: the package links to

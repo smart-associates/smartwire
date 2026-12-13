@@ -66,8 +66,11 @@ q = "SELECT 'it''s ?', \"a\"\"?\", 'é' FROM t WHERE a = ?"
 check.(SmartWire.interpolate(q, [7]) == String.slice(q, 0..-2//1) <> " 7", "#80 escapes")
 check.(SmartWire.interpolate("SELECT a - ? FROM t WHERE b = ?", [1, "x"]) == "SELECT a -  1 FROM t WHERE b = 'x'", "#80 ordinary")
 check.(SmartWire.interpolate("SELECT 1", []) == "SELECT 1", "#80 none")
+# NPS nests block comments (live, NPS 7.2 and 11.2): the comment ends at the
+# "*/" that closes the outermost "/*", so the first "?" is inside it.
+check.(SmartWire.interpolate("SELECT /* /* */ ? */ WHERE a = ?", [1]) == "SELECT /* /* */ ? */ WHERE a =  1", "#80 nested comment")
 for bad <- ["SELECT 'abc WHERE a = ?", "SELECT \"abc WHERE a = ?", "SELECT /* abc WHERE a = ?",
-            "SELECT /* /* */ ? */ WHERE a = ?"] do
+            "SELECT /* /* */ ? WHERE a = ?"] do
   r = try do
     SmartWire.interpolate(bad, [1]); :rendered
   rescue
