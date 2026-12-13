@@ -112,15 +112,15 @@ internal static class RemoteSource
         return n;
     }
 
-    private static int SkipLine(string s, int i)
-    {
-        int j = s.IndexOf('\n', i);
-        return j < 0 ? s.Length : j + 1;
-    }
+    // NPS ends a "--" comment at the first CR or LF.
+    private static int SkipLine(string s, int i) => SqlText.LineCommentEnd(s, i);
 
     private static int SkipBlock(string s, int i)
     {
-        int j = s.IndexOf("*/", i + 2, StringComparison.Ordinal);
-        return j < 0 ? s.Length : j + 2;
+        // NPS block comments nest, so the comment ends at the "*/" that
+        // matches its own "/*". A REMOTESOURCE word inside a nested comment
+        // is then still a comment and the scanner must not rewrite it.
+        int e = SqlText.SkipBlockComment(s, i);
+        return e < 0 ? s.Length : e;
     }
 }

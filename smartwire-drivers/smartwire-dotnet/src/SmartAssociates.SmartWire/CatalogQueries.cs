@@ -78,7 +78,7 @@ internal sealed class CatalogQueries
         return 0;
     }
 
-    private static bool InRange(JsonElement row, int[] version)
+    internal static bool InRange(JsonElement row, int[] version)
     {
         if (Str(row, "min_nps") is { } lo && ComparePrefix(version, ParseVersion(lo)) < 0) return false;
         if (Str(row, "max_nps") is { } hi && ComparePrefix(version, ParseVersion(hi)) > 0) return false;
@@ -108,6 +108,25 @@ internal sealed class CatalogQueries
     internal IReadOnlyList<string> DdlObjects() =>
         _doc.GetProperty("ddl").GetProperty("objects").EnumerateArray().Select(r => Str(r, "object")!).Distinct().ToList();
 
+    /// <summary>The active rows of ddl.export.order whose version range holds the version, in rule_order.</summary>
+    internal List<JsonElement> ExportOrder(int[] version)
+    {
+        if (!_doc.GetProperty("ddl").TryGetProperty("export", out var ex) || ex.ValueKind != JsonValueKind.Object
+            || !ex.TryGetProperty("order", out var order) || order.ValueKind != JsonValueKind.Array)
+            throw new SmartWireException("the catalog file has no ddl.export order");
+        return order.EnumerateArray().OrderBy(r => r.GetProperty("rule_order").GetDouble())
+            .Where(r => r.GetProperty("is_active").ValueKind == JsonValueKind.True && InRange(r, version)).ToList();
+    }
+
+    /// <summary>The schema_check of ddl.export.</summary>
+    internal JsonElement ExportSchemaCheck()
+    {
+        if (_doc.GetProperty("ddl").TryGetProperty("export", out var ex) && ex.ValueKind == JsonValueKind.Object
+            && ex.TryGetProperty("schema_check", out var c) && c.ValueKind == JsonValueKind.Object)
+            return c;
+        throw new SmartWireException("the catalog file has no ddl.export schema_check");
+    }
+
     internal static string? Str(JsonElement e, string name) =>
         e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
@@ -119,13 +138,120 @@ internal sealed class CatalogQueries
         row.GetProperty("params").EnumerateArray()
             .Select(p => (Str(p, "name")!, Str(p, "kind")!, Flag(p, "required"))).ToList();
 
+    // ---- names: the section identifier_folds (CATALOG-AND-LOAD.md 5.1) -------------
+
+    private JsonElement Folds()
+    {
+        if (_doc.TryGetProperty("identifier_folds", out var f) && f.ValueKind == JsonValueKind.Object
+            && f.TryGetProperty("rows", out var rows) && rows.ValueKind == JsonValueKind.Array
+            && Str(f, "query") is not null)
+            return f;
+        throw new SmartWireException("the catalog file has no identifier_folds section");
+    }
+
+    /// <summary>The key of the query that gives the identifier_case of the server.</summary>
+    internal string IdentifierCaseQuery() => Str(Folds(), "query")!;
+
+    /// <summary>The names of the parameters that hold a name or a LIKE
+    /// pattern: the lists name_params and pattern_params of identifier_folds.
+    /// Any other parameter (a number, an object type, the arguments of a
+    /// procedure) keeps its value.</summary>
+    internal HashSet<string> FoldedParams()
+    {
+        var f = Folds();
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var list in new[] { "name_params", "pattern_params" })
+            if (f.TryGetProperty(list, out var a) && a.ValueKind == JsonValueKind.Array)
+                foreach (var e in a.EnumerateArray()) if (e.ValueKind == JsonValueKind.String) set.Add(e.GetString()!);
+        return set;
+    }
+
+    /// <summary>The fold ("upper" or "lower") of the first active row of
+    /// identifier_folds.rows, in rule_order, for the identifier_case of the
+    /// server. An identifier_case with no active row is an error, never a
+    /// guess.</summary>
+    internal string FoldFor(string? identifierCase)
+    {
+        var rows = Folds().GetProperty("rows").EnumerateArray()
+            .Where(r => r.TryGetProperty("is_active", out var a) && a.ValueKind == JsonValueKind.True && identifierCase is not null && Str(r, "identifier_case") == identifierCase)
+            .OrderBy(r => r.GetProperty("rule_order").GetDouble()).ToList();
+        if (rows.Count == 0)
+            throw new SmartWireException($"no active identifier_folds row for identifier_case {(identifierCase is null ? "null" : "'" + identifierCase + "'")}");
+        string? fold = Str(rows[0], "fold");
+        if (fold is not ("upper" or "lower"))
+            throw new SmartWireException($"identifier_folds row '{identifierCase}' has the unknown fold '{fold}'");
+        return fold;
+    }
+
+    // The characters that a fold must leave as they are although .NET maps
+    // them, and the one that .NET leaves although SQL maps it. NPS folds each
+    // character on its own and keeps a character that has no single-character
+    // form (ß stays ß). The Python driver keeps a character whose full upper
+    // or lower form is longer than one character, and so does this fold: the
+    // Greek letters with iota subscript (U+1F80..1F87, U+1F90..1F97,
+    // U+1FA0..1FA7, U+1FB3, U+1FC3, U+1FF3) have a 2-character full upper
+    // form, so they stay. The dotless i (U+0131) has the single-character
+    // upper form I, which .NET invariant case mapping does not give.
+    private static bool KeepsUpper(int cp) =>
+        cp is (>= 0x1F80 and <= 0x1F87) or (>= 0x1F90 and <= 0x1F97) or (>= 0x1FA0 and <= 0x1FA7) or 0x1FB3 or 0x1FC3 or 0x1FF3;
+
+    /// <summary>Fold each character on its own. A lone surrogate stays.</summary>
+    private static string FoldEach(string text, bool upper)
+    {
+        var sb = new StringBuilder(text.Length);
+        for (int i = 0; i < text.Length; i++)
+        {
+            Rune r;
+            if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+            { r = new Rune(text[i], text[i + 1]); i++; }
+            else if (Rune.TryCreate(text[i], out var single)) r = single;
+            else { sb.Append(text[i]); continue; }
+            Rune f;
+            if (upper) f = r.Value == 0x131 ? new Rune('I') : KeepsUpper(r.Value) ? r : Rune.ToUpperInvariant(r);
+            else f = Rune.ToLowerInvariant(r);
+            sb.Append(f.ToString());
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>The name without the SQL blanks (space, tab, CR, LF, FF, VT)
+    /// around it.</summary>
+    internal static string TrimName(string text) => text.Trim(' ', '\t', '\r', '\n', '\f', '\v');
+
+    /// <summary>A name as an SQL statement reads it. A plain name folds the
+    /// way the server folds an unquoted name (the fold row of
+    /// <paramref name="identifierCase"/>). A name in double quotes keeps its
+    /// case: the quotes go away and a doubled quote is one quote. A name
+    /// that starts with a double quote must end with one, with every quote
+    /// inside doubled; else it is an error. A quoted name needs no
+    /// identifier_case.</summary>
+    internal string FoldName(string? identifierCase, string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        // NAME TRIM (review of jdbc #1117): blanks around a name are not part
+        // of it, as in SQL ("id, name" gives NAME). A quoted name keeps the
+        // blanks inside its quotes.
+        text = TrimName(text);
+        if (text.StartsWith('"'))
+        {
+            string? body = text.Length >= 2 && text.EndsWith('"') ? text[1..^1] : null;
+            if (body is null || body.Replace("\"\"", "").Contains('"'))
+                throw new SmartWireException($"the quoted name {text} is not complete: a quote inside must be doubled");
+            return body.Replace("\"\"", "\"");
+        }
+        return FoldEach(text, FoldFor(identifierCase) == "upper");
+    }
+
     // ---- SQL building ----------------------------------------------------------
 
     /// <summary>A quoted identifier. The name is as NPS stores it; the
-    /// reader never folds its case. A NUL byte cannot be in a name.</summary>
+    /// reader never folds its case. A NUL byte cannot be in a name, and a
+    /// name cannot be empty: an empty database name must not silently mean
+    /// "the current database".</summary>
     internal static string QuoteIdent(object? name)
     {
         string s = Text(name);
+        if (s.Length == 0) throw new SmartWireException("an identifier must not be empty");
         if (s.Contains('\0')) throw new SmartWireException("an identifier must not hold a NUL character");
         return "\"" + s.Replace("\"", "\"\"") + "\"";
     }
@@ -280,34 +406,110 @@ internal sealed class CatalogQueries
 
     private static readonly Regex Placeholder = new(@"\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}", RegexOptions.CultureInvariant);
 
-    private static string Fmt(string template, Func<string, object?> lookup, Func<object?, string> literal) =>
+    /// <summary>The value lookup of a clause, and the names whose text the
+    /// reader built itself from checked pieces (a part, a list of quoted
+    /// names). The text of a composed name is not checked again.</summary>
+    private sealed record Getter(Func<string, object?> Get, HashSet<string> Composed);
+
+    // #944: the words that open and close a procedure body in NPS DDL. The
+    // server reads the body as raw text up to the closing word.
+    private const string BodyOpen = "BEGIN_PROC", BodyClose = "END_PROC";
+
+    /// <summary>#944: a procedure body ({field} right after BEGIN_PROC in a
+    /// template). The body is raw catalog text that the owner of the
+    /// procedure wrote. The closing word inside the body would end it
+    /// early, and the rest would run as SQL of the person who runs the DDL.
+    /// So the word is refused in any letter case and in any place, also
+    /// inside a literal or a comment: the server does not lex the body.</summary>
+    internal static string CheckBody(string name, string text)
+    {
+        if (text.Contains('\0')) throw new SmartWireException($"the DDL field '{name}' holds a NUL character");
+        if (text.Contains(BodyClose, StringComparison.OrdinalIgnoreCase))
+            throw new SmartWireException(
+                $"the DDL field '{name}' holds the word {BodyClose}, which would close the procedure body early: the driver does not render this DDL");
+        return text;
+    }
+
+    /// <summary>#944: a raw SQL fragment of the catalog ({field} with no
+    /// :ident and no :literal): a column default, a view definition, a type
+    /// text. Another user can own the object, so the text is not trusted.
+    /// It must stay ONE piece of ONE statement: the SQL scanner of the
+    /// driver must find no ';' outside a literal, a quoted name or a
+    /// comment, no literal, name or block comment that does not end, and no
+    /// "--" comment that runs to the end of the text (it would take the rest
+    /// of the DDL line with it). <paramref name="final"/> is true for a
+    /// fragment that ends its statement (a view definition): the catalog
+    /// text may end with one ';'.</summary>
+    internal static string CheckFragment(string name, string text, bool final)
+    {
+        if (text.Contains('\0')) throw new SmartWireException($"the DDL field '{name}' holds a NUL character");
+        // The mark is a code character after the text. When it is not the
+        // last code position, a comment or a literal swallowed it.
+        string probe = text + " \u0001";
+        List<int> code;
+        try { code = SqlText.CodePositions(probe); }
+        catch (SmartWireException e)
+        {
+            throw new SmartWireException($"the DDL field '{name}' is not complete SQL text ({e.Message}): the driver does not render this DDL", e);
+        }
+        if (code.Count == 0 || code[^1] != probe.Length - 1)
+            throw new SmartWireException($"the DDL field '{name}' ends inside a '--' comment: the driver does not render this DDL");
+        code.RemoveAt(code.Count - 1);
+        if (final && code.Count > 0 && probe[code[^1]] == ';') code.RemoveAt(code.Count - 1);
+        if (code.Any(i => probe[i] == ';'))
+            throw new SmartWireException(
+                $"the DDL field '{name}' holds a ';' outside a literal: it would start a second statement, so the driver does not render this DDL");
+        return text;
+    }
+
+    /// <summary>Fill the placeholders of a DDL template. A NULL in a
+    /// {f:ident} or {f:literal} placeholder is an error: it must never
+    /// become a quoted empty name or an empty literal in DDL (a rule that can
+    /// meet a NULL uses if_set and leaves the clause out). A raw {f} is
+    /// checked as a fragment or, after BEGIN_PROC, as a procedure body.
+    /// <paramref name="endsStatement"/> is true only for the template of a
+    /// clause whose text is the end of its statement: a raw fragment at the
+    /// end of such a template may end with one ';' (a view definition).</summary>
+    private static string Fmt(string template, Getter g, Func<object?, string> literal, bool endsStatement = false) =>
         Placeholder.Replace(template, m =>
         {
-            object? v = lookup(m.Groups[1].Value);
-            return m.Groups[2].Value switch
+            string name = m.Groups[1].Value, mode = m.Groups[2].Value;
+            object? v = g.Get(name);
+            if ((v is null or DBNull) && mode.Length > 0)
+                throw new SmartWireException($"DDL field '{name}' is NULL and cannot be {(mode == "ident" ? "an identifier" : "a literal")}");
+            if (mode == "ident") return QuoteIdent(v);
+            string text = Text(v);
+            if (mode == "literal")
             {
-                "ident" => QuoteIdent(v),
+                if (text.Contains('\0')) throw new SmartWireException("a catalog text holds a NUL character");
                 // A string literal through the driver's literal function.
-                "literal" => literal(Text(v)),
-                _ => Text(v),
-            };
+                return literal(text);
+            }
+            if (g.Composed.Contains(name)) return text;
+            if (template[..m.Index].TrimEnd().EndsWith(BodyOpen, StringComparison.OrdinalIgnoreCase))
+                return CheckBody(name, text);
+            return CheckFragment(name, text, endsStatement && template[(m.Index + m.Length)..].Trim().Length == 0);
         });
 
-    private static Func<string, object?> Lookup(JsonElement clause, IReadOnlyDictionary<string, object?>? row,
+    private static Getter Lookup(JsonElement clause, IReadOnlyDictionary<string, object?>? row,
         IReadOnlyDictionary<string, object?> objRow, IReadOnlyDictionary<string, object?> pars,
         IReadOnlyDictionary<string, object?> extra, Func<object?, string> literal)
     {
         clause.TryGetProperty("parts", out var parts);
+        var composed = new HashSet<string>(extra.Keys, StringComparer.Ordinal);
+        if (parts.ValueKind == JsonValueKind.Object)
+            foreach (var p in parts.EnumerateObject()) composed.Add(p.Name);
+        Getter? self = null;
         object? Get(string name)
         {
             if (extra.TryGetValue(name, out var x)) return x;
             if (parts.ValueKind == JsonValueKind.Object && parts.TryGetProperty(name, out var p))
-                return Fmt(Passes(p, Get) ? Str(p, "then") ?? "" : Str(p, "else") ?? "", Get, literal);
+                return Fmt(Passes(p, Get) ? Str(p, "then") ?? "" : Str(p, "else") ?? "", self!, literal);
             foreach (var src in new[] { row, objRow, pars })
                 if (src is not null && src.TryGetValue(name, out var v)) return v;
             throw new SmartWireException($"DDL field '{name}' is not in the row, the object row or the parameters");
         }
-        return Get;
+        return self = new Getter(Get, composed);
     }
 
     /// <summary>The source queries of a DDL object: source name and query key, in file order.</summary>
@@ -359,6 +561,9 @@ internal sealed class CatalogQueries
                 : new[] { objRow };
             var srcRows = all.Where(r => Passes(clause, f => r.TryGetValue(f, out var v) ? v : null)).ToList();
             string template = Str(clause, "template") ?? "";
+            // Only the text of a clause that starts a statement, with nothing
+            // put after it, can be the end of that statement.
+            bool ends = Flag(clause, "new_statement") && string.IsNullOrEmpty(Str(clause, "suffix")) && string.IsNullOrEmpty(Str(clause, "separator"));
             var items = new List<string>();
             if (Str(clause, "group_by") is { Length: > 0 } gb)
             {
@@ -379,12 +584,12 @@ internal sealed class CatalogQueries
                             extra[l.Name] = string.Join(", ", grp.Select(r => QuoteIdent(
                                 r.TryGetValue(l.Value.GetString()!, out var lv) ? lv
                                 : throw new SmartWireException($"DDL field '{l.Value.GetString()}' is not in the row"))));
-                    items.Add(Fmt(template, Lookup(clause, grp[0], objRow, pars, extra, literal), literal));
+                    items.Add(Fmt(template, Lookup(clause, grp[0], objRow, pars, extra, literal), literal, ends));
                 }
             }
             else
                 foreach (var r in srcRows)
-                    items.Add(Fmt(template, Lookup(clause, r, objRow, pars, none, literal), literal));
+                    items.Add(Fmt(template, Lookup(clause, r, objRow, pars, none, literal), literal, ends));
             string prefix = Str(clause, "prefix") ?? "", suffix = Str(clause, "suffix") ?? "";
             bool newStatement = Flag(clause, "new_statement");
             string text;
@@ -405,7 +610,14 @@ internal sealed class CatalogQueries
                 statements.Add(text);
                 current = statements.Count - 1;
             }
-            else statements[current] += text;
+            else
+            {
+                if (statements[current].TrimEnd().EndsWith(term, StringComparison.Ordinal))
+                    // A fragment with a final ';' ended the statement (a view
+                    // definition). Text after it would be a second statement.
+                    throw new SmartWireException($"{what}: the clause '{cn.GetString()}' adds text after the end of a statement");
+                statements[current] += text;
+            }
         }
         return statements.Select(s => s.TrimEnd().EndsWith(term, StringComparison.Ordinal) ? s : s.TrimEnd('\n') + term).ToList();
     }
