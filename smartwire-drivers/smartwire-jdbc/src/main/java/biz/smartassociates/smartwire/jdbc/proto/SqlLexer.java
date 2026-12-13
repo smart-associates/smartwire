@@ -52,8 +52,7 @@ public final class SqlLexer {
             char c = sql.charAt(i);
             if (Character.isWhitespace(c)) { i++; continue; }
             if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
-                int e = sql.indexOf('\n', i);
-                i = e < 0 ? n : e + 1;
+                i = lineCommentEnd(sql, i);   // a CR ends the comment too (5.1 rule 9)
                 continue;
             }
             if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
@@ -115,7 +114,7 @@ public final class SqlLexer {
         while (i <= n) {
             char c = i < n ? sql.charAt(i) : ';';
             if (Character.isWhitespace(c)) { i++; continue; }
-            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') { int e = sql.indexOf('\n', i); i = e < 0 ? n : e + 1; continue; }
+            if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') { i = lineCommentEnd(sql, i); continue; }   // CR or LF ends it
             if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') { int e = skipBlockComment(sql, i); if (e < 0) break; i = e; continue; }
             if (c == '\'' || c == '"') {
                 int j = i + 1;
@@ -176,6 +175,25 @@ public final class SqlLexer {
                     && (k + m == s.length() || !wordChar(s.charAt(k + m)))) return k;
         }
         return -1;
+    }
+
+    /**
+     * The index of the first CR or LF at or after {@code i}, or the length of
+     * the text: the end of a {@code --} comment that starts at {@code i}.
+     * NPS ends a {@code --} comment at a bare CR too (live on NPS 7.2 and NPS
+     * 11.2: {@code SELECT 1 AS a --x} CR {@code , 2 AS b} returns two
+     * columns). A scanner that waits for LF alone reads SQL code as comment:
+     * a bound value can then land outside a literal (CATALOG-AND-LOAD.md 5.1
+     * rule 9). Every scanner of the driver uses this one rule.
+     */
+    public static int lineCommentEnd(String s, int i) {
+        int n = s.length();
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == '\n' || c == '\r') return i;
+            i++;
+        }
+        return n;
     }
 
     public static int skipBlockComment(String s, int i) {

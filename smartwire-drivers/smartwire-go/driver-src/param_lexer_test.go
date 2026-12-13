@@ -36,7 +36,7 @@ func TestInterpolateLexerSkipsCommentsAndIdentifiers(t *testing.T) {
 			t.Errorf("%q:\n got  %q (err %v)\n want %q", tc.q, got, err, tc.want)
 		}
 	}
-	for _, bad := range []string{"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* x */ ?", "SELECT /* /* ? */ ? */ ?"} {
+	for _, bad := range []string{"SELECT 'open ?", "SELECT \"open ?", "SELECT /* open ?", "SELECT /* /* x */ ?"} {
 		if _, err := nzInterpolate(bad, nil); err == nil {
 			t.Errorf("%q: unterminated construct must fail the render", bad)
 		}

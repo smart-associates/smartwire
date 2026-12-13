@@ -23,11 +23,15 @@ Options:
   --static-rsa      offer only AES256-SHA256 (TLS 1.2, no forward secrecy)
   --anon            no certificate: offer only anonymous suites (TLS 1.2)
   --lifetime N      end the process after N seconds (default 600)
+  --login-stall N   stop the login answer in the middle of a message for N s
 
 SQL that the helper knows:
   a text with SLOW   no answer until a cancel request comes; then 'E' and 'Z'
   a text with DELAY  the answer of one row after 0.6 s
   a text with PAUSE  two rows, a pause of 2.5 s, then 48 rows and the end
+  a text with MIDPAUSE  the row message stops in the middle for 4 s
+  a text with MIDCLOSE  the row message stops in the middle; then the close
+  a text with MIDPARTIAL  (TLS) the row stops; 3 s later a part of a TLS record
   a text with LATE   the complete answer at once; after a cancel request,
                      one more 'E' and 'Z' (the late cancel of NPS 11.2)
   select ...         one row with the value 1
@@ -170,6 +174,12 @@ def session(args, sock):
                 data = b""
             log(args, "after-auth-code %d bytes" % len(data))
             return
+        if args.login_stall:
+            # The login answer stops in the middle of the 'K' message.
+            sock.sendall(b"R" + struct.pack(">i", 0) + b"K\x00\x00")
+            log(args, "login-stall")
+            time.sleep(args.login_stall)
+            return
         sock.sendall(b"R" + struct.pack(">i", 0) +
                      b"K" + b"\x00" * 8 + struct.pack(">ii", 4711, -12345) +
                      b"Z" + b"\x00" * 8)
@@ -190,6 +200,38 @@ def session(args, sock):
                     sock.sendall(frame(b"E", b"ERROR:  Query was cancelled.\n\x00") + frame(b"Z"))
                 else:
                     sock.sendall(row_answer())
+            elif "MIDPARTIAL" in sql and how == "tls":
+                # The row message stops after 5 of its bytes. After 3 s the
+                # server writes the first 3 bytes of a TLS record header under
+                # the TLS layer: the socket becomes readable, but TLS gives no
+                # byte. The record never completes; the server closes after a
+                # cancel or 6 s.
+                whole = row_answer()
+                sock.sendall(whole[:whole.index(b"D\x00\x00\x00\x00") + 5])
+                cancel_event.clear()
+                time.sleep(3)
+                os.write(sock.fileno(), b"\x17\x03\x03")
+                log(args, "mid-partial")
+                cancel_event.wait(6)
+                log(args, "mid-partial-end")
+                return
+            elif "MIDPAUSE" in sql:
+                # The row message stops after 5 of its bytes, for 4 s.
+                whole = row_answer()
+                cut = whole.index(b"D\x00\x00\x00\x00") + 5
+                sock.sendall(whole[:cut])
+                log(args, "mid-pause")
+                time.sleep(4)
+                sock.sendall(whole[cut:])
+                log(args, "mid-pause-end")
+            elif "MIDCLOSE" in sql:
+                # The row message stops after 5 of its bytes; then the server
+                # closes the connection.
+                whole = row_answer()
+                sock.sendall(whole[:whole.index(b"D\x00\x00\x00\x00") + 5])
+                time.sleep(0.3)
+                log(args, "mid-close")
+                return
             elif "DELAY" in sql:
                 time.sleep(0.6)
                 sock.sendall(row_answer())
@@ -235,6 +277,7 @@ def main():
     ap.add_argument("--anon", action="store_true")
     ap.add_argument("--sink-rate", type=int, default=0)
     ap.add_argument("--lifetime", type=float, default=600.0)
+    ap.add_argument("--login-stall", type=float, default=0.0)
     args = ap.parse_args()
     if args.mode in ("tls", "always"):
         tls_context(args)                               # a bad setup stops here, loudly

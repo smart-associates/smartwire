@@ -6,6 +6,9 @@ package smartwire
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,7 +45,7 @@ func TestFailedLoadSendsTheErrorFrame(t *testing.T) {
 	if cn.bad {
 		t.Fatal("the connection is marked bad; the 12-byte frame keeps the session")
 	}
-	if !strings.Contains(cn.extLoadErr, "no such file") || !strings.Contains(cn.extLoadErr, missing) {
+	if !strings.Contains(cn.extLoadErr, noFileText(t)) || !strings.Contains(cn.extLoadErr, missing) {
 		t.Fatalf("local reason %q", cn.extLoadErr)
 	}
 	// Exactly the client version, then the fixed 12-byte frame. A longer
@@ -51,4 +54,17 @@ func TestFailedLoadSendsTheErrorFrame(t *testing.T) {
 	if w := rc.written.Bytes(); !bytes.Equal(w, want) {
 		t.Fatalf("wrote\n% x\nwant\n% x", w, want)
 	}
+}
+
+// noFileText is the text of the platform for a missing file: "no such
+// file or directory" on Unix, "The system cannot find the file
+// specified." on Windows. The tests of a missing load file look for it.
+func noFileText(t *testing.T) string {
+	t.Helper()
+	_, err := os.Open(filepath.Join(t.TempDir(), "no-such-file"))
+	var pe *fs.PathError
+	if !errors.As(err, &pe) {
+		t.Fatalf("open of a missing file: %v", err)
+	}
+	return pe.Err.Error()
 }

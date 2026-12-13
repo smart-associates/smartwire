@@ -69,6 +69,19 @@ func TestRemoteSourceForms(t *testing.T) {
 			"CREATE EXTERNAL TABLE e '/x' USING (REMOTESOURCE GOLANGX)"},
 		{"SELECT 'golang' AS REMOTESOURCE_NAME FROM EXTERNAL_T",
 			"SELECT 'golang' AS REMOTESOURCE_NAME FROM EXTERNAL_T"},
+		// B2: the words in a literal or a comment of an external-table
+		// statement stay as they are; the option itself is rewritten.
+		{"INSERT INTO EXTERNAL '/x' USING (REMOTESOURCE 'golang') SELECT 'see REMOTESOURCE JDBC'",
+			"INSERT INTO EXTERNAL '/x' USING (REMOTESOURCE 'odbc') SELECT 'see REMOTESOURCE JDBC'"},
+		{"INSERT INTO EXTERNAL '/x' USING (REMOTESOURCE golang) SELECT 1 -- REMOTESOURCE jdbc\n",
+			"INSERT INTO EXTERNAL '/x' USING (REMOTESOURCE odbc) SELECT 1 -- REMOTESOURCE jdbc\n"},
+		{"INSERT INTO EXTERNAL '/x' USING (REMOTESOURCE golang) SELECT 1 /* REMOTESOURCE 'jdbc' */",
+			"INSERT INTO EXTERNAL '/x' USING (REMOTESOURCE odbc) SELECT 1 /* REMOTESOURCE 'jdbc' */"},
+		{`SELECT 1 AS "REMOTESOURCE golang" FROM EXTERNAL '/x' USING (REMOTESOURCE 'jdbc')`,
+			`SELECT 1 AS "REMOTESOURCE golang" FROM EXTERNAL '/x' USING (REMOTESOURCE 'odbc')`},
+		// NPS ends a '--' comment at CR: the option after it is code.
+		{"INSERT INTO EXTERNAL '/x' -- note\rUSING (REMOTESOURCE golang) SELECT 1",
+			"INSERT INTO EXTERNAL '/x' -- note\rUSING (REMOTESOURCE odbc) SELECT 1"},
 	}
 	for _, c := range cases {
 		if got := cn.adaptRemoteSource(c.in); got != c.want {

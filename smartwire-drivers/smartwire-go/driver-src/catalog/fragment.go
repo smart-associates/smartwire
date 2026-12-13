@@ -28,8 +28,12 @@ var ErrUnsafeDDL = errors.New("a catalog value could end its place in the DDL te
 //   - a literal, a quoted name or a block comment with no end: it would
 //     take the text after the value into itself;
 //   - a -- comment that runs to the end of the value, for the same reason;
-//   - a nested block comment (the nesting rule of the server is not
-//     assumed) and a NUL byte.
+//   - a NUL byte.
+//
+// Block comments nest on NPS (proved live on NPS 7.2 and 11.2): the text
+// "/* a /* b */ ; */" is ONE comment. The scan counts the depth of "/*"
+// and "*/", so a ';' or a quote inside a nested comment is data, and a
+// comment that is closed fewer times than it is opened has no end.
 func CheckFragment(text string, finalSemicolon bool) error {
 	if strings.IndexByte(text, 0) >= 0 {
 		return errors.New("a NUL byte")
@@ -65,19 +69,24 @@ func CheckFragment(text string, finalSemicolon bool) error {
 				return errors.New("a -- comment that runs to the end of the value")
 			}
 		case ch == '/' && i+1 < n && text[i+1] == '*':
-			i += 2
+			// NPS block comments nest: count the depth.
+			depth := 0
 			for {
 				if i >= n {
 					return errors.New("a block comment with no end")
 				}
 				if text[i] == '/' && i+1 < n && text[i+1] == '*' {
-					return errors.New("a nested block comment")
-				}
-				if text[i] == '*' && i+1 < n && text[i+1] == '/' {
+					depth++
 					i += 2
-					break
+				} else if text[i] == '*' && i+1 < n && text[i+1] == '/' {
+					depth--
+					i += 2
+					if depth == 0 {
+						break
+					}
+				} else {
+					i++
 				}
-				i++
 			}
 		case ch == ';':
 			if !finalSemicolon || strings.TrimRight(text[i+1:], " \t\r\n") != "" {
