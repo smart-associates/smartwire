@@ -209,6 +209,10 @@ final class SmartWireResultSet extends UnsupportedResultSet {
     @Override public boolean getBoolean(int c) throws SQLException {
         String v = cell(c);
         if (v == null) return false;
+        // Speed: the driver itself writes "true" and "false" (the text of a BOOLEAN cell); these two
+        // need no trim, no lower-case copy and no switch.
+        if (v.equals("true")) return true;
+        if (v.equals("false")) return false;
         String t = v.trim().toLowerCase(java.util.Locale.ROOT);
         // NPS renders BOOL as t/f. #229: only a boolean spelling converts
         // (the set pgjdbc accepts); any other text throws 22018, as the
@@ -303,6 +307,9 @@ final class SmartWireResultSet extends UnsupportedResultSet {
 
     /** NaN or an infinity for the special forms, else 0 (then the caller parses the number). */
     private static double special(String t) {
+        // Speed: a number starts with a digit; every special form starts with a letter or a sign.
+        // Skipping the lower-case copy for the digit case gives the same answer (0, so the caller parses it).
+        if (!t.isEmpty()) { char c0 = t.charAt(0); if (c0 >= '0' && c0 <= '9') return 0; }
         switch (t.toLowerCase(java.util.Locale.ROOT)) {
             case "nan": return Double.NaN;
             case "inf": case "+inf": case "infinity": case "+infinity": return Double.POSITIVE_INFINITY;

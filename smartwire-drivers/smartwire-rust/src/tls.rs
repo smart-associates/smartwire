@@ -481,7 +481,9 @@ impl Drop for SslStream {
     }
 }
 
-#[cfg(test)]
+// The TLS layer takes a Unix file descriptor (c_int); on Windows a socket is
+// not an int fd, so these handshake tests run on Unix only.
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use std::os::fd::AsRawFd;

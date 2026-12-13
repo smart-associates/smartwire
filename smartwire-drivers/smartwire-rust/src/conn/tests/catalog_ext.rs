@@ -38,6 +38,7 @@ fn table(cols: usize, rows: &[Vec<Option<&str>>]) -> Vec<u8> {
     f.extend(ready());
     f
 }
+#[cfg(unix)]
 fn cat_conn(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
     let (s, mut c) = scripted(input);
     c.nps_version = Some(V112.to_vec());
@@ -65,6 +66,7 @@ fn rows_of(key: &str, rows: &[Vec<Option<&str>>]) -> CatalogRows {
 /// Each new wrapper sends the query of its key with its own view, the
 /// patterns that the caller gave, and `min_objid` 200000 unless
 /// `include_system` is true. An empty list is a valid answer.
+#[cfg(unix)]
 #[test]
 fn list_wrappers_send_their_query() {
     let keys = ["table_sizes", "table_sizes", "sessions", "running_queries", "query_history", "users", "groups",
@@ -104,6 +106,7 @@ fn list_wrappers_send_their_query() {
 
 /// The rows keep the names of the file and SQL NULL; table_sizes keeps
 /// NULL as "no storage".
+#[cfg(unix)]
 #[test]
 fn list_rows_keep_names_and_null() {
     let r = row_of("table_sizes", &[("schema", "S"), ("tablename", "T"), ("used_bytes", "0")]);
@@ -115,6 +118,7 @@ fn list_rows_keep_names_and_null() {
 
 /// A lookup of one external table that finds no row is an error, and a
 /// failed read is an error.
+#[cfg(unix)]
 #[test]
 fn external_table_not_found_is_an_error() {
     let mut input = empty("external_table");
@@ -184,6 +188,7 @@ fn external_table_guards_refuse() {
 }
 
 /// The wrapper ddl_external_table runs the external_table rule.
+#[cfg(unix)]
 #[test]
 fn ddl_external_table_through_the_connection() {
     let mut input = table(44, &[ext_row(&[])]);
@@ -285,6 +290,7 @@ fn view_source(name: &str, sql: &str) -> Vec<u8> {
 
 /// The whole export: the schema check first, then each kind in file order.
 /// Views sort by objid as a number (9 before 10), and each DDL follows.
+#[cfg(unix)]
 #[test]
 fn export_ddl_runs_the_file_order() {
     let mut input = schema_found("S");
@@ -302,6 +308,7 @@ fn export_ddl_runs_the_file_order() {
 
 /// An export of a schema with none of the six kinds is an empty list; all
 /// six kinds are listed in the order of the file.
+#[cfg(unix)]
 #[test]
 fn export_ddl_empty_schema_lists_six_kinds() {
     let mut input = schema_found("S");
@@ -318,6 +325,7 @@ fn export_ddl_empty_schema_lists_six_kinds() {
 
 /// A schema that does not exist, or a name in the wrong case, is an error
 /// and not an empty list; the LIKE match of the check must be exact.
+#[cfg(unix)]
 #[test]
 fn export_ddl_schema_must_exist_exactly() {
     // NPS finds nothing, or LIKE finds a different name (the check is exact).
@@ -333,6 +341,7 @@ fn export_ddl_schema_must_exist_exactly() {
 }
 
 /// A caller error is refused before anything is sent.
+#[cfg(unix)]
 #[test]
 fn export_ddl_argument_errors_send_nothing() {
     let (s, mut c) = cat_conn(&[]);
@@ -344,6 +353,7 @@ fn export_ddl_argument_errors_send_nothing() {
 
 /// A listed object that a guard refuses stops the export with an error that
 /// names the object. Without the error the export would skip the table.
+#[cfg(unix)]
 #[test]
 fn export_ddl_names_the_refused_object() {
     let mut input = schema_found("S");
@@ -357,6 +367,7 @@ fn export_ddl_names_the_refused_object() {
 }
 
 /// A listed object that is gone before its DDL is an error that names it.
+#[cfg(unix)]
 #[test]
 fn export_ddl_names_a_vanished_object() {
     let mut input = schema_found("S");
@@ -371,6 +382,7 @@ fn export_ddl_names_a_vanished_object() {
 // ---- names (CATALOG-AND-LOAD.md 5.1) and the NULL literal ---------------------
 
 /// A connection that has NOT read identifier_case: the first plain name does.
+#[cfg(unix)]
 fn fresh_conn(input: &[u8]) -> (std::os::unix::net::UnixStream, Connection) {
     let (s, mut c) = scripted(input);
     c.nps_version = Some(V112.to_vec());
@@ -402,6 +414,7 @@ fn fold_name_rules() {
 
 /// A plain name reads identifier_case ONCE and folds; the quoted form of
 /// the same name sends no identifier_case query and keeps its case.
+#[cfg(unix)]
 #[test]
 fn named_functions_fold_a_plain_name() {
     let mut input = case_answer("UPPERCASE");
@@ -424,6 +437,7 @@ fn named_functions_fold_a_plain_name() {
 }
 
 /// A fully quoted call sends no identifier_case query.
+#[cfg(unix)]
 #[test]
 fn a_fully_quoted_call_reads_no_identifier_case() {
     let (s, mut c) = fresh_conn(&empty("tables"));
@@ -434,6 +448,7 @@ fn a_fully_quoted_call_reads_no_identifier_case() {
 }
 
 /// An unknown identifier_case is an error before any list is sent.
+#[cfg(unix)]
 #[test]
 fn unknown_identifier_case_is_an_error() {
     let (s, mut c) = fresh_conn(&case_answer("MIXEDCASE"));
@@ -443,6 +458,7 @@ fn unknown_identifier_case_is_an_error() {
 }
 
 /// The generic query() does not fold: it takes the name as stored.
+#[cfg(unix)]
 #[test]
 fn the_generic_query_does_not_fold() {
     let (s, mut c) = fresh_conn(&empty("tables"));
@@ -454,6 +470,7 @@ fn the_generic_query_does_not_fold() {
 
 /// Names that the export reads from the server's own lists are not folded
 /// again: a stored lower-case view name keeps its case.
+#[cfg(unix)]
 #[test]
 fn export_does_not_fold_listed_names() {
     let mut input = case_answer("UPPERCASE");
@@ -470,6 +487,7 @@ fn export_does_not_fold_listed_names() {
 
 /// keys() of a table that does not exist is a not-found error, not four
 /// empty lists; a table with no key gives empty lists.
+#[cfg(unix)]
 #[test]
 fn keys_of_a_missing_table_is_an_error() {
     let (s, mut c) = cat_conn(&empty("table"));

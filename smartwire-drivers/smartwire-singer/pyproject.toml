@@ -20,7 +20,7 @@ requires-python = ">=3.9"
 # install it. The lower bound is the version of this release (the group
 # "async" releases the three packages together). scripts/ci/python_packages.py
 # checks it.
-dependencies = ["smartwire-async>=0.3.29"]
+dependencies = ["smartwire-async>=0.3.30"]
 # The search terms of every SmartWire package, plus the Singer terms.
 keywords = ["netezza", "ibm-netezza", "nps", "netezza-performance-server", "puredata",
             "puredata-system-for-analytics", "ibm", "data-warehouse", "database", "driver",

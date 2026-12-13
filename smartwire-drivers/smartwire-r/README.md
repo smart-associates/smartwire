@@ -54,9 +54,24 @@ unsecured session needs no system library.
 | `KRB5_CFLAGS`, `KRB5_LIBS` | Replace the detection of the GSS-API library. |
 | `SMARTWIRE_R_WITHOUT_TLS=1`, `SMARTWIRE_R_WITHOUT_KERBEROS=1` | Build without the feature. |
 | `SMARTWIRE_R_REQUIRE_TLS=1`, `SMARTWIRE_R_REQUIRE_KERBEROS=1` | Stop the install when the feature cannot be built. Use these in an automated build that must have the feature. |
+| `SMARTWIRE_R_OPENSSL_DIRS` | The folders that configure searches for OpenSSL when pkg-config does not know it. The default is `/opt/R/<arch>` (the CRAN macOS toolchain), then the Homebrew folders. |
 
-On Windows the package builds without TLS and without Kerberos: the compiled
-transport uses POSIX sockets. Use Linux or macOS for these two features.
+On Windows (`configure.win`) the package links the static OpenSSL of Rtools
+(Rtools 4.5 or later), so TLS works there too. The transport uses Winsock.
+For `ssl_verify` without `ssl_root_cert` the Windows build trusts the "ROOT"
+certificate store of the current user. It skips a root certificate that is
+also in the "Disallowed" store. This filter applies to root certificates
+only: an intermediate or server certificate in "Disallowed" is not refused.
+When the "Disallowed" store cannot be opened, the driver warns and loads
+the roots without the filter. Windows downloads public roots on demand; a root that
+Windows did not download yet is not in that store, so the verification
+then fails closed. The Windows build never reads an OpenSSL configuration
+file or the default certificate folder of OpenSSL, because on Windows any
+local user can create that folder. This guard needs the static OpenSSL of
+Rtools: with a shared OpenSSL that another package already initialised,
+the configuration is read already. Rtools has no GSS-API library, so the Windows
+build has no Kerberos: `kerberos = TRUE` stops with a clear error. Use Linux
+or macOS for Kerberos login.
 
 Where no package can be installed, the driver still works with base R and
 one `source()` line. It gives the `sw_*` functions only (no DBI, no TLS, no
@@ -659,8 +674,9 @@ and close rules are one R code path for both.
 ## Kerberos (#988)
 
 Kerberos login needs the installed package, built with the krb5 GSS-API
-library (see [Install](#install)), on Linux or macOS. On Windows, and with
-`source()` alone, `kerberos = TRUE` stops with a clear error.
+library (see [Install](#install)), on Linux or macOS. On Windows (Rtools has
+no GSS-API library), and with `source()` alone, `kerberos = TRUE` stops with
+a clear error.
 
 ```r
 # after kinit

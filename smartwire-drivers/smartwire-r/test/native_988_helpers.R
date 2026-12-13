@@ -9,9 +9,10 @@ work <- tempfile("sw988_"); dir.create(work)
 # Build and install the package into a new library. env: configure switches.
 build_pkg <- function(name, env = character(0)) {
   src <- file.path(work, paste0("src_", name)); dir.create(src)
-  for (f in c("DESCRIPTION", "NAMESPACE", "LICENSE", "configure", "cleanup", "R", "src", "inst", "man"))
+  for (f in c("DESCRIPTION", "NAMESPACE", "LICENSE", "configure", "configure.win", "cleanup",
+                "cleanup.win", "R", "src", "inst", "man"))
     file.copy(file.path(here, f), src, recursive = TRUE, copy.mode = TRUE)
-  unlink(file.path(src, "src", c("Makevars", "smartwire.o", "smartwire.so")))
+  unlink(file.path(src, "src", c("Makevars", "Makevars.win", "smartwire.o", "smartwire.so")))
   lib <- file.path(work, paste0("lib_", name)); dir.create(lib)
   out <- suppressWarnings(system2(file.path(R.home("bin"), "R"),
                  c("CMD", "INSTALL", "--no-docs", "--no-multiarch", paste0("--library=", lib), src),
