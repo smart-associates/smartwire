@@ -1375,6 +1375,11 @@ module SmartWire
     # #rollback (or a COMMIT, which rolls back and raises 40000) ends it.
     def transaction_failed? = @in_tx && @tx_failed
 
+    # (rule 18) The driver fails the open transaction when its own check fails a load.
+    def mark_tx_failed
+      @tx_failed = true if @in_tx
+    end
+
     # (#983) The notices (Strings such as "NOTICE:  ...") of the last call,
     # at most 100. Each call starts a new list.
     def notices = @notices.dup
@@ -4738,12 +4743,41 @@ module SmartWire
       loop do
         r = next_message_type(nil)
         read_n(4)
+        # (rule 16) After an 'E' the server can still send the log file 'e'
+        # and the parser abort 'x'. They have their own layouts, not a length
+        # and a body: a read of them as a message desyncs the stream and the
+        # call hangs. Read them to their end, write nothing, go on to 'Z'.
+        if r == 'x'
+          read_n(4)
+          next
+        elsif r == 'e'
+          skip_log_frame
+          next
+        end
         read_body # (#237) 'I' has a length and a body too (live framing)
         if r == 'Z'
           @busy = false
           void_hold # (9.10.1)
           return
         end
+      end
+    end
+
+    # Read the rest of a log file frame 'e' (after its type and marker) and
+    # drop it: the directory, the name, the log kind and the chunks.
+    def skip_log_frame
+      len = read_i32
+      raise Error, "external table: bad log directory length #{len}" unless len.between?(0, MAX_EXT_NAME)
+
+      read_n(len)
+      read_ext_cname
+      read_n(4)
+      loop do
+        n = read_i32
+        break if n.zero?
+        raise Error, "external table: bad log chunk length #{n}" unless n.between?(1, MAX_MESSAGE)
+
+        read_n(n)
       end
     end
 

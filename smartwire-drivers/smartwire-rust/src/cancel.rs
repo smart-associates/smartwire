@@ -676,7 +676,12 @@ impl TimerState {
     }
 
     /// (#1014) See [`SockCtl::idle_ok`]. `None` when there is no socket handle.
-    pub(crate) fn idle_ok(&self) -> Option<std::io::Result<bool>> { self.ctl.as_ref().map(|c| c.idle_ok()) }
+    /// (#1143) Bytes in the TLS layer or the read buffer are input that the
+    /// socket probe cannot see: the session is not idle.
+    pub(crate) fn idle_ok(&self) -> Option<std::io::Result<bool>> {
+        if self.pending.as_ref().is_some_and(|p| p() > 0) { return self.ctl.as_ref().map(|_| Ok(false)); }
+        self.ctl.as_ref().map(|c| c.idle_ok())
+    }
 
     /// (#1014) The next call (a ROLLBACK at a pool checkin) must end within
     /// the drain deadline, its cancel and drain included.
