@@ -10,7 +10,7 @@ use lib "$FindBin::Bin/../lib";
 use Smart::Wire::Catalog;
 
 my $failed = 0;
-sub check { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
+sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
 my $doc = Smart::Wire::Catalog::document();
 my $f = sub { Smart::Wire::Catalog::fold_name($doc, $_[1] // 'UPPERCASE', $_[0]) };
 

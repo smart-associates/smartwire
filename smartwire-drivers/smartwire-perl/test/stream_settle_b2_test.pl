@@ -16,7 +16,7 @@ require "$FindBin::Bin/fake_nps_b2.pl";
 
 $| = 1;
 my $failed = 0;
-sub check { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
+sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
 
 # The fake server: "ONE" gives one row, "THREE" three rows, "BAD" a row and
 # then an error, anything else the row 42.

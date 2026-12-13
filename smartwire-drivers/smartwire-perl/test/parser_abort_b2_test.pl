@@ -16,7 +16,7 @@ require "$FindBin::Bin/fake_nps_b2.pl";
 
 $| = 1;
 my $failed = 0;
-sub check { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
+sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
 my $tmp = tempdir(CLEANUP => 1);
 open my $fh, '>', "$tmp/rows.txt" or die $!;
 print {$fh} "1|a\n2|b\n";

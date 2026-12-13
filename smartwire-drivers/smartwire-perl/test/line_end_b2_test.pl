@@ -15,7 +15,7 @@ use Smart::Wire::Client;
 use Smart::Wire::Catalog;
 
 my $failed = 0;
-sub check { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
+sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
 my $CR = "\r";
 
 # (a) The DDL fragment check: a ';' after '--c' CR is code, a second statement.

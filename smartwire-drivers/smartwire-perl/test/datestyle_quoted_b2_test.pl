@@ -11,7 +11,7 @@ use lib "$FindBin::Bin/../lib";
 use Smart::Wire::Client;
 
 my $failed = 0;
-sub check { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
+sub check($$) { my ($ok, $msg) = @_; print(($ok ? 'ok' : 'FAILED') . " - $msg\n"); $failed++ unless $ok }
 my $G = \&Smart::Wire::Client::_sets_datestyle;
 
 for my $sql (q{SET "DATESTYLE" TO 'SQL'}, q{SET "datestyle" TO 'SQL'}, q{set "DateStyle" to 'SQL'},
