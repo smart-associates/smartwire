@@ -981,6 +981,27 @@ def test_names_fold_like_sql_does():
           "server folds to lower case, an unknown case is an error")
 
 
+def test_fold_keeps_a_character_with_no_single_character_form():
+    """NPS folds each character on its own: it stores icx_stra\u00dfe as
+    ICX_STRA\u00dfE (live 7.2 and 11.2), while str.upper() on the whole
+    text gives ICX_STRASSE. The lower case of a dotted capital I (two
+    characters in Python) stays a capital. An apostrophe in a quoted name
+    is a normal character."""
+    doc = catalog.document()
+    assert catalog.fold_name(doc, "UPPERCASE", "icx_stra\u00dfe") \
+        == "ICX_STRA\u00dfE"
+    assert catalog.fold_name(doc, "UPPERCASE", "\u00e4\u00f6\u00fc") \
+        == "\u00c4\u00d6\u00dc"
+    assert catalog.fold_name(doc, "LOWERCASE", "ICX_\u0130") \
+        == "icx_\u0130"
+    assert catalog.fold_name(doc, "LOWERCASE", "ICX_\u00c4B") \
+        == "icx_\u00e4b"
+    assert catalog.fold_name(doc, "UPPERCASE", '"O\'Brien"') == "O'Brien"
+    assert catalog.fold_name(doc, "UPPERCASE", "o'brien") == "O'BRIEN"
+    print("ok   fold keeps a character with no single-character form; "
+          "'O'Brien' in quotes is O'Brien")
+
+
 def test_through_the_real_driver():
     """The boundary with the driver: the values arrive as quoted literals,
     the '?' in a quoted database name is not a placeholder, and the rows

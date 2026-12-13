@@ -382,13 +382,34 @@ def export_round_trip(label, r, conn, db, schema):
     # The objects filter: only the views.
     views = cq.export_ddl(r.doc, r.version, schema, fetch, database=db, objects=["view"])
     check(label, "export objects=['view']", len(views) == 2 and all("VIEW" in s for s in views), str(len(views)))
-    # A schema that does not exist, and a name in the wrong case, are errors, never an empty export.
+    # A schema that does not exist is an error, never an empty export. The reference reader takes a name as
+    # NPS stores it, so a lower-case name is an error there.
     for bad in ("ICX_CAT_NO_SCHEMA", schema.lower()):
         try:
             got = cq.export_ddl(r.doc, r.version, bad, fetch, database=db)
             check(label, "export of schema %r is an error" % bad, False, "%d statements" % len(got))
         except cq.CatalogError as exc:
             check(label, "export of schema %r is an error" % bad, "no such schema" in str(exc), str(exc)[:90])
+    # The Python API folds a plain name like SQL does, and a quoted name keeps its case.
+    case = catalog.identifier_case(conn)
+    check(label, "identifier_case of the server is UPPERCASE or LOWERCASE", case in ("UPPERCASE", "LOWERCASE"), case)
+    folded_in = schema.lower() if case == "UPPERCASE" else schema.upper()
+    # The shared schema holds the objects of other tests: keep the ICX_CAT_* list rows only (test-only).
+    real_fetch = catalog._fetch
+    catalog._fetch = lambda c, d, k, v, p: only_test_objects(lambda k2, p2: real_fetch(c, d, k2, v, p2), d)(k, p)
+    try:
+        got = catalog.export_ddl(conn, folded_in, database=db)
+        check(label, "python export of the plain name %r equals the export of %r" % (folded_in, schema),
+              got == first, "%d statements" % len(got))
+    except catalog.CatalogError as exc:
+        check(label, "python export of the plain name %r equals the export of %r" % (folded_in, schema),
+              False, str(exc)[:90])
+    finally:
+        catalog._fetch = real_fetch
+    # The reference reader folds as well when it gets the identifier_case.
+    got = cq.export_ddl(r.doc, r.version, folded_in, fetch, database=db, identifier_case=case)
+    check(label, "reference export with identifier_case folds the plain name", got == first, "%d statements" % len(got))
+    for bad in ("ICX_CAT_NO_SCHEMA", '"%s"' % folded_in):
         try:
             got = catalog.export_ddl(conn, bad, database=db)
             check(label, "python export of schema %r raises ObjectNotFoundError" % bad, False,

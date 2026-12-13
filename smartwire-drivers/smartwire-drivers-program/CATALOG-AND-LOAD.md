@@ -175,9 +175,9 @@ Rules for every reader:
 3. The reader runs `schema_check` first: the list query with its
    `list_args` and `list_values`. It needs a row whose `match_field` equals
    the schema exactly. No such row raises the not-found error of the
-   language (`ObjectNotFoundError` in Python), never an empty list. NPS
-   keeps a name in upper case unless it was quoted, so "admin" does not find
-   ADMIN.
+   language (`ObjectNotFoundError` in Python), never an empty list. The
+   reader has folded a plain name first (section 5.1), so `admin` finds ADMIN
+   and the quoted name `"admin"` does not.
 4. Then it takes the active `order` rows in `rule_order` whose version range
    holds the server version, lists each kind and renders each listed object.
 5. A DDL rule that refuses a listed object (a guard), or a listed object
@@ -208,10 +208,12 @@ a synonym, a sequence and a database, for the `schema` and `database` of
    keeps the value (`UPPERCASE` on both lab appliances).
 2. A plain name folds with the `fold` of the first active row for that value
    (`upper` or `lower`). So `export_ddl(conn, "admin")` exports ADMIN on an
-   UPPERCASE system.
+   UPPERCASE system. The fold works on each character on its own and keeps
+   a character that has no single-character form: NPS stores `icx_straße`
+   as `ICX_STRAßE`, so a fold of the whole text (`ICX_STRASSE`) is wrong.
 3. A name in double quotes keeps its exact case: the quotes go away and `""`
-   is one quote. `'"MixedCase"'` finds MixedCase. A quoted name needs no
-   `identifier_case`.
+   is one quote. `'"O'Brien"'` is the name O'Brien. `'"MixedCase"'` finds
+   MixedCase. A quoted name needs no `identifier_case`.
 4. A name that starts with a double quote must end with one, and every quote
    inside must be doubled. Else it is an error.
 5. A LIKE pattern follows the same rule: a plain pattern folds and a quoted
