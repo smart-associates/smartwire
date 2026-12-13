@@ -51,6 +51,20 @@ static int blk_caught(smartwire_conn *c, void *arg)
     return 0;
 }
 
+static smartwire_stream *leaked_stream;
+static int blk_stream_open(smartwire_conn *c, void *arg)
+{
+    (void)arg;
+    leaked_stream = smartwire_stream_open(c, "SELECT x");   /* left open on purpose */
+    return leaked_stream ? 0 : 5;
+}
+static int blk_stream_open_fail(smartwire_conn *c, void *arg) { blk_stream_open(c, arg); return 9; }
+static void answer_rows3(void)
+{
+    const char *n[] = {"X"}; const int t[] = {23}; const char *v1[] = {"1"}, *v2[] = {"2"}, *v3[] = {"3"};
+    frame_T(1, n, t); frame_D(1, v1); frame_D(1, v2); frame_D(1, v3); frame_C("SELECT 3"); frame_Z();
+}
+
 int main(void)
 {
     begin_conn();
@@ -129,6 +143,18 @@ int main(void)
           smartwire_transaction_status(&C) == SMARTWIRE_TX_IDLE,
           "transaction: a caught statement error ends in ROLLBACK, never COMMIT (rc %d, [%s], %s)",
           rc, sent_buf, smartwire_error(&C));
+
+    /* b2. a stream that the block leaves open: the transaction still ends */
+    answer_tag("BEGIN"); answer_rows3(); answer_tag("COMMIT");
+    rc = smartwire_transaction(&C, blk_stream_open, NULL);
+    CHECK(rc == 0 && strcmp(sent_sql(), "BEGIN|SELECT x|COMMIT|") == 0 && C.stream == NULL &&
+          smartwire_transaction_status(&C) == SMARTWIRE_TX_IDLE && C.in_tx == 0,
+          "transaction: an open stream is closed, then COMMIT (rc %d, [%s], %s)", rc, sent_buf, smartwire_error(&C));
+    answer_tag("BEGIN"); answer_rows3(); answer_tag("ROLLBACK");
+    rc = smartwire_transaction(&C, blk_stream_open_fail, NULL);
+    CHECK(rc == -1 && strcmp(sent_sql(), "BEGIN|SELECT x|ROLLBACK|") == 0 && C.stream == NULL && C.in_tx == 0 &&
+          smartwire_transaction_status(&C) == SMARTWIRE_TX_IDLE,
+          "transaction: a failed block with an open stream closes it, then ROLLBACK (rc %d, [%s])", rc, sent_buf);
 
     CHECK(smartwire_transaction(&C, NULL, NULL) == -1 && strcmp(sent_sql(), "") == 0, "transaction: a NULL block is refused");
     CHECK(smartwire_transaction(NULL, blk_ok, NULL) == -1, "transaction: a NULL connection fails");
