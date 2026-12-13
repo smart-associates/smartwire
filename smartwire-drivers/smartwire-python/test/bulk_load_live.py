@@ -271,9 +271,10 @@ def run_load(label, host):
         # identifier_case, a quoted name keeps its case.
         cur.execute('CREATE TABLE "ICX_LOAD_CASE" (ID INTEGER, NAME '
                     'VARCHAR(10)) DISTRIBUTE ON RANDOM')
-        check(label, "the login read identifier_case",
-              conn._identifier_case == "UPPERCASE", conn._identifier_case)
-        conn._identifier_case = None     # also prove the helper's own read
+        # Section 5.1: the load reads identifier_case through the catalog
+        # path, once for each connection.
+        check(label, "identifier_case comes from the catalog read",
+              catalog.identifier_case(conn) == "UPPERCASE")
         res = load.load_rows(conn, "icx_load_case", [(1, "a")],
                              columns=["id", "name"], schema="admin")
         cur.execute("SELECT tablename FROM _v_table WHERE "
@@ -283,14 +284,30 @@ def run_load(label, host):
               not res.created and res.inserted == 1
               and _rows(cur, "ICX_LOAD_CASE") == [(1, "a")]
               and tables == ["ICX_LOAD_CASE"],
-              "%r %r %s" % (res, tables, conn._identifier_case))
+              "%r %r" % (res, tables))
+        # Section 5.1: the same fold as the catalog, per character. NPS
+        # stores icx_load_straße as ICX_LOAD_STRAßE (not ICX_LOAD_STRASSE).
+        res = load.load_rows(conn, "icx_load_stra\u00dfe", [(1,)],
+                             columns=["id"])
+        cur.execute("SELECT tablename FROM _v_table WHERE "
+                    "tablename LIKE 'ICX\\_LOAD\\_STRA%'")
+        tables = sorted(r[0] for r in cur.fetchall())
+        check(label, "name rule: plain 'icx_load_stra\u00dfe' loads "
+              "ICX_LOAD_STRA\u00dfE (as the catalog folds it)",
+              res.created and res.inserted == 1
+              and tables == ["ICX_LOAD_STRA\u00dfE"]
+              and catalog.fold_name(catalog.document(), "UPPERCASE",
+                                    "icx_load_stra\u00dfe") == tables[0],
+              "%r %r" % (res, tables))
         res = load.load_rows(conn, '"icx_load_case"', [(2,)], columns=['"id"'])
         cur.execute("SELECT tablename FROM _v_table WHERE "
                     "UPPER(tablename) = 'ICX_LOAD_CASE'")
         tables = sorted(r[0] for r in cur.fetchall())
         check(label, "name rule: a quoted name keeps its case",
               res.created and tables == ["ICX_LOAD_CASE", "icx_load_case"]
-              and _types(conn, "icx_load_case")[0][0] == "id", tables)
+              # catalog.columns folds a plain name, so the quoted form
+              # reaches the lower-case table.
+              and _types(conn, '"icx_load_case"')[0][0] == "id", tables)
         # NPS refuses a double quote in a name, so '"ICX_LOAD_Q""T"' reaches
         # the server as the one name ICX_LOAD_Q"T and the server refuses it.
         exc = _raises(smartwire.DatabaseError, load.load_rows, conn,
