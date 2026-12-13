@@ -53,7 +53,11 @@ pub(crate) fn parse_rules(src: &str) -> Result<Vec<Rule>, String> {
 
 /// A minimal JSON reader: the crate has no dependencies by design.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Json { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
+/// A parsed JSON value. `Int` holds a whole number that an `f64` cannot
+/// hold exactly (beyond 2^53): the BIGINT limits of `bulk-load.json`
+/// (9223372036854775807) would otherwise round to 2^63, and a value of
+/// 2^63 would pass the limit. Every other number is `Num`.
+pub(crate) enum Json { Null, Bool(bool), Num(f64), Int(i128), Str(String), Arr(Vec<Json>), Obj(Vec<(String, Json)>) }
 
 impl Json {
     pub(crate) fn get(&self, k: &str) -> Option<&Json> {
@@ -113,8 +117,11 @@ fn value(b: &[u8], p: &mut usize) -> Result<Json, String> {
         Some(_) => {
             let st = *p;
             while *p < b.len() && matches!(b[*p], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') { *p += 1; }
-            std::str::from_utf8(&b[st..*p]).ok().and_then(|t| t.parse().ok()).map(Json::Num)
-                .ok_or_else(|| format!("bad value at byte {st}"))
+            let text = std::str::from_utf8(&b[st..*p]).ok().ok_or_else(|| format!("bad value at byte {st}"))?;
+            if let Ok(n) = text.parse::<i128>() {
+                if n.unsigned_abs() > 1u128 << 53 { return Ok(Json::Int(n)); }
+            }
+            text.parse().ok().map(Json::Num).ok_or_else(|| format!("bad value at byte {st}"))
         }
     }
 }
