@@ -219,8 +219,10 @@ module SmartWire
   # text row as UTF-8 (the session is nz_encoding utf8), but not JSON, JSONB
   # and JSONPATH (#1063, json_text). A value with invalid bytes must never
   # reach the caller as data in silence.
-  def self.utf8_text(bytes, i, names, kind)
-    s = bytes.dup.force_encoding(Encoding::UTF_8)
+  # copy: false tags bytes in place: only for a String that the caller made
+  # for this one call (a slice of a record).
+  def self.utf8_text(bytes, i, names, kind, copy: true)
+    s = (copy ? bytes.dup : bytes).force_encoding(Encoding::UTF_8)
     return s if s.valid_encoding?
 
     raise CharDecodeError, utf8_fault(bytes, i, names, kind)
@@ -2478,7 +2480,21 @@ module SmartWire
     DRIVER_ERRORS = [Error, IOError, SystemCallError, OpenSSL::SSL::SSLError].freeze
     MAX_MESSAGE = 1 << 30
     def next_message_type(sql)
-      done = false
+      done = false # the ensure below treats an exit with done false as an interrupt
+      # Fast path: a whole standard message is in the buffer already (a read
+      # of 64 KiB holds hundreds of rows). Nothing waits, so the clock, the
+      # timeout flag and the fill calls of the slow path have no work here.
+      # @read_t0 is for the wait on the server: the slow path sets it again
+      # before the next wait.
+      if (buf = @rbuf) && (avail = buf.bytesize - @rpos) >= 9 &&
+         STANDARD_TYPES.include?(t = buf.byteslice(@rpos, 1))
+        len = buf.byteslice(@rpos + 5, 4).unpack1('l>')
+        if len.between?(0, MAX_MESSAGE) && avail >= 9 + len
+          @rpos += 1
+          done = true
+          return t
+        end
+      end
       @read_t0 = mono # (9.10.1) the reading time of a held cancel
       @budget_on = true # (#816) only these waits count for the each_row timeout
       fill(1)
@@ -4041,6 +4057,8 @@ module SmartWire
     # raises before it returns any, so an interrupt never loses a byte.
     TIMEOUT_MSG = 'query timeout: the query timeout expired (the server did not answer ' \
                   'within the timeout); the statement was cancelled (SQLSTATE 57014)'
+    READ_AHEAD = 65_536
+
     def fill(n)
       @rbuf ||= +''.b # an instance made with allocate (tests) has no buffer yet
       @rpos ||= 0
@@ -4050,7 +4068,8 @@ module SmartWire
           @rpos = 0
         end
         begin
-          # Ask only for the missing bytes: never read past what is needed.
+          # The handshake reads only the missing bytes: it must not take
+          # bytes that belong to the TLS or GSS exchange that follows.
           want = n - (@rbuf.bytesize - @rpos)
           if @io_deadline
             # (#271) Handshake: read without a block past the deadline. Try
@@ -4065,6 +4084,7 @@ module SmartWire
           elsif @wait_budget && @budget_on
             # (#816) each_row timeout: count only the time spent waiting
             # for the server. The caller's block runs outside this wait.
+            want = [want, READ_AHEAD].max
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable, :wait_writable
               t0 = mono
@@ -4099,6 +4119,12 @@ module SmartWire
           else
             # (9.10.1) Read what has arrived; mark a wait on the server, so
             # that cancel() knows whether to send at once or hold.
+            # Read what has arrived, up to READ_AHEAD bytes, not only the
+            # bytes this one message needs: a row is three small messages
+            # (type, length, body), and one system call for each of them cost
+            # more than the decode of the row. Every reader of this socket
+            # takes its bytes from @rbuf, so the extra bytes are not lost.
+            want = [want, READ_AHEAD].max
             case (chunk = @s.read_nonblock(want, exception: false))
             when :wait_readable then reader_wait(:read, nil)
             when :wait_writable then reader_wait(:write, nil)
@@ -4128,6 +4154,7 @@ module SmartWire
 
     def read_n(n)
       return +''.b if n <= 0
+      return take(n) if @rbuf && @rbuf.bytesize - @rpos >= n # buffered: no wait
 
       fill(n)
       take(n)
@@ -5097,20 +5124,26 @@ module SmartWire
       d
     end
 
-    def field_pos(rec, i)
+    # vpos is an optional Array that holds the start of each varying field
+    # already found in this record (vpos[k] is the start of varying field k).
+    # decode_tuple passes one per record, so that a table with many varying
+    # columns walks the record once, not once for each column.
+    def field_pos(rec, i, vpos = nil)
       return @offset[i] if @fixed[i]
-      p = @fixed_fields_size
       idx = @offset[i] # offset holds the varying INDEX here
       # #72: bound the server-chosen index and make each step move forward
       # inside the record, as Perl _dbos_field_pos does (#59).
       raise Error, "malformed row: varying index #{idx} out of range" if idx < 0 || idx > @num_fields
-      idx.times do
+      vpos ||= []
+      vpos << @fixed_fields_size if vpos.empty?
+      while vpos.size <= idx
+        p = vpos.last
         raise Error, "malformed row: varying field at #{p} past record end #{rec.bytesize}" if p < 0 || p + 2 > rec.bytesize
         len = rec[p, 2].unpack1('v')
         raise Error, "malformed row: varying field length #{len} at #{p}" if len < 2
-        p += len.even? ? len : len + 1 # records pad to even
+        vpos << p + (len.even? ? len : len + 1) # records pad to even
       end
-      p
+      vpos[idx]
     end
 
     C = SmartWire::Client # bring the NZ_* type constants into scope
@@ -5123,12 +5156,13 @@ module SmartWire
       rec_len = body[0, 4].unpack1('l>')
       rec = body[4, rec_len]
       row = Array.new(cols)
+      vpos = []
       [cols, @num_fields].min.times do |i|
         ph = @phys[i]
         if @nulls_allowed != 0 && ((rec.getbyte(2 + ph / 8) >> (ph % 8)) & 1) == 1
           next # stays nil = SQL NULL
         end
-        pos = field_pos(rec, i)
+        pos = field_pos(rec, i, vpos)
         flen = @size[i]
         row[i] =
           case @type[i]
@@ -5155,7 +5189,7 @@ module SmartWire
             # (#1000) NPS stores these types as UTF-8. Invalid bytes raise
             # CharDecodeError: a String with bad bytes would fail later, far
             # from the column that holds them, or reach the caller's data.
-            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR or NVARCHAR')
+            s = SmartWire.utf8_text(rec[pos + 2, len], i, names, 'an NCHAR or NVARCHAR', copy: false)
             # (#486) The dbos size of NCHAR(n) is n, the character count
             # (live 7.2 and 11.2), not a byte count: pad to n characters.
             s = s.ljust(flen) if @type[i] == C::SW_NCHAR
@@ -5164,13 +5198,12 @@ module SmartWire
             len = rec[pos, 2].unpack1('v') - 2
             rec[pos + 2, len] # raw bytes, unmodified
           when C::SW_DATE # int32 days since 2000-01-01
-            jd = rec[pos, 4].unpack1('l<') + date2j(2000, 1, 1)
-            fmt_date(*j2date(jd))
+            day_text(rec[pos, 4].unpack1('l<'))
           when C::SW_TIME then fmt_time(rec[pos, 8].unpack1('q<'))
           when C::SW_TIMESTAMP # int64 µs since 2000-01-01
             us = rec[pos, 8].unpack1('q<')
             days, rem = us.divmod(86_400_000_000) # Ruby divmod floors: rem >= 0
-            fmt_date(*j2date(days + date2j(2000, 1, 1)), fmt_time(rem))
+            day_text(days, fmt_time(rem))
           when C::SW_INTERVAL # int64 µs + int32 months
             fmt_interval(rec[pos, 8].unpack1('q<'), rec[pos + 8, 4].unpack1('l<'))
           when C::SW_TIMETZ # int64 µs + int32 zone seconds (west positive)
@@ -5185,17 +5218,25 @@ module SmartWire
             # integers are arbitrary precision, so assemble directly.
             prec = (@size[i] >> 8) & 0x7F
             scale = @size[i] & 0xFF
-            words = prec <= 9 ? 1 : prec <= 18 ? 2 : 4
-            acc = 0
-            words.times do |w|
-              word = rec[pos + w * 4, 4].unpack1('V')
-              acc = w.zero? ? word : (acc << 32) | word
+            if prec <= 9 # one word: a signed 32-bit integer
+              fmt_decimal(rec[pos, 4].unpack1('l<'), scale)
+            elsif prec <= 18 # two words, most significant first: one signed 64-bit integer
+              hi, lo = rec[pos, 8].unpack('VV')
+              acc = (hi << 32) | lo
+              acc -= 1 << 64 if acc >= 1 << 63
+              fmt_decimal(acc, scale)
+            else
+              acc = 0
+              4.times do |w|
+                word = rec[pos + w * 4, 4].unpack1('V')
+                acc = w.zero? ? word : (acc << 32) | word
+              end
+              acc -= 1 << 128 if acc >= 1 << 127 # sign
+              fmt_decimal(acc, scale)
             end
-            acc -= 1 << (32 * words) if acc >= 1 << (32 * words - 1) # sign
-            fmt_decimal(acc, scale)
           else # SW_UNKNOWN and anything unhandled: varying text
             len = [rec[pos, 2].unpack1('v') - 2, 0].max
-            SmartWire.utf8_text(rec[pos + 2, len], i, names, 'a') # (#1000)
+            SmartWire.utf8_text(rec[pos + 2, len], i, names, 'a', copy: false) # (#1000)
           end
       end
       row
@@ -5208,9 +5249,18 @@ module SmartWire
     # them. Under utf8, bytes that are not valid UTF-8 raise CharDecodeError:
     # a String with the bad bytes kept, scrubbed to U+FFFD or dropped would
     # give wrong data with no sign.
+    #
+    # bytes is a fresh String (a slice of the record): this method tags it
+    # in place and returns it, with no copy. Text that is pure ASCII is the
+    # same text in LATIN1, LATIN9 and UTF-8: it needs no transcoding, and
+    # that is most text.
     def char_text(bytes, enc, i, names)
-      s = bytes.dup.force_encoding(enc.encoding)
-      return s.encode(Encoding::UTF_8) unless enc.encoding == Encoding::UTF_8
+      s = bytes.force_encoding(enc.encoding)
+      unless enc.encoding == Encoding::UTF_8
+        return s.force_encoding(Encoding::UTF_8) if s.ascii_only?
+
+        return s.encode(Encoding::UTF_8)
+      end
       return s if s.valid_encoding?
 
       raise CharDecodeError, "#{SmartWire.utf8_fault(bytes, i, names, 'a CHAR or VARCHAR')}; " \
@@ -5270,42 +5320,70 @@ module SmartWire
       parts.join(' ')
     end
 
+    POW10 = Array.new(39) { |k| 10**k }.freeze
+    # Two-digit text of 0..99, for the time of day.
+    TWO_DIGITS = Array.new(100) { |k| format('%02d', k).freeze }.freeze
+
     def fmt_decimal(v, scale)
       return v.to_s if scale.zero?
-      neg = v.negative?
-      abs = v.abs.to_s.rjust(scale + 1, '0')
-      split = abs.length - scale
-      "#{neg ? '-' : ''}#{abs[0...split]}.#{abs[split..]}"
+
+      ip, fp = v.abs.divmod(POW10[scale] || 10**scale)
+      "#{'-' if v.negative?}#{ip}.#{fp.to_s.rjust(scale, '0')}"
     end
 
     def fmt_time(micros)
       s, frac = micros.divmod(1_000_000)
-      t = format('%02d:%02d:%02d', s / 3600, s % 3600 / 60, s % 60)
-      frac.zero? ? t : "#{t}.#{format('%06d', frac).sub(/0+$/, '')}"
+      hours = s / 3600
+      t = if hours < 100
+            "#{TWO_DIGITS[hours]}:#{TWO_DIGITS[s % 3600 / 60]}:#{TWO_DIGITS[s % 60]}"
+          else
+            format('%02d:%02d:%02d', hours, s % 3600 / 60, s % 60)
+          end
+      return t if frac.zero?
+
+      digits = 6 # drop the trailing zeros of the fraction
+      while (frac % 10).zero?
+        frac /= 10
+        digits -= 1
+      end
+      "#{t}.#{frac.to_s.rjust(digits, '0')}"
     end
 
-    # Julian day conversions (PostgreSQL's date2j/j2date). The algorithm
-    # needs C-style truncation toward zero; Ruby's / floors for negatives,
-    # so use .fdiv(..).truncate via integer ops (all operands here are
-    # positive in practice for years >= 1, but be exact anyway).
-    def tdiv(a, b) = (a.to_f / b).truncate
-
-    def date2j(y, m, d)
-      m12 = tdiv(m - 14, 12)
-      tdiv(1461 * (y + 4800 + m12), 4) + tdiv(367 * (m - 2 - 12 * m12), 12) -
-        tdiv(3 * tdiv(y + 4900 + m12, 100), 4) + d - 32075
+    # (#486) Civil date from days since 2000-01-01 in the proleptic
+    # Gregorian calendar (the days-to-civil algorithm of H. Hinnant). Integer
+    # division floors in Ruby, which the algorithm needs for dates before
+    # 0000-03-01. Year 0 and below are years BC (see fmt_date).
+    def civil_from_days(days)
+      z = days + 10_957 + 719_468 # shift the epoch to 0000-03-01
+      era = z.div(146_097)
+      doe = z - era * 146_097
+      yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+      doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+      mp = (5 * doy + 2) / 153
+      day = doy - (153 * mp + 2) / 5 + 1
+      month = mp < 10 ? mp + 3 : mp - 9
+      year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+      [year, month, day]
     end
 
-    def j2date(jd)
-      l = jd + 68569
-      n = tdiv(4 * l, 146097)
-      l -= tdiv(146097 * n + 3, 4)
-      i = tdiv(4000 * (l + 1), 1461001)
-      l += 31 - tdiv(1461 * i, 4)
-      j = tdiv(80 * l, 2447)
-      day = l - tdiv(2447 * j, 80)
-      l = tdiv(j, 11)
-      [100 * (n - 49) + i + l, j + 2 - 12 * l, day]
+    DAY_CACHE_MAX = 8192
+
+    # The text of one date, with the time of a TIMESTAMP before the " BC"
+    # suffix. A table has few distinct days; the text of each is built once.
+    # The cache holds only (days => text) and the cap bounds the memory.
+    def day_text(days, time = nil)
+      @day_cache ||= {}
+      base = (@day_cache[days] ||= begin
+        @day_cache.clear if @day_cache.size >= DAY_CACHE_MAX
+        fmt_date(*civil_from_days(days)).freeze
+      end)
+      return base unless time
+
+      if base.end_with?(' BC')
+        "#{base[0, base.bytesize - 3]} #{time} BC"
+      else
+        "#{base} #{time}"
+      end
     end
   end
 end
