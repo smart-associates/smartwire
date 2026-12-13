@@ -669,14 +669,17 @@ describe("B2: the load guard", () => {
     assert.equal(inside("C:\\data", normalPath("\\\\?\\C:\\data\\..\\..\\Windows\\x", w)), false);
     assert.equal(normalPath("\\\\?\\C:\\data\\sub\\..\\x", w), "C:\\data\\x");
     assert.equal(normalPath("\\\\?\\UNC\\srv\\share\\d\\..\\x", w), "\\\\srv\\share\\x");
-    assert.equal(normalPath("/tmp/a/../b"), "/tmp/b");
+    assert.equal(normalPath("/tmp/a/../b", path.posix), "/tmp/b");
   });
 
   it("a localDataDir with a \\\\?\\ prefix is normalised: the load runs inside it, and the SQL has no prefix", async () => {
     const root = tmp();
     const { srv, c } = await conn((s) => s.addTable("ADMIN", "ICX_G", [["T", "NVARCHAR(30)"]]), { localDataDir: "\\\\?\\" + root });
     assert.equal((await loadRows(c, "ICX_G", [["y"]])).inserted, 1);
-    assert.match(srv.inserts[0], new RegExp(`EXTERNAL '${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/smartwire-load-`));
+    // The driver names the work directory by the canonical path that the disk
+    // stores (on Windows the long name, never an 8.3 short name).
+    const workBase = path.join(fs.realpathSync.native(root), "smartwire-load-");
+    assert.ok(srv.inserts[0].includes(`EXTERNAL '${workBase}`), srv.inserts[0]);
     assert.equal(srv.inserts[0].includes("\\\\?\\"), false);
   });
 
