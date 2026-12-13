@@ -341,6 +341,12 @@ defmodule SmartWire.Catalog do
   `identifier_case/1` only for a plain name.
   """
   def fold_name(d, case_name, text) do
+    # NAME TRIM (review of jdbc #1117): the SQL blanks around a name are not
+    # part of it, as in SQL. So the catalog and the load agree: the CSV
+    # header "id, name" gives ID and NAME. A quoted name keeps the blanks
+    # inside its quotes.
+    text = trim_name(text)
+
     cond do
       not is_binary(text) ->
         fail("a name must be text, not #{inspect(text)}")
@@ -360,8 +366,33 @@ defmodule SmartWire.Catalog do
     end
   end
 
+  @doc false
+  # The name without the SQL blanks (space, tab, CR, LF, FF, VT) around it.
+  # Not String.trim/1: it also removes Unicode blanks, which NPS keeps.
+  def trim_name(text) when is_binary(text) do
+    t = trim_lead(text)
+    binary_part(t, 0, kept_len(t, byte_size(t)))
+  end
+
+  def trim_name(other), do: other
+
+  defguardp is_sql_blank(c) when c in [?\s, ?\t, ?\r, ?\n, ?\f, ?\v]
+
+  defp trim_lead(<<c, rest::binary>>) when is_sql_blank(c), do: trim_lead(rest)
+  defp trim_lead(t), do: t
+
+  defp kept_len(_t, 0), do: 0
+
+  defp kept_len(t, n) do
+    case :binary.at(t, n - 1) do
+      c when is_sql_blank(c) -> kept_len(t, n - 1)
+      _ -> n
+    end
+  end
+
   @doc "As `fold_name/3`, for the connection: reads `identifier_case/1` once, and only for a plain name."
   def fold_name(conn, text) do
+    text = trim_name(text)
     if is_binary(text) and String.starts_with?(text, "\""),
       do: fold_name(doc(), nil, text),
       else: fold_name(doc(), if(is_binary(text), do: identifier_case(conn)), text)

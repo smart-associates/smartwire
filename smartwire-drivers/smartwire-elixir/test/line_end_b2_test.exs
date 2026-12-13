@@ -22,6 +22,10 @@ System.put_env("SMARTWIRE_SESSION_USER_FILE", "")
 Code.require_file("../lib/smart_wire.ex", __DIR__)
 Code.require_file("support/scripted_nps.exs", __DIR__)
 
+# GUARD TESTS NEVER HANG: a whole-file limit, so a broken guard fails the
+# test instead of a hung CI job.
+spawn(fn -> Process.sleep(120_000); IO.puts("FAIL line-end: the test did not end within 120 s"); System.halt(1) end)
+
 defmodule LineEndB2Test do
   import ScriptedNps
   alias SmartWire.Catalog
@@ -81,6 +85,14 @@ defmodule LineEndB2Test do
           not SmartWire.sets_datestyle?(~s(SET "DATESTYLE2" TO 'SQL')))
     check("DATESTYLE guard: \"\" inside the name is one quote", not SmartWire.sets_datestyle?(~s(SET "DATE""STYLE" TO 'SQL')))
     check("DATESTYLE guard: SELECT \"DATESTYLE\" is not a SET", not SmartWire.sets_datestyle?(~s(SELECT "DATESTYLE" FROM t)))
+
+    # DATESTYLE GUARD WITH COMMENTS (node #1114 and dotnet #1122 reviews):
+    # a comment is a blank between the words.
+    check("DATESTYLE guard: SET/**/DATESTYLE is found", SmartWire.sets_datestyle?("SET/**/DATESTYLE TO 'SQL'"))
+    check("DATESTYLE guard: SET --x<LF>\"DATESTYLE\" is found", SmartWire.sets_datestyle?(~s(SET --x\n"DATESTYLE" TO 'SQL')))
+    check("DATESTYLE guard: SET --x<CR>\"datestyle\" is found", SmartWire.sets_datestyle?(~s(SET --x\r"datestyle" TO 'SQL')))
+    check("DATESTYLE guard: SET /* a /* b */ */ SESSION/**/\"DateStyle\" is found",
+          SmartWire.sets_datestyle?(~s(SET /* a /* b */ */ SESSION/**/"DateStyle" TO 'SQL')))
 
     {port, st} =
       start(fn sql ->

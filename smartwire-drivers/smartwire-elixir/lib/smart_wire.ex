@@ -868,6 +868,97 @@ defmodule SmartWire do
     end
   end
 
+  @doc false
+  # The load module (SmartWire.Load) runs its statements through the user
+  # entry, with every check of query/2, and needs the error struct.
+  def query_struct(conn, sql), do: query_multi_struct(conn, sql)
+
+  @doc false
+  # The load guard (CATALOG-AND-LOAD.md section 7) for the next statements of
+  # this process: the server may read only `file` and write logs only into
+  # `dir` (both in their normal form). load_guard_end/0 ends it and returns
+  # %{served: true when the server read the file to its end, log: the .nzlog
+  # text}.
+  def load_guard_start(file, dir),
+    do: Process.put({__MODULE__, :load_guard}, %{file: normal_path(file), dir: normal_path(dir), served: false,
+                                                 log: [], log_bytes: 0, log_over: false})
+
+  @doc false
+  # The real path of a directory that exists (for the load work directory).
+  def real_dir(path), do: realpath(path)
+
+  @doc false
+  def load_guard_end do
+    case Process.delete({__MODULE__, :load_guard}) do
+      nil -> %{served: false, log: ""}
+      g -> %{served: g.served, log: IO.iodata_to_binary(g.log)}
+    end
+  end
+
+  @doc """
+  Load rows from memory into a table (CATALOG-AND-LOAD.md section 7).
+  Returns `{:ok, %SmartWire.LoadResult{}}` or `{:error, exception}`
+  (`SmartWire.LoadError`, or `SmartWire.Error` from the catalog).
+
+      {:ok, r} = SmartWire.load_rows(conn, "orders", [[1, "a"], [2, "b"]], columns: ["id", "name"])
+      r.inserted
+
+  - `rows`: a list (or another enumerable) of lists, tuples or maps. With
+    maps the column names are the keys of the first row, and every row must
+    have exactly these keys.
+  - `columns:` names, or `{name, type}` pairs. For a new table a pair gives
+    the type; a bare name takes the type from the `type_rules` of
+    `bulk-load.json` (every value counts, never a sample). For an existing
+    table the types of the table decide.
+  - `schema:` the schema (default: the current schema of the session).
+  - `create:` `:if_missing` (default) or `:never`.
+  - `max_errors:` the number of bad rows that the load may leave out
+    (default 0: one bad row fails the whole load). The result counts and
+    names every left-out row; a row is never dropped in silence.
+
+  Names follow the SQL rules: a plain name folds to the identifier case of
+  the server (`orders` loads ORDERS), and a name in double quotes keeps its
+  case (`~s("orders")`). A plain name with a `.` is refused: give `schema:`
+  or quote the name. The load sends ONE statement
+  `INSERT INTO t SELECT * FROM EXTERNAL '<file>' ... USING (...)` from a
+  private temporary file (directory mode 0700, file mode 0600, inside
+  `local_data_dir` when it is set), which it always deletes. During that
+  statement the driver serves only that file. Under autocommit the load runs
+  CREATE TABLE and the INSERT in one transaction of its own; in an open
+  transaction it never commits, and a table that it created does not stay
+  after a failure.
+  """
+  def load_rows(conn, table, rows, opts \\ []), do: load_call(fn -> SmartWire.Load.load_rows(conn, table, rows, opts) end)
+
+  @doc "As `load_rows/4`, but it returns the result and raises on failure."
+  def load_rows!(conn, table, rows, opts \\ []), do: SmartWire.Load.load_rows(conn, table, rows, opts)
+
+  @doc """
+  Load a CSV file into a table (CATALOG-AND-LOAD.md section 7). Returns
+  `{:ok, %SmartWire.LoadResult{}}` or `{:error, exception}`.
+
+      {:ok, r} = SmartWire.load_csv(conn, "orders", "/data/orders.csv")
+
+  The file is UTF-8 (a BOM is removed). Options: `header:` (default true:
+  the first record names the columns), `delimiter:` (default ","),
+  `quote:` (default a double quote; nil for none), and `columns:`, `schema:`,
+  `create:`, `max_errors:` as in `load_rows/4` (`columns:` replaces the
+  header names). An unquoted empty field is NULL and a quoted empty field
+  is the empty string. For a new table the type of each column comes from
+  the `text_rules` and `type_rules` of `bulk-load.json`: the load reads
+  EVERY row of the file before it decides. A bad row names its CSV line.
+  """
+  def load_csv(conn, table, path, opts \\ []), do: load_call(fn -> SmartWire.Load.load_csv(conn, table, path, opts) end)
+
+  @doc "As `load_csv/4`, but it returns the result and raises on failure."
+  def load_csv!(conn, table, path, opts \\ []), do: SmartWire.Load.load_csv(conn, table, path, opts)
+
+  defp load_call(fun) do
+    {:ok, fun.()}
+  rescue
+    e in [SmartWire.LoadError, Error] -> {:error, e}
+  end
+
   @doc "As `execute/2`, but it returns the count and raises `SmartWire.Error` on failure (#817)."
   def execute!(conn, sql), do: max(query!(conn, sql).update_count, 0)
 
@@ -1393,7 +1484,7 @@ defmodule SmartWire do
   end
 
   defp end_statement(%{state: st}) do
-    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :in_query, :results, :stmt_err, :server_err, :co, :decode_err,
+    for k <- [:deadline, :resend_at, :cancelled, :tx_tag, :busy, :ext_load_err, :ext_abort, :in_query, :results, :stmt_err, :server_err, :co, :decode_err,
               :late, :late_err, :late_pending, :stmt_until, :hold_timeout, :notices],
         do: Process.delete({__MODULE__, k})
 
@@ -3307,6 +3398,7 @@ defmodule SmartWire do
     co_put(sent: true, sql: sql, kws: :lazy, first_commit: first_keyword_is?(sql, "COMMIT"))
     Process.put({__MODULE__, :busy}, true)
     Process.delete({__MODULE__, :ext_refused})
+    Process.delete({__MODULE__, :ext_abort})
     # (#862) the unload files that this statement creates
     Process.delete({__MODULE__, :unload_created})
     # (#237) the finished statements of this text, newest first, and the
@@ -3421,6 +3513,12 @@ defmodule SmartWire do
           raise Error, message: load_failure_message(local, "")
         end
 
+        # PARSER ABORT: 'x' and then 'Z' with no 'E' never reads as success.
+        if Process.delete({__MODULE__, :ext_abort}) do
+          if tx_open?(conn), do: set_tx(conn, 1, 1)
+          raise Error, message: "external table: the server stopped the load (parser abort) and sent no error text"
+        end
+
         # (#237) A statement with rows but no tag still counts (not seen live).
         if res, do: push_result(res, count)
 
@@ -3512,13 +3610,28 @@ defmodule SmartWire do
       ?x ->
         read_n(conn, 4)
 
-        if Process.get({__MODULE__, :ext_load_err}) do
-          # (#292) The answer to our EXTAB_ERROR frame; 'e', 'E' and 'Z' follow.
-          recv_loop(conn, res, dbos, count, unload)
-        else
-          # The server sends E and Z after it (#237 review).
-          recover_at_boundary(conn, "external table: cancelled by server (parser abort)")
+        # (#292) After our EXTAB_ERROR frame, and (PARSER ABORT, live in the
+        # Rust B2 run) when the bad rows of a load reach MAXERRORS, the server
+        # sends 'x' and then 'e' (the log file), 'E' and 'Z'. Read on to 'Z'
+        # as for any statement: 'e' writes the log, 'E' raises the server
+        # error after the drain. The old code sent a cancel and read 'e' as a
+        # plain message, which lost the stream position; a close mid-answer
+        # can restart NPS 7.2. A 'Z' with no 'E' after 'x' is still an error.
+        unless Process.get({__MODULE__, :ext_load_err}) do
+          Process.put({__MODULE__, :ext_abort}, true)
+
+          # Guard, as after our EXTAB_ERROR frame: a server that sends no 'Z'
+          # gets a cancel at half and at full drain time, then the close (the
+          # #188 order). No cancel goes out now: the server ends the
+          # statement itself.
+          unless Process.get({__MODULE__, :deadline}) do
+            now = System.monotonic_time(:millisecond)
+            Process.put({__MODULE__, :deadline}, now + drain_ms())
+            if conn.backend, do: Process.put({__MODULE__, :resend_at}, now + div(drain_ms(), 2))
+          end
         end
+
+        recv_loop(conn, res, dbos, count, unload)
 
       ?e ->
         ext_receive_log_file(conn)
@@ -3973,7 +4086,17 @@ defmodule SmartWire do
     # (#656, owner decision) The server names the file, so an unload creates a
     # NEW file and refuses an existing one, unless the caller set
     # unload_overwrite. A refusal writes nothing and fails the statement at 'Z'.
-    target = checked_ext_path(conn, path)
+    # (CATALOG-AND-LOAD.md section 7, review of PR #1110 N1) A load from the
+    # driver's own file writes no client file: an unload request in that
+    # statement is refused, its data goes to the null sink, and the load
+    # fails at 'Z'.
+    target =
+      if Process.get({__MODULE__, :load_guard}) do
+        ext_refuse("unload refused: the server asked to write #{inspect(path)} during a load from the " <>
+                     "driver's own temporary file; that statement writes no client file")
+      else
+        checked_ext_path(conn, path)
+      end
 
     Process.delete({__MODULE__, :unload_used})
 
@@ -4116,13 +4239,27 @@ defmodule SmartWire do
     # reaches EOF (stream_file never sees a short block), and a huge one drives
     # a huge read. Same range as the C driver: 1..16 MiB. The version exchange
     # is done, so answer with EXTAB_ERROR.
-    if block_size < 1 or block_size > @ext_max_block_size do
-      ext_load_fail(
-        conn,
-        {:message, "invalid block size #{block_size} from the server (must be 1..#{@ext_max_block_size})"},
-        path
-      )
-    else
+    guard = Process.get({__MODULE__, :load_guard})
+
+    cond do
+      block_size < 1 or block_size > @ext_max_block_size ->
+        ext_load_fail(
+          conn,
+          {:message, "invalid block size #{block_size} from the server (must be 1..#{@ext_max_block_size})"},
+          path
+        )
+
+      # (CATALOG-AND-LOAD.md section 7) During a load of the driver's own
+      # temporary file the server may read only that file, also when
+      # local_data_dir is not set: a server must not read other client files
+      # through the load. The path is compared in its normal form only.
+      guard != nil and normal_path(path) != guard.file ->
+        ext_refuse("external-table path refused: the load sent the file #{inspect(guard.file)}, " <>
+                     "and the server asked for #{inspect(path)}")
+
+        ext_load_fail(conn, {:policy, Process.delete({__MODULE__, :ext_refused})}, path)
+
+      true ->
       case checked_ext_path(conn, path) do
         nil ->
           # A refusal is answered with EXTAB_ERROR and a fixed frame, never DONE
@@ -4137,6 +4274,34 @@ defmodule SmartWire do
       end
     end
   end
+
+  # The normal form of a path for a compare: no Windows verbatim prefix,
+  # absolute, with "." and ".." applied (no file system access).
+  defp normal_path(path), do: path |> strip_verbatim() |> Path.expand() |> strip_verbatim()
+
+  @doc false
+  # WINDOWS PATHS (review of rust #1118 and #1126): a \\?\ (or //?/) verbatim
+  # prefix is not a path that the server can read in SQL text, and a ".."
+  # inside it is not normalised. Strip it on Windows (a test sets the OS).
+  # \\?\UNC\server\share is \\server\share.
+  def strip_verbatim(path) when is_binary(path) do
+    if windows_os?() do
+      case path do
+        <<p1, p2, ??, p3, "UNC", s, rest::binary>> when p1 in [?\\, ?/] and p2 == p1 and p3 == p1 and s in [?\\, ?/] ->
+          <<p1, p1>> <> rest
+
+        <<p1, p2, ??, p3, rest::binary>> when p1 in [?\\, ?/] and p2 == p1 and p3 == p1 ->
+          rest
+
+        _ ->
+          path
+      end
+    else
+      path
+    end
+  end
+
+  defp windows_os?, do: match?({:win32, _}, Process.get({__MODULE__, :ext_test_os}, :os.type()))
 
   defp ext_load_open(conn, path, block_size, sent_name) do
     # (#29) A file that cannot be opened or read must be answered with
@@ -4157,8 +4322,13 @@ defmodule SmartWire do
 
         File.close(f)
         case result do
-          :ok -> transport_send(conn, <<@extab_done::signed-32>>)
-          {:error, reason} -> ext_load_fail(conn, reason, path)
+          :ok ->
+            transport_send(conn, <<@extab_done::signed-32>>)
+            # The load guard: the server read the helper's file to its end.
+            if g = Process.get({__MODULE__, :load_guard}), do: Process.put({__MODULE__, :load_guard}, %{g | served: true})
+
+          {:error, reason} ->
+            ext_load_fail(conn, reason, path)
         end
 
       {:refused, reason} ->
@@ -4218,8 +4388,13 @@ defmodule SmartWire do
         "request; the connection is closed"
 
     case Process.get({__MODULE__, :ext_load_err}) do
-      nil -> server
-      local -> load_failure_message(local, server)
+      nil ->
+        if Process.get({__MODULE__, :ext_abort}),
+          do: "external table: the server stopped the load (parser abort); " <> server,
+          else: server
+
+      local ->
+        load_failure_message(local, server)
     end
   end
 
@@ -4245,6 +4420,64 @@ defmodule SmartWire do
     # Drain to the terminator and write nothing.
     log_path = Path.join(dir, name <> suffix)
 
+    case Process.get({__MODULE__, :load_guard}) do
+      nil -> ext_receive_log_to_file(conn, log_path)
+      guard -> ext_receive_load_log(conn, guard, log_path, log_type)
+    end
+  end
+
+  # (CATALOG-AND-LOAD.md section 7; review of PR #1110 N1; LOCAL_DATA_DIR
+  # LOGS OFF LINUX and CANCEL CLEANUP of the jdbc #1117 and python-async
+  # #1112 reviews) During a load of the driver's own file the server may
+  # write its log files only into the private work directory of the load
+  # (the LOGDIR of the statement). The driver writes no file there: it keeps
+  # the .nzlog text in memory (the load reads the bad rows from it) and reads
+  # the other logs (.nzbad holds row data) into nothing. So there is no file
+  # to open on any platform, a log can never fail the read before 'Z', and
+  # the work directory may go as soon as the statement ends. A log outside
+  # the work directory is refused: its data goes nowhere and the load fails
+  # at 'Z'. The memory is capped; above the cap a WARNING says that the
+  # rest of the log is not kept.
+  @load_log_cap 16 * 1024 * 1024
+  defp ext_receive_load_log(conn, guard, log_path, log_type) do
+    parent = log_path |> normal_path() |> Path.dirname()
+    base = Path.basename(log_path)
+
+    ok? = parent == guard.dir and base not in ["", ".", ".."]
+
+    unless ok?,
+      do: ext_refuse("external table: the server asked to write the log file #{inspect(log_path)} outside " <>
+                       "the work directory #{inspect(guard.dir)} of the load; the driver refuses it")
+
+    keep = ok? and log_type == 1
+    receive_log_mem(conn, keep)
+  end
+
+  defp receive_log_mem(conn, keep) do
+    <<n::signed-32>> = read_n(conn, 4)
+
+    if n > 0 do
+      data = read_n(conn, n)
+
+      if keep do
+        g = Process.get({__MODULE__, :load_guard})
+
+        if g.log_bytes + n <= @load_log_cap do
+          Process.put({__MODULE__, :load_guard}, %{g | log: [g.log, data], log_bytes: g.log_bytes + n})
+        else
+          unless g.log_over,
+            do: Logger.warning("smartwire: the server log of the load is larger than #{@load_log_cap} bytes; " <>
+                                 "the driver keeps only the first part, so a bad row after it is not named")
+
+          Process.put({__MODULE__, :load_guard}, %{g | log_over: true})
+        end
+      end
+
+      receive_log_mem(conn, keep)
+    end
+  end
+
+  defp ext_receive_log_to_file(conn, log_path) do
     # (#523) With local_data_dir set, the server's log directory (/tmp by
     # default) lies outside it. Containment would refuse it and fail a load
     # that the server had already committed, so a retry would load the rows
@@ -4710,6 +4943,7 @@ defmodule SmartWire do
   defp checked_ext_path(%{local_data_dir: dir}, candidate) do
     # (#466) A relative name resolves against local_data_dir, not the working
     # directory of the BEAM. All drivers use the same rule.
+    candidate = strip_verbatim(candidate)
     candidate = if Path.type(candidate) == :relative, do: Path.join(dir, candidate), else: candidate
     base = Path.basename(candidate)
 
@@ -4760,9 +4994,16 @@ defmodule SmartWire do
 
   # realpath(3) for a path that must exist: every symlink on the way is
   # resolved (at most 40 hops), ".." is applied to the already-real prefix.
+  # WINDOWS CONTAINMENT (review of #1126): strip a \\?\ prefix BEFORE the
+  # resolve and again after it, so a ".." inside such a path is applied
+  # before any inside-root check.
   defp realpath(path) do
-    [root | rest] = Path.split(Path.absname(path))
-    realpath_walk(root, rest, 0)
+    [root | rest] = Path.split(Path.absname(strip_verbatim(path)))
+
+    case realpath_walk(root, rest, 0) do
+      {:ok, real} -> {:ok, strip_verbatim(real)}
+      other -> other
+    end
   end
 
   defp realpath_walk(cur, [], _hops), do: {:ok, cur}
@@ -5200,7 +5441,7 @@ defmodule SmartWire do
         # (#292) After a failed load the guard sends a cancel at the full
         # deadline too, then closes (the cancel first: a close under a running
         # statement restarts NPS 7.2).
-        if Process.get({__MODULE__, :ext_load_err}) do
+        if Process.get({__MODULE__, :ext_load_err}) || Process.get({__MODULE__, :ext_abort}) do
           cancel_then_close(conn)
           # the close is done: query_multi/2 must not cancel a third time
           Process.delete({__MODULE__, :busy})
@@ -5276,4 +5517,10 @@ end
 case Code.ensure_compiled(SmartWire.Catalog) do
   {:module, _} -> :ok
   _ -> Code.require_file("smart_wire/catalog.ex", __DIR__)
+end
+
+# (CATALOG-AND-LOAD.md section 7) The load module uses both.
+case Code.ensure_compiled(SmartWire.Load) do
+  {:module, _} -> :ok
+  _ -> Code.require_file("smart_wire/load.ex", __DIR__)
 end
