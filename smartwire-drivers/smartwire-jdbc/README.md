@@ -469,7 +469,7 @@ jdbc:smartwire://nps-host:5480/DEV?user=u&batchLoadThreshold=500
 jdbc:smartwire://nps-host:5480/DEV?user=u&batchLoad=false
 ```
 
-`batchLoad=false` turns the fast path off. `batchLoadThreshold` is the
+Set `batchLoad=false` to keep per-row commit and per-row update counts. `batchLoadThreshold` is the
 smallest batch that uses it (1 or more). The old name `batchExternalTable=true`
 still works: it means a threshold of 1 unless `batchLoadThreshold` is given;
 `batchExternalTable=false` turns the fast path off.

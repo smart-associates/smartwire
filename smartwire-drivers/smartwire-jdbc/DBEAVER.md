@@ -287,7 +287,7 @@ try (Connection c = DriverManager.getConnection(url);
 
 **Batch inserts:** DBeaver data transfer and Spark write through
 `addBatch`/`executeBatch`. A batch of 1000 rows or more loads through one
-external table by default (property `batchLoad`, `batchLoadThreshold`).
+external table by default (property `batchLoad`, `batchLoadThreshold`). Set `batchLoad=false` to keep per-row commit and per-row update counts.
 
 **On the roadmap (throws a clear "not supported yet" until then):**
 - Scrollable/updatable result sets.

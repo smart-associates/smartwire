@@ -3,6 +3,7 @@ package biz.smartassociates.smartwire.jdbc;
 import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * The automatic batch load: a plain INSERT ... VALUES (?, ...) batch goes
@@ -24,6 +25,7 @@ public class BatchLoadThresholdTest {
         switchedOff();
         fallbackAtThreshold();
         failedLoadAtThreshold();
+        lazyRender();
         System.out.println("[OK] BatchLoadThresholdTest: " + checks + " checks passed");
     }
 
@@ -42,6 +44,13 @@ public class BatchLoadThresholdTest {
         expect("same in the other order", both2.batchLoadThreshold == 7, "" + both2.batchLoadThreshold);
         SmartWireDriver.Params oldOff = SmartWireDriver.parse("jdbc:smartwire://h/db?batchExternalTable=false", null);
         expect("old name false: off", !oldOff.batchExternalTable, "");
+        for (String q : new String[]{"batchLoad=false&batchExternalTable=true", "batchExternalTable=true&batchLoad=false",
+                "batchExternalTable=false&batchLoad=true", "batchLoad=true&batchExternalTable=false"})
+            expect("false wins: " + q, !SmartWireDriver.parse("jdbc:smartwire://h/db?" + q, null).batchExternalTable, "");
+        DriverPropertyInfo[] info = new SmartWireDriver().getPropertyInfo("jdbc:smartwire://h/db", new java.util.Properties());
+        boolean dep = false;
+        for (DriverPropertyInfo di : info) if (di.name.equals("batchExternalTable")) dep = di.description.contains("Deprecated") && di.description.contains("batchLoad");
+        expect("old name is marked deprecated", dep, "");
         for (String bad : new String[]{"batchLoadThreshold=0", "batchLoadThreshold=abc", "batchLoad=yes"}) {
             try { SmartWireDriver.parse("jdbc:smartwire://h/db?" + bad, null); fail("accepted " + bad); }
             catch (IllegalArgumentException e) { expect("refused " + bad, true, ""); }
@@ -130,6 +139,38 @@ public class BatchLoadThresholdTest {
                     && e.getMessage().contains("none of the 2 rows was loaded"), e.getMessage());
             }
         }
+    }
+
+    /** At the threshold the loop texts are dropped; a fallback makes them again, same SQL as the eager texts. */
+    static void lazyRender() throws Exception {
+        FakeWire f = new FakeWire();
+        Batch184Test.catalog(f, "A", "INTEGER", "B", "DATE");
+        f.C("INSERT 0 1").Z().C("INSERT 0 1").Z().C("INSERT 0 1").Z();
+        SmartWireConnection c = conn(f, true, 2);
+        try (PreparedStatement ps = c.prepareStatement(SQL)) {
+            for (int i = 1; i <= 3; i++) { ps.setInt(1, i); ps.setObject(2, new StringBuilder("2020-01-0" + i)); ps.addBatch(); }
+            int[] n = ps.executeBatch();
+            expect("lazy: counts [1, 1, 1]", Arrays.equals(n, new int[]{1, 1, 1}), Arrays.toString(n));
+            expect("lazy: the loop texts of all 3 rows, in order, and the first row was not lost", ins(f).equals(List.of(
+                "INSERT INTO t (a, b) VALUES ( 1, '2020-01-01')", "INSERT INTO t (a, b) VALUES ( 2, '2020-01-02')",
+                "INSERT INTO t (a, b) VALUES ( 3, '2020-01-03')")), ins(f).toString());
+        }
+        // A parameter that is not set still fails in addBatch, also beyond the threshold.
+        FakeWire g = new FakeWire();
+        SmartWireConnection d = conn(g, true, 2);
+        try (PreparedStatement ps = d.prepareStatement(SQL)) {
+            ps.setInt(1, 1); ps.setString(2, "x"); ps.addBatch();
+            ps.setInt(1, 2); ps.setString(2, "y"); ps.addBatch();
+            ps.clearParameters(); ps.setInt(1, 3);
+            try { ps.addBatch(); fail("lazy: an unset parameter was accepted beyond the threshold"); }
+            catch (SQLException e) { expect("lazy: unset parameter refused in addBatch", "07001".equals(e.getSQLState()), e.getSQLState()); }
+        }
+    }
+
+    static List<String> ins(FakeWire f) {
+        List<String> out = new java.util.ArrayList<>();
+        for (String q : f.queries()) if (q.startsWith("INSERT")) out.add(q);
+        return out;
     }
 
     static void expect(String what, boolean ok, String got) {

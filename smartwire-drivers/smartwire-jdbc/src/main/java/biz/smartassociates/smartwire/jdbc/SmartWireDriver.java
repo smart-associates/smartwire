@@ -103,7 +103,7 @@ public class SmartWireDriver implements Driver {
         /** The batch needs at least this many rows for the fast path (default 1000);
          *  set by batchLoadThreshold, or 1 by the old batchExternalTable=true. */
         public int batchLoadThreshold = 1000;
-        boolean batchThresholdGiven;
+        boolean batchThresholdGiven, batchOffGiven;
         /** #257: TCP keepalive on the session socket (default on), and its
          *  idle time and probe interval in seconds, and its probe count. */
         public boolean tcpKeepAlive = true;
@@ -331,7 +331,7 @@ public class SmartWireDriver implements Driver {
         new Prop("remoteSourceRewrite", "true", BOOL, "true rewrites REMOTESOURCE 'jdbc' or 'dotnet' to 'odbc'."),
         new Prop("batchLoad", "true", BOOL, "false turns off the automatic external-table load of a large INSERT ... VALUES batch."),
         new Prop("batchLoadThreshold", "1000", null, "A batch of at least this many rows loads through one external table (1..2147483647)."),
-        new Prop("batchExternalTable", "false", BOOL, "Old name. true loads every batch of 1 row or more (unless batchLoadThreshold is given); false turns the fast path off."),
+        new Prop("batchExternalTable", "false", BOOL, "Deprecated: use batchLoad and batchLoadThreshold. true loads every batch of 1 row or more (unless batchLoadThreshold is given); false turns the fast path off."),
         new Prop("tcpKeepAlive", "true", BOOL, "TCP keepalive on the session socket."),
         new Prop("tcpKeepAliveIdle", "60", null, "Seconds of silence before the first keepalive probe (1..32767)."),
         new Prop("tcpKeepAliveInterval", "15", null, "Seconds between keepalive probes (1..32767)."),
@@ -516,8 +516,8 @@ public class SmartWireDriver implements Driver {
                 else throw new IllegalArgumentException("remoteSourceRewrite must be true or false (the given value is not shown)");
                 break;
             case "batchLoad":
-                if ("true".equalsIgnoreCase(v)) p.batchExternalTable = true;
-                else if ("false".equalsIgnoreCase(v)) p.batchExternalTable = false;
+                if ("true".equalsIgnoreCase(v)) p.batchExternalTable = !p.batchOffGiven;
+                else if ("false".equalsIgnoreCase(v)) { p.batchExternalTable = false; p.batchOffGiven = true; }
                 else throw new IllegalArgumentException("batchLoad must be true or false (the given value is not shown)");
                 break;
             case "batchLoadThreshold":
@@ -528,9 +528,9 @@ public class SmartWireDriver implements Driver {
             // unless the caller also gave batchLoadThreshold.
             case "batchExternalTable":
                 if ("true".equalsIgnoreCase(v)) {
-                    p.batchExternalTable = true;
+                    p.batchExternalTable = !p.batchOffGiven;   // false wins, in any key order
                     if (!p.batchThresholdGiven) p.batchLoadThreshold = 1;
-                } else if ("false".equalsIgnoreCase(v)) p.batchExternalTable = false;
+                } else if ("false".equalsIgnoreCase(v)) { p.batchExternalTable = false; p.batchOffGiven = true; }
                 else throw new IllegalArgumentException("batchExternalTable must be true or false (the given value is not shown)");
                 break;
             // #257: keepalive values, checked here so a bad value costs no socket.
