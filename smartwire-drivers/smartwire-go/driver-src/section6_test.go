@@ -142,16 +142,19 @@ func TestTransactionRefusesNilArguments(t *testing.T) {
 	}
 }
 
-// A COMMIT as SQL text inside fn ends the transaction; the commit at the
-// end is an error, not a second commit.
+// A COMMIT as SQL text inside fn is refused before the send (port rule
+// 10); the block then rolls back, and no COMMIT reaches the server.
 func TestTransactionCommitSQLInsideFnIsAnError(t *testing.T) {
-	db, _ := scriptedDB(t, wireTagReady("BEGIN"), wireTagReady("COMMIT"))
+	db, fc := scriptedDB(t, wireTagReady("BEGIN"), wireTagReady("ROLLBACK"))
 	err := Transaction(context.Background(), db, nil, func(tx *sql.Tx) error {
 		_, err := tx.Exec("COMMIT")
 		return err
 	})
-	if err == nil {
-		t.Fatal("no error: the transaction ended inside fn and the end read as a commit")
+	if !errors.Is(err, ErrTransactionControl) {
+		t.Fatalf("error %v, want ErrTransactionControl", err)
+	}
+	if w := sent(fc); strings.Contains(w, "COMMIT") {
+		t.Fatalf("sent %q", w)
 	}
 }
 

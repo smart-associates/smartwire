@@ -250,6 +250,11 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	if cn.respOpen && cn.openRows != nil && cn.openRows.gen == cn.respGen {
 		return "", nil, errConnBusy
 	}
+	if cn.txBlock {
+		if w := txControlIn(query); w != "" {
+			return "", nil, fmt.Errorf("%w (the statement starts with %s)", ErrTransactionControl, w)
+		}
+	}
 	cn.openRows = nil
 	// The notices belong to this call, also when the driver refuses it
 	// before the send.

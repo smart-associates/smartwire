@@ -522,6 +522,11 @@ type conn struct {
 	loadVersion []int
 	identCase   string
 
+	// txBlock is true while fn of Transaction runs on this connection:
+	// then startStatement refuses COMMIT, END, ROLLBACK and ABORT in the
+	// SQL text (port rule 10), before anything is sent.
+	txBlock bool
+
 	// #292: the local reason of a failed load, the guard of the wait for the
 	// server's answer, and an 'x' abort seen in the open response.
 	extLoadErr string

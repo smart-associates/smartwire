@@ -341,7 +341,10 @@ it does not give is here. `smartwire.Transaction(ctx, db, nil, fn)` runs
 back when `fn` returns an error or panics, and it gives the error of `fn`
 back as it is. NPS has no savepoints, so a transaction cannot nest: `fn`
 gets only the `*sql.Tx`, and a `*sql.Conn` that is already in a
-transaction gives `ErrTransactionOpen` before anything is sent. When a
+transaction gives `ErrTransactionOpen` before anything is sent. Only the
+end of `fn` commits or rolls back: a statement of `fn` with `COMMIT`,
+`END`, `ROLLBACK` or `ABORT` in its SQL text gives
+`smartwire.ErrTransactionControl`, and the driver sends nothing. When a
 statement of `fn` failed and `fn` went on, NPS has rolled the transaction
 back: the commit at the end is an error
 (`errors.Is(err, smartwire.ErrInFailedTransaction)`), never a success.

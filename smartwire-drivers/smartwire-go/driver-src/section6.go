@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 )
 
 // Small API items of the catalog and load extension (CATALOG-AND-LOAD.md
@@ -76,17 +78,41 @@ var ErrTransactionOpen = errors.New("smartwire: a transaction is already open on
 //
 // fn gets only the *sql.Tx, so a nested Transaction is not possible. With
 // a *sql.Conn that is already in a transaction, Transaction returns
-// ErrTransactionOpen and sends nothing. A COMMIT or ROLLBACK that fn
-// sends as SQL text ends the transaction before the commit at the end: the
-// commit then returns an error, because there is no transaction to commit.
+// ErrTransactionOpen and sends nothing. Only the end of fn commits or
+// rolls back: a statement of fn whose SQL text holds COMMIT, END,
+// ROLLBACK or ABORT as a statement gives ErrTransactionControl, and the
+// driver sends nothing.
 //
 // db is a *sql.DB (a pooled connection runs the transaction) or a
-// *sql.Conn. opts may be nil.
+// *sql.Conn. opts may be nil. With another TxBeginner the driver cannot
+// see the connection, and the COMMIT and ROLLBACK check does not apply.
 func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn func(tx *sql.Tx) error) (err error) {
 	if db == nil || fn == nil {
 		return errors.New("smartwire: Transaction needs a database and a function")
 	}
-	if c, ok := db.(*sql.Conn); ok {
+	if pool, ok := db.(*sql.DB); ok {
+		// Take one connection of the pool, so that the block can mark it.
+		c, cerr := pool.Conn(ctx)
+		if cerr != nil {
+			return cerr
+		}
+		defer c.Close()
+		db = c
+	}
+	c, _ := db.(*sql.Conn)
+	// mark sets or clears the block mark of the driver connection.
+	mark := func(on bool) error {
+		if c == nil {
+			return nil
+		}
+		return c.Raw(func(dc any) error {
+			if cn, ok := dc.(*conn); ok {
+				cn.txBlock = on
+			}
+			return nil
+		})
+	}
+	if c != nil {
 		busy := false
 		if rerr := c.Raw(func(dc any) error {
 			if cn, ok := dc.(*conn); ok && cn.isInTransaction() {
@@ -104,7 +130,22 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 	if err != nil {
 		return err
 	}
+	// Port rule 10: inside the block only its end commits or rolls back.
+	// A COMMIT in the SQL text of fn would end the transaction in the
+	// middle, and the rest of fn would run in autocommit. The mark makes
+	// the driver refuse such a statement before it sends anything. The
+	// driver's own COMMIT and ROLLBACK below run after the mark is off.
+	if merr := mark(true); merr != nil {
+		_ = tx.Rollback()
+		return merr
+	}
+	unmark := func() {
+		if merr := mark(false); merr != nil {
+			elog.Fatalf(chopPath(funName()), "clearing the transaction block mark failed: %v", merr)
+		}
+	}
 	rollback := func(why string) {
+		unmark()
 		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 			elog.Fatalf(chopPath(funName()), "ROLLBACK after %s failed: %v", why, rerr)
 		}
@@ -122,5 +163,81 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 		return ferr
 	}
 	done = true
+	unmark()
 	return tx.Commit()
+}
+
+// ErrTransactionControl is the error of a statement inside Transaction
+// whose SQL text holds COMMIT, END, ROLLBACK or ABORT as a statement. The
+// driver sends nothing; return from fn to commit, or return an error to
+// roll back.
+var ErrTransactionControl = errors.New("smartwire: COMMIT, END, ROLLBACK or ABORT in the SQL text inside Transaction; the end of the function commits or rolls back")
+
+// txControlWords are the first words of a statement that ends a
+// transaction on NPS: COMMIT and END commit, ROLLBACK and ABORT roll back.
+var txControlWords = map[string]bool{"COMMIT": true, "END": true, "ROLLBACK": true, "ABORT": true}
+
+var txControlWordRe = regexp.MustCompile(`(?i)\b(COMMIT|END|ROLLBACK|ABORT)\b`)
+
+// txControlIn returns the first statement keyword of q that ends a
+// transaction, or "". Statements split at the ';' outside literals,
+// quoted identifiers and comments (scanSQLOutside, so a '--' comment ends
+// at CR or LF as on NPS). A ';' between BEGIN_PROC and END_PROC is part of
+// a procedure body and does not split: "END;" in NZPLSQL is no COMMIT.
+// When the text cannot be split (an unterminated literal), any of the
+// four words counts, so the check can only refuse too much, never miss.
+func txControlIn(q string) string {
+	isWord := func(b byte) bool {
+		return b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+	}
+	// The BEGIN_PROC and END_PROC words outside literals and comments.
+	type procMark struct {
+		at    int
+		begin bool
+	}
+	var marks []procMark
+	if err := scanSQLOutside(q, '_', func(i int) error {
+		s, e := i, i
+		for s > 0 && isWord(q[s-1]) {
+			s--
+		}
+		for e < len(q) && isWord(q[e]) {
+			e++
+		}
+		switch strings.ToUpper(q[s:e]) {
+		case "BEGIN_PROC":
+			marks = append(marks, procMark{s, true})
+		case "END_PROC":
+			marks = append(marks, procMark{s, false})
+		}
+		return nil
+	}); err != nil {
+		if m := txControlWordRe.FindString(q); m != "" {
+			return strings.ToUpper(m)
+		}
+		return ""
+	}
+	inProc := func(i int) bool {
+		open := false
+		for _, m := range marks {
+			if m.at > i {
+				break
+			}
+			open = m.begin
+		}
+		return open
+	}
+	starts := []int{0}
+	_ = scanSQLOutside(q, ';', func(i int) error {
+		if !inProc(i) {
+			starts = append(starts, i+1)
+		}
+		return nil
+	})
+	for _, st := range starts {
+		if w := firstKeyword(q[st:]); txControlWords[w] {
+			return w
+		}
+	}
+	return ""
 }

@@ -422,10 +422,20 @@ func TestLiveBulkLoadB2(t *testing.T) {
 			check("a time of day into DATE is refused on the client", errors.Is(err, ErrLoadValue), err)
 
 			// 11. The rules of the rust review: a plain dotted name is
-			// refused before any statement.
+			// refused before any statement; Transaction refuses COMMIT.
 			_, err = LoadRows(ctx, c, strings.ToLower(schema)+".icx_go_b2_dot", [][]any{{1}}, &LoadOptions{Columns: []LoadColumn{{Name: "A"}}})
 			check("a plain dotted name is refused, no table", errors.Is(err, ErrLoadArgument) && !exists("ICX_GO_B2_DOT") &&
 				!exists(strings.ToUpper(schema)+".ICX_GO_B2_DOT"), err)
+			err = Transaction(ctx, c, nil, func(tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO ICX_GO_B2_RB4 VALUES (5)"); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, "COMMIT")
+				return err
+			})
+			back = liveB2Rows(t, ctx, c, "SELECT I FROM ICX_GO_B2_RB4 ORDER BY I")
+			check("Transaction refuses COMMIT inside, the block rolls back", errors.Is(err, ErrTransactionControl) &&
+				reflect.DeepEqual(back, [][]string{{"1"}}), fmt.Sprint(err, back))
 
 			// 9. JSON, JSONB and JSONPATH take UTF-8 (NPS 11 only).
 			if nps11 {
