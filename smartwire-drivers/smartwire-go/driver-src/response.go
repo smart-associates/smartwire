@@ -255,6 +255,9 @@ func (cn *conn) startStatement(query string) (send string, after error, err erro
 	// before the send.
 	cn.notices = nil
 	cn.noticeBytes = 0
+	// The command tag belongs to this call too: a first statement that
+	// fails leaves no tag (CommandTagReader).
+	cn.lastTag = ""
 	if cn.respOpen {
 		// Only a response that no rows own can be open here (an internal
 		// statement that stopped early). Its error is lost to the caller,
@@ -491,6 +494,7 @@ func (cn *conn) nextRespMsg1() (typ byte, body readBuf, tag string, err error) {
 				}
 			}
 			cn.applyCommandTag(tag)
+			cn.lastTag = tag
 			return typ, nil, tag, nil
 		case 'Z':
 			cn.recvBody()

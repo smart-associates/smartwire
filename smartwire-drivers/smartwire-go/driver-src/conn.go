@@ -639,6 +639,7 @@ type conn struct {
 	// openRows: the rows that own the open response (GH #152 review).
 	openRows      *rows
 	notices       []string
+	lastTag       string // the command tag of the last statement that completed (CommandTagReader)
 	noticeBytes   int
 	noticeHandler func(string)
 	// unloadFile is the client-side file of a running unload ('u' to 'U').
@@ -869,8 +870,38 @@ func (c *Connector) open(ctx context.Context) (cn *conn, err error) {
 	if err = cn.startSession(settings); err != nil {
 		return nil, err
 	}
+	if c.onConnect != nil {
+		if err = cn.runOnConnect(ctx, c.onConnect); err != nil {
+			return nil, err
+		}
+	}
 
 	return cn, nil
+}
+
+// runOnConnect calls the function of Connector.SetOnConnect. A failure, a
+// panic or a transaction that the function leaves open closes the
+// connection: it must not reach the pool in a state that the caller did
+// not ask for.
+func (cn *conn) runOnConnect(ctx context.Context, fn func(ctx context.Context, c driver.Conn) error) (err error) {
+	done := false
+	defer func() {
+		if !done || err != nil {
+			// A panic (done is false) goes on after the close.
+			if cerr := cn.Close(); cerr != nil {
+				elog.Fatalf(chopPath(funName()), "close after a failed OnConnect function: %v", cerr)
+			}
+		}
+	}()
+	err = fn(ctx, cn)
+	done = true
+	if err != nil {
+		return err
+	}
+	if cn.isInTransaction() {
+		return errors.New("smartwire: the OnConnect function left a transaction open: the connection is closed")
+	}
+	return nil
 }
 
 func dial(ctx context.Context, d Dialer, o values) (net.Conn, error) {
