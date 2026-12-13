@@ -2371,6 +2371,15 @@ sub _drain_until {
         while (1) {
             $self->_fill_until(1, $deadline) or return 0;
             my $t = substr($self->{rbuf}, $self->{rpos}, 1);
+            # DRAIN TYPES (review of PR #1120): a load can send the parser
+            # abort 'x', a log file 'e' and a file request 'l', and these are
+            # not framed like the standard messages. A drain that stopped at
+            # them closed the socket in the middle of the answer (#188) after
+            # a timeout or a die from an alarm handler. Read them as _step
+            # does, to a null sink, and read on to 'Z'.
+            if ($t eq 'x') { $self->_fill_until(9, $deadline) or return 0; $self->_take(9); next }
+            if ($t eq 'e') { $self->_drain_log_frame($deadline) or return 0; next }
+            if ($t eq 'l') { $self->_drain_load_request($deadline) or return 0; next }
             return 0 if index(STANDARD_TYPES, $t) < 0;
             $self->_fill_until(9, $deadline) or return 0;
             my $len = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
@@ -2421,6 +2430,77 @@ sub _drain_until {
     };
     $s->blocking($was_blocking) if $self->{s};
     return $ok;
+}
+
+# The drain reads a log file frame 'e' to nowhere: type, marker, int32
+# length and directory, name to NUL, int32 type, then chunks (int32 length
+# and data) to a length 0. It takes each part as it comes. 1 at the end of
+# the frame, 0 at the deadline, at EOF or at a framing that is not valid.
+sub _drain_log_frame {
+    my ($self, $deadline) = @_;
+    $self->_fill_until(9, $deadline) or return 0;
+    my $dlen = unpack('l>', substr($self->{rbuf}, $self->{rpos} + 5, 4));
+    return 0 if $dlen < 0 || $dlen > MAX_EXT_NAME();
+    $self->_take(9);
+    $self->_fill_until($dlen, $deadline) or return 0;
+    $self->_take($dlen);
+    $self->_drain_cname($deadline) or return 0;
+    $self->_fill_until(4, $deadline) or return 0;
+    $self->_take(4);
+    while (1) {
+        $self->_fill_until(4, $deadline) or return 0;
+        my $n = unpack('l>', $self->_take(4));
+        return 1 if $n == 0;
+        return 0 if $n < 0 || $n > MAX_MESSAGE;
+        $self->_fill_until($n, $deadline) or return 0;
+        $self->_take($n);
+    }
+}
+
+# A NUL-terminated name in the drain, up to MAX_EXT_NAME bytes.
+sub _drain_cname {
+    my ($self, $deadline) = @_;
+    while (1) {
+        my $at = index($self->{rbuf}, "\0", $self->{rpos});
+        if ($at >= 0) { $self->_take($at - $self->{rpos} + 1); return 1 }
+        my $have = length($self->{rbuf}) - $self->{rpos};
+        return 0 if $have > MAX_EXT_NAME();
+        $self->_fill_until($have + 1, $deadline) or return 0;
+    }
+}
+
+# A file request 'l' that reaches the drain: the statement is given up, so
+# the driver answers with its version and then the EXTAB_ERROR frame (#292).
+# The server then ends the load with 'x', 'e', 'E' and 'Z', which the drain
+# reads.
+sub _drain_load_request {
+    my ($self, $deadline) = @_;
+    $self->_fill_until(9, $deadline) or return 0;
+    $self->_take(9);                                  # type, marker, pad
+    $self->_drain_cname($deadline) or return 0;
+    $self->_fill_until(4, $deadline) or return 0;
+    $self->_take(4);                                  # host version
+    $self->_drain_write(pack('N', 1), $deadline) or return 0;
+    $self->_fill_until(8, $deadline) or return 0;
+    $self->_take(8);                                  # format and block size
+    return $self->_drain_write(EXTAB_ERROR_FRAME, $deadline);
+}
+
+# Write all bytes on the non-blocking socket of the drain before $deadline.
+sub _drain_write {
+    my ($self, $bytes, $deadline) = @_;
+    my $s = $self->{s};
+    local $SIG{PIPE} = 'IGNORE';
+    my $sel = IO::Select->new($s);
+    while (length $bytes) {
+        my $left = $deadline - Time::HiRes::time();
+        return 0 if $left <= 0;
+        next unless $sel->can_write($left);
+        my $n = syswrite($s, $bytes);
+        if (!defined $n) { next if $!{EAGAIN} || $!{EWOULDBLOCK} || $!{EINTR}; return 0 }
+        substr($bytes, 0, $n, '');
+    }
+    return 1;
 }
 
 sub _fill_until {
