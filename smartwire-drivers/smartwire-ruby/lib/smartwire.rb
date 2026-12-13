@@ -484,13 +484,61 @@ module SmartWire
   # (#488) True when a statement of sql is SET [SESSION | LOCAL] DATESTYLE.
   # When the split is not sure, any such text counts: the check can only
   # refuse too much, never too little.
+  DATESTYLE_FALLBACK = /\bSET\s+(?:(?:SESSION|LOCAL)\s+)?(?:DATESTYLE\b|"DATESTYLE")/i.freeze
+
   def self.sets_datestyle?(sql)
     words = statement_words(sql)
-    return sql.to_s.b.match?(/\bSET\s+(?:(?:SESSION|LOCAL)\s+)?(?:DATESTYLE\b|"DATESTYLE")/i) if words.nil?
+    if words.nil?
+      # (B2, DATESTYLE GUARD WITH COMMENTS) In the unsure fallback a comment
+      # is a blank too: SET/**/DATESTYLE and SET --x<LF>"DATESTYLE" count.
+      # The driver checks the text as it is AND with the comments blanked,
+      # so a '--' inside a literal cannot hide a real SET: the check can
+      # only refuse more.
+      text = sql.to_s.b
+      return true if text.match?(DATESTYLE_FALLBACK)
+
+      return blank_comments(text).match?(DATESTYLE_FALLBACK)
+    end
 
     words.any? do |w|
       w[0] == 'SET' && (w[1] == 'DATESTYLE' || (%w[SESSION LOCAL].include?(w[1]) && w[2] == 'DATESTYLE'))
     end
+  end
+
+  # (B2) The text with every comment replaced by one blank: /* */ nests on
+  # NPS, and a -- comment ends at the first CR or LF. Only for the unsure
+  # fallback of sets_datestyle?: it ignores literals on purpose.
+  def self.blank_comments(text)
+    out = +''
+    i = 0
+    n = text.bytesize
+    while i < n
+      if text.byteslice(i, 2) == '--'
+        j = text.index(LINE_END_B, i) || n
+        out << ' '
+        i = j
+      elsif text.byteslice(i, 2) == '/*'
+        depth = 0
+        while i < n
+          two = text.byteslice(i, 2)
+          if two == '/*'
+            depth += 1
+            i += 2
+          elsif two == '*/'
+            depth -= 1
+            i += 2
+            break if depth.zero?
+          else
+            i += 1
+          end
+        end
+        out << ' '
+      else
+        out << text.byteslice(i, 1)
+        i += 1
+      end
+    end
+    out
   end
 
   # (#1026 S-C) The first keywords of the statements that cannot change the

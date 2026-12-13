@@ -111,6 +111,20 @@ check(SmartWire.sets_datestyle?(%q(SET SESSION "DateStyle" TO ISO)), 'sets_dates
 check(SmartWire.sets_datestyle?(%Q(SELECT 1 --x#{CR}; SET "datestyle" TO 'SQL')), 'sets_datestyle?: a quoted SET after CR is refused')
 check(SmartWire.sets_datestyle?(%q(SET "datestyle" TO 'SQL)), 'sets_datestyle?: the unsure fallback reads a quoted name too')
 check(!SmartWire.sets_datestyle?(%q(SET "DATE""STYLE" TO 'SQL')), 'sets_datestyle?: another quoted name is no DATESTYLE')
+# DATESTYLE GUARD WITH COMMENTS (node #1114 / dotnet #1122 round 2): a
+# comment is a blank, in the sure split and in the unsure fallback.
+check(SmartWire.sets_datestyle?('SET/**/DATESTYLE TO ISO'), 'sets_datestyle?: SET/**/DATESTYLE is refused')
+check(SmartWire.sets_datestyle?(%Q(SET --x\n"DATESTYLE" TO ISO)), 'sets_datestyle?: SET --x LF "DATESTYLE" is refused')
+check(SmartWire.sets_datestyle?(%Q(SET --x\r"datestyle" TO ISO)), 'sets_datestyle?: SET --x CR "datestyle" is refused')
+check(SmartWire.sets_datestyle?('SET /* a /* b */ c */ SESSION/**/DATESTYLE TO ISO'), 'sets_datestyle?: nested comments between the words')
+check(SmartWire.sets_datestyle?(%q(SET/**/DATESTYLE TO 'SQL)), 'sets_datestyle?: the unsure fallback: SET/**/DATESTYLE')
+check(SmartWire.sets_datestyle?(%Q(SET --x\n"datestyle" TO 'SQL)), 'sets_datestyle?: the unsure fallback: SET --x LF "datestyle"')
+check(SmartWire.sets_datestyle?(%q(SET /* a /* b */ c */ DATESTYLE TO 'SQL)), 'sets_datestyle?: the unsure fallback: nested comments')
+check(SmartWire.sets_datestyle?(%q(SET/* -- */DATESTYLE TO 'SQL)), 'sets_datestyle?: the unsure fallback: a -- inside a block comment')
+check(SmartWire.blank_comments("a/* -- */b--c\rd/* /* */ */e".b) == "a b \rd e", 'blank_comments: one blank per comment, left to right, nested')
+check(!SmartWire.sets_datestyle?(%q(SET/**/DATESTYLEX TO 'SQL)), 'sets_datestyle?: the unsure fallback: another name is no DATESTYLE')
+e = raises(SmartWire::Error, 'SET DATESTYLE is refused') { client.query('SET/**/DATESTYLE TO ISO') }
+check(e, 'Client#query refuses SET/**/DATESTYLE before any send')
 check(!SmartWire.sets_datestyle?(%q(SELECT "datestyle" FROM t)), 'sets_datestyle?: a quoted column is no SET')
 check(SmartWire.statement_heads(%q("x" ; SELECT 1)) == ['', 'SELECT'], 'statement_heads: a quoted first word stays the empty head')
 e = raises(SmartWire::Error, 'SET DATESTYLE is refused') { client.query(%q(SET "datestyle" TO 'SQL')) }

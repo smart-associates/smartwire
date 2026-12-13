@@ -339,6 +339,13 @@ ensure
   SmartWire::Load::DOCS[SmartWire::Load::FILE] = orig
 end
 check(fake.tables["#{S}.ICX_RB_B2_RULE"][:cols] == [['T', 'VARCHAR(3)']], '10: an inserted type rule row changes the CREATE TABLE')
+# TYPE-RULE MESSAGE: "no type rule fits" names the limits, never a value of
+# the column (min_value and max_value are field values).
+big = 10**39 + 4_242 # 40 digits
+e = raised(SmartWire::LoadRulesError, 'no type rule') { c.load_rows('icx_rb_b2_big', [[big]], columns: ['n']) }
+check(e && !e.message.include?(big.to_s[0, 12]) && !e.message.include?('4242') && !e.message.include?('min_value') &&
+      !e.message.include?('max_value') && e.message.include?('precision=40'),
+      "10: a 40-digit integer: the error names precision, not the value (#{e&.message})")
 # RULE KEYS: a value that the reader does not know is an error, never a default.
 [['csv_rules', 'encoding', 'latin1', 'encoding'], ['csv_rules', 'quoted_empty', 'zero', 'quoted_empty'],
  ['csv_rules', 'record_ends', ["\n"], 'record_ends'], ['csv_rules', 'new_key', 1, 'new_key'],
@@ -353,6 +360,45 @@ check(raised(SmartWire::LoadRulesError, 'ebcdic') { SmartWire::Load.check_docume
 d = JSON.parse(File.read(SmartWire::Load::FILE))
 d['text_rules'][0]['kind'] = 'bytes'
 check(raised(SmartWire::LoadRulesError, 'bytes') { SmartWire::Load.check_document(d, 'test') }, '10: a text rule of an unknown kind is refused')
+# RULE KEYS AND is_active: the strict check applies to active rows. A row
+# that is switched off may name a value that the driver does not implement
+# yet (team rule: keep unused rows, switched off).
+[['text_rules', { 'rule_order' => 99, 'is_active' => false, 'kind' => 'bytes', 'pattern' => '^x$' }, 'bytes'],
+ ['type_rules', { 'rule_order' => 99, 'is_active' => false, 'kind' => 'interval', 'template' => 'INTERVAL', 'limits' => [] }, 'interval'],
+ ['kind_merge', { 'rule_order' => 99, 'is_active' => false, 'kinds' => %w[integer uuid], 'result' => 'uuid' }, 'uuid'],
+ ['column_encodings', { 'rule_order' => 99, 'is_active' => false, 'format_type_pattern' => '^X', 'encoding' => 'ebcdic' }, 'ebcdic'],
+ ['float_text_rules', { 'rule_order' => 99, 'is_active' => false, 'format_type_pattern' => '^X', 'form' => 'hex' }, 'hex']].each do |sec, row, part|
+  d = JSON.parse(File.read(SmartWire::Load::FILE))
+  d[sec] << row
+  ok = begin
+    SmartWire::Load.check_document(d, 'test')
+  rescue SmartWire::LoadRulesError => e
+    warn "  (got #{e.message})"
+    nil
+  end
+  check(ok, "10: an inactive #{sec} row with #{part.inspect} is accepted")
+  d = JSON.parse(File.read(SmartWire::Load::FILE))
+  d[sec] << row.merge('is_active' => true)
+  check(raised(SmartWire::LoadRulesError, part) { SmartWire::Load.check_document(d, 'test') }, "10: the same #{sec} row, active, is refused")
+end
+# csv_rules.strip_bom is honoured for both values: false keeps the BOM in
+# the first header name.
+Dir.mktmpdir('rb_b2_bom_') do |dir|
+  bom = File.join(dir, 'bom.csv')
+  File.binwrite(bom, "\xEF\xBB\xBF\"a\"\n1\n")
+  d = JSON.parse(File.read(SmartWire::Load::FILE))
+  d['csv_rules']['strip_bom'] = false
+  SmartWire::Load::DOCS[SmartWire::Load::FILE] = SmartWire::Load.check_document(d, 'test')
+  begin
+    e = raised(SmartWire::LoadArgumentError) { c.load_csv('icx_rb_b2_bom', bom) }
+  ensure
+    SmartWire::Load::DOCS[SmartWire::Load::FILE] = orig
+  end
+  check(e && e.message.include?('"'), "10: strip_bom false: the BOM stays, so the first header field is BOM + \"a\", a plain name with a quote (#{e&.message})")
+  r = c.load_csv('icx_rb_b2_bom', bom)
+  check(r.inserted == 1 && fake.tables["#{S}.ICX_RB_B2_BOM"][:cols] == [%w[A BIGINT]],
+        "10: strip_bom true: the BOM goes, and the CSV-quoted header a loads A (#{r.inserted} #{fake.tables["#{S}.ICX_RB_B2_BOM"][:cols].inspect})")
+end
 check(File.binread(SmartWire::Load::FILE) == File.binread(File.expand_path('../../bulk-load.json', __dir__)),
       '10: lib/smartwire/bulk-load.json is a byte-equal copy of smartwire-drivers/bulk-load.json')
 c.close

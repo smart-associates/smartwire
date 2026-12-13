@@ -202,6 +202,7 @@ fake.close
 puts 'ok 6 a failed delete is a WARNING'
 
 # ---- 7 a timeout mid-INSERT: the drain, then the cleanup --------------------------
+within(30, '7 a timeout mid-INSERT') do
 fake = FakeLoad.new
 seen_dir = nil
 fake.insert_hook = lambda do |sql, sock, f|
@@ -221,9 +222,11 @@ c.query_timeout = 0
 check(c.query('select 7').rows == [['7']] && !fake.nps.main_eof, '7: the connection works; the socket never closed')
 c.close
 fake.close
+end
 puts 'ok 7 CANCEL CLEANUP after a timeout'
 
 # ---- 8 Client#cancel mid-INSERT ------------------------------------------------------
+within(30, '8 Client#cancel mid-INSERT') do
 fake = FakeLoad.new
 log_seen = nil
 fake.insert_hook = lambda do |sql, sock, f|
@@ -243,6 +246,7 @@ check(e && e.sqlstate == '57014' && log_seen == true, "8: the cancel error, the 
 check(work_dirs.empty? && !c.closed? && c.query('select 7').rows == [['7']], '8: no work directory is left, the connection works')
 c.close
 fake.close
+end
 puts 'ok 8 CANCEL CLEANUP after Client#cancel'
 
 # ---- 9 log privacy ---------------------------------------------------------------------

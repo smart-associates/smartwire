@@ -167,24 +167,29 @@ module SmartWire
         raise LoadRulesError, "#{path}: '#{name}' must be an object" unless doc[name].is_a?(Hash)
       end
       kinds = KINDS
-      doc['text_rules'].each do |r|
+      # (B2, RULE KEYS AND is_active) The strict value check applies to the
+      # active rows. A row with is_active false may name a value that this
+      # driver does not implement yet: the team keeps unused rows, switched
+      # off. active() never reads such a row.
+      on = ->(rows) { rows.select { |r| r.is_a?(Hash) && r['is_active'] == true } }
+      on.call(doc['text_rules']).each do |r|
         raise LoadRulesError, "#{path}: text_rules: the kind #{r['kind'].inspect} cannot come from CSV text" unless TEXT_CHECKS.key?(r['kind'])
       end
-      doc['type_rules'].each do |r|
+      on.call(doc['type_rules']).each do |r|
         raise LoadRulesError, "#{path}: type_rules: unknown kind #{r['kind'].inspect}" unless kinds.include?(r['kind'])
       end
-      doc['kind_merge'].each do |r|
+      on.call(doc['kind_merge']).each do |r|
         unless r['kinds'].is_a?(Array) && (r['kinds'] + [r['result']]).all? { |k| kinds.include?(k) }
           raise LoadRulesError, "#{path}: kind_merge: unknown kind in #{r.inspect}"
         end
       end
       raise LoadRulesError, "#{path}: null_kind #{doc['null_kind'].inspect} is not a kind" unless kinds.include?(doc['null_kind'])
-      doc['column_encodings'].each do |r|
+      on.call(doc['column_encodings']).each do |r|
         unless ENCODINGS.key?(r['encoding'])
           raise LoadRulesError, "#{path}: column_encodings: this driver does not know the encoding #{r['encoding'].inspect}"
         end
       end
-      doc['float_text_rules'].each do |r|
+      on.call(doc['float_text_rules']).each do |r|
         raise LoadRulesError, "#{path}: float_text_rules: unknown form #{r['form'].inspect}" unless FLOAT_FORMS.include?(r['form'])
       end
       check_csv_rules(doc['csv_rules'], path, kinds)
@@ -548,6 +553,8 @@ module SmartWire
       kind
     end
 
+    VALUE_STATS = %w[min_value max_value].freeze
+
     def type_for(doc, version, col, kind, label)
       stats = col.stats
       active(doc['type_rules'], version).each do |row|
@@ -559,8 +566,12 @@ module SmartWire
         end
         return row['template'].gsub(PLACEHOLDER_RE) { stats.fetch(Regexp.last_match(1)).to_s } if ok
       end
+      # (B2, TYPE-RULE MESSAGE) The text names the limits only: min_value
+      # and max_value are values of the column, and a message never holds a
+      # row value (LOG PRIVACY).
+      shown = stats.reject { |k, _| VALUE_STATS.include?(k) }
       raise LoadRulesError, "#{label}: no type rule of bulk-load.json fits the #{kind} values of column #{col.name} " \
-                            "(#{stats.sort.map { |k, v| "#{k}=#{v}" }.join(', ')}); give its type in columns:"
+                            "(#{shown.sort.map { |k, v| "#{k}=#{v}" }.join(', ')}); give its type in columns:"
     end
 
     # ---- the writer -------------------------------------------------------------

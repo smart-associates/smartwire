@@ -100,6 +100,7 @@ puts 'ok 2 an x with no E never reads as success'
 # 3b: the server asks for the load file after the cancel ('l'): the driver
 #     answers with the 12-byte EXTAB_SOCK_ERROR frame, then reads 'x', 'e',
 #     'E' and 'Z'.
+within(30, '3 a timeout during a load') do
 frames = []
 fake = FakeNps.new do |sql, sock, f|
   next if simple(sql, sock)
@@ -135,6 +136,7 @@ check(k == :ok && r.rows == [['7']], "3b: the next statement runs, got #{k} #{r.
 check(!fake.main_eof, '3: the driver never closed the socket')
 c.close
 fake.close
+end
 puts 'ok 3 a timeout during a load: the drain reads the external-table frames to Z'
 
 # ---- 4 a log that cannot be written: null device, WARNING, read to the end -----
@@ -169,6 +171,7 @@ check(cl.instance_variable_get(:@ext_refused).nil?, '4: no refusal is kept')
 puts 'ok 4 a log that cannot be written goes to the null device'
 
 # ---- 5 a timeout inside Client#transaction: the driver's own ROLLBACK -----------
+within(30, '5 a timeout inside Client#transaction') do
 fake = FakeNps.new do |sql, sock, f|
   next if simple(sql, sock)
 
@@ -186,6 +189,7 @@ k, r = outcome { c.query('select 7') }
 check(k == :ok && r.rows == [['7']], "5: the connection stays usable, got #{k} #{r.inspect}")
 c.close
 fake.close
+end
 puts 'ok 5 a timeout inside transaction: ROLLBACK goes out, connection usable'
 
 # ---- 6 a verbatim prefix goes before and after the resolve ----------------------
