@@ -145,7 +145,7 @@ poll_body <- fn_body("^static int sw_poll\\(")
 stopifnot(sum(grepl("return 1;", poll_body, fixed = TRUE)) == 2L,
           sum(grepl("return -1;", poll_body, fixed = TRUE)) == 2L)
 calls <- setdiff(grep("sw_poll(", csrc, fixed = TRUE), grep("^static int sw_poll\\(", csrc))
-stopifnot(length(calls) == 5L)
+stopifnot(length(calls) == 6L)   # (perf) sw_fill() of the batched read is the sixth
 for (k in calls) {
   near <- csrc[k:(k + 3L)]
   stopifnot(any(grepl("&werr", near, fixed = TRUE)),

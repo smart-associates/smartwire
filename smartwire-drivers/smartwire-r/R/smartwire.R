@@ -1510,14 +1510,17 @@ print.smartwire_result <- function(x, ...) {
 # Only the time spent in the wait and the read counts. (PR #1105 review,
 # MEDIUM-2) The deadline holds through the read of the message too: a pause
 # in the middle of a row must reach the timeout, as a pause between rows
-# does. The message comes back for the caller to handle.
-.sw_stream_read_msg <- function(res) {
+# does. The message comes back for the caller to handle. With rows > 0 a run
+# of at most that many data rows that is received already is read and kept
+# first (see .sw_take_rows()); then the result is the message that ended the
+# run, or NULL.
+.sw_stream_read_msg <- function(res, rows = 0L) {
   con <- res$con
   con$resend_at <- NULL
   if (is.null(res$budget)) {
     con$deadline <- NULL
     .sw_wait(con)
-    return(suspendInterrupts(.sw_msg(con)))
+    return(suspendInterrupts(.sw_stream_take(res, rows)))
   }
   t0 <- Sys.time()
   con$deadline <- t0 + res$budget
@@ -1526,7 +1529,24 @@ print.smartwire_result <- function(x, ...) {
     con$deadline <- NULL
   })
   .sw_wait(con)
-  suspendInterrupts(.sw_msg(con))
+  suspendInterrupts(.sw_stream_take(res, rows))
+}
+.sw_stream_take <- function(res, rows) {
+  con <- res$con; st <- res$st
+  if (rows > 0L && !is.null(st$dbos) && !is.null(st$cols) && isTRUE(con$framing_ok)) {
+    m <- .sw_take_rows(con, min(rows, .SW_BATCH_MAX_ROWS), function(b) .sw_stream_rows(res, b))
+    if (!isFALSE(m)) return(m)
+  }
+  .sw_msg(con)
+}
+# The rows of a run, as .sw_stream_handle() handles each 'Y' message: rows
+# of a second row set are an error, and the first decode error ends the rows.
+.sw_stream_rows <- function(res, bodies) {
+  if (res$first_done) {
+    .sw_set_err(res$st, "the text returned more than one row set; use sw_query_multi()")
+    return(invisible())
+  }
+  .sw_push_dbos(res$con, res$st, bodies, stop_at_err = TRUE)
 }
 
 # (#1069) One message of a streamed answer for .sw_cancel_gate(). keep =
@@ -1547,8 +1567,10 @@ print.smartwire_result <- function(x, ...) {
     if (isTRUE(con$closed) || !identical(con$stream, res))
       .sw_stream_fail(res, "the connection was closed before the end of the stream")
     why <- tryCatch({
-      m <- .sw_stream_read_msg(res)
-      suspendInterrupts({
+      # (#816) At most the rows that this fetch asks for: a run never reads
+      # more rows than want.
+      m <- .sw_stream_read_msg(res, if (until_cols) 0L else want - length(st$rows))
+      if (!is.null(m)) suspendInterrupts({
         if (is.null(m$body))
           stop(sprintf("unexpected message '%s' in a streamed result", m$type), call. = FALSE)
         .sw_stream_handle(res, m$type, m$body)
@@ -1570,10 +1592,13 @@ print.smartwire_result <- function(x, ...) {
       .sw_stream_drain(res, cancel = FALSE)
       res$state <- "failed"; res$st$rows <- list()
       res$why <- if (!is.null(res$drain_err)) res$drain_err
-                 else if (!is.null(res$lost_why)) res$lost_why
                  else "the fetch was interrupted"
       res$why_sqlstate <- if (is.null(res$drain_err)) NULL else "08006"
-      if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
+      # A lost position (res$lost_why) is cancelled and closed already: the
+      # caller gets the interrupt that it asked for, and the next fetch
+      # gets the error (res$why).
+      if (!is.null(res$drain_err) && is.null(res$lost_why))
+        stop(.sw_error(res$drain_err, sqlstate = "08006"))
       signalCondition(structure(class = c("interrupt", "condition"),
                                 list(message = "interrupted", call = NULL)))
       invokeRestart("abort")
@@ -1671,10 +1696,19 @@ print.smartwire_result <- function(x, ...) {
   # the statement before the close.
   if (!isTRUE(con$framing_ok)) {
     st$rows <- list()
+    # (PR #1105 review) The cancel goes also for an early end here, so the
+    # warning of a cancel inside a transaction applies, as below.
+    if (isTRUE(con$in_tx))
+      .sw_warn("the cancel request inside a transaction makes the server roll it back")
     .sw_lost_position_close(con)
     res$lost_why <- paste0("the stream stopped in the middle of a message; the driver ",
-                           "cancelled the statement and closed the connection")
+                           "cancelled the statement and closed the connection",
+                           if (isTRUE(con$in_tx)) ", and the server rolls back the open transaction")
     con$broken <- res$lost_why
+    # (PR #1105 review) The connection is closed: an error for the caller
+    # (sw_clear_result(), sw_close() through con$close_err, an interrupted
+    # fetch), never a clean end.
+    res$drain_err <- res$lost_why
     con$in_tx <- FALSE; con$tx_failed <- FALSE
     if (identical(con$stream, res)) con$stream <- NULL
     return(FALSE)
@@ -1915,6 +1949,18 @@ print.smartwire_result <- function(x, ...) {
 
 # One statement's rows as the data.frame that sw_query() returns.
 .sw_frame <- function(cols, oids, rows) {
+  # (perf) The compiled code builds the columns: the same data frame as the
+  # R code below (test/decode_batch_test.R), without a character matrix of
+  # every row first.
+  if (length(cols) && length(rows) && .sw_compiled_decode()) {
+    cl <- .Call("sw_r_rows_frame", rows, length(cols), PACKAGE = "smartwire")
+    if (!is.null(cl)) {
+      df <- structure(cl, names = cols, row.names = .set_row_names(length(rows)),
+                      class = "data.frame")
+      attr(df, "oids") <- oids
+      return(df)
+    }
+  }
   df <- as.data.frame(do.call(rbind, c(rows, list(rep(NA_character_, length(cols)))))[
           seq_len(length(rows)), , drop = FALSE], stringsAsFactors = FALSE)
   names(df) <- cols
@@ -2295,15 +2341,20 @@ print.smartwire_result <- function(x, ...) {
 .sw_answer <- function(con, st) {
   repeat {
     .sw_wait(con)
-    if (.sw_answer_step(con, st) == "Z") return(invisible())
+    # A run of data rows that is already received goes in one batch; the
+    # next message that is not such a row comes back (or FALSE: none read).
+    m <- .sw_answer_rows(con, st)
+    if (is.null(m)) next
+    if (.sw_answer_step(con, st, if (isFALSE(m)) NULL else m) == "Z") return(invisible())
   }
 }
 
 # One message of the answer, the external-table channel included. Gives the
-# message type. (#1069) .sw_cancel_gate() reads with it too.
-.sw_answer_step <- function(con, st) {
+# message type. m is a message that the caller read already (see
+# .sw_take_rows()). (#1069) .sw_cancel_gate() reads with it too.
+.sw_answer_step <- function(con, st, m = NULL) {
     ch <- suspendInterrupts({
-      m <- .sw_msg(con)
+      if (is.null(m)) m <- .sw_msg(con)
       if (!is.null(m$body)) .sw_handle(con, st, m$type, m$body)
       m$type
     })
@@ -2329,6 +2380,133 @@ print.smartwire_result <- function(x, ...) {
       con$framing_ok <- TRUE
     }
     ch
+}
+
+# ---- batched rows ------------------------------------------------------------
+# A fetch reads most of its bytes as dbos data rows ('Y'). To read and decode
+# them one message at a time in R cost about 380 us a row (200,000 rows of 10
+# columns on NPS 11.2: 76 s). So the driver takes a run of 'Y' messages
+# together, and the compiled decoder (src/decode.c) decodes the run in one
+# call. The rules stay those of one message at a time:
+# - The run holds only WHOLE messages, so the driver is at a message
+#   boundary after it (con$framing_ok stays TRUE), and con$rx counts them.
+# - The compiled transport takes only the messages that are received
+#   already (sw_r_io_take() never waits); the base R socket reads the next
+#   message only while socketSelect() says that bytes are there. So the
+#   wait (.sw_wait(): con$deadline, the cancel resend, Ctrl-C) runs between
+#   two runs, and a run is at most .SW_BATCH_MAX_BYTES bytes.
+# - A message of another type ends the run; it is handled after the rows,
+#   in stream order, by the code that handles one message.
+# - The rows of a run go to st$rows in order, also when a read in the
+#   middle of the run stops (an interrupt or an error).
+# - The compiled decoder gives the values of .dbos_decode() (the reference,
+#   test/decode_batch_test.R). A row that it cannot decode exactly (an error,
+#   a malformed row) goes to .dbos_decode() through .sw_decode_guard(), so
+#   an error has the same text, column and SQLSTATE as before.
+# options(smartwire.compiled_decode = FALSE) turns the compiled decoder off.
+.SW_BATCH_MAX_BYTES <- 262144L
+.SW_BATCH_MAX_ROWS <- 8192L
+
+.sw_compiled_decode <- function()
+  isTRUE(getOption("smartwire.compiled_decode", TRUE)) &&
+    is.loaded("sw_r_dbos_rows", PACKAGE = "smartwire")
+
+# Append the rows of a run (a list of row vectors) to the rows of the statement.
+.sw_push_rows <- function(st, new) {
+  k <- length(new)
+  if (!k) return(invisible())
+  rows <- st$rows
+  st$rows <- NULL
+  n <- length(rows)
+  rows[(n + 1L):(n + k)] <- new
+  st$rows <- rows
+  invisible()
+}
+
+# Decode the bodies of a run of 'Y' messages (a list of raw vectors) and
+# keep the rows, as .sw_handle() does for each message. stop_at_err: stop at
+# the first decode error and drop the rest of the run (a streamed result
+# reads no more rows after an error; its drain drops them).
+.sw_push_dbos <- function(con, st, bodies, stop_at_err = FALSE) {
+  n <- length(bodies)
+  d <- st$dbos; ncol <- length(st$cols)
+  native <- .sw_compiled_decode()
+  i <- 1L
+  while (i <= n) {
+    if (native) {
+      # (PR #1129 review, MEDIUM-2) An internal fault of the compiled decoder
+      # (an R error from C, an allocation failure) comes before it gives any
+      # row of this call. The bytes of the run have left the read buffer, so
+      # the R decoder decodes the rest of the run from row i: no row is lost
+      # and no row is doubled. An interrupt is no error and still stops here.
+      r <- tryCatch(.Call("sw_r_dbos_rows", d, bodies, i, ncol, con$char_enc, con$json_enc,
+                          PACKAGE = "smartwire"),
+                    error = function(e) {
+                      warning("smartwire: the compiled row decoder failed (",
+                              conditionMessage(e), "); the R decoder decodes the rest of these rows",
+                              call. = FALSE)
+                      NULL
+                    })
+      if (is.null(r)) { native <- FALSE; next }
+      .sw_push_rows(st, r$rows)
+      if (is.na(r$stop)) break
+      i <- r$stop
+    }
+    row <- .sw_decode_guard(st, .dbos_decode(d, bodies[[i]], ncol, con$char_enc, st$cols,
+                                             con$json_enc))
+    if (!is.null(row)) .sw_push_row(st, row)
+    else if (stop_at_err) break
+    i <- i + 1L
+  }
+  invisible()
+}
+
+# Take a run of at most max_rows 'Y' messages and give their bodies to
+# on_rows(). The result: FALSE when no message was read (the next message is
+# no whole 'Y' message that is received already: the caller reads it with
+# .sw_msg()); NULL when rows were taken and nothing else; or the message of
+# another type that ended the run (base R socket only: it has no peek), for
+# the caller to handle after the rows.
+.sw_take_rows <- function(con, max_rows, on_rows) {
+  if (!is.null(con$nio)) {
+    b <- .Call("sw_r_io_take", con$nio, max_rows, .SW_BATCH_MAX_BYTES, PACKAGE = "smartwire")
+    if (is.null(b)) return(FALSE)
+    con$rx <- if (is.null(con$rx)) b$bytes else con$rx + b$bytes
+    on_rows(b$bodies)
+    return(NULL)
+  }
+  bodies <- vector("list", min(max_rows, 1024L)); n <- 0L; bytes <- 0
+  # The rows read before a stop in the middle of the run (an interrupt in a
+  # read, an error) are kept, as one message at a time keeps them.
+  on.exit(if (n > 0L) on_rows(bodies[seq_len(n)]))
+  # A 'Y' message goes through .sw_msg_y(), the same reads as .sw_msg() with
+  # less R work; any other first byte goes to .sw_msg(). In the drain of a
+  # cancel (con$draining) every read goes through .sw_read() (its deadline).
+  lean <- !isTRUE(con$draining)
+  s <- con$s
+  repeat {
+    m <- if (lean) {
+      .sw_base_timeout(con)
+      b <- readBin(s, "raw", 1L)
+      if (length(b) == 1L && b == as.raw(0x59)) .sw_msg_y(con, s) else .sw_msg(con, b)
+    } else .sw_msg(con)
+    if (!identical(m$type, "Y") || is.null(m$body)) return(m)
+    n <- n + 1L
+    bodies[[n]] <- m$body
+    bytes <- bytes + length(m$body)
+    if (n >= max_rows || bytes >= .SW_BATCH_MAX_BYTES ||
+        !isTRUE(socketSelect(list(con$s), timeout = 0)))
+      return(NULL)
+  }
+}
+
+# The run of rows of .sw_answer(): see .sw_take_rows(). Only between whole
+# messages of a row set with a dbos descriptor; else FALSE, and the caller
+# reads one message (which raises the protocol errors of .sw_handle()).
+.sw_answer_rows <- function(con, st) {
+  if (is.null(st$dbos) || is.null(st$cols) || !isTRUE(con$framing_ok)) return(FALSE)
+  suspendInterrupts(.sw_take_rows(con, .SW_BATCH_MAX_ROWS,
+                                  function(b) .sw_push_dbos(con, st, b)))
 }
 
 # Append a row to the rows of the statement. The list leaves the environment
@@ -2753,8 +2931,7 @@ sw_query_params <- function(con, sql, params) {
 .SW_STD_TYPES <- charToRaw("ZITDXYCENPL")
 .SW_EXT_TYPES <- charToRaw("uUlxe")       # the external-table channel
 .SW_MAX_BODY <- 1073741824                # 1 GiB: a larger length is a broken stream
-.sw_msg <- function(con) {
-  b <- .sw_rd(con, 1L)
+.sw_msg <- function(con, b = .sw_rd(con, 1L)) {
   if (length(b) == 0L) {
     # Nothing runs on the server any more, so a close is safe.
     con$busy <- FALSE; con$closed <- TRUE
@@ -2781,6 +2958,26 @@ sw_query_params <- function(con, sql, params) {
   # (#1069) The bytes read, for the 8 MiB bound of .sw_cancel_gate().
   con$rx <- if (is.null(con$rx)) 9 + len else con$rx + 9 + len
   list(type = rawToChar(b), body = body)
+}
+
+# (perf) The rest of a 'Y' message on the base R socket, after its type byte:
+# .sw_msg() without its general steps. A short read goes on in .sw_read(),
+# with its pause and end-of-file rules; con$framing_ok is FALSE until the
+# body is read whole.
+.sw_msg_y <- function(con, s) {
+  con$framing_ok <- FALSE
+  h <- readBin(s, "raw", 8L)
+  if (length(h) < 8L) h <- c(h, .sw_read(con, 8L - length(h)))
+  len <- .unpack_i32(h[5:8])
+  if (is.na(len) || len < 0 || len > .SW_MAX_BODY)
+    stop(sprintf("protocol error: message '%s' with length %s", "Y", format(len)), call. = FALSE)
+  body <- if (len == 0) raw(0) else {
+    x <- readBin(s, "raw", len)
+    if (length(x) < len) c(x, .sw_read(con, len - length(x))) else x
+  }
+  con$framing_ok <- TRUE
+  con$rx <- if (is.null(con$rx)) 9 + len else con$rx + 9 + len
+  list(type = "Y", body = body)
 }
 
 .sw_read <- function(con, n) {

@@ -17,9 +17,13 @@
  * the R code so that it refuses the feature BEFORE any network I/O. A
  * missing feature must never give an unsecured connection in silence.
  *
- * No function here blocks longer than the timeout that R gives it, and no
- * function keeps data in a user-space buffer: after the plaintext 'S' answer
- * of the server, the next byte on the socket is the first TLS byte.
+ * No function here blocks longer than the timeout that R gives it. Only
+ * sw_r_io_take() keeps data in a user-space buffer (the bytes after the last
+ * whole message that it gives back); every read and wait serves that buffer
+ * first, so the R code sees the same byte stream. The login never calls
+ * sw_r_io_take(): after the plaintext 'S' answer of the server, the next
+ * byte on the socket is the first TLS byte (sw_r_io_tls() checks that the
+ * buffer is empty).
  *
  * Interrupts (Ctrl-C). R only notes a SIGINT; R code sees it later. The
  * driver reads an answer with interrupts held back (suspendInterrupts), and
@@ -220,7 +224,16 @@ typedef struct {
     SSL *ssl;          /* not NULL when the session is TLS */
     int dead;          /* end of file or a read error was seen */
     char err[SW_ERR_MAX];   /* the text of a TLS read error, for the next read */
+    /* The read buffer of sw_r_io_take(): bytes rbuf[rpos .. rlen) are
+     * received and not yet given to R. NULL until the first take. */
+    unsigned char *rbuf;
+    int rpos, rlen;
 } sw_io;
+
+/* The size of the read buffer of sw_r_io_take(). A message that does not
+ * fit (a row holds at most 64 KiB) goes through sw_r_io_read(). */
+#define SW_RBUF_SIZE (256 * 1024)
+#define SW_HAVE_BUFFERED(io) ((io)->rbuf && (io)->rlen > (io)->rpos)
 
 static int64_t sw_now_ms(void)
 {
@@ -580,6 +593,8 @@ SEXP sw_r_io_tls(SEXP ptr, SEXP host_, SEXP port_, SEXP verify_, SEXP root_, SEX
     const char *root = Rf_isNull(root_) ? NULL : sw_str_arg(root_, "ssl_root_cert");
     int timeout = sw_int_arg(timeout_, "timeout");
     if (io->ssl) Rf_error("the session is TLS already");
+    if (SW_HAVE_BUFFERED(io))
+        Rf_error("smartwire internal: received bytes wait in the read buffer; no TLS session was started");
     if (verify_mode > TLS_VERIFY_FULL) Rf_error("smartwire internal: unknown verify mode");
 
 #ifdef _WIN32
@@ -787,7 +802,7 @@ SEXP sw_r_io_wait(SEXP ptr, SEXP timeout_)
 {
     sw_io *io = sw_io_get(ptr);
     int timeout = sw_int_arg(timeout_, "timeout");
-    if (io->dead) return Rf_ScalarLogical(1);
+    if (io->dead || SW_HAVE_BUFFERED(io)) return Rf_ScalarLogical(1);
     int64_t end = sw_now_ms() + timeout;
     /* An interrupt that came before this call: raise it now, as the wait of
      * a base R socket does. When the caller holds interrupts back, this
@@ -859,6 +874,15 @@ SEXP sw_r_io_read(SEXP ptr, SEXP n_, SEXP timeout_)
     SEXP buf = PROTECT(Rf_allocVector(RAWSXP, n));
     unsigned char *p = RAW(buf);
     int got = 0, eof = io->dead;
+    /* The bytes that sw_r_io_take() received and did not give back come
+     * first: they are the next bytes of the stream. */
+    if (SW_HAVE_BUFFERED(io)) {
+        int k = io->rlen - io->rpos;
+        if (k > n) k = n;
+        memcpy(p, io->rbuf + io->rpos, (size_t)k);
+        io->rpos += k;
+        got = k;
+    }
     int64_t end = sw_now_ms() + timeout;
     while (got < n && !eof) {
         int want = SW_WANT_READ;
@@ -964,6 +988,122 @@ SEXP sw_r_io_write(SEXP ptr, SEXP bytes, SEXP timeout_)
     return R_NilValue;
 }
 
+/* Read what the socket has NOW into the read buffer, with no wait: a
+ * plaintext session polls with timeout 0 before each recv() (so a recv()
+ * never waits and never runs into a receive timeout, which can lose data on
+ * Windows); a TLS session reads on its non-blocking socket, as
+ * sw_r_io_read() does. End of file and errors are noted as sw_r_io_read()
+ * notes them; the reads report them after the buffered bytes. */
+static void sw_fill(sw_io *io)
+{
+    if (!io->rbuf) {
+        io->rbuf = (unsigned char *)malloc(SW_RBUF_SIZE);
+        if (!io->rbuf) return;
+        io->rpos = io->rlen = 0;
+    }
+    if (io->rpos == io->rlen) io->rpos = io->rlen = 0;
+    else if (io->rpos > 0) {
+        memmove(io->rbuf, io->rbuf + io->rpos, (size_t)(io->rlen - io->rpos));
+        io->rlen -= io->rpos;
+        io->rpos = 0;
+    }
+    while (!io->dead && io->rlen < SW_RBUF_SIZE) {
+        int room = SW_RBUF_SIZE - io->rlen;
+        if (io->ssl) {
+            ERR_clear_error();
+            int rc = SSL_read(io->ssl, io->rbuf + io->rlen, room);
+            if (rc > 0) { io->rlen += rc; continue; }
+            int e = SSL_get_error(io->ssl, rc);
+            if (e != SSL_ERROR_WANT_READ && e != SSL_ERROR_WANT_WRITE) sw_tls_read_failed(io, rc);
+            return;
+        }
+        int werr = 0;
+        int pr = sw_poll(io->fd, SW_WANT_READ, 0, &werr);
+        if (pr == -1) {
+            /* A failed wait ends the stream with an error, as in
+             * sw_r_io_read(): the next read raises it after the buffer. */
+            char wbuf[200];
+            snprintf(io->err, sizeof io->err, "read failed: the wait for the socket failed: %s",
+                     sw_sock_strerror(werr, wbuf, sizeof wbuf));
+            io->dead = 1;
+            return;
+        }
+        if (pr != 1) return;                 /* no byte now (or a signal): no wait here */
+        int rc = (int)recv(io->fd, (char *)(io->rbuf + io->rlen), room, 0);
+        if (rc > 0) { io->rlen += rc; continue; }
+        if (rc == 0 || !sw_sock_retry(sw_sock_errno())) io->dead = 1;
+        return;
+    }
+}
+
+/* The big-endian int32 at p. */
+static int64_t sw_be32(const unsigned char *p)
+{
+    int64_t v = ((int64_t)p[0] << 24) | ((int64_t)p[1] << 16) | ((int64_t)p[2] << 8) | p[3];
+    return v >= 2147483648LL ? v - 4294967296LL : v;
+}
+
+/* sw_r_io_take(ptr, max_msgs, max_bytes): the run of WHOLE dbos row
+ * messages ('Y' [4-byte marker] [int32 length] [body]) that the socket has
+ * received now, at most max_msgs of them and about max_bytes. It never
+ * waits and never raises an interrupt. NULL when the next message is not a
+ * whole 'Y' message in the buffer: the R code then reads it with
+ * .sw_msg(), which also raises every protocol error. Else list(bodies, bytes):
+ * the bodies as raw vectors and the bytes that they took on the wire. The R
+ * code stays at a message boundary: a message is taken whole or not at all,
+ * and the bytes after it stay in the buffer for the next read. */
+SEXP sw_r_io_take(SEXP ptr, SEXP max_msgs_, SEXP max_bytes_)
+{
+    sw_io *io = sw_io_get(ptr);
+    int max_msgs = sw_int_arg(max_msgs_, "max_msgs");
+    int max_bytes = sw_int_arg(max_bytes_, "max_bytes");
+    if (max_msgs < 1) return R_NilValue;
+    /* Pass 1: find the whole messages. Only the first message may need a
+     * fill: a fill moves the buffered bytes to the front. */
+    int n = 0, at = io->rpos, bytes = 0, filled = 0;
+    while (n < max_msgs && bytes < max_bytes) {
+        int have = io->rlen - at;
+        if (have >= 9) {
+            int64_t len = sw_be32(io->rbuf + at + 5);
+            /* Another type, or a length that the buffer cannot hold: the
+             * R code reads that message (and raises a bad length). */
+            if (io->rbuf[at] != 'Y' || len < 0 || len > SW_RBUF_SIZE - 9) break;
+            if (have >= 9 + len) {
+                at += 9 + (int)len;
+                bytes += 9 + (int)len;
+                n++;
+                continue;
+            }
+        }
+        if (n > 0 || filled) break;     /* not whole yet: no wait here */
+        filled = 1;
+        sw_fill(io);
+        at = io->rpos;
+    }
+    if (n == 0) return R_NilValue;
+    /* Pass 2: copy the bodies. An allocation error here leaves the buffer
+     * as it was: nothing is taken until the copy is complete. */
+    SEXP bodies = PROTECT(Rf_allocVector(VECSXP, n));
+    at = io->rpos;
+    for (int i = 0; i < n; i++) {
+        int len = (int)sw_be32(io->rbuf + at + 5);
+        SEXP b = Rf_allocVector(RAWSXP, len);
+        SET_VECTOR_ELT(bodies, i, b);
+        if (len) memcpy(RAW(b), io->rbuf + at + 9, (size_t)len);
+        at += 9 + len;
+    }
+    SEXP res = PROTECT(Rf_allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(res, 0, bodies);
+    SET_VECTOR_ELT(res, 1, Rf_ScalarReal((double)bytes));
+    SEXP nm = PROTECT(Rf_allocVector(STRSXP, 2));
+    SET_STRING_ELT(nm, 0, Rf_mkChar("bodies"));
+    SET_STRING_ELT(nm, 1, Rf_mkChar("bytes"));
+    Rf_setAttrib(res, R_NamesSymbol, nm);
+    io->rpos = at;    /* taken: no R call can fail after this point */
+    UNPROTECT(3);
+    return res;
+}
+
 /* sw_r_io_close(ptr): closes the socket once. A TLS session sends its
  * close_notify first, without a wait for the answer. */
 SEXP sw_r_io_close(SEXP ptr)
@@ -972,6 +1112,7 @@ SEXP sw_r_io_close(SEXP ptr)
     if (!io) return R_NilValue;
     if (io->ssl && !io->dead && io->fd != SW_BAD_SOCK) { ERR_clear_error(); (void)SSL_shutdown(io->ssl); }
     sw_io_release(io);
+    free(io->rbuf);
     free(io);
     R_ClearExternalPtr(ptr);
     return R_NilValue;
@@ -990,6 +1131,7 @@ SEXP sw_r_io_tls(SEXP a, SEXP b, SEXP c, SEXP d, SEXP e, SEXP f)
 SEXP sw_r_io_info(SEXP a) { (void)a; return sw_no_tls(); }
 SEXP sw_r_io_wait(SEXP a, SEXP b) { (void)a; (void)b; return sw_no_tls(); }
 SEXP sw_r_io_read(SEXP a, SEXP b, SEXP c) { (void)a; (void)b; (void)c; return sw_no_tls(); }
+SEXP sw_r_io_take(SEXP a, SEXP b, SEXP c) { (void)a; (void)b; (void)c; return sw_no_tls(); }
 SEXP sw_r_io_write(SEXP a, SEXP b, SEXP c) { (void)a; (void)b; (void)c; return sw_no_tls(); }
 SEXP sw_r_io_close(SEXP a) { (void)a; return R_NilValue; }
 
@@ -1182,6 +1324,10 @@ SEXP sw_r_caps(void)
     return out;
 }
 
+/* src/decode.c: the batch decoder of dbos rows (no system library). */
+SEXP sw_r_dbos_rows(SEXP desc, SEXP bodies, SEXP from_, SEXP ncols_, SEXP enc_, SEXP jenc_);
+SEXP sw_r_rows_frame(SEXP rows, SEXP ncol_);
+
 static const R_CallMethodDef sw_call_methods[] = {
     {"sw_r_caps",       (DL_FUNC)&sw_r_caps,       0},
     {"sw_r_io_connect", (DL_FUNC)&sw_r_io_connect, 3},
@@ -1190,6 +1336,9 @@ static const R_CallMethodDef sw_call_methods[] = {
     {"sw_r_io_wait",    (DL_FUNC)&sw_r_io_wait,    2},
     {"sw_r_io_read",    (DL_FUNC)&sw_r_io_read,    3},
     {"sw_r_io_write",   (DL_FUNC)&sw_r_io_write,   3},
+    {"sw_r_io_take",    (DL_FUNC)&sw_r_io_take,    3},
+    {"sw_r_dbos_rows",  (DL_FUNC)&sw_r_dbos_rows,  6},
+    {"sw_r_rows_frame", (DL_FUNC)&sw_r_rows_frame, 2},
     {"sw_r_io_close",   (DL_FUNC)&sw_r_io_close,   1},
     {"sw_r_gss_new",    (DL_FUNC)&sw_r_gss_new,    1},
     {"sw_r_gss_step",   (DL_FUNC)&sw_r_gss_step,   2},
