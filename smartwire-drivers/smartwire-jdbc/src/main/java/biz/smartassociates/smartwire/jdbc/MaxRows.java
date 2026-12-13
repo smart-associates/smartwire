@@ -45,8 +45,8 @@ final class MaxRows {
                 for (int k = i + 1; k < j; k++) if (sql.charAt(k) == '\\') return sql;
                 i = j + 1;
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
-                int j = sql.indexOf('\n', i);
-                i = j < 0 ? n : j + 1;
+                // A CR or a LF ends the comment, as on the server (5.1 rule 9).
+                i = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.lineCommentEnd(sql, i);
             } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
                 int j = biz.smartassociates.smartwire.jdbc.proto.SqlLexer.skipBlockComment(sql, i);   // #185: nested
                 if (j < 0) return sql;                          // unterminated: leave it to the server

@@ -175,6 +175,16 @@ mod tests {
     #[test]
     fn rules_match_the_python_table_817() {
         let py = concat!(env!("CARGO_MANIFEST_DIR"), "/../smartwire-python/driver-src/smartwire/error-rules.json");
+        // The path is fixed when the test is built. A test binary that runs
+        // on another machine (a Windows run of a cross-built binary) or a
+        // crate from a registry has no repository: skip with a clear
+        // message, as session::tests::catalog_copy_equals_the_source_980
+        // does. In the repository a missing table is still a failure.
+        let in_repo = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.git")).exists();
+        if !in_repo {
+            eprintln!("SKIPPED rules_match_the_python_table_817: not in the smartwire repository, so {py} cannot be compared");
+            return;
+        }
         let other = std::fs::read_to_string(py).expect("the Python table must be readable from the repo");
         assert_eq!(parse_rules(&other).unwrap(), parse_rules(RULES_JSON).unwrap(),
                    "src/error-rules.json differs from {py}");

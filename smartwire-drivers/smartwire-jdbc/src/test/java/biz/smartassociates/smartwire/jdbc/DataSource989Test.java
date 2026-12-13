@@ -288,6 +288,7 @@ public class DataSource989Test {
         }
         sessionRestore();
         secondReview();
+        closeAbortBothOrders();
         // (12) #1031 N4: abort() through the handle. The physical close waits on
         // the executor (here it never runs), and getConnection must already refuse.
         {
@@ -315,6 +316,88 @@ public class DataSource989Test {
         long until = System.currentTimeMillis() + ms;
         while (!c.getAsBoolean()) { if (System.currentTimeMillis() > until) return false; Thread.sleep(20); }
         return true;
+    }
+
+    /**
+     * (14b) The race of case (14), forced in both orders. The handle close
+     * fails its cleanup (HYT00) while abort() of the same handle waits for the
+     * pool monitor. Both send connectionErrorOccurred, and only the first one
+     * gets out. Rule: the event is once-only, but close() always throws the
+     * error of its own failed cleanup. Before, close() threw HYT00 only when
+     * its event got out first, and returned with no error when abort() won.
+     */
+    static void closeAbortBothOrders() throws Exception {
+        for (boolean abortFirst : new boolean[]{false, true}) {
+            String order = abortFirst ? "abort event first" : "close event first";
+            long oldDrain = SmartWireConnection.drainDeadlineMs;
+            int oldCancel = WireConnection.cancelDeadlineMs;
+            SmartWireConnection.drainDeadlineMs = 1000;
+            WireConnection.cancelDeadlineMs = 500;
+            java.util.concurrent.CountDownLatch closeEvent = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch abortEvent = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch open = new java.util.concurrent.CountDownLatch(1);
+            try {
+                FakeWire f = new FakeWire();
+                f.C("INSERT 0 1").Z();
+                java.util.concurrent.CountDownLatch reached = new java.util.concurrent.CountDownLatch(1);
+                f.gate(0, reached, open);
+                List<String> events = new java.util.concurrent.CopyOnWriteArrayList<>();
+                WireConnection w = f.wire();
+                f.wire = w;
+                SmartWirePooledConnection pc = new SmartWirePooledConnection(new SmartWireConnection(SmartWireConnection.wireSender(w), w));
+                pc.addConnectionEventListener(new ConnectionEventListener() {
+                    @Override public void connectionClosed(ConnectionEvent e) { events.add("closed"); }
+                    @Override public void connectionErrorOccurred(ConnectionEvent e) {
+                        String st = e.getSQLException().getSQLState();
+                        events.add("error " + st);
+                        (("HYT00".equals(st)) ? closeEvent : abortEvent).countDown();
+                    }
+                });
+                // abort event first: the close thread waits before its event until
+                // the abort event went out.
+                if (abortFirst) SmartWirePooledConnection.beforeCloseErrorEventForTests = () -> {
+                    try { abortEvent.await(10, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignore) { }
+                };
+                Connection h = pc.getConnection();
+                Statement st = h.createStatement();
+                Thread b = new Thread(() -> { try { st.executeUpdate("INSERT INTO T VALUES (1)"); } catch (SQLException ignore) { } });
+                b.setDaemon(true);
+                b.start();
+                check(reached.await(10, java.util.concurrent.TimeUnit.SECONDS), order + ": thread B is in its run");
+                List<String> closeState = new java.util.concurrent.CopyOnWriteArrayList<>();
+                Thread a = new Thread(() -> closeState.add(state(h::close)));
+                a.setDaemon(true);
+                a.start();
+                check(waitFor(() -> { try { return h.isClosed(); } catch (SQLException e) { return false; } }, 5000), order + ": the close started");
+                // close event first: the executor of abort() holds the abort thread
+                // (before it takes the pool monitor) until the close event went out.
+                List<Runnable> queued = new java.util.concurrent.CopyOnWriteArrayList<>();
+                java.util.concurrent.Executor ex = r -> {
+                    queued.add(r);
+                    if (!abortFirst) {
+                        try { closeEvent.await(10, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignore) { }
+                    }
+                };
+                List<String> abortState = new java.util.concurrent.CopyOnWriteArrayList<>();
+                Thread c = new Thread(() -> abortState.add(state(() -> h.abort(ex))));
+                c.setDaemon(true);
+                c.start();
+                a.join(10000);
+                c.join(10000);
+                check(!a.isAlive() && !c.isAlive(), order + ": the close and the abort end");
+                check(abortState.equals(List.of("no error")) && queued.size() == 1, order + ": abort() during the cleanup is allowed: " + abortState);
+                check(events.equals(List.of(abortFirst ? "error 08003" : "error HYT00")), order + ": one connectionErrorOccurred, from the expected thread: " + events);
+                check(closeState.equals(List.of("HYT00")), order + ": the close fails with HYT00 in both orders: " + closeState);
+                check("08003".equals(state(pc::getConnection)), order + ": getConnection is refused after the failed close");
+            } finally {
+                SmartWirePooledConnection.beforeCloseErrorEventForTests = null;
+                SmartWireConnection.drainDeadlineMs = oldDrain;
+                WireConnection.cancelDeadlineMs = oldCancel;
+                open.countDown();
+                closeEvent.countDown();
+                abortEvent.countDown();
+            }
+        }
     }
 
     /** Second review of PR #1031 (probes T2 to T5): bounded close, events, races. */
@@ -348,7 +431,8 @@ public class DataSource989Test {
         }
         // (14) SHOULD-1 with no cancel key: the close waits at most the cancel and
         // drain deadlines, then fails (the pool drops the connection). abort() is
-        // allowed during that wait. The socket stays open.
+        // allowed during that wait. The socket stays open. The close throws HYT00
+        // whichever thread sends the one error event (both orders: 14b).
         long oldDrain = SmartWireConnection.drainDeadlineMs;
         int oldCancel = biz.smartassociates.smartwire.jdbc.proto.WireConnection.cancelDeadlineMs;
         SmartWireConnection.drainDeadlineMs = 1000;

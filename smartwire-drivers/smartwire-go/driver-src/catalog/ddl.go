@@ -101,10 +101,22 @@ func format(template string, get lookup, parts map[string]part, ends bool) (stri
 			return "", err
 		}
 		if kind != "" && v == nil {
-			return "", fmt.Errorf("catalog: the DDL field %q is NULL, so it has no %s form", name, kind)
+			// A NULL must never become a quoted name or an empty literal in
+			// DDL. A rule that can meet a NULL uses if_set and leaves the
+			// clause out.
+			what := "a literal"
+			if kind == "ident" {
+				what = "an identifier"
+			}
+			return "", fmt.Errorf("catalog: DDL field %q is NULL and cannot be %s", name, what)
 		}
 		out.WriteString(template[last:m[0]])
 		last = m[1]
+		// A NUL byte has no form as a name or a literal: the server would
+		// cut the text at it. Refuse it, as for a raw value.
+		if kind != "" && strings.IndexByte(text(v), 0) >= 0 {
+			return "", fmt.Errorf("catalog: the DDL field %q holds a NUL byte", name)
+		}
 		switch kind {
 		case "ident":
 			out.WriteString(QuoteIdent(text(v)))
@@ -114,10 +126,14 @@ func format(template string, get lookup, parts map[string]part, ends bool) (stri
 			raw := text(v)
 			if _, isPart := parts[name]; !isPart {
 				var cerr error
-				if strings.HasSuffix(template[:m[0]], bodyOpen) && strings.HasPrefix(template[m[1]:], bodyClose) {
+				// A value right after BEGIN_PROC is a procedure body, in any
+				// letter case and after any white space. The closing mark is
+				// not required here: a body that the template does not close
+				// is still not SQL text.
+				if strings.HasSuffix(strings.ToUpper(strings.TrimRight(template[:m[0]], " \t\r\n")), bodyOpen) {
 					cerr = checkBody(raw)
 				} else {
-					cerr = CheckFragment(raw, ends && m[1] == len(template))
+					cerr = CheckFragment(raw, ends && strings.TrimSpace(template[m[1]:]) == "")
 				}
 				if cerr != nil {
 					return "", fmt.Errorf("catalog: the catalog value %q is refused: %v: %w", name, cerr, ErrUnsafeDDL)
@@ -171,7 +187,20 @@ func fieldLookup(c clause, row, objRow Row, params Params, extra map[string]stri
 // with a catalog value that could end its place in the DDL text is an
 // error that wraps ErrUnsafeDDL. Review the DDL of an object that another
 // user owns before you run it (see the package text).
+//
+// The names in params follow the name rule of the package (a plain name
+// folds to the identifier_case of the server). The export reads the names
+// that the server stored, so it calls ddl, which does not fold.
 func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]string, error) {
+	folded, err := c.foldParams(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return c.ddl(ctx, object, folded)
+}
+
+// ddl is DDL for names as the server stores them.
+func (c *Catalog) ddl(ctx context.Context, object string, params Params) ([]string, error) {
 	obj, err := c.file.object(object, c.version)
 	if err != nil {
 		return nil, err
@@ -278,6 +307,9 @@ func (c *Catalog) DDL(ctx context.Context, object string, params Params) ([]stri
 						v, ok := r[field]
 						if !ok || v == nil {
 							return nil, fmt.Errorf("catalog: DDL of the %s %s: clause %q: a row has no %q", object, describe(params), cname, field)
+						}
+						if strings.IndexByte(text(v), 0) >= 0 {
+							return nil, fmt.Errorf("catalog: DDL of the %s %s: clause %q: the name in %q holds a NUL byte", object, describe(params), cname, field)
 						}
 						idents[i] = QuoteIdent(text(v))
 					}

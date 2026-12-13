@@ -370,7 +370,11 @@ impl Connection {
             self.load_execute(doc, &version, label, &qualified, &cols, create_sql.as_deref(), &data, &work, sent,
                               opts.max_errors, src)
         })();
-        if let Err(e) = std::fs::remove_dir_all(&work) {
+        // A directory that is gone already (a log problem, reported above) is
+        // not a second warning.
+        if let Err(e) = std::fs::remove_dir_all(&work).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
+        }) {
             self.load_warning(format!("{label}: cannot remove the temporary directory {work:?}: {e}"));
         }
         result
@@ -494,9 +498,24 @@ impl Connection {
                 *created = true;
             }
             if sent == 0 { return Ok((0, Vec::new())); }
-            c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false });
+            // (GH #122) Windows with local_data_dir: keep the work directory
+            // open, so that the server's log (the bad rows) is written into it
+            // relative to the handle. A directory that is not the one the
+            // driver created fails the load before the INSERT.
+            #[cfg(windows)]
+            let work_dir = match &c.local_data_dir {
+                Some(root) => Some(crate::extopen::WorkDir::open(work, root).map_err(|e| fail(E_IO, format!(
+                    "{label}: cannot open the work directory {work:?}: {}",
+                    match e { crate::extopen::OpenFail::Violation(w) => w, crate::extopen::OpenFail::Io(e) => e.to_string() })))?),
+                None => None,
+            };
+            c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false,
+                                              warnings: Vec::new(), #[cfg(windows)] work: work_dir });
             let r = c.query(&insert_sql);
-            let served = c.load_expect.take().is_some_and(|e| e.served);
+            let expect = c.load_expect.take();
+            let served = expect.as_ref().is_some_and(|e| e.served);
+            // A log file that could not be written is a WARNING of the load.
+            if let Some(e) = expect { warns.extend(e.warnings.into_iter().map(|w| format!("{label}: {w}"))); }
             if let Err(mut e) = r {
                 let bad = logged_bad_rows(label, work, cols, src, warns);
                 // MAXERRORS is max_errors + 1, so only more bad rows than

@@ -64,6 +64,12 @@
 #' an empty data frame. No such object raises an error of class
 #' `smartwire_not_found`.
 #'
+#' @return The list functions return a data frame. `sw_keys()` returns a
+#'   named list of data frames. `sw_ddl()` returns one character string, and
+#'   `sw_ddl_statements()` a character vector. `sw_catalog_query()` returns a
+#'   data frame. `sw_like_escape()` returns a character string.
+#'   `sw_nps_version()` returns an integer vector.
+#'
 #' @name smartwire-catalog
 #' @aliases sw_databases sw_schemas sw_tables sw_views sw_columns sw_procedures sw_synonyms sw_sequences sw_keys sw_ddl sw_ddl_statements sw_catalog_query sw_like_escape sw_nps_version
 #' @keywords internal

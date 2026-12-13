@@ -1,23 +1,28 @@
 Package: smartwire
 Type: Package
-Title: Native Driver and 'DBI' Backend for IBM Netezza (NPS)
-Version: 0.2.11.9000
-Authors@R: person("Smart Associates Limited", role = c("aut", "cre", "cph"),
-    email = "smartwire-support@smart.associates")
-Description: Connects R to IBM Netezza (NPS) appliances over the native wire
-    protocol, with no ODBC or Java layer. Implements the 'DBI' interface:
-    typed result columns, streamed fetch in chunks, parameter binding,
-    transactions, table helpers and quoting. The low-level 'sw_*' functions
-    work with base R alone. TLS (with certificate verification) and Kerberos
-    login use compiled code that links to 'OpenSSL' and the 'krb5' GSS-API
-    library; a build without them refuses these two features.
+Title: Native Driver and 'DBI' Backend for 'IBM Netezza' Appliances
+Version: 0.2.13
+Authors@R: c(
+    person("Adam", "Matusewicz", email = "smartwire-support@smart.associates",
+           role = c("aut", "cre")),
+    person("Smart Associates Limited", role = c("cph", "fnd")))
+Description: Connects R to 'IBM Netezza' Performance Server (NPS) appliances
+    over the native wire protocol, with no 'ODBC' or 'Java' layer. Implements
+    the 'DBI' interface: typed result columns, streamed fetch in chunks,
+    parameter binding, transactions, table helpers and quoting. Low-level
+    functions such as sw_connect() and sw_query() work with base R alone.
+    Transport Layer Security (TLS) with certificate verification and
+    'Kerberos' login use compiled code that links to 'OpenSSL' and to a
+    'GSS-API' library; a build without them refuses these two features.
 License: MIT + file LICENSE
+URL: https://github.com/smart-associates/smartwire
+BugReports: https://github.com/smart-associates/smartwire/issues
 Encoding: UTF-8
 NeedsCompilation: yes
-SystemRequirements: OpenSSL >= 1.1.1 (optional, for TLS: libssl-dev on
-    Debian and Ubuntu, openssl-devel on RHEL and Fedora, openssl on Homebrew),
-    MIT Kerberos GSS-API (optional, for Kerberos login: libkrb5-dev,
-    krb5-devel, krb5)
+SystemRequirements: OpenSSL >= 1.1.1 (optional, for TLS): libssl-dev
+    (deb), openssl-devel (rpm), openssl@3 (brew), the static library of
+    Rtools on Windows. GSS-API (optional, for Kerberos login): libkrb5-dev
+    (deb), krb5-devel (rpm), the GSS framework of macOS; not on Windows.
 Depends: R (>= 4.0.0)
 Imports:
     DBI (>= 1.2.0),
