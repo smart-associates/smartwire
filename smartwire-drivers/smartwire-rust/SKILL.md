@@ -46,6 +46,21 @@ cargo run --example live_e2e                # full live matrix, both gens
 cargo run --features tls --example tls_e2e  # TLS live, both gens
 ```
 
+## Catalog extension (CATALOG-AND-LOAD.md sections 3 to 5)
+`conn.catalog()` has `table_sizes`, `sessions`, `running_queries`,
+`query_history`, `users`, `groups`, `group_members`, `functions`,
+`aggregates`, `objects`, `plain_views`, `external_table`,
+`ddl_external_table` and `export_ddl(schema, database, objects)`. All SQL and
+the export order are rows of `src/catalog-queries.json`; the code holds no
+catalog SQL. Offline tests: `src/conn/tests/catalog_ext.rs`. Live check:
+`cargo run --example catalog_ext_e2e` (objects `ICX_RUST_*`).
+
+## Names and small API (batch B1)
+A plain catalog name folds like SQL: `identifier_case` is read once for each connection, then `catalog::fold_name(case, name)` folds each plain name and LIKE pattern (`admin` finds `ADMIN`, `icx_straße` finds `ICX_STRAßE`). A double-quoted name keeps its case (`"\"admin\""`). `query()` does not fold. `keys()` of a missing table is an error. `Connection::status_message()`, `ConnectOpts::with_on_connect(f)` and the refusals of `transaction()` (nested, COMMIT or ROLLBACK SQL inside) are in the README. Block comments nest: every scanner uses `src/sqllex.rs`. Offline tests: `src/conn/tests/catalog_ext.rs` (names) and `src/conn/tests/small_api_b1.rs`. Live check: `cargo run --example names_b1_e2e` (objects `ICX_RUST_B1_*`).
+
+## Bulk load and the CR rule (batch B2)
+`Connection::load_rows`, `load_maps` and `load_csv` (and the same calls on `AsyncConnection`, through `interact`) load rows through one external-table INSERT. The code is `src/conn/load.rs`; every SQL text, option, type rule and CSV rule is a row of `src/bulk-load.json` (a byte-equal copy of `smartwire-drivers/bulk-load.json`). The patterns of the rules run on `src/minire.rs`, a small regex with no dependency. During the INSERT, `Connection::load_expect` lets the server read only the load file and write logs only into the private work directory; an unload is refused. `inserted` comes from the `INSERT 0 n` tag. Names go through `catalog::fold_name`; a plain name with a `.` is refused (the fourth load refusal). `conn::load::plain_path` strips the Windows `\\?\` prefix before a path goes into SQL, and the log of the load is built with `Path::join`. A refused log goes to `std::io::sink()`, which cannot fail before 'Z'. A parser abort ('x') no longer closes the connection: the reader reads on to 'Z'. Every scanner ends a `--` comment at the first CR or LF (`sqllex::line_comment_end`). Offline tests: `src/conn/tests/bulk_load_b2.rs` and `src/conn/tests/line_end_b2.rs`. Live check: `cargo run --example bulk_load_b2_e2e` (objects `ICX_RUST_B2_*`).
+
 ## Layout
 - `src/conn.rs` — protocol: handshake/auth/query/dbos/exttab (the core)
 - `src/hash.rs` — in-crate MD5/SHA-256/base64 (RFC/FIPS test vectors)

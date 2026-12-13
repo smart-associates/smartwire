@@ -246,10 +246,52 @@ ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement 
   `DISTRIBUTE ON`, `ORGANIZE ON`, comments), `ViewDDL`, `ProcedureDDL`,
   `SynonymDDL` and `SequenceDDL`. Each returns the statements in order,
   each with its `;`. `SequenceDDL` needs the database name.
-- **Names.** A name is the name as NPS stores it: an unquoted name is upper
-  case, and a quoted name keeps its case. The package does not fold the
-  case. A database `""` means the database of the connection. A pattern is
-  a `LIKE` pattern, and `""` means every name. In a pattern `_` matches one
+- **Administration lists:** `TableSizes` (`allocated_bytes`, `used_bytes`
+  and `skew` are `nil` for a table with no data on disk: `nil` means no
+  storage, never 0), `Sessions`, `RunningQueries`, `QueryHistory`, `Users`,
+  `Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects` and
+  `ExternalTable` (the `DATAOBJECT` and the `USING` options of one external
+  table). A user without the `ADMIN` privilege sees only the own sessions
+  and the own user: a short list is a valid answer.
+- **External table DDL:** `ExternalTableDDL` gives `CREATE EXTERNAL TABLE`.
+  The rule refuses an external table that it cannot rebuild without loss
+  (fixed-length, compressed, cloud or `LAYOUT` tables): that is an error.
+- **Export of a schema:** `ExportDDL(ctx, database, schema, objects)` gives
+  the DDL of every object of one schema, in the order that the section
+  `ddl.export` of the file sets (sequences, tables, external tables, views,
+  procedures, synonyms). `objects` limits the kinds, for example
+  `[]string{"table", "view"}`; `nil` means all, and an empty slice is an
+  error. A kind is matched without case. A schema that does not exist is an
+  error that wraps `ErrNotFound`. A rule that refuses an object is an error
+  that names the object: the export never skips an object. The export
+  covers these six kinds only. It does not export functions, aggregates,
+  libraries or materialized views.
+
+```go
+sizes, err := cat.TableSizes(ctx, "", "ADMIN", "ORD%")
+ddl, err := cat.ExportDDL(ctx, "", "ADMIN", []string{"table", "view"})
+```
+
+- **Names.** A named function reads a name as an SQL statement reads it.
+  A plain name folds to the `identifier_case` of the server: on the
+  default NPS, `"admin"` finds `ADMIN`. A name in double quotes keeps its
+  case: `` `"admin"` `` finds only `admin`, and `""` inside is one quote
+  (`` `"O'Brien"` `` is fine: a single quote needs no escape). Each
+  character folds on its own, and a character with no single-character
+  form stays as it is: `icx_straße` finds `ICX_STRAßE`, as NPS stores it.
+  The rule covers every list function, `Columns`, the key functions,
+  `ExternalTable`, the DDL functions, `DDL` and `ExportDDL`, for each name
+  and each `LIKE` pattern. The fold is data: the section
+  `identifier_folds` of `catalog-queries.json` chooses it by the
+  `identifier_case` of the server, which the `Catalog` reads once, at the
+  first plain name (`cat.IdentifierCase(ctx)`). An unknown
+  `identifier_case` is an error. A call with only quoted names sends no
+  `identifier_case` query. `cat.FoldName(ctx, name)` gives the folded
+  name, for other code that needs the same rule. `Query` is the generic
+  call: it does not fold, so it takes the name as NPS stores it. To give a
+  stored name exactly, write it with `catalog.QuoteIdent(name)`. A
+  database `""` means the database of the connection. A pattern is a
+  `LIKE` pattern, and `""` means every name. In a pattern `_` matches one
   character: `catalog.EscapeLike(name)` gives the pattern of one exact
   name.
 - **Errors.** A failed catalog read is an error. It is never an empty
@@ -276,8 +318,12 @@ ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement 
   a view definition, a type text and a procedure body come from the
   catalog as text that the owner of the object wrote. The package refuses
   an object when such a value could end its place in the DDL text: a `;`
-  outside literals, a literal, quoted name or comment with no end, or the
-  text `END_PROC` inside a procedure body. The error wraps
+  outside literals, a literal, quoted name or comment with no end, a `--`
+  comment at the end of the value, a NUL byte, or the text `END_PROC`
+  inside a procedure body. Block comments nest on NPS, so the package
+  counts their depth: a `;` inside a nested comment is data. A NULL value
+  in a name or literal place of a DDL rule is an error
+  (`DDL field "x" is NULL and cannot be a literal`), never an empty text. The error wraps
   `catalog.ErrUnsafeDDL`. These checks do not make the DDL safe to run. A
   default expression, a view query and a procedure body still run with
   your rights when you run the DDL or use the object. Read the DDL of an
@@ -286,6 +332,140 @@ ddl, err := cat.TableDDL(ctx, "", "ADMIN", "ORDERS") // []string, one statement 
   table. A view text is the text that NPS keeps after it rewrites the
   view. `CREATE SEQUENCE` starts at the next value of the sequence. A table
   with a foreign key needs the referred table first.
+
+## Transactions, command tag and connect hook
+
+Go has `database/sql` for transactions and pool statistics, so only what
+it does not give is here. `smartwire.Transaction(ctx, db, nil, fn)` runs
+`fn(tx)` in one transaction. It commits when `fn` returns `nil`. It rolls
+back when `fn` returns an error or panics, and it gives the error of `fn`
+back as it is. NPS has no savepoints, so a transaction cannot nest: `fn`
+gets only the `*sql.Tx`, and a `*sql.Conn` that is already in a
+transaction gives `ErrTransactionOpen` before anything is sent. Only the
+end of `fn` commits or rolls back: a statement of `fn` with `COMMIT`,
+`END`, `ROLLBACK` or `ABORT` in its SQL text gives
+`smartwire.ErrTransactionControl`, and the driver sends nothing. When a
+statement of `fn` failed and `fn` went on, NPS has rolled the transaction
+back: the commit at the end is an error
+(`errors.Is(err, smartwire.ErrInFailedTransaction)`), never a success.
+The check applies only to the SQL text of your statements. When `fn`
+calls `tx.Commit()` or `tx.Rollback()`, the driver sends it, and
+`Transaction` then returns `sql.ErrTxDone`. When `ctx` ends while `fn`
+runs, `database/sql` rolls back at once, and the connection stays usable.
+With a `*sql.DB`, a pooled connection that is bad before `BEGIN` is
+replaced once.
+
+```go
+err := smartwire.Transaction(ctx, db, nil, func(tx *sql.Tx) error {
+    _, err := tx.ExecContext(ctx, "INSERT INTO t VALUES (1)")
+    return err
+})
+```
+
+`smartwire.LastCommandTag(ctx, conn)` gives the command tag of the last
+statement of a `*sql.Conn`, for example `INSERT 0 5`. The tag of a `SELECT`
+has no count. It is empty when the first statement of the call failed.
+`Connector.SetOnConnect(fn)` sets a function that runs on each new
+connection, after the login and before the pool gets it. A failure, a
+panic or a transaction that `fn` leaves open closes the connection and
+fails the connect. A procedure runs with `db.ExecContext(ctx, "CALL
+p(?)", v)`, and `db.Stats()` gives the pool statistics: the driver adds no
+second API for them.
+
+## Bulk load
+
+`smartwire.LoadRows`, `smartwire.LoadMaps` and `smartwire.LoadCSV` load
+many rows in one statement. Each call takes a `*sql.Conn`. The driver
+writes the rows to one private file in a new temporary directory, inside
+`localdatadir` when it is set. It runs one `INSERT INTO ... SELECT * FROM
+EXTERNAL` and deletes the directory after the statement. During that
+statement the driver sends only that file, writes the server's log files
+only into that directory and refuses an unload.
+
+The rules come from `bulk-load.json`, which the driver embeds: the column
+types of a new table, the text and escape rules, the encodings and the
+value refusals. A value that cannot load gives an error that names the row
+and the column (`errors.Is(err, smartwire.ErrLoadValue)`), and the driver
+sends nothing.
+
+- A missing table is created (`Create: "never"` refuses it). The types of
+  a new table come from the values, or from `LoadColumn.Type`.
+- Names follow the SQL identifier rules: `"orders"` loads `ORDERS`, and a
+  name in double quotes keeps its case. The load refuses a plain name with
+  a dot, for example `sales.orders`, before it sends a statement. Give the
+  schema in `Schema`, or put the name in double quotes when the dot is part
+  of it. The same rule applies to a column name, a CSV header and a key of
+  a map row, because a plain SQL name cannot hold a dot. For the column
+  `price.usd`, give `"\"price.usd\""` in Go. In a CSV file the header
+  field is `"""price.usd"""`, because CSV doubles a quote inside a quoted
+  field.
+- `MaxErrors` is the number of bad rows that the load may leave out. With
+  0, one bad row fails the load. The error is a `*smartwire.BadRowsError`
+  that lists each bad row with its row, CSV line, column and reason. The
+  load gives this error only when the server logged more bad rows than
+  `MaxErrors`. When the INSERT fails for another reason, for example a
+  cancel, the error is the server error with its own SQLSTATE.
+- `LoadResult.Inserted` comes from the command tag of the server, never
+  from the rows sent. `Rejected` is `Sent - Inserted`.
+- Without an open transaction, the load runs in its own transaction and
+  rolls back on any failure: a table that it created does not stay. In an
+  open transaction (`conn.BeginTx` or `BEGIN`), the load never commits.
+  You commit or roll back. After an error, rows of the load can stay in
+  your transaction: roll it back.
+- Go has no standard type for an exact decimal, a date or a time of day.
+  Use `smartwire.Decimal("12.345")`, `smartwire.Date{Year: 2024, Month: 1,
+  Day: 2}` and `smartwire.TimeOfDay{Hour: 3, Minute: 4, Second: 5}`.
+- A `time.Time` must be in `time.UTC` or in a fixed zone, for example the
+  zone of the values that this driver returns. The load refuses
+  `time.Local` and a named zone such as `Europe/London` in every season,
+  also when the offset at the instant is 0: their offset changes with the
+  date. Use `t.UTC()`. A timestamp must have the offset 0. A `time.Time`
+  loads as a timestamp, with three exceptions, so that the rows of a
+  `SELECT` load back as they are:
+  - A `time.Time` on 0000-01-01 is the form in which the driver returns a
+    `TIME` or a `TIMETZ` value. It loads as a time of day. In a `TIMETZ`
+    column it keeps its offset (`03:04:05+00`, `03:04:05-05:30`). In any
+    other column the offset must be 0. A `TIME` value and a `TIMETZ`
+    value at `+00` look the same, so a new column gets `TIME`; give
+    `LoadColumn.Type: "TIMETZ"` to make a `TIMETZ` column.
+  - In an existing `DATE` column, a `time.Time` at midnight loads as its
+    date. The load refuses a `time.Time` with a time of day, because the
+    time would be lost.
+  - In an existing `TIME` column, only a `time.Time` on 0000-01-01 loads.
+    NPS refuses a full timestamp in a `TIME` column as a bad row.
+
+Rows:
+
+```go
+conn, err := db.Conn(ctx)
+if err != nil {
+    return err
+}
+defer conn.Close()
+res, err := smartwire.LoadRows(ctx, conn, "orders", [][]any{
+    {int64(1), "first", smartwire.Decimal("9.50")},
+    {int64(2), "second", nil},
+}, &smartwire.LoadOptions{Columns: []smartwire.LoadColumn{
+    {Name: "id"}, {Name: "note"}, {Name: "amount"},
+}})
+if err != nil {
+    return err
+}
+fmt.Println(res.Inserted, res.Rejected)
+```
+
+CSV (the first record names the columns):
+
+```go
+res, err := smartwire.LoadCSV(ctx, conn, "orders", "/data/orders.csv",
+    &smartwire.CSVOptions{LoadOptions: smartwire.LoadOptions{MaxErrors: 10}})
+var bad *smartwire.BadRowsError
+if errors.As(err, &bad) {
+    for _, r := range bad.BadRows {
+        fmt.Println(r.Line, r.Column, r.Reason)
+    }
+}
+```
 
 ## Behaviour changes in 0.2.9
 
@@ -494,6 +674,7 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | CHANGED | Table column `INTEGER`, `SMALLINT`, `BYTEINT` | `int32`, `int16`, `int8` | `int64` |
 | CHANGED | Table column `BOOLEAN` | `byte` | `bool` |
 | CHANGED | Table column `CHAR`, `VARCHAR` text | Invalid UTF-8 for LATIN9 characters | Decoded as LATIN9 |
+| CHANGED | Row decode speed | A disabled log level still ran a `runtime.Caller` lookup and formatted a Debug line for every field of every row | The level is checked first. Measured on a real NPS 7.2 appliance, 1,500,160 rows of 10 types, median of 3 runs: `SELECT *` 123.4 s to 9.4 s wall (126 s to 8.1 s CPU), `SELECT id` 17.6 s to 6.7 s wall |
 | NEW | Connection keys | None | `localdatadir`, `unloadoverwrite`, `unloadtimestamp`, `tcp_keepalive`, `tcp_keepalive_idle`, `tcp_keepalive_interval`, `tcp_keepalive_count`, `require_forward_secrecy`, `char_varchar_encoding`, `json_encoding` |
 | NEW | `Connector.SetNoticeHandler()`, `NoticeReader` | None | Server notices |
 | NEW | `Error.SQLState()`, `Error.Is()` | None | SQLSTATE from `error-rules.json`; `errors.Is(err, ErrInFailedTransaction)` |
@@ -502,6 +683,13 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | NEW | `AnnouncedClientType`, `NPSCLIENT_TYPE_ODBC`, `SmartVersion` | None | See above |
 | NEW | Connection methods `IsValid()`, `ResetSession()` | None | `driver.Validator` and `driver.SessionResetter` |
 | NEW | Package `catalog` | None | Catalog lists and DDL text from the shared file `catalog-queries.json` (see "Catalog and DDL") |
+| NEW | `catalog` functions `TableSizes`, `Sessions`, `RunningQueries`, `QueryHistory`, `Users`, `Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects`, `ExternalTable`, `ExternalTableDDL`, `ExportDDL` | None | See "Catalog and DDL" |
+| CHANGED | `catalog` named functions | A name was taken as NPS stores it | A plain name and a plain `LIKE` pattern fold to the `identifier_case` of the server; `"quoted"` keeps its case (see "Catalog and DDL", Names). `Query` does not fold |
+| CHANGED | Block comments in the SQL scanners | A nested `/* */` comment was refused | Nested comments count their depth, as NPS reads them: the placeholder scan, the `;` scan of `ExecBatch`, the first-word scan and the `SET DATESTYLE` guard |
+| CHANGED | `SET DATESTYLE` guard | `SELECT 1 /* c */; SET DATESTYLE SQL` was not refused | Refused: the guard reads a `;` after a comment |
+| NEW | `Transaction(ctx, db, opts, fn)`, `ErrTransactionOpen` | None | One transaction around `fn`: commit on `nil`, rollback on an error or a panic. A failed statement that `fn` swallowed makes the commit an error (`errors.Is(err, ErrInFailedTransaction)`) |
+| NEW | `CommandTagReader`, `LastCommandTag(ctx, conn)` | None | The command tag of the last statement, for example `INSERT 0 5` |
+| NEW | `Connector.SetOnConnect(fn)` | None | A function that runs on each new connection. A failure, a panic or an open transaction closes the connection and fails the connect |
 | REMOVED | `Sock_clear_socket()` method of the connection type (reachable only through an interface assertion) | Present | Gone. No exported package-level name of upstream is removed |
 
 ## Licence and attribution

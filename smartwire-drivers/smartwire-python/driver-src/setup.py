@@ -104,7 +104,10 @@ setup(
     # The catalog queries and DDL rules (#944): an exact copy of
     # smartwire-drivers/catalog-queries.json; the packaging gate
     # packaging/catalog_queries.py and catalog_944_test.py check it.
+    # The bulk-load rules (CATALOG-AND-LOAD.md 7.3): an exact copy of
+    # smartwire-drivers/bulk-load.json; packaging/bulk_load.py checks it.
     package_data={"smartwire": ["session-settings.json",
                                 "error-rules.json",
-                                "catalog-queries.json"]},
+                                "catalog-queries.json",
+                                "bulk-load.json"]},
 )

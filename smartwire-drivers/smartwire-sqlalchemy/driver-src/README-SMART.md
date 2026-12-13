@@ -196,6 +196,7 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
 
 - The dialect quotes every stored name that it passes to `smartwire.catalog.ddl_statements`, so a mixed-case name stays exact. That needs the fold of smartwire 0.2.14 (a plain name folds, a quoted name keeps its case). The dependency is now `smartwire>=0.2.14`. smartwire 0.2.13 is on PyPI with no fold: it reads the quotes as part of the name and reports a table that is there as missing.
 - The import of `smartwire_sqlalchemy` fails with a clear error when the installed smartwire has no `fold_name`.
+- The version follows the SmartWire release: the four SmartWire Python packages have one version, and the driver 0.2.14 adds the bulk load.
 - No other change of the dialect.
 
 ## 0.2.13 (December 2026) - the catalog queries come from the shared catalog file (#1019)
