@@ -841,10 +841,15 @@ The `Result` gives `getTable()`, `getSent()`, `getInserted()`,
   give `schema("sales")` or write `"\"sales.orders\""` for one name with a
   dot. Two names that are one column (`a` and `A`) are also refused, before
   the driver writes the file.
-- The load runs in your transaction. With auto-commit off, the load never
-  commits; a table that the load created is dropped when the load fails.
-  Under auto-commit the load runs CREATE TABLE and the INSERT in one
+- Under auto-commit the load runs CREATE TABLE and the INSERT in one
   transaction of its own. So a failed load leaves no table and no row.
+- With auto-commit off, the load runs in your transaction and never
+  commits. A failed INSERT aborts your transaction on the server: call
+  `rollback()`. The rollback also removes a table that the load created.
+  Until you call `rollback()`, that table stays in your transaction, and
+  the driver logs a WARNING that names it. When the load fails and your
+  transaction is not aborted (the driver refuses the result of the INSERT),
+  the load drops the table that it created.
 - An existing table decides the types. For a new table, the type rules of
   `bulk-load.json` give the type of each column from every value: integers
   are `BIGINT`, `BigDecimal` values are `NUMERIC(p,s)`, `float` and
