@@ -1635,6 +1635,16 @@ def _unload_unlink(path, **kw):
     _os.unlink(path, **kw)
 
 
+def _same_file(a, b):
+    """WINDOWS SAME FILE (7.5 rule 13): True only when two stat results
+    name one file. The device of the two names is always compared. An inode
+    (file index) of 0 proves nothing, so it never counts as the same file:
+    the caller then refuses the file instead of trusting it."""
+    if a.st_ino == 0 or b.st_ino == 0:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
 def _created_unload(name, f, st):
     """#862: (name, file, fstat, parent directory fd or None) of an unload
     file that this statement created. The parent fd is opened now and checked
@@ -1648,7 +1658,7 @@ def _created_unload(name, f, st):
             dfd = _os.open(_os.path.dirname(name) or ".", _os.O_RDONLY
                            | getattr(_os, "O_DIRECTORY", 0) | getattr(_os, "O_CLOEXEC", 0))
             now = _os.stat(_os.path.basename(name), dir_fd=dfd, follow_symlinks=False)
-            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            if not _same_file(now, st):
                 _os.close(dfd)
                 dfd = None
         except OSError:
@@ -2812,7 +2822,12 @@ class Connection:
             try:
                 now = _os.stat(base, follow_symlinks=False, **kw)
                 if not _stat.S_ISREG(now.st_mode) or \
-                        (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                        not _same_file(now, st):
+                    if now.st_ino == 0 or st.st_ino == 0:
+                        _log.warning("smartwire_async: unload failed: cannot prove"
+                                     " same file: inode 0 for %r; the driver does"
+                                     " not remove it (#862)", name)
+                        continue
                     _log.warning("smartwire_async: unload failed: the name %r now"
                                  " points at another file; the driver does not"
                                  " remove it (#862)", name)
@@ -3624,6 +3639,19 @@ class Connection:
         while True:
             r = await self._read_byte()
             await self._read_n(4)
+            if r == ord("x"):
+                # DRAIN TYPES (CATALOG-AND-LOAD.md 7.5 rule 14): the parser
+                # abort of an external table has one 4-byte field. A drain
+                # that stopped here closed the socket under the answer, and
+                # NPS 7.2 restarts (#188).
+                await self._read_n(4)
+                continue
+            if r == ord("e"):
+                await self._drain_log_frame()
+                continue
+            if r == ord("l"):
+                await self._ext_late_file_request()
+                continue
             # #156: 'I' (EmptyQueryResponse) has a length field too, as every
             # message except the external-table channel; read its body.
             body = await self._read_body()
@@ -3635,6 +3663,40 @@ class Connection:
             if r == ord("Z"):
                 self._in_step = True   # #156: back in step
                 return
+
+    async def _drain_log_frame(self) -> None:
+        """An 'e' frame (a log file of an external table) in a drain: read
+        it with its real layout and write it to nowhere. The statement
+        already failed or was cancelled; the log must not make the drain
+        stop before 'Z' (7.5 rule 16)."""
+        n = await self._read_i32()
+        if not 1 <= n <= _MAX_EXT_NAME:
+            await self._malformed(f"external table log directory length {n} outside 1..{_MAX_EXT_NAME}")
+        await self._read_n(n)             # the log directory and its NUL
+        await self._read_ext_cname()      # the file name
+        await self._read_n(4)             # the log type
+        while True:
+            n = await self._read_i32()
+            if n == 0:
+                return
+            if n < 0:
+                await self._malformed(f"external table log block length {n}")
+            await self._read_n(n)
+
+    async def _ext_late_file_request(self) -> None:
+        """An 'l' frame (the server asks for the load file) after the
+        statement failed or was cancelled (7.5 rule 19). The driver answers
+        with the error frame, never with data, and reads on to 'Z'. The
+        exchange is the one of the load up to the answer."""
+        await self._read_n(4)                     # fixed pad
+        await self._read_ext_cname()
+        await self._read_n(4)                     # host version
+        self._w.write(struct.pack(">i", 1))       # client version = 1
+        await self._drain()
+        await self._read_n(4)                     # format
+        await self._read_n(4)                     # block size
+        self._w.write(_EXTAB_ERROR_FRAME)
+        await self._drain()
 
     # ---- external tables ----------------------------------------------------
     # The appliance streams table data over THIS socket; the client
@@ -3862,8 +3924,11 @@ class Connection:
             real = _realpath(target)
         if real is not None and not self._inside_root(real):
             why = f"the opened file is {real!r}, outside local_data_dir"
-        elif before is not None and (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino):
-            why = "the file changed between the check and the open"
+        elif before is not None and not _same_file(st, before):
+            if st.st_ino == 0 or before.st_ino == 0:
+                why = "cannot prove same file: inode 0"
+            else:
+                why = "the file changed between the check and the open"
         elif _stat.S_ISFIFO(st.st_mode):
             pass
         elif fifo:
@@ -4145,6 +4210,11 @@ class Connection:
             self._ext_sending = False
 
     async def _ext_load_file_send(self) -> None:
+        if self._stmt_cancel_sent:
+            # LATE FILE REQUEST (7.5 rule 19): a cancel went out for this
+            # statement. The driver never sends data for it.
+            await self._ext_late_file_request()
+            return
         await self._read_n(4)                     # fixed pad
         name = await self._read_ext_cname()
         await self._read_n(4)                     # host version
