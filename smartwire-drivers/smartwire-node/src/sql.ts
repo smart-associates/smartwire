@@ -75,6 +75,24 @@ export function codePositions(sql: string, chars: string): number[] {
 }
 
 /**
+ * The index after the '--' comment that starts at `start`: the character
+ * after the first CR or LF, or the end of the text. NPS ends a '--' comment
+ * at a bare CR too (live on NPS 7.2 and 11.2: 'SELECT 1 AS a --x' CR
+ * ', 2 AS b' gives two columns). A scanner that waits for LF alone reads
+ * code as comment: a '?' after the CR would not be bound, and a quote after
+ * the CR would not open a literal, so a bound value could land inside a
+ * literal that the server reads as code.
+ */
+export function lineCommentEnd(sql: string, start: number): number {
+  const n = sql.length;
+  for (let i = start; i < n; i++) {
+    const c = sql[i];
+    if (c === "\n" || c === "\r") return i + 1;
+  }
+  return n;
+}
+
+/**
  * The index after the block comment that starts at `start` (where "/*" is),
  * or -1 when it has no end. NPS block comments NEST: every "/*" inside opens
  * one more level, and the comment ends when the depth is 0 again. A scanner
@@ -113,8 +131,7 @@ function scanCode(sql: string, want: (c: string) => boolean): number[] {
         break;
       }
     } else if (sql.startsWith("--", i)) {
-      const k = sql.indexOf("\n", i);
-      i = k < 0 ? n : k + 1;
+      i = lineCommentEnd(sql, i);
     } else if (sql.startsWith("/*", i)) {
       const end = blockCommentEnd(sql, i);
       if (end < 0) throw new SmartWireError(`unterminated /* comment at offset ${i}`);
@@ -155,10 +172,8 @@ export function firstKeyword(sql: string): string {
   let i = 0;
   while (i < n) {
     if (/\s/.test(sql[i])) i++;
-    else if (sql.startsWith("--", i)) {
-      const e = sql.indexOf("\n", i);
-      i = e < 0 ? n : e + 1;
-    } else if (sql.startsWith("/*", i)) {
+    else if (sql.startsWith("--", i)) i = lineCommentEnd(sql, i);
+    else if (sql.startsWith("/*", i)) {
       const e = blockCommentEnd(sql, i);
       if (e < 0) return "";
       i = e;
@@ -292,10 +307,8 @@ function skipBlanks(sql: string, i: number): number {
   const n = sql.length;
   while (i < n) {
     if (/\s/.test(sql[i])) i++;
-    else if (sql.startsWith("--", i)) {
-      const e = sql.indexOf("\n", i);
-      i = e < 0 ? n : e + 1;
-    } else if (sql.startsWith("/*", i)) {
+    else if (sql.startsWith("--", i)) i = lineCommentEnd(sql, i);
+    else if (sql.startsWith("/*", i)) {
       const e = blockCommentEnd(sql, i);
       if (e < 0) return n; // a comment with no end holds the rest of the text
       i = e;

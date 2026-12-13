@@ -13,7 +13,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SmartWireError } from "./errors";
-import { blockCommentEnd } from "./sql";
+import { blockCommentEnd, lineCommentEnd } from "./sql";
 import type { QueryOptions, Value } from "./types";
 
 /** One catalog row: the columns of the query, by lower-case name. */
@@ -207,9 +207,8 @@ function namedParams(sql: string): [number, number, string][] {
       i = j + 1;
       continue;
     }
-    if (ch === "-" && sql[i + 1] === "-") { // a -- comment holds no parameter
-      const e = sql.indexOf("\n", i);
-      i = e < 0 ? n : e + 1;
+    if (ch === "-" && sql[i + 1] === "-") { // a -- comment holds no parameter; it ends at CR or LF, as on NPS
+      i = lineCommentEnd(sql, i);
       continue;
     }
     if (ch === "/" && sql[i + 1] === "*") { // a block comment (nested ones too) holds no parameter
