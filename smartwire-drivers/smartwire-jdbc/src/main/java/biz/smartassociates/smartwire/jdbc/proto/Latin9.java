@@ -15,13 +15,16 @@ import java.nio.charset.StandardCharsets;
 public final class Latin9 {
     private Latin9() {}
 
-    public static String decode(byte[] b) {
+    public static String decode(byte[] b) { return decode(b, 0, b.length); }
+
+    /** The same decode of b[off .. off+len): a row reads the value in place, with no copy of the bytes first. */
+    public static String decode(byte[] b, int off, int len) {
         boolean ascii = true;
-        for (byte x : b) { if ((x & 0x80) != 0) { ascii = false; break; } }
-        if (ascii) return new String(b, StandardCharsets.US_ASCII);
-        StringBuilder sb = new StringBuilder(b.length);
-        for (byte x : b) {
-            int u = x & 0xFF;
+        for (int i = off, end = off + len; i < end; i++) { if ((b[i] & 0x80) != 0) { ascii = false; break; } }
+        if (ascii) return new String(b, off, len, StandardCharsets.US_ASCII);
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = off, end = off + len; i < end; i++) {
+            int u = b[i] & 0xFF;
             switch (u) {
                 case 0xA4: sb.append('€'); break; // €
                 case 0xA6: sb.append('Š'); break; // Š
@@ -43,14 +46,17 @@ public final class Latin9 {
      * so damaged data read as a success. A fresh decoder per call: a
      * CharsetDecoder holds state and this method is static (thread-safe).
      */
-    public static String utf8(byte[] b) throws java.nio.charset.CharacterCodingException {
+    public static String utf8(byte[] b) throws java.nio.charset.CharacterCodingException { return utf8(b, 0, b.length); }
+
+    /** The same strict decode of b[off .. off+len), with no copy of the bytes first. */
+    public static String utf8(byte[] b, int off, int len) throws java.nio.charset.CharacterCodingException {
         boolean ascii = true;
-        for (byte x : b) { if ((x & 0x80) != 0) { ascii = false; break; } }
-        if (ascii) return new String(b, StandardCharsets.US_ASCII);
+        for (int i = off, end = off + len; i < end; i++) { if ((b[i] & 0x80) != 0) { ascii = false; break; } }
+        if (ascii) return new String(b, off, len, StandardCharsets.US_ASCII);
         return StandardCharsets.UTF_8.newDecoder()
             .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
             .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-            .decode(java.nio.ByteBuffer.wrap(b)).toString();
+            .decode(java.nio.ByteBuffer.wrap(b, off, len)).toString();
     }
 
     /** Self-test (no network). Run: java biz...Latin9 */

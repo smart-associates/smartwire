@@ -72,3 +72,67 @@ python3 test/tls_e2e.py    # 4 TLS combos concurrently
 ---
 
 *IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
+
+## Catalog extension and DDL export (CATALOG-AND-LOAD.md)
+
+`smartwire_async.catalog` has these new coroutines. README.md, "Catalog
+extension", has one example each.
+
+- Lists: `table_sizes()`, `sessions()`, `running_queries()`,
+  `query_history()`, `users()`, `groups()`, `group_members()`,
+  `functions()`, `aggregates()`, `objects()`, `external_table()`.
+- DDL of one object: `ddl_statements(conn, "external_table", name, schema)`.
+- DDL of one schema: `await export_ddl(conn, schema, database=None,
+  objects=None)`. It covers sequences, tables, external tables, views,
+  procedures and synonyms only. It does not export functions, aggregates,
+  libraries or materialized views.
+- A schema that does not exist, an empty `objects` list and a refused object
+  raise an error. No call returns an empty or partial answer for a failure.
+- A user without ADMIN sees only some rows of the session, user and query
+  history lists. That is a valid answer.
+
+## Names, transactions and small API items (0.3.30, PR #1112)
+
+- Names (CATALOG-AND-LOAD.md 5.1): a named catalog function folds a plain
+  name and a plain LIKE pattern to the `identifier_case` of the server
+  (`export_ddl(conn, "admin")` exports ADMIN). A name in double quotes keeps
+  its case; `""` is one quote. `query()` does not fold. `catalog.fold_name`
+  and `catalog.identifier_case` are the one fold of the driver; the bulk
+  load uses them too.
+- `async with conn.transaction()` refuses a nested block, an open or failed
+  transaction, `commit()`, `rollback()` and COMMIT or ROLLBACK as SQL text
+  inside it. A failed statement makes the end raise
+  `TransactionRolledBackError`. A failed ROLLBACK after an error of the
+  block is a WARNING.
+- `connect(on_connect=)`, `conn.callproc()`, `Pool.stats()` and
+  `RowStream.rownumber` exist. `Result.command_tag` is the status message.
+- Every statement scanner counts the depth of nested `/* */` comments.
+- A `--` comment ends at the first CR or LF in every scanner, as on NPS.
+  The SET DATESTYLE guard uses the scanner, so a comment between the words
+  does not hide the statement.
+
+## Bulk load (0.3.30, CATALOG-AND-LOAD.md section 7)
+
+`smartwire_async.load` has two coroutines. README.md, "Bulk load", has the
+rules.
+
+```python
+from smartwire_async import load
+res = await load.load_rows(conn, "orders", [(1, "a")], columns=["id", "name"])
+res = await load.load_csv(conn, "orders", "/data/orders.csv", max_errors=5)
+res.inserted, res.rejected, res.bad_rows
+```
+
+- One external-table INSERT from a private temporary file. `inserted` is
+  from the command tag. `max_errors=0` fails the load on one bad row.
+- No open transaction: CREATE and INSERT run in the helper's own
+  transaction. An open transaction: the helper never commits.
+- Names fold like SQL (`catalog.fold_name`). A plain name with a dot
+  (`sales.orders`) is refused: use `schema=` or `'"a.b"'`. During the load
+  the server can read only the helper's file and write logs only into its
+  directory, also while the driver drains the answer after a cancel.
+- `BadRowsError` only when the logged bad rows are more than `max_errors`.
+  Another server error keeps its SQLSTATE and carries `bad_rows`.
+- The rows, the CSV file and the temporary file are handled in a worker
+  thread, so the event loop stays free. Pass `list(cursor)`, not a
+  database cursor that works only in its own thread.

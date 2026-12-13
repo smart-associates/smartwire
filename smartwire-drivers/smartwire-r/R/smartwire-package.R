@@ -43,6 +43,20 @@
 #'
 #' See the README of the driver for every rule of these functions.
 #'
+#' @return `sw_connect()` returns a connection object (an environment).
+#'   `sw_query()` returns a data frame of character columns, or `NULL`
+#'   invisibly when the SQL returns no rows. `sw_query_multi()` returns a
+#'   list with one result (a list) for each statement. `sw_execute()` and
+#'   `sw_update_count()` return the affected-row count. `sw_send_query()`
+#'   returns a result object of class `smartwire_result`, and `sw_fetch()`
+#'   the next rows as a data frame. `sw_has_completed()` returns `TRUE` or
+#'   `FALSE`. `sw_transaction_status()` returns a character string.
+#'   `sw_tls_info()` returns a named list, or `NULL` for an unsecured
+#'   session. `sw_notices()` returns a character vector.
+#'   `sw_session_settings()` returns a data frame. `sw_close()`,
+#'   `sw_clear_result()` and `sw_cancel()` return `TRUE` or `FALSE`
+#'   invisibly.
+#'
 #' @name smartwire-package
 #' @aliases smartwire sw_connect sw_close sw_query sw_query_multi sw_query_params sw_execute sw_update_count sw_transaction_status sw_send_query sw_fetch sw_has_completed sw_clear_result sw_cancel sw_column_info sw_notices sw_session_settings sw_tls_info print.smartwire_result
 #' @rawNamespace exportPattern("^sw_")

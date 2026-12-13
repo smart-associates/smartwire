@@ -76,8 +76,10 @@ local({
   cat("ok interrupt_cancels_and_drains\n")
 })
 
-# 4a. The answer breaks mid-message (the position is lost) and the call
-# fails. sw_close() later must cancel BEFORE it closes.
+# 4a. The answer stops in the middle of a message (the position is lost).
+# (PR #1105, R-1) A pause there is no close: the driver waits while the
+# socket is alive, here for longer than the 1 s socket timeout. The
+# query_timeout then ends the call: the driver must cancel BEFORE it closes.
 local({
   f <- fake_proc_start('
     read_query()
@@ -85,12 +87,15 @@ local({
     watch()
     watch()
     watch()', sock_timeout = 1)
+  f$con$query_timeout <- 2
   e <- fake_err(sw_query(f$con, "select long"))
-  stopifnot(isTRUE(f$con$closed), isTRUE(f$con$busy))
+  stopifnot(identical(e$sqlstate, "57014"),
+            grepl("query_timeout", conditionMessage(e), fixed = TRUE),
+            !grepl("closed mid-message", conditionMessage(e), fixed = TRUE),
+            isTRUE(f$con$closed), !isTRUE(f$con$busy))
   # The connection records why it broke, and a later call says so.
   e2 <- fake_err(sw_query(f$con, "select 2"))
-  stopifnot(grepl("connection is closed: ", conditionMessage(e2), fixed = TRUE),
-            grepl("mid-message", conditionMessage(e2), fixed = TRUE))
+  stopifnot(grepl("connection is closed: ", conditionMessage(e2), fixed = TRUE))
   sw_close(f$con)
   ev <- fake_proc_log(f)
   # The position is lost, so the driver waits to the drain deadline (the
@@ -229,9 +234,10 @@ local({
   cat("ok interrupt_during_close_does_not_cut_the_drain\n")
 })
 
-# 10. The connection lost its stream position (a broken answer), and the
-# server stays silent: sw_close() closes only at the drain deadline, never
-# after 1 s of silence.
+# 10. The connection lost its stream position (the answer stops in the
+# middle of a message, and the query_timeout ends the call), and the server
+# stays silent: the driver closes only at the drain deadline, never after
+# 1 s of silence. (PR #1105, R-1) The pause itself is no close.
 local({
   f <- fake_proc_start('
     read_query()
@@ -240,7 +246,9 @@ local({
     watch()
     ev <- watch()
     log_event(sprintf("%s %.1f", ev, as.numeric(Sys.time() - t0, units = "secs")))', sock_timeout = 1)
-  invisible(fake_err(sw_query(f$con, "select long")))
+  f$con$query_timeout <- 2
+  e <- fake_err(sw_query(f$con, "select long"))
+  stopifnot(identical(e$sqlstate, "57014"), isTRUE(f$con$closed))
   sw_close(f$con)
   ev <- fake_proc_log(f)
   stopifnot(identical(ev[1:3], c(CANCEL, CANCEL, "eof")))

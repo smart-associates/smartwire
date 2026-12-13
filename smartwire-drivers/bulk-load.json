@@ -1,0 +1,132 @@
+{
+  "_about": "The rules of the bulk-load helper (load_rows, load_csv) that the SmartWire drivers share (CATALOG-AND-LOAD.md section 7.3). Rows are data: add or change a row, not code. A driver ships a byte-equal copy; the gate packaging/bulk_load.py validates the file and compares every copy. Row selection: rows with is_active=true whose min_nps..max_nps range holds the server version (a bound compares on as many numbers as it has; null means no limit), in rule_order; 'first match wins' where a section says so. The Python driver (smartwire/load.py) is the reference reader.",
+  "version": 1,
+  "identifier_folds_about": "No rows here. The load takes the identifier fold from the section identifier_folds of catalog-queries.json and the function smartwire.catalog.fold_name, the same one that the catalog uses, and reads identifier_case once for each connection through the query identifier_case of that file (CATALOG-AND-LOAD.md section 5.1: one source for the rule). A name in double quotes keeps its case, with a doubled quote for a quote inside; the gate packaging/bulk_load.py refuses a second copy of the rows in this file.",
+  "statements": [
+    {
+      "key": "current_schema", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "SELECT CURRENT_SCHEMA",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "Gives the schema of the session (ADMIN for the lab password-login user on both appliances) when the caller gives no schema. The first column of the one row is the schema name as NPS stores it."
+    },
+    {
+      "key": "create_table", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "CREATE TABLE {table} ({columns}) DISTRIBUTE ON RANDOM",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "{table} is \"SCHEMA\".\"TABLE\"; {columns} is '\"NAME\" TYPE' for each column, joined with ', '. RANDOM distribution: the helper does not know a good distribution key, and the first column (the NPS default) can skew. NPS runs CREATE TABLE inside a transaction: a ROLLBACK removes the table (live 7.2 and 11.2)."
+    },
+    {
+      "key": "insert", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "INSERT INTO {table} ({target_columns}) SELECT * FROM EXTERNAL {file} ({external_columns}) USING ({options})",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "ONE statement for the whole load. {target_columns} is '\"NAME\"' for each loaded column; {external_columns} is '\"NAME\" TYPE' with the type of the target column; {file} is the client file as an SQL string literal; {options} is the using_options rows, joined with ' '. The command tag 'INSERT 0 <n>' gives the inserted row count."
+    },
+    {
+      "key": "drop_table", "rule_order": 10, "is_active": true, "status": "enabled",
+      "min_nps": "7.2", "max_nps": null,
+      "sql": "DROP TABLE {table}",
+      "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null,
+      "notes": "Only for a table that the helper created in the caller's transaction, when the load failed on the client side and the transaction is not aborted. Under autocommit the helper runs CREATE TABLE and the INSERT in one transaction of its own, and a failure rolls both back."
+    }
+  ],
+  "target_relation_types": ["TABLE", "TEMP TABLE"],
+  "target_relation_types_about": "The RELATION_TYPE values of the catalog 'columns' query that the helper loads into (live 7.2 and 11.2: a temporary table of the session gives 'TEMP TABLE'). A view or a sequence is an error.",
+  "using_options": [
+    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "REMOTESOURCE", "value": "'odbc'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The file is on the client. Each driver rewrites the value to what the server accepts from its announced client type (the REMOTESOURCE handling of the driver); 'odbc' is the value for the default ODBC client type on 7.2 and 11.2."},
+    {"rule_order": 20, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DELIMITER", "value": "'|'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.delimiter."},
+    {"rule_order": 30, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "ESCAPECHAR", "value": "'\\'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.escape."},
+    {"rule_order": 40, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "NULLVALUE", "value": "'\\N'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Must equal escape_rules.null_marker. The server compares the field with the marker before it removes the escapes, so the text \\N (written \\\\N) loads as text."},
+    {"rule_order": 50, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "ENCODING", "value": "'internal'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The server takes the bytes of each field as they are: LATIN9 bytes for CHAR and VARCHAR, UTF-8 bytes for NCHAR and NVARCHAR, in the same file (live: euro sign and S caron round-trip in both)."},
+    {"rule_order": 60, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "CTRLCHARS", "value": "TRUE", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A control character (TAB, CR, LF) in a text value loads as data."},
+    {"rule_order": 70, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "CRINSTRING", "value": "TRUE", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A CR in a text value loads as data."},
+    {"rule_order": 80, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DATESTYLE", "value": "'YMD'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Dates are written YYYY-MM-DD."},
+    {"rule_order": 90, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "DATEDELIM", "value": "'-'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 100, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "TIMESTYLE", "value": "'24HOUR'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "Times are written HH:MM:SS[.ffffff]. A timestamp has a space between date and time; the server refuses 'T' (live)."},
+    {"rule_order": 110, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "BOOLSTYLE", "value": "'1_0'", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A boolean is written 1 or 0. The server refuses t, f, true and false with this style (live)."},
+    {"rule_order": 120, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "TRUNCSTRING", "value": "FALSE", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "A text value that is longer than its column is a bad row, never cut."},
+    {"rule_order": 130, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "MAXERRORS", "value": "{maxerrors}", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "{maxerrors} is max_errors + 1. NPS fails the statement when the count of bad rows REACHES MAXERRORS, and MAXERRORS 0 means NO limit (live 7.2 and 11.2). So max_errors=0 sends MAXERRORS 1: one bad row fails the load. Never send 0."},
+    {"rule_order": 140, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "option": "LOGDIR", "value": "{logdir}", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "{logdir} is the private temporary directory of the load as an SQL string literal. The server sends the .nzlog and .nzbad files there; the helper reads the bad rows from the .nzlog and deletes the directory."}
+  ],
+  "value_kinds": [
+    {"kind": "integer", "text": "decimal digits with an optional '-', no exponent"},
+    {"kind": "float", "text": "the form of float_text_rules: 'shortest' (the shortest text that reads back as the same double, exponent allowed, inf, -inf, nan) or 'positional' (no exponent)"},
+    {"kind": "decimal", "text": "positional digits with an optional '-' and '.', no exponent; NaN and infinity are an error"},
+    {"kind": "boolean", "text": "1 or 0 (BOOLSTYLE '1_0')"},
+    {"kind": "date", "text": "YYYY-MM-DD"},
+    {"kind": "timestamp", "text": "YYYY-MM-DD HH:MM:SS[.ffffff]; a value with a time zone or with nanoseconds is an error"},
+    {"kind": "time", "text": "HH:MM:SS[.ffffff]; a value with a time zone is an error"},
+    {"kind": "text", "text": "the characters, escaped by escape_rules, encoded by column_encodings"},
+    {"kind": "bytes", "text": "the bytes, escaped by escape_rules; only for a column whose column_encodings row says binary"}
+  ],
+  "value_kinds_about": "Each language maps its own value types to these kinds in code; that is the only list in code. A value of another type is an error that names the row and the column.",
+  "kind_merge": [
+    {"rule_order": 10, "is_active": true, "kinds": ["integer", "decimal"], "result": "decimal", "notes": null},
+    {"rule_order": 20, "is_active": true, "kinds": ["integer", "float"], "result": "float", "notes": null},
+    {"rule_order": 30, "is_active": true, "kinds": ["decimal", "float"], "result": "float", "notes": null}
+  ],
+  "kind_merge_about": "When one column holds values of two kinds, the first active row with the two kinds (in any order) gives the kind of the column. With no row: load_rows raises an error that names the column; load_csv uses csv_rules.conflict_kind.",
+  "null_kind": "text",
+  "null_kind_about": "The kind of a new column whose values are all NULL.",
+  "type_rules": [
+    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "integer", "template": "BIGINT", "limits": [{"stat": "min_value", "min": -9223372036854775808}, {"stat": "max_value", "max": 9223372036854775807}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "BIGINT, not a type sized to the values: a later load with larger values must fit too."},
+    {"rule_order": 20, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "integer", "template": "NUMERIC({precision},0)", "limits": [{"stat": "precision", "max": 38}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 30, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "float", "template": "DOUBLE PRECISION", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "DOUBLE PRECISION holds inf and -inf from an external table; the server refuses NaN (a bad row, live)."},
+    {"rule_order": 40, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "decimal", "template": "NUMERIC({precision},{scale})", "limits": [{"stat": "precision", "max": 38}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 50, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "boolean", "template": "BOOLEAN", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 60, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "date", "template": "DATE", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 70, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "timestamp", "template": "TIMESTAMP", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 80, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "time", "template": "TIME", "limits": [], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": null},
+    {"rule_order": 90, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "text", "template": "NVARCHAR({max_chars})", "limits": [{"stat": "max_chars", "max": 16000}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "NVARCHAR holds every Unicode character that NPS stores; VARCHAR holds only LATIN9."},
+    {"rule_order": 100, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "kind": "bytes", "template": "VARBINARY({max_bytes})", "limits": [{"stat": "max_bytes", "max": 64000}], "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The server takes the escaped bytes as they are (live: 0x00 is a bad row, every other byte round-trips)."}
+  ],
+  "type_rules_about": "For a new column of a kind, the first active row of that kind (in rule_order, in the version range) whose limits all hold gives the SQL type. No row: an error that names the column. A limit {stat, min} needs stat >= min; {stat, max} needs stat <= max. The statistics come from EVERY value of the column: min_value and max_value (integer), precision (digits before the point + scale, at least 1), scale (digits after the point), max_chars (characters of the text form, at least 1), max_bytes (bytes, at least 1). The template placeholders are {precision}, {scale}, {max_chars} and {max_bytes}.",
+  "text_rules": [
+    {"rule_order": 10, "is_active": true, "kind": "integer", "pattern": "^[+-]?(0|[1-9][0-9]*)$", "notes": "No leading zero: 00123 stays text, so a code like a postal code keeps its zeros."},
+    {"rule_order": 20, "is_active": true, "kind": "decimal", "pattern": "^[+-]?(0|[1-9][0-9]*)\\.[0-9]+$", "notes": null},
+    {"rule_order": 30, "is_active": true, "kind": "float", "pattern": "^[+-]?(0|[1-9][0-9]*)(\\.[0-9]+)?[eE][+-]?[0-9]+$", "notes": "An exponent makes a float."},
+    {"rule_order": 40, "is_active": true, "kind": "timestamp", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?$", "notes": null},
+    {"rule_order": 50, "is_active": true, "kind": "date", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "notes": null},
+    {"rule_order": 60, "is_active": true, "kind": "time", "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?$", "notes": null},
+    {"rule_order": 1000, "is_active": true, "kind": "text", "pattern": "^.*$", "notes": "The last rule: everything else is text."}
+  ],
+  "text_rules_about": "load_csv reads each CSV value of a NEW column as a kind: the first active row whose pattern matches the WHOLE value (full match: '$' must not match before a final newline; '.' matches every character, newlines too) AND whose kind converts the value (a valid date, time or number) gives the kind of the value. The kind of the column comes from EVERY value of the file (kind_merge), never from a sample. Use only regex features that every language has: no lookaround, no backreference, no \\d (it matches non-ASCII digits in some languages).",
+  "csv_rules": {
+    "encoding": "utf-8",
+    "strip_bom": true,
+    "unquoted_empty": "null",
+    "quoted_empty": "empty_string",
+    "record_ends": ["\r\n", "\n", "\r"],
+    "skip_empty_lines": true,
+    "conflict_kind": "text",
+    "about": "The CSV reader of load_csv. A field that starts with the quote character is quoted: a doubled quote inside it is one quote, and it may hold the delimiter and record ends. After the closing quote only the delimiter or a record end may follow. A quote inside an unquoted field is data. An unquoted empty field is NULL; a quoted empty field (\"\") is the empty string. A line with no characters is skipped. Every record must have as many fields as the header. The file is UTF-8 (a BOM is removed); a byte that is not UTF-8 is an error."
+  },
+  "column_encodings": [
+    {"rule_order": 10, "is_active": true, "format_type_pattern": "^(NATIONAL CHARACTER|NCHAR|NVARCHAR)", "encoding": "utf-8", "notes": "NCHAR and NVARCHAR take UTF-8."},
+    {"rule_order": 15, "is_active": true, "format_type_pattern": "^(JSON|JSONB|JSONPATH)$", "encoding": "utf-8", "notes": "JSON, JSONB and JSONPATH (NPS 11.2; NPS 7.2 has no JSON type) take UTF-8 under ENCODING 'internal'. Live run 2026-12-13 on NPS 11.2.1.10: e acute, euro, CJK, an emoji, a backslash and the delimiter round-trip in each type; LATIN9 bytes give the bad row 'invalid UTF-8 sequence'. JSONB stores its own text form (a space after the colon), as a bound INSERT does. Review of PR #1110 (S1): before this row, JSON matched the ascii row and a non-ASCII value was refused."},
+    {"rule_order": 20, "is_active": true, "format_type_pattern": "^(CHARACTER|CHAR|VARCHAR)", "encoding": "latin9", "notes": "CHAR and VARCHAR take LATIN9. A character that LATIN9 cannot hold is an error that names the row and the column; the helper never replaces a character."},
+    {"rule_order": 30, "is_active": true, "format_type_pattern": "^(BINARY VARYING|VARBINARY|ST_GEOMETRY)", "encoding": "binary", "notes": "Only a bytes value; a text value is an error."},
+    {"rule_order": 1000, "is_active": true, "format_type_pattern": "^.*$", "encoding": "ascii", "notes": "Numbers, dates, times and booleans: ASCII text. A non-ASCII character is an error that names the row and the column."}
+  ],
+  "column_encodings_about": "The first active row whose pattern matches the start of the column type (the FORMAT_TYPE of the catalog 'columns' query, or the type of a new column, in upper case) gives how the helper writes the values of the column: latin9, utf-8, ascii (text), or binary (bytes).",
+  "float_text_rules": [
+    {"rule_order": 10, "is_active": true, "format_type_pattern": "^(NUMERIC|DECIMAL)", "form": "positional", "notes": "The external-table reader refuses an exponent in a NUMERIC column (live, #842): 1e-07 is written 0.0000001."},
+    {"rule_order": 1000, "is_active": true, "format_type_pattern": "^.*$", "form": "shortest", "notes": "DOUBLE PRECISION and REAL read an exponent (live: 1e-07, 1.5E+300, 5e-324)."}
+  ],
+  "value_refusals": [
+    {"rule_order": 10, "is_active": true, "status": "enabled", "min_nps": "7.2", "max_nps": null, "format_type_pattern": "^REAL", "text_pattern": "^[+-]?(inf|infinity)$", "ignore_case": true, "reason": "NPS stores 0.0 for an infinite REAL value from an external table", "source": "live run 2026-12-12 on NPS 7.2.1.11-P2 and 11.2.1.10", "first_seen": "2026-12-12", "last_confirmed": "2026-12-12", "reason_excluded": null, "notes": "The server takes inf into REAL with no error and stores 0.0. The helper refuses the value on the client: an error that names the row and the column."}
+  ],
+  "value_refusals_about": "A value whose text form matches text_pattern (full match) for a column whose type matches format_type_pattern is an error on the client that names the row, the column and the reason: the server would change the value with no error.",
+  "escape_rules": {
+    "delimiter": "|",
+    "escape": "\\",
+    "null_marker": "\\N",
+    "record_end": "\n",
+    "escaped_characters": ["\\", "|", "\r", "\n"],
+    "refused_characters": ["\u0000"],
+    "about": "How the helper writes one field. NULL is the null marker \\N with no escape. Every other value is its text form with the escape character put before each escaped character (the escape character itself first, in one pass). So the empty string is an empty field, and the text \\N is written \\\\N and loads as text. A refused character is an error that names the row and the column. A record ends with record_end.",
+    "proof": "Live on NPS 7.2.1.11-P2 and 11.2.1.10 (2026-12-12), in one file with ENCODING 'internal', a VARCHAR column (LATIN9 bytes) and an NVARCHAR column (UTF-8 bytes): NULL, the empty string, \\, |, CR, LF, CR LF, the text \\N, the text \\\\N, the text NULL, TAB, ' a ' and the euro sign with S caron all loaded back equal. VARBINARY: every byte except 0x00 round-trips; 0x00 is a bad row."
+  }
+}

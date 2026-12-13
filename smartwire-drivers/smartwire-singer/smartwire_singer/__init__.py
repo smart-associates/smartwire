@@ -3,4 +3,4 @@
 The version equals the version of smartwire-async: the release group "async"
 publishes smartwire-async, smartwire-arrow and smartwire-singer together.
 """
-__version__ = "0.3.29"
+__version__ = "0.3.30"
