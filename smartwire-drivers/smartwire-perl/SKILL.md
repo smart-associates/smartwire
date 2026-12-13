@@ -58,6 +58,21 @@ schema is an error with `->not_found`. A refused object stops the export.
 The offline test is `test/catalog_1020_test.pl`; `test/catalog_1020_fixture.py`
 rewrites `catalog_1020_expected.json` from `packaging/catalog_queries.py`.
 
+Names (batch B1): a plain name or `LIKE` pattern folds to the server
+`identifier_case` (`export_ddl($c, 'admin')` exports ADMIN). A double-quoted
+name keeps its case (`'"MixedCase"'`; `""` is one quote). `query()` and the
+DBI standard methods (`table_info`, `column_info`, `primary_key_info`,
+`foreign_key_info`) do not fold. `fold_name`, `identifier_case` and
+`fold_params` are the one name rule; the bulk load reuses them. Raw catalog
+text in DDL (default, view definition, procedure body) is refused when it has
+a `;` outside a literal, an open literal or comment, a trailing `--`, a NUL,
+or `END_PROC`. Block comments nest in every scanner (`_code_positions`,
+`_block_comment_end`). A NULL in a `{f:literal}` or `{f:ident}` is an error.
+Small API: `$c->transaction(sub {...})`, `$dbh->func(sub {...}, 'sw_transaction')`,
+`connect(on_connect => sub {...})`, `$c->status_message`,
+`$dbh->{sw_statusmessage}`, `$sth->{sw_statusmessage}`, `$sth->{sw_rownumber}`.
+Tests: `test/catalog_names_b1_test.pl`, `test/api_b1_test.pl`.
+
 ## Test
 ```bash
 perl test/live_e2e.pl   # full live matrix (Smart::Wire::Client), both gens

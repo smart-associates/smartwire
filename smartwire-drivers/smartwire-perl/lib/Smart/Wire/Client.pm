@@ -297,6 +297,10 @@ sub connect {
     my $cv_enc = _char_varchar_encoding($o{char_varchar_encoding});
     my $json_enc = _json_encoding($o{json_encoding});    # #1063: the same
     my $keepalive = _keepalive_options(%o);    # #257: checked before any I/O
+    # CATALOG-AND-LOAD.md section 6: on_connect is a code reference. A value
+    # that cannot run must fail now, not after the login.
+    Carp::croak('on_connect must be a code reference; nothing was sent')
+        if defined $o{on_connect} && ref $o{on_connect} ne 'CODE';
     my $require_fs = _bool_option('require_forward_secrecy', $o{require_forward_secrecy});
     # #984: Kerberos login from the ticket cache of the caller (KRB5CCNAME).
     # It is an explicit choice: without it a server that asks for Kerberos
@@ -641,7 +645,26 @@ sub connect {
         }
         $self->{typmod_header} = _typmod_header_of($all);
     }
+    $self->_run_on_connect($o{on_connect}) if $o{on_connect};
     return $self;
+}
+
+# CATALOG-AND-LOAD.md section 6: on_connect => sub { my ($client) = @_; ... }
+# runs after the login and the session setup, before connect returns. When it
+# dies, the connection closes and the error goes to the caller. A callback
+# that leaves a transaction open is an error too: the caller would get a
+# connection that is not in its start state.
+sub _run_on_connect {
+    my ($self, $code) = @_;
+    my $ok = eval { $code->($self); 1 };
+    my $err = $@;
+    if ($ok && $self->{s} && $self->transaction_status ne 'idle') {
+        $err = 'on_connect left a transaction open: commit or roll back in the callback' . "\n";
+        $ok = 0;
+    }
+    return if $ok;
+    eval { $self->disconnect; 1 } or warn "smartwire: WARNING - closing the connection after a failed on_connect: $@";
+    die $err;
 }
 
 # #984: the typmod header from the probe results (a VARCHAR(1) column):
@@ -691,6 +714,13 @@ sub disconnect {
 # server then rolled that transaction back, so nothing of it is committed.
 sub closed_in_transaction { $_[0]{closed_in_tx} ? 1 : 0 }
 sub last_update_count { $_[0]{last_update_count} }
+
+# CATALOG-AND-LOAD.md section 6: the command tag of the last statement that
+# completed in the last query of this connection, for example 'INSERT 0 5'
+# or 'SELECT', or undef. NPS sends the tag after the rows. When a later
+# statement of a text fails, the value keeps the tag of the last statement
+# that completed before it. When the first statement fails, it is undef.
+sub status_message { $_[0]{status_message} }
 
 # ---- low-level reads/writes (message envelope is BIG-endian) ----------------
 
@@ -967,6 +997,51 @@ use constant ABORTED_MSG => 'the transaction is aborted because an earlier state
 use constant NOT_COMMITTED_MSG => 'the transaction was rolled back, not committed: '
                                 . 'a statement in it failed (SQLSTATE 40000)';
 
+# CATALOG-AND-LOAD.md section 6: run $code inside one transaction.
+#
+#   $c->transaction(sub { my ($c) = @_; $c->query('insert ...'); ... });
+#
+# The block commits when $code returns. When $code dies, the transaction is
+# rolled back and the same error goes on to the caller. When a statement of
+# the block failed and $code caught the error, the end of the block raises
+# the "rolled back, not committed" error (SQLSTATE 40000): never a false
+# success. The block must start with no open transaction: NPS has no
+# savepoints, so a nested call, or a call while a transaction is open, croaks
+# and sends nothing. Inside the block a COMMIT or ROLLBACK statement
+# croaks: only the end of the block ends the transaction. A failed ROLLBACK
+# after an error of $code is a warning, and the error of $code goes on.
+# Returns what $code returns.
+sub transaction {
+    my ($self, $code) = @_;
+    Carp::croak('transaction() needs a code reference') unless ref $code eq 'CODE';
+    Carp::croak('the connection is closed') unless $self->{s};
+    Carp::croak('nested transaction(): NPS has no savepoints, so a block cannot hold another block')
+        if $self->{tx_block};
+    # An open transaction would be committed with the work of the block.
+    Carp::croak('transaction(): a transaction is already open; commit or roll back before the block')
+        if $self->transaction_status ne 'idle';
+    $self->query('BEGIN');
+    my $want = wantarray;
+    my @ret;
+    local $self->{tx_block} = 1;
+    my $ok = eval {
+        if ($want) { @ret = $code->($self) } elsif (defined $want) { $ret[0] = $code->($self) } else { $code->($self) }
+        1;
+    };
+    my $err = $@;
+    local $self->{tx_block} = 0;    # the end of the block is the one place that may end it
+    if ($ok) {
+        # A failed transaction: query('COMMIT') rolls back and croaks (SQLSTATE 40000).
+        $self->query('COMMIT');
+        return $want ? @ret : $ret[0];
+    }
+    if ($self->{s} && $self->transaction_status ne 'idle') {
+        eval { $self->query('ROLLBACK'); 1 }
+            or warn "smartwire: WARNING - transaction(): the ROLLBACK after an error failed: " . _strip_at($@) . "\n";
+    }
+    die $err;
+}
+
 # 'idle', 'active' or 'failed': the transaction state that the driver keeps
 # from the command tags and errors (#237).
 sub transaction_status {
@@ -978,30 +1053,68 @@ use constant DATESTYLE_REFUSED => 'SET DATESTYLE is refused: the driver reads DA
     . 'TIMESTAMP text in the ISO style only, and another DateStyle makes it decode dates '
     . 'wrongly (#488); format a date in SQL with TO_CHAR';
 
+# The offset after the block comment that starts at offset $i of the SQL
+# text, or -1 when it does not end. NPS block comments NEST (measured live on
+# NPS 7.2 and 11.2): '/* a /* b */ c */' is one comment, so the scanner
+# counts the depth. A scanner that ends the comment at the first '*/' would
+# read the text 'c */' as code, and a ';' in it as the end of a statement.
+sub _block_comment_end {
+    my ($sql, $i) = @_;
+    my $depth = 1;
+    pos($sql) = $i + 2;
+    while ($depth) {
+        $sql =~ m{\G.*?(/\*|\*/)}gcs or return -1;
+        $depth += $1 eq '/*' ? 1 : -1;
+    }
+    return pos($sql);
+}
+
 # #488: true when a statement of the SQL text is SET [SESSION|LOCAL]
 # DATESTYLE. Literals, quoted identifiers and comments are removed first, so
-# the words in them do not count. An unterminated literal or comment leaves
-# its text in place, so the check can only refuse too much.
+# the words in them do not count. Block comments nest. An unterminated
+# literal leaves its text in place, so the check can only refuse too much.
+# An open comment runs to the end of the text: NPS refuses that text, so
+# nothing in it runs.
 sub _sets_datestyle {
     my ($sql) = @_;
     return 0 unless $sql =~ /DATESTYLE/i;
-    (my $code = $sql) =~ s{'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?\*/}{ }gs;
+    my $code = '';
+    pos($sql) = 0;
+    while (pos($sql) < length $sql) {
+        if ($sql =~ m{\G(?:'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*)}gc) { $code .= ' '; next }
+        if ($sql =~ m{\G/\*}gc) {
+            my $at = pos($sql) - 2;
+            my $end = _block_comment_end($sql, $at);
+            last if $end < 0;    # an open comment runs to the end of the text, and the server refuses such a text
+            pos($sql) = $end;
+            $code .= ' ';
+            next;
+        }
+        $sql =~ m{\G([^'"/\-]+|.)}gcs and $code .= $1;
+    }
     return $code =~ /(?:\A|;)\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE(?![A-Za-z0-9_])/i ? 1 : 0;
 }
 
 # #237: the first keyword of the SQL text, after blanks, ';', -- comments and
-# /* */ comments, without regard to case. Used only to let ROLLBACK through,
-# and to turn COMMIT into ROLLBACK, in a failed transaction.
+# /* */ comments (they nest), without regard to case. Used only to let
+# ROLLBACK through, and to turn COMMIT into ROLLBACK, in a failed
+# transaction.
 sub _first_keyword_is {
     my ($sql, $kw) = @_;
     my $s = $sql;
+    pos($s) = 0;
     while (1) {
-        $s =~ s/\A[\s;]+//;
-        if ($s =~ /\A--/) { $s =~ s/\A--[^\n]*//; next }
-        if ($s =~ /\A\/\*/) { return 0 unless $s =~ s/\A\/\*.*?\*\///s; next }
+        $s =~ m{\G[\s;]+}gc;
+        next if $s =~ m{\G--[^\n]*}gc;
+        if ($s =~ m{\G/\*}gc) {
+            my $end = _block_comment_end($s, pos($s) - 2);
+            return 0 if $end < 0;
+            pos($s) = $end;
+            next;
+        }
         last;
     }
-    return $s =~ /\A\Q$kw\E(?![A-Za-z0-9_])/i ? 1 : 0;
+    return $s =~ m{\G\Q$kw\E(?![A-Za-z0-9_])}gci ? 1 : 0;
 }
 
 # #256: the server rolled back the transaction that a COMMIT was to end.
@@ -1071,6 +1184,18 @@ sub _statement_heads {
     return undef if $body;
     push @heads, $w[0] if @w;
     return \@heads;
+}
+
+# True when a statement of the SQL text ends a transaction: COMMIT, COMMIT
+# WORK, END, ROLLBACK or ABORT. When the text cannot be split (an open
+# literal), the check reads the first keyword and every ROLLBACK or ABORT
+# word, so that it can only miss a case, never refuse a good text.
+sub _ends_transaction {
+    my ($sql) = @_;
+    my $heads = _statement_heads($sql);
+    return scalar grep { $_ eq 'COMMIT' || $_ eq 'END' || $_ eq 'ROLLBACK' || $_ eq 'ABORT' } @$heads if $heads;
+    return 1 if _first_keyword_is($sql, 'COMMIT') || _first_keyword_is($sql, 'END');
+    return $sql =~ /\b(?:ROLLBACK|ABORT)\b/i ? 1 : 0;
 }
 
 # #256: does the command tag fit the statement head? A mismatch means that
@@ -1164,6 +1289,7 @@ sub query_stream {
         $self->{rq} = { results => [], res => undef, unload_fh => undef };
         $q->{results} = $self->{rq}{results};
         $self->{last_update_count} = -1;
+        $self->{status_message} = undef;
         $self->{dbos} = undef;
         1;
     };
@@ -1210,6 +1336,12 @@ sub _query_start {
     # statement would read it as its own answer, and each later statement
     # would get the answer of the statement before it.
     $self->_absorb_late_cancel if $self->{cancel_sent};
+    # CATALOG-AND-LOAD.md section 6: inside transaction() only the end of the
+    # block commits or rolls back. A COMMIT or ROLLBACK in the SQL text would
+    # end it in the middle, and the rest of the block would run in a second
+    # transaction that the caller did not ask for.
+    Carp::croak('COMMIT or ROLLBACK in the SQL text inside transaction(): the block commits or rolls back at its end')
+        if $self->{tx_block} && _ends_transaction($sql);
     # #237: in a failed transaction the server ignores every statement but
     # still answers with a tag, and it answers COMMIT with "COMMIT" while it
     # rolls back. So refuse the statement here and send nothing, and make
@@ -1430,6 +1562,7 @@ sub _run_query {
     $self->{rq} = { results => [], res => undef, unload_fh => undef };
     $q->{results} = $self->{rq}{results};
     $self->{last_update_count} = -1;
+    $self->{status_message} = undef;
     $self->{dbos} = undef;    # descriptor is per-statement
     while (1) {
         my $r = $self->_step;
@@ -1608,6 +1741,7 @@ sub _step {
         # text must not remove it.
         $self->{unload_created} = [];
         $tag =~ s/\0.*$//s;
+        $self->{status_message} = $tag;    # section 6: the command tag of the last completed statement
         $self->_note_tx_tag($tag);
         my ($th) = split ' ', uc $tag;
         $self->_commit_notice($q, $th // '');
@@ -2284,11 +2418,15 @@ sub query_params {
     return $self->query(render_params($sql, @params));
 }
 
-# Indexes of each '?' outside '...' literals, "..." identifiers (both with
-# doubled-quote escapes), -- comments and /* */ comments (#80). An
-# unterminated literal, identifier or block comment, or a nested /*, croaks.
-sub _placeholder_positions {
-    my ($sql) = @_;
+# The indexes of the code characters of the SQL text (a character outside
+# literals, quoted names and comments; a literal or a quoted name counts once,
+# at its opening quote), or with $only the indexes of that one character.
+# Blanks are not code. Block comments nest and the scanner counts the depth,
+# as NPS does. Returns (undef, $message) for an unterminated literal, quoted
+# identifier or block comment. The one statement scanner for the render of
+# '?' and for the check of the catalog text (#944).
+sub _code_positions {
+    my ($sql, $only) = @_;
     my @pos;
     my ($i, $n) = (0, length $sql);
     while ($i < $n) {
@@ -2299,30 +2437,40 @@ sub _placeholder_positions {
                 my $k = index($sql, $c, $j);
                 if ($k < 0) {
                     my $kind = $c eq "'" ? 'string literal' : 'quoted identifier';
-                    Carp::croak("unterminated $kind at offset $i");
+                    return (undef, "unterminated $kind at offset $i");
                 }
                 if ($k + 1 < $n && substr($sql, $k + 1, 1) eq $c) { $j = $k + 2; next }
+                push @pos, $i unless defined $only;
                 $i = $k + 1;
                 last;
             }
         }
-        elsif (substr($sql, $i, 2) eq '--') {
+        elsif ($c eq '-' && substr($sql, $i, 2) eq '--') {
             my $k = index($sql, "\n", $i);
             $i = $k < 0 ? $n : $k + 1;
         }
-        elsif (substr($sql, $i, 2) eq '/*') {
-            my $k = index($sql, '*/', $i + 2);
-            Carp::croak("unterminated /* comment at offset $i") if $k < 0;
-            my $inner = index($sql, '/*', $i + 2);
-            Carp::croak("nested /* comment at offset $i") if $inner >= 0 && $inner < $k;
-            $i = $k + 2;
+        elsif ($c eq '/' && substr($sql, $i, 2) eq '/*') {
+            my $end = _block_comment_end($sql, $i);
+            return (undef, "unterminated /* comment at offset $i") if $end < 0;
+            $i = $end;
         }
         else {
-            push @pos, $i if $c eq '?';
+            push @pos, $i if defined $only ? $c eq $only : $c !~ /\s/;
             $i++;
         }
     }
-    return @pos;
+    return (\@pos, undef);
+}
+
+# Indexes of each '?' outside '...' literals, "..." identifiers (both with
+# doubled-quote escapes), -- comments and /* */ comments (#80). An
+# unterminated literal, identifier or block comment croaks. A nested block
+# comment is one comment: NPS nests them.
+sub _placeholder_positions {
+    my ($sql) = @_;
+    my ($pos, $why) = _code_positions($sql, '?');
+    Carp::croak($why) unless $pos;
+    return @$pos;
 }
 
 # Render '?' placeholders as literals (#80). A plain function, for tests.

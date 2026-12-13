@@ -132,6 +132,11 @@ sub connect {
     my ($outer, $dbh) = DBI::_new_dbh($drh, { Name => $dsn });
     $dbh->STORE(Active => 1);
     $dbh->{sw_client} = $client;
+    # sw_transaction hands the OUTER handle to the code of the caller: a
+    # setting such as AutoCommit goes through DBI only on the outer handle.
+    # A weak link, so that the two handles do not keep each other alive.
+    $dbh->{sw_outer} = $outer;
+    Scalar::Util::weaken($dbh->{sw_outer});
     return $outer;
 }
 
@@ -209,8 +214,70 @@ sub _end_tx {
     (my $e = "$raw") =~ s/ at \S+ line \d+.*//s;
     return _set_err($dbh, $e, $raw);
 }
-sub commit   { _end_tx($_[0], 'COMMIT') }
-sub rollback { _end_tx($_[0], 'ROLLBACK') }
+# Inside sw_transaction only the end of the block commits or rolls back. An
+# early commit() would make the rest of the block a second transaction, and an
+# error after it could no longer undo the committed part.
+sub _refuse_in_block {
+    my ($dbh, $what) = @_;
+    return $dbh->set_err($DBI::stderr, "$what inside sw_transaction(): the block commits or rolls back at its end");
+}
+sub commit   { return _refuse_in_block($_[0], 'commit()')   if $_[0]{sw_tx_block}; _end_tx($_[0], 'COMMIT') }
+sub rollback { return _refuse_in_block($_[0], 'rollback()') if $_[0]{sw_tx_block}; _end_tx($_[0], 'ROLLBACK') }
+
+# CATALOG-AND-LOAD.md section 6: one transaction around a block of code.
+#
+#   $dbh->func(sub { my ($dbh) = @_; $dbh->do(...); $dbh->do(...) }, 'sw_transaction');
+#
+# DBI has no such block: begin_work, commit and rollback are the pieces. The
+# block commits when the code returns. When the code dies, the transaction is
+# rolled back and the same error goes on to the caller. A statement of the
+# block that failed, with the error caught by the code, makes the commit at
+# the end fail with SQLSTATE 40000 ("rolled back, not committed"); the call
+# then returns undef with $dbh->err set (it dies with RaiseError). The block
+# must start with no open transaction: NPS has no savepoints, so a nested
+# block, or a block while a transaction is open, is a DBI error and the code
+# does not run. Inside the block commit, rollback, a change of AutoCommit and
+# a COMMIT or ROLLBACK statement fail. AutoCommit has its old value after the
+# block. Returns what the code returns.
+sub sw_transaction {
+    my ($dbh, $code) = @_;
+    my $client = $dbh->{sw_client} or return $dbh->set_err($DBI::stderr, 'connection is closed');
+    return $dbh->set_err($DBI::stderr, 'sw_transaction needs a code reference') unless ref $code eq 'CODE';
+    return $dbh->set_err($DBI::stderr, 'nested sw_transaction(): NPS has no savepoints, so a block cannot hold another block')
+        if $dbh->{sw_tx_block};
+    return $dbh->set_err($DBI::stderr, 'sw_transaction(): a transaction is already open; commit or roll back before the block')
+        if !$client->{s} || $client->transaction_status ne 'idle';
+    my $was_off = $dbh->{sw_autocommit_off};
+    # The block owns the transaction: the next statement sends BEGIN.
+    $dbh->{sw_autocommit_off} = 1;
+    $dbh->{sw_tx_block} = 1;
+    $client->{tx_block} = 1;
+    my $want = wantarray;
+    my @ret;
+    my $ok = eval {
+        my $outer = $dbh->{sw_outer} // $dbh;
+        if ($want) { @ret = $code->($outer) } elsif (defined $want) { $ret[0] = $code->($outer) } else { $code->($outer) }
+        1;
+    };
+    my $err = $@;
+    $dbh->{sw_tx_block} = 0;
+    $client->{tx_block} = 0;
+    if ($ok) {
+        # A failed transaction: COMMIT rolls back and fails with 40000.
+        my $done = eval { _end_tx($dbh, 'COMMIT') };
+        my $raised = $@;
+        $dbh->{sw_autocommit_off} = $was_off;
+        die $raised if $raised;    # RaiseError: the error of the commit
+        return unless $done;
+        return $want ? @ret : $ret[0];
+    }
+    if ($client->{s} && $client->transaction_status ne 'idle') {
+        eval { $client->query('ROLLBACK'); 1 }
+            or warn "smartwire: WARNING - sw_transaction(): the ROLLBACK after an error failed: $@";
+    }
+    $dbh->{sw_autocommit_off} = $was_off;
+    die $err;
+}
 
 sub ping {
     my $dbh = shift;
@@ -247,6 +314,8 @@ sub STORE {
         # of work, and commit or rollback ends it. The #237 rules then apply:
         # 25P02 after an error until rollback, 40000 for COMMIT of a failed
         # transaction.
+        # Inside sw_transaction the block owns the transaction.
+        return _refuse_in_block($dbh, 'a change of AutoCommit') if $dbh->{sw_tx_block};
         if (!$val) { $dbh->{sw_autocommit_off} = 1; return 1 }
         # DBI: a switch from off to on commits the pending work. If that
         # COMMIT fails, AutoCommit stays off, so the caller sees the error
@@ -266,6 +335,8 @@ sub FETCH {
     return $dbh->{sw_autocommit_off} ? 0 : 1 if $attr eq 'AutoCommit';
     # #984: the NOTICE texts of the last statement of the connection.
     return $dbh->{sw_client} ? $dbh->{sw_client}->notices : [] if $attr eq 'sw_notices';
+    # Section 6: the command tag of the last statement of the connection.
+    return $dbh->{sw_client} ? $dbh->{sw_client}->status_message : undef if $attr eq 'sw_statusmessage';
     return $dbh->SUPER::FETCH($attr);
 }
 
@@ -351,12 +422,15 @@ for my $fn (qw(databases schemas tables views columns procedures synonyms sequen
 }
 sub sw_catalog_query { my $dbh = shift; return _catalog($dbh, 'query', @_) }
 
-# As _catalog, but an object that does not exist gives an empty list.
+# As _catalog, but an object that does not exist gives an empty list. The DBI
+# standard methods pass names as NPS stores them (a catalog list gave them),
+# so nothing folds here: 'MixedCase' stays MixedCase. The sw_ driver methods
+# above fold a plain name, as an SQL statement does.
 sub _catalog_or_empty {
     my ($dbh, $fn, @args) = @_;
     require Smart::Wire::Catalog;
     my $client = $dbh->{sw_client} or die "connection is closed\n";
-    my $r = eval { Smart::Wire::Catalog->can($fn)->($client, @args) };
+    my $r = eval { no warnings 'once'; local $Smart::Wire::Catalog::AS_STORED = 1; Smart::Wire::Catalog->can($fn)->($client, @args) };
     return $r if defined $r;
     my $e = $@;
     return undef if Scalar::Util::blessed($e) && $e->isa('Smart::Wire::Catalog::Error') && $e->not_found;
@@ -732,6 +806,9 @@ sub execute {
     # #635: the count of this execute, kept here: the next query of the
     # connection changes last_update_count.
     $sth->{nz_total}  = $client->last_update_count;
+    # Section 6: the command tag of this execute. A streamed result gives its
+    # tag when the last row is read (see fetchrow_arrayref).
+    $sth->{nz_status} = $client->status_message;
     if ($res) {
         # row-returning statement: publish column metadata to DBI
         _set_result($sth, $res, $client->typmod_header);
@@ -842,6 +919,7 @@ sub fetchrow_arrayref {
         }
         unless ($row) {
             $sth->{nz_stream} = undef;
+            $sth->{nz_status} = $sth->{Database}{sw_client}->status_message;
             $sth->STORE(Active => 0);
             return undef;
         }
@@ -896,6 +974,15 @@ sub FETCH {
         if $attr =~ /\A(?:TYPE|PRECISION|SCALE|NULLABLE)\z/;
     # #984: the NOTICE texts of the last execute of this handle.
     return [ @{ $sth->{nz_notices} // [] } ] if $attr eq 'sw_notices';
+    # Section 6: the command tag of the last statement of the last execute of
+    # this handle ('INSERT 0 5'), or undef.
+    return $sth->{nz_status} if $attr eq 'sw_statusmessage';
+    # Section 6: the 0-based index of the next row of the current result set,
+    # or undef when the statement gave no result set.
+    if ($attr eq 'sw_rownumber') {
+        my $res = $sth->{nz_result} or return undef;
+        return $res->{stream} ? ($sth->{nz_fetched} // 0) : ($sth->{nz_pos} // 0);
+    }
     return $sth->SUPER::FETCH($attr);
 }
 

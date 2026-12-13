@@ -143,6 +143,7 @@ check(join(',', Smart::Wire::Catalog::ddl_kinds()) eq 'table,view,procedure,syno
 # text that would go to the server and answers from %ANSWER (a regex of the
 # view name => rows in the column order of the query row).
 our (@SENT, %ANSWER, $DIE);
+our $CASE = 'UPPERCASE';    # what the fake server says for SELECT identifier_case
 sub fake_client {
     my $c = bless { catalog_nps_version => undef }, 'Smart::Wire::Client';
     return $c;
@@ -155,6 +156,7 @@ sub fake_client {
         die $DIE if $DIE;
         return { columns => [{ name => 'VERSION' }], rows => [['Release 11.2.1.10 [Build 300]']] }
             if $sql =~ /version\(\)/;
+        return { columns => [{ name => 'IDENTIFIER_CASE' }], rows => [[$CASE]] } if $sql eq 'SELECT identifier_case';
         my ($list) = $sql =~ /\ASELECT (.*?) FROM /s or die "fake: no column list in $sql";
         my @cols;
         {   # the column list, split at commas outside parentheses
@@ -204,7 +206,7 @@ my @FK = ({ database => 'DB', schema => 'ADMIN', relation => 'I1020_T', constrai
 }
 {   # A value goes through the literal API: quoted, each quote doubled.
     @SENT = ();
-    my $rows = Smart::Wire::Catalog::tables($c, pattern => "x' OR '1'='1", schema_pattern => 'ADMIN', database => 'Od"d?');
+    my $rows = Smart::Wire::Catalog::tables($c, pattern => q{"x' OR '1'='1"}, schema_pattern => '"ADMIN"', database => '"Od""d?"');
     check($SENT[0] =~ /FROM "Od""d\?"\.\._v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE 'x'' OR ''1''=''1' AND objtype LIKE '%' AND objid >  200000 /,
         "tables: values are literals with doubled quotes, the database is a quoted identifier: $SENT[0]");
     check(@$rows == 2 && $rows->[0]{tablename} eq 'I1020_T' && exists $rows->[1]{description} && !defined $rows->[1]{description},
