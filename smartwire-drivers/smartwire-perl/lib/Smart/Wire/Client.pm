@@ -29,7 +29,7 @@ use Math::BigInt ();
 use Carp         ();
 use Scalar::Util ();
 
-our $VERSION = '0.2.11';
+our $VERSION = '0.2.15';
 
 # Seconds the driver waits for the end of a cancelled statement or a failed load (#188, #292).
 our $DRAIN_SECONDS = 10;
