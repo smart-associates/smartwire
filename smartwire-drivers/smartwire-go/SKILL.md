@@ -110,6 +110,17 @@ procedure, synonym), not functions, aggregates, libraries or materialized
 views. An empty `objects` slice, an unknown schema and a refused object are
 errors. Test: `catalog/export_1111_test.go`.
 
+Names (B1): a named function folds a plain name and a plain LIKE pattern
+with the `identifier_folds` rows of the file, chosen by the server's
+`identifier_case` (`catalog/fold.go`, read once per `Catalog`); a
+double-quoted name keeps its case; `Query` and the export of listed names
+do not fold (`ddl` is the no-fold core of `DDL`). Use `catalog.QuoteIdent`
+for a name that comes from the server. Render hardening: block comments
+nest, so `CheckFragment` and the scanners in `conn.go` and `response.go`
+count the depth. Tests: `catalog/fold_test.go`, `catalog/render_944_test.go`,
+`nested_comment_1113_test.go`. Small API: `section6.go`
+(`Transaction`, `LastCommandTag`) and `Connector.SetOnConnect`.
+
 ## JSON decode (#1063)
 `driver-src/jsonenc.go`: JSON, JSONB and JSONPATH decode as UTF-8, else
 LATIN9; the key `json_encoding` forces one decode.

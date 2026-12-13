@@ -272,10 +272,26 @@ sizes, err := cat.TableSizes(ctx, "", "ADMIN", "ORD%")
 ddl, err := cat.ExportDDL(ctx, "", "ADMIN", []string{"table", "view"})
 ```
 
-- **Names.** A name is the name as NPS stores it: an unquoted name is upper
-  case, and a quoted name keeps its case. The package does not fold the
-  case. A database `""` means the database of the connection. A pattern is
-  a `LIKE` pattern, and `""` means every name. In a pattern `_` matches one
+- **Names.** A named function reads a name as an SQL statement reads it.
+  A plain name folds to the `identifier_case` of the server: on the
+  default NPS, `"admin"` finds `ADMIN`. A name in double quotes keeps its
+  case: `` `"admin"` `` finds only `admin`, and `""` inside is one quote
+  (`` `"O'Brien"` `` is fine: a single quote needs no escape). Each
+  character folds on its own, and a character with no single-character
+  form stays as it is: `icx_straße` finds `ICX_STRAßE`, as NPS stores it.
+  The rule covers every list function, `Columns`, the key functions,
+  `ExternalTable`, the DDL functions, `DDL` and `ExportDDL`, for each name
+  and each `LIKE` pattern. The fold is data: the section
+  `identifier_folds` of `catalog-queries.json` chooses it by the
+  `identifier_case` of the server, which the `Catalog` reads once, at the
+  first plain name (`cat.IdentifierCase(ctx)`). An unknown
+  `identifier_case` is an error. A call with only quoted names sends no
+  `identifier_case` query. `cat.FoldName(ctx, name)` gives the folded
+  name, for other code that needs the same rule. `Query` is the generic
+  call: it does not fold, so it takes the name as NPS stores it. To give a
+  stored name exactly, write it with `catalog.QuoteIdent(name)`. A
+  database `""` means the database of the connection. A pattern is a
+  `LIKE` pattern, and `""` means every name. In a pattern `_` matches one
   character: `catalog.EscapeLike(name)` gives the pattern of one exact
   name.
 - **Errors.** A failed catalog read is an error. It is never an empty
@@ -302,8 +318,12 @@ ddl, err := cat.ExportDDL(ctx, "", "ADMIN", []string{"table", "view"})
   a view definition, a type text and a procedure body come from the
   catalog as text that the owner of the object wrote. The package refuses
   an object when such a value could end its place in the DDL text: a `;`
-  outside literals, a literal, quoted name or comment with no end, or the
-  text `END_PROC` inside a procedure body. The error wraps
+  outside literals, a literal, quoted name or comment with no end, a `--`
+  comment at the end of the value, a NUL byte, or the text `END_PROC`
+  inside a procedure body. Block comments nest on NPS, so the package
+  counts their depth: a `;` inside a nested comment is data. A NULL value
+  in a name or literal place of a DDL rule is an error
+  (`DDL field "x" is NULL and cannot be a literal`), never an empty text. The error wraps
   `catalog.ErrUnsafeDDL`. These checks do not make the DDL safe to run. A
   default expression, a view query and a procedure body still run with
   your rights when you run the DDL or use the object. Read the DDL of an
@@ -312,6 +332,36 @@ ddl, err := cat.ExportDDL(ctx, "", "ADMIN", []string{"table", "view"})
   table. A view text is the text that NPS keeps after it rewrites the
   view. `CREATE SEQUENCE` starts at the next value of the sequence. A table
   with a foreign key needs the referred table first.
+
+## Transactions, command tag and connect hook
+
+Go has `database/sql` for transactions and pool statistics, so only what
+it does not give is here. `smartwire.Transaction(ctx, db, nil, fn)` runs
+`fn(tx)` in one transaction. It commits when `fn` returns `nil`. It rolls
+back when `fn` returns an error or panics, and it gives the error of `fn`
+back as it is. NPS has no savepoints, so a transaction cannot nest: `fn`
+gets only the `*sql.Tx`, and a `*sql.Conn` that is already in a
+transaction gives `ErrTransactionOpen` before anything is sent. When a
+statement of `fn` failed and `fn` went on, NPS has rolled the transaction
+back: the commit at the end is an error
+(`errors.Is(err, smartwire.ErrInFailedTransaction)`), never a success.
+
+```go
+err := smartwire.Transaction(ctx, db, nil, func(tx *sql.Tx) error {
+    _, err := tx.ExecContext(ctx, "INSERT INTO t VALUES (1)")
+    return err
+})
+```
+
+`smartwire.LastCommandTag(ctx, conn)` gives the command tag of the last
+statement of a `*sql.Conn`, for example `INSERT 0 5`. The tag of a `SELECT`
+has no count. It is empty when the first statement of the call failed.
+`Connector.SetOnConnect(fn)` sets a function that runs on each new
+connection, after the login and before the pool gets it. A failure, a
+panic or a transaction that `fn` leaves open closes the connection and
+fails the connect. A procedure runs with `db.ExecContext(ctx, "CALL
+p(?)", v)`, and `db.Stats()` gives the pool statistics: the driver adds no
+second API for them.
 
 ## Behaviour changes in 0.2.9
 
@@ -530,6 +580,12 @@ Compared with IBM nzgo at fork point `8c25d58` (tag v12.0.12). Rows are verified
 | NEW | Connection methods `IsValid()`, `ResetSession()` | None | `driver.Validator` and `driver.SessionResetter` |
 | NEW | Package `catalog` | None | Catalog lists and DDL text from the shared file `catalog-queries.json` (see "Catalog and DDL") |
 | NEW | `catalog` functions `TableSizes`, `Sessions`, `RunningQueries`, `QueryHistory`, `Users`, `Groups`, `GroupMembers`, `Functions`, `Aggregates`, `Objects`, `ExternalTable`, `ExternalTableDDL`, `ExportDDL` | None | See "Catalog and DDL" |
+| CHANGED | `catalog` named functions | A name was taken as NPS stores it | A plain name and a plain `LIKE` pattern fold to the `identifier_case` of the server; `"quoted"` keeps its case (see "Catalog and DDL", Names). `Query` does not fold |
+| CHANGED | Block comments in the SQL scanners | A nested `/* */` comment was refused | Nested comments count their depth, as NPS reads them: the placeholder scan, the `;` scan of `ExecBatch`, the first-word scan and the `SET DATESTYLE` guard |
+| CHANGED | `SET DATESTYLE` guard | `SELECT 1 /* c */; SET DATESTYLE SQL` was not refused | Refused: the guard reads a `;` after a comment |
+| NEW | `Transaction(ctx, db, opts, fn)`, `ErrTransactionOpen` | None | One transaction around `fn`: commit on `nil`, rollback on an error or a panic. A failed statement that `fn` swallowed makes the commit an error (`errors.Is(err, ErrInFailedTransaction)`) |
+| NEW | `CommandTagReader`, `LastCommandTag(ctx, conn)` | None | The command tag of the last statement, for example `INSERT 0 5` |
+| NEW | `Connector.SetOnConnect(fn)` | None | A function that runs on each new connection. A failure, a panic or an open transaction closes the connection and fails the connect |
 | REMOVED | `Sock_clear_socket()` method of the connection type (reachable only through an interface assertion) | Present | Gone. No exported package-level name of upstream is removed |
 
 ## Licence and attribution
