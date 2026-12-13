@@ -391,6 +391,8 @@ final class SmartWire
         const char *smartwire_sqlstate(const smartwire_conn *c);
         const char *smartwire_libversion(void);
         int smartwire_cancel(smartwire_conn *c, char *errbuf, size_t errlen);
+        int smartwire_load_guard_begin(smartwire_conn *c, const char *file, const char *workdir);
+        int smartwire_load_guard_end(smartwire_conn *c);
         smartwire_stream *smartwire_stream_open_params(smartwire_conn *c, const char *sql,
                                    int nparams, const char *const *params);
         int smartwire_begin(smartwire_conn *c);
@@ -1491,6 +1493,25 @@ final class SmartWire
     }
 
     /** (B2) SmartWireLoad calls this after a failed load in the caller's transaction (see $loadFailedTx). */
+    /**
+     * (B2) Set the load guard of libsmartwire for one bulk-load INSERT: the
+     * server may read only $file and write its logs only into $workdir.
+     * Why: the server asks the client for files, and a wrong request must
+     * never read another file of the caller.
+     */
+    private function loadGuardBegin(string $file, string $workdir): void
+    {
+        if ((int) self::$ffi->smartwire_load_guard_begin($this->conn, $file, $workdir) !== 0) {
+            throw new SmartWireException('bulk load: cannot set the load guard: ' . self::cstr(self::$ffi->smartwire_error($this->conn)));
+        }
+    }
+
+    /** (B2) End the guard: 1 = the server read the file to its end, 0 = never read it, -1 = no guard. */
+    private function loadGuardEnd(): int
+    {
+        return (int) self::$ffi->smartwire_load_guard_end($this->conn);
+    }
+
     private function failTransactionAfterLoad(): void
     {
         if ($this->inTransaction()) {
@@ -9770,8 +9791,15 @@ final class SmartWireLoad
                     (self::$beforeInsertHook)($work);
                 }
                 $insertSent = true;
+                (fn() => $this->loadGuardBegin($data, $work))->call($nz);
+                $served = null;
                 try {
-                    $tag = $nz->queryResult($insertSql)->getTag();
+                    try {
+                        $tag = $nz->queryResult($insertSql)->getTag();
+                    } finally {
+                        // The guard ends on every path, also after an error.
+                        $served = (fn() => $this->loadGuardEnd())->call($nz);
+                    }
                 } catch (SmartWireException $e) {
                     $logged = self::badRows($work, $cols, $lineOf);
                     // Review of PR #1118: the bad-rows error only when the
@@ -9787,6 +9815,12 @@ final class SmartWireLoad
                     throw new SmartWireLoadException(
                         $e->getMessage() . ($logged !== [] ? ' (the server also logged bad rows: ' . self::describeBad($logged) . ')' : ''),
                         $e->getSqlState(), $logged, $sent, $e);
+                }
+                if ($served === 0) {
+                    // The count came from a file that the server never read:
+                    // it cannot be a count of the rows that were sent.
+                    throw new SmartWireLoadException("$label: the server did not read the load file, so the count of the INSERT "
+                        . "(" . var_export($tag, true) . ") is not a count of the rows that were sent" . self::kept($ownTx), null, [], $sent);
                 }
                 if ($tag === null || !preg_match(self::TAG_RE, $tag, $m)) {
                     throw new SmartWireLoadException("$label: the INSERT gave the command tag " . var_export($tag, true)
