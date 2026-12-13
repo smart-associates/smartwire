@@ -509,6 +509,19 @@ type conn struct {
 	// GH #5: a containment refusal recorded mid-statement, surfaced at 'Z'.
 	extRefused string
 
+	// The bulk load (load.go, CATALOG-AND-LOAD.md section 7) sets loadFile
+	// and loadDir before its INSERT and clears them after it. During that
+	// statement the server may read only loadFile and may write its log
+	// files only into loadDir; an unload is refused. Both are canonical
+	// paths. loadServed is true when the driver sent the whole file.
+	loadFile   string
+	loadDir    string
+	loadServed bool
+	// The load reads the release and the identifier_case of the server
+	// once for each connection and keeps them here (nil and "": not read).
+	loadVersion []int
+	identCase   string
+
 	// #292: the local reason of a failed load, the guard of the wait for the
 	// server's answer, and an 'x' abort seen in the open response.
 	extLoadErr string
@@ -1571,7 +1584,18 @@ func (cn *conn) xferTable() error {
 	byteread = blockSize
 	elog.Debugf(chopPath(funName()), "Format=%d Block size=%d Host version=%d ", format.int32(), blockSize, hostversion)
 
-	loadFrom := cn.checkedExtTabPath(filename.string()) // string() consumes the buffer: read it once
+	asked := filename.string() // string() consumes the buffer: read it once
+	if cn.loadFile != "" && !sameRealPath(asked, cn.loadFile) {
+		// The load helper wrote exactly one file for this statement. Any
+		// other file that the server names is refused, also when
+		// localdatadir is not set: a server must not read other client
+		// files through the helper. The ERROR frame below fails the
+		// statement, and the load rolls back.
+		cn.extRefuse(fmt.Sprintf("external-table path refused: the load helper sent the file %q, and the server asked for %q", cn.loadFile, asked))
+		cn.failLoad(cn.extRefused)
+		return nil
+	}
+	loadFrom := cn.checkedExtTabPath(asked)
 	if loadFrom == "" {
 		// The version exchange has happened and the server waits for data
 		// blocks. A refusal answers with the ERROR frame, never DONE: DONE
@@ -1625,9 +1649,41 @@ func (cn *conn) xferTable() error {
 		}
 		elog.Debugln(chopPath(funName()), "No. of bytes sent to BE: ", written)
 	}
-	_, _ = cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)})
+	if _, werr := cn.c.Write([]byte{'\x00', '\x00', '\x00', byte(EXTAB_SOCK_DONE)}); werr == nil && cn.loadFile != "" {
+		// The load helper checks that the server read its whole file: a
+		// count from a statement that never read it proves no load.
+		cn.loadServed = true
+	}
 	elog.Debugln(chopPath(funName()), "sent EXTAB_SOCK_DONE to reader ")
 	return nil
+}
+
+// sameRealPath reports whether the file that the server named is the file
+// want (a canonical path). The name is resolved through every symbolic
+// link; a name that does not resolve is not the file.
+func sameRealPath(name, want string) bool {
+	if !filepath.IsAbs(name) {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(real), filepath.Clean(want))
+	}
+	return filepath.Clean(real) == filepath.Clean(want)
+}
+
+// inLoadDir reports whether path is a file directly inside the work
+// directory of the running load (cn.loadDir), after its directory part is
+// resolved.
+func (cn *conn) inLoadDir(path string) bool {
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
+		return false
+	}
+	return sameRealPath(filepath.Dir(path), cn.loadDir)
 }
 
 /**************************************************************************
@@ -1672,7 +1728,29 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	case 3:
 		logSuffix = ".nzstats"
 	}
-	if logSuffix != "" {
+	if logSuffix != "" && cn.loadDir != "" && !cn.inLoadDir(fullpath+logSuffix) {
+		// During a load from the helper's own file, the server writes its
+		// log files only into the private work directory of that file (the
+		// LOGDIR of the statement). Another path is refused: the stream is
+		// read to nowhere, and the error at 'Z' fails the load, so its
+		// transaction rolls back.
+		cn.extRefuse(fmt.Sprintf("external table: the server asked to write the log file %q outside the work directory %q of the load; the driver refuses it", fullpath+logSuffix, cn.loadDir))
+		status = false
+	} else if logSuffix != "" && cn.loadDir != "" {
+		// A log file of the load, inside its work directory. The #333 move
+		// into localdatadir does not apply: the work directory is already
+		// inside it.
+		fullpath += logSuffix
+		var used string
+		if fh, used, err = cn.openLogUnique(fullpath); err != nil {
+			msg := fmt.Sprintf("the server's log file %q was not written: %v", fullpath, err)
+			elog.Infof(chopPath(funName()), "WARNING: %s", msg)
+			cn.addNotice("WARNING: " + msg)
+			fh, err, status = nil, nil, false
+		} else if used != fullpath {
+			elog.Infof(chopPath(funName()), "WARNING: the server's log file %q exists already; the driver wrote the new log to %q (#656)", fullpath, used)
+		}
+	} else if logSuffix != "" {
 		fullpath = fullpath + logSuffix
 		// #333: with localdatadir set, the server's log directory (/tmp by
 		// default) lies outside it. Containment would refuse it and fail a

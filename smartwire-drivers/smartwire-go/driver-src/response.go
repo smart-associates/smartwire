@@ -604,8 +604,14 @@ func (cn *conn) unloadInit() error {
 	// Refused: keep speaking the protocol -- ack and stream as usual -- but
 	// send the bytes to the null device so nothing lands outside the
 	// allowlist and no temp litter is left. The statement fails at 'Z'.
-	unloadTarget := cn.checkedExtTabPath(fname.string())
-	if unloadTarget == "" {
+	var unloadTarget string
+	if name := fname.string(); cn.loadFile != "" {
+		// A load from the helper's own file writes no client file. A
+		// server that asks for an unload in that statement gets nothing
+		// written, and the error at 'Z' fails the load.
+		cn.extRefuse(fmt.Sprintf("unload refused: the server asked to write %q during a load from the driver's own temporary file; that statement writes no client file", name))
+		unloadTarget = os.DevNull
+	} else if unloadTarget = cn.checkedExtTabPath(name); unloadTarget == "" {
 		unloadTarget = os.DevNull
 	}
 	// #51: no-follow, link count 1. #656: never replace an existing file

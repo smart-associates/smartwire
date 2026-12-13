@@ -127,6 +127,35 @@ func OpenFile(ctx context.Context, q Querier, f *File) (*Catalog, error) {
 	return c, nil
 }
 
+// OpenKnown is Open for a caller that already knows the release and the
+// identifier_case of the server of q, for example from an earlier call on
+// the same connection. It sends no query. identifierCase "" means "not
+// known yet": the Catalog then reads it at the first plain name. A case
+// that the file has no active fold row for is an error at once.
+func OpenKnown(q Querier, version Version, identifierCase string) (*Catalog, error) {
+	f, err := Shipped()
+	if err != nil {
+		return nil, err
+	}
+	if q == nil || len(version) == 0 {
+		return nil, errors.New("catalog: OpenKnown needs the Querier and the release")
+	}
+	if identifierCase != "" {
+		if _, err := f.foldRowFor(identifierCase); err != nil {
+			return nil, err
+		}
+	}
+	return &Catalog{q: q, file: f, version: append(Version(nil), version...), identCase: identifierCase}, nil
+}
+
+// KnownIdentifierCase returns the identifier_case that the Catalog has
+// read or was given, or "" when it has not read it yet. It sends no query.
+func (c *Catalog) KnownIdentifierCase() string {
+	c.caseMu.Lock()
+	defer c.caseMu.Unlock()
+	return c.identCase
+}
+
 // Version is the release of the server that Open read.
 func (c *Catalog) Version() Version { return append(Version(nil), c.version...) }
 
