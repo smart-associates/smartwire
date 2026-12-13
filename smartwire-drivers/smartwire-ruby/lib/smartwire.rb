@@ -343,6 +343,25 @@ module SmartWire
   LINE_END = /[\r\n]/.freeze
   LINE_END_B = Regexp.new('[\r\n]'.b, Regexp::NOENCODING).freeze
 
+  # (B2) A path in its plain form: the Windows verbatim prefix goes
+  # (\\?\C:\x gives C:\x, \\?\UNC\srv\share gives \\srv\share). The bulk load
+  # puts its work directory into the SQL text, and the server cannot read
+  # a verbatim path there. No other path starts with the prefix.
+  def self.plain_path(path)
+    return "\\\\#{path[8..]}" if path.start_with?('\\\\?\\UNC\\')
+    return path[4..] if path.start_with?('\\\\?\\')
+
+    path
+  end
+
+  # (B2) The canonical path, in its plain form: the verbatim prefix goes
+  # BEFORE the resolve and again after it, so a '..' inside a \\?\ path is
+  # normalised before any inside-root check, and every check compares
+  # plain paths. A server-sent path is checked only in this form.
+  def self.real_plain(path)
+    plain_path(File.realpath(plain_path(path.to_s)))
+  end
+
   # (#252) Index just after the /* */ comment that starts at byte i of the
   # binary string s, or nil when it does not end. NPS nests block comments
   # ("/* a /* b */ c */" is one comment), so the scan counts the depth: the
@@ -382,6 +401,8 @@ module SmartWire
 
   # (#488) The first words (at most 4, upper case; '' for a literal) of each
   # statement, with the split rules of statement_heads. nil when unsure.
+  # (B2) After the first word, a "quoted" name counts as its content in
+  # upper case (SET "datestyle" gives SET, DATESTYLE).
   def self.statement_words(sql)
     s = sql.to_s.b
     n = s.bytesize
@@ -403,7 +424,15 @@ module SmartWire
           end
           break
         end
-        words << '' if words.empty?
+        if words.empty?
+          words << ''
+        elsif c == 34 && words.size < 4
+          # (B2) A quoted name after the first word counts by its content,
+          # in upper case, "" as one quote: NPS takes SET "DATESTYLE" and
+          # SET "datestyle" (live, NPS 7.2 and 11.2), so the guard must see
+          # the name. The first word of a statement stays '' (no keyword).
+          words << s.byteslice(i + 1, k - i - 1).gsub('""'.b, '"'.b).upcase
+        end
         i = k + 1
       elsif c == 45 && s.getbyte(i + 1) == 45 # --
         # NPS ends a -- comment at the first CR or LF (live, NPS 7.2 and
@@ -457,7 +486,7 @@ module SmartWire
   # refuse too much, never too little.
   def self.sets_datestyle?(sql)
     words = statement_words(sql)
-    return sql.to_s.b.match?(/\bSET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b/i) if words.nil?
+    return sql.to_s.b.match?(/\bSET\s+(?:(?:SESSION|LOCAL)\s+)?(?:DATESTYLE\b|"DATESTYLE")/i) if words.nil?
 
     words.any? do |w|
       w[0] == 'SET' && (w[1] == 'DATESTYLE' || (%w[SESSION LOCAL].include?(w[1]) && w[2] == 'DATESTYLE'))
@@ -2167,6 +2196,7 @@ module SmartWire
       @ext_refused = nil
       stop_load_guard
       @ext_load_failed = false
+      @ext_parser_abort = false
       @load_expired = nil
 
       # (#237) In a failed transaction the server ignores every statement and
@@ -2236,6 +2266,12 @@ module SmartWire
             why = @ext_refused
             @ext_refused = nil
             raise Error, why
+          end
+          if @ext_parser_abort
+            # An 'x' with no 'E' after it: the load did not finish, and no
+            # tag of this answer may read as its success.
+            @ext_parser_abort = false
+            raise Error, 'external table: the server aborted the load (parser abort)'
           end
           if pending
             pending.results = results
@@ -2379,6 +2415,7 @@ module SmartWire
           # SELECT 3" gives T D C E Z), so the error ends the call.
           emsg = read_body.split("\0").first.to_s.strip
           e_seen = true
+          @ext_parser_abort = false # the server text names the cause of an earlier 'x'
           ignored = nil # (#282) the notice was not for a COMMIT tag
           @tx_failed = true if @in_tx # (#237) NPS aborts the transaction
           drain_to_ready
@@ -2441,9 +2478,13 @@ module SmartWire
         when 'x'
           read_n(4)
           # (#292) After our EXTAB_ERROR frame the server answers 'x', the log
-          # exchange 'e', 'E' and 'Z'. That 'x' is the answer to OUR failure,
-          # not a server abort: read on, and report the local reason at the end.
-          raise Error, 'external table: cancelled by server (parser abort)' unless @ext_load_failed
+          # exchange 'e', 'E' and 'Z'. The server sends the same frames when
+          # the bad rows of a load reach MAXERRORS (live NPS 11.2, batch B2).
+          # Read on to 'Z' in both cases: the call fails with the server's
+          # 'E' (or at 'Z' when no 'E' comes), and the connection stays in
+          # step. Before, a raise here closed the socket mid-answer, and a
+          # close mid-query restarts NPS 7.2 (#188).
+          @ext_parser_abort = true unless @ext_load_failed
         when 'e'
           ext_receive_log_file
         else
@@ -3392,7 +3433,17 @@ module SmartWire
       loop do
         deadline = mono + idle if idle # (#816) a per-message deadline
         r = read_n_until(1, deadline)
-        return false if r.nil? || !'ZCTDXYNPLEIK'.include?(r)
+        return false if r.nil?
+        # (B2, cancel cleanup) A cancel or a timeout during a load: the server
+        # can still send the frames of the external-table exchange ('l', 'x',
+        # the log file 'e', an unload 'u'/'U') before its 'E' and 'Z'. Read
+        # them to their end: a close mid-answer restarts NPS 7.2 (#188).
+        if EXT_FRAME_TYPES.include?(r)
+          return false unless drain_ext_frame(r, deadline)
+
+          next
+        end
+        return false unless 'ZCTDXYNPLEIK'.include?(r)
 
         hdr = read_n_until(8, deadline) or return false
         len = hdr[4, 4].unpack1('l>')
@@ -3415,6 +3466,90 @@ module SmartWire
           return true
         end
       end
+    end
+
+    # The frame types of the external-table exchange (not length-framed).
+    EXT_FRAME_TYPES = 'xeluU'
+
+    # (B2, cancel cleanup) Read one external-table frame in the drain after
+    # a cancel or a timeout, with the drain deadline. Nothing is written to
+    # a client file: the statement is cancelled. A load request ('l') gets
+    # the EXTAB_SOCK_ERROR frame (#292), so the server ends the statement;
+    # an unload ('u') gets the open ack and its data ('U') is read and
+    # dropped. A log file ('e') is read and dropped: a log problem is never
+    # an error (#513). False at the deadline, at EOF or at a frame that is
+    # too large: the caller then closes the connection.
+    def drain_ext_frame(type, deadline)
+      read_n_until(4, deadline) or return false # marker
+      case type
+      when 'x'
+        read_n_until(4, deadline) or return false
+      when 'e'
+        len = drain_i32(deadline) or return false
+        return false unless len.between?(0, MAX_EXT_NAME)
+
+        read_n_until(len, deadline) or return false # the directory
+        drain_cname(deadline) or return false
+        read_n_until(4, deadline) or return false # the log kind
+        loop do
+          n = drain_i32(deadline) or return false
+          break if n.zero?
+          return false unless n.between?(1, MAX_MESSAGE)
+
+          read_n_until(n, deadline) or return false
+        end
+      when 'l'
+        read_n_until(4, deadline) or return false # pad
+        drain_cname(deadline) or return false
+        read_n_until(4, deadline) or return false # host version
+        @s.write([1].pack('N'))
+        @s.flush
+        read_n_until(8, deadline) or return false # format, block size
+        @s.write(EXT_LOAD_ERROR_FRAME)
+        @s.flush
+      when 'u'
+        read_n_until(26, deadline) or return false
+        len = drain_i32(deadline) or return false
+        return false unless len.between?(0, MAX_EXT_NAME)
+
+        read_n_until(len, deadline) or return false
+        @s.write("\0\0\0\0") # the ack: the data goes nowhere
+        @s.flush
+      when 'U'
+        read_n_until(4, deadline) or return false # pad
+        loop do
+          case drain_i32(deadline)
+          when nil then return false
+          when EXTAB_SOCK_DATA
+            n = drain_i32(deadline) or return false
+            return false unless n.between?(0, MAX_MESSAGE)
+
+            read_n_until(n, deadline) or return false
+          when EXTAB_SOCK_ERROR
+            2.times do
+              m = read_n_until(2, deadline) or return false
+              read_n_until(m.unpack1('n'), deadline) or return false
+            end
+            break
+          else break # DONE, or an unknown status ends the stream (as ext_unload_data)
+          end
+        end
+      end
+      true
+    end
+
+    def drain_i32(deadline)
+      b = read_n_until(4, deadline)
+      b && b.unpack1('l>')
+    end
+
+    # A NUL-terminated name of the external-table exchange, capped (#115).
+    def drain_cname(deadline)
+      MAX_EXT_NAME.times do
+        b = read_n_until(1, deadline) or return false
+        return true if b == "\0"
+      end
+      false
     end
 
     DRAIN_CHUNK = 65_536
@@ -4658,11 +4793,13 @@ module SmartWire
       return candidate if @local_data_dir.nil? || @local_data_dir.empty?
 
       root = begin
-        File.realpath(@local_data_dir)
+        SmartWire.real_plain(@local_data_dir)
       rescue SystemCallError => e
         return ext_refuse("external-table containment: local_data_dir " \
                           "#{@local_data_dir.inspect} cannot be resolved: #{e.message}")
       end
+      # (B2) The server-sent path is checked only in its plain form.
+      candidate = SmartWire.plain_path(candidate)
       # (#466) A relative name resolves against local_data_dir, not the
       # process working directory. All drivers use the same rule.
       candidate = File.join(root, candidate) unless candidate.start_with?(File::SEPARATOR) ||
@@ -4674,7 +4811,7 @@ module SmartWire
       end
       parent = File.dirname(candidate)
       resolved = begin
-        File.join(File.realpath(parent), base)
+        File.join(SmartWire.real_plain(parent), base)
       rescue SystemCallError => e
         return ext_refuse("external-table path refused: the server asked for " \
                           "#{candidate.inspect}, whose directory cannot be resolved: #{e.message}")
@@ -4741,7 +4878,7 @@ module SmartWire
     def ext_walk_open(path, flags)
       return nil unless File.directory?('/proc/self/fd') && File.const_defined?(:NOFOLLOW)
 
-      root = File.realpath(@local_data_dir)
+      root = SmartWire.real_plain(@local_data_dir)
       prefix = root.chomp(File::SEPARATOR) + File::SEPARATOR
       return nil unless path.start_with?(prefix)
 
@@ -4767,7 +4904,7 @@ module SmartWire
     # (#122) True when the real directory of path is not the real root. An
     # unresolvable directory counts as below, so the caller refuses.
     def ext_below_subdir?(path)
-      File.realpath(File.dirname(path)) != File.realpath(@local_data_dir)
+      SmartWire.real_plain(File.dirname(path)) != SmartWire.real_plain(@local_data_dir)
     rescue SystemCallError
       true
     end
@@ -4959,8 +5096,9 @@ module SmartWire
         # root, for a write as well as a load: a parent directory swapped for
         # a symlink after checked_ext_path shows here. Where the platform
         # gives no descriptor path, the name is resolved again (racy).
-        root = File.realpath(@local_data_dir)
-        real = ext_fd_real_path(f) || (inside_root_check || write ? File.realpath(path) : nil)
+        root = SmartWire.real_plain(@local_data_dir)
+        real = ext_fd_real_path(f) || (inside_root_check || write ? SmartWire.real_plain(path) : nil)
+        real = SmartWire.plain_path(real) if real
         if real && !real.start_with?(root.chomp(File::SEPARATOR) + File::SEPARATOR)
           raise ExtPathRefused, "external-table path refused: #{path.inspect}: the opened file is " \
                                 "#{real.inspect}, outside the configured local_data_dir #{root.inspect}"
@@ -5029,7 +5167,15 @@ module SmartWire
       # Refused: keep speaking the protocol -- ack and stream as usual -- but send
       # the bytes to the null device so nothing lands outside the allowlist and no
       # temp litter is left. The statement fails at 'Z'.
-      target = checked_ext_path(path)
+      target = if @ext_expected_load
+                 # (B2) A load from the driver's own temporary file writes no
+                 # client file. A server that asks for an unload in that
+                 # statement gets nothing written, and the load fails at 'Z'.
+                 ext_refuse("external-table unload refused: the server asked to write #{path.inspect} during a " \
+                            "load from the driver's own temporary file; that statement writes no client file")
+               else
+                 checked_ext_path(path)
+               end
       f = open_ext_write(target)
       @s.write("\0\0\0\0") # ack: file open, start sending
       @s.flush
@@ -5084,6 +5230,14 @@ module SmartWire
         return ext_load_failed(name, Error.new("invalid block size #{block_size} from the server " \
                                                "(must be 1..#{EXT_MAX_BLOCK_SIZE})"))
       end
+      if (expected = @ext_expected_load) && ext_real_path(name) != expected
+        # (B2, CATALOG-AND-LOAD.md section 7) The load helper wrote exactly
+        # one file for this statement. Any other file that the server names
+        # is refused, also with no local_data_dir: a server must not read
+        # other client files through the helper.
+        return ext_load_failed(name, Error.new("external-table path refused: the load helper sent the file " \
+                                               "#{expected.inspect}, and the server asked for #{name.inspect}"))
+      end
       load_from = checked_ext_path(name)
       if load_from.nil?
         # A refusal is answered with EXTAB_SOCK_ERROR and a fixed message, never
@@ -5122,6 +5276,48 @@ module SmartWire
       end
       @s.write([EXTAB_SOCK_DONE].pack('N'))
       @s.flush
+      # (B2) The load helper checks that the server read its whole file.
+      @ext_expected_served = true if expected
+    end
+
+    # (B2) The canonical path of a file that the server names, or nil when it
+    # cannot be resolved (a missing file is never the expected file).
+    def ext_real_path(name)
+      SmartWire.real_plain(name)
+    rescue SystemCallError, ArgumentError
+      nil
+    end
+
+    # (B2) Before the INSERT of the bulk load (SmartWire::Load): during that
+    # statement the server may read only the file path, and write its log
+    # files only into the directory of the file (the LOGDIR of the
+    # statement). Every other request fails the statement at 'Z'.
+    # ext_expect_end ends it and returns true when the server read the
+    # file to its end.
+    def ext_expect(path)
+      real = SmartWire.real_plain(path)
+      @ext_expected_load = real
+      @ext_expected_dir = File.dirname(real)
+      @ext_expected_served = false
+      nil
+    end
+
+    def ext_expect_end
+      served = @ext_expected_served == true
+      @ext_expected_load = @ext_expected_dir = nil
+      @ext_expected_served = false
+      served
+    end
+
+    # (B2) True when the file path is directly in the work directory of
+    # ext_expect, after its directory part is resolved.
+    def ext_in_expected_dir?(path)
+      base = File.basename(path)
+      return false if base.empty? || ['.', '..'].include?(base)
+
+      SmartWire.real_plain(File.dirname(path)) == @ext_expected_dir
+    rescue SystemCallError, ArgumentError
+      false
     end
 
     # (#29, #292) The client file cannot be opened or read. Send the 12-byte
@@ -5215,20 +5411,62 @@ module SmartWire
       # abandoning it mid-message desyncs the connection. Drain to the terminator
       # either way and write nothing.
       log_path = File.join(dir, name + suffix)
-      # (#519) The server sends the log AFTER the load has committed. Its
-      # log directory (/tmp by default) lies outside local_data_dir, and a
-      # containment refusal here failed a load whose rows were stored: a
-      # retry loaded them twice. Write the same base name inside
-      # local_data_dir. A log file is a courtesy: when it cannot be written,
-      # skip it with a WARNING and never fail the load. (Go #333.)
-      if @local_data_dir && !@local_data_dir.empty?
-        log_path = File.join(@local_data_dir, File.basename(log_path))
+      if @ext_expected_dir
+        # (B2) During a load from the driver's own temporary file, the server
+        # writes its log files only into the private work directory of that
+        # file (the LOGDIR of the statement). Another path is refused: the
+        # stream goes to the null device and the load fails at 'Z', so its
+        # transaction rolls back.
+        if ext_in_expected_dir?(log_path)
+          log_path = File.join(@ext_expected_dir, File.basename(log_path))
+          f = ext_open_log(log_path)
+        else
+          ext_refuse("external table: the server asked to write the log file #{log_path.inspect} outside the " \
+                     "work directory #{@ext_expected_dir.inspect} of the load; the driver refuses it")
+          f = File.open(File::NULL, 'ab')
+        end
+      else
+        # (#519) The server sends the log AFTER the load has committed. Its
+        # log directory (/tmp by default) lies outside local_data_dir, and a
+        # containment refusal here failed a load whose rows were stored: a
+        # retry loaded them twice. Write the same base name inside
+        # local_data_dir. A log file is a courtesy: when it cannot be written,
+        # skip it with a WARNING and never fail the load. (Go #333.)
+        if @local_data_dir && !@local_data_dir.empty?
+          log_path = File.join(@local_data_dir, File.basename(log_path))
+        end
+        f = ext_open_log(log_path)
       end
+      begin
+        loop do
+          n = read_i32
+          break if n.zero? # zero length = end of file stream
+          data = read_n(n)
+          begin
+            f.write(data)
+          rescue SystemCallError, IOError => e
+            # (#513, B2) A log that cannot be written (disk full, directory
+            # gone) is never an error and never stops the read before 'Z':
+            # the rest of the log goes to the null device.
+            warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written to its end: " \
+                 "#{e.message}; the rest of the log is dropped"
+            close_log_quietly(f)
+            f = File.open(File::NULL, 'ab')
+          end
+        end
+      ensure
+        close_log_quietly(f)
+      end
+    end
+
+    # The open of a server log file that is allowed. A failure to open it is
+    # a WARNING, never a load failure (#519): the log goes to the null
+    # device.
+    def ext_open_log(log_path)
       prev = @ext_refused
       begin
-        log_to = checked_ext_path(log_path)
-        f = open_log_fresh(log_to)
-      rescue SystemCallError => e
+        f = open_log_fresh(checked_ext_path(log_path))
+      rescue SystemCallError, IOError => e
         @ext_refused ||= e.message
         f = File.open(File::NULL, 'ab')
       end
@@ -5236,15 +5474,13 @@ module SmartWire
         warn "WARNING: smartwire: the server's log file #{log_path.inspect} was not written: #{@ext_refused}"
         @ext_refused = prev
       end
-      begin
-        loop do
-          n = read_i32
-          break if n.zero? # zero length = end of file stream
-          f.write(read_n(n))
-        end
-      ensure
-        f.close
-      end
+      f
+    end
+
+    def close_log_quietly(f)
+      f&.close
+    rescue SystemCallError, IOError => e
+      warn "WARNING: smartwire: the server's log file was not closed cleanly: #{e.message}"
     end
   end
 

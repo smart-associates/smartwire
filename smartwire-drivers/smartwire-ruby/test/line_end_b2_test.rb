@@ -102,6 +102,20 @@ check(e, 'batch_template does not cut the code after a CR; two statements are re
 check(safe { client.send(:batch_template, 'INSERT INTO t VALUES (?) --c') } == 'INSERT INTO t VALUES (?)',
       'batch_template still cuts a trailing comment')
 
+# ---- QUOTED SET NAME: the SET DATESTYLE guard reads a quoted name -----------
+# NPS takes SET "DATESTYLE" TO 'SQL' and SET "datestyle" TO 'SQL' (live, NPS
+# 7.2 and 11.2), and the date text of the driver then breaks.
+check(SmartWire.sets_datestyle?(%q(SET "DATESTYLE" TO 'SQL')), 'sets_datestyle?: SET "DATESTYLE" is refused')
+check(SmartWire.sets_datestyle?(%q(SET "datestyle" TO 'SQL')), 'sets_datestyle?: SET "datestyle" is refused')
+check(SmartWire.sets_datestyle?(%q(SET SESSION "DateStyle" TO ISO)), 'sets_datestyle?: SET SESSION "DateStyle" is refused')
+check(SmartWire.sets_datestyle?(%Q(SELECT 1 --x#{CR}; SET "datestyle" TO 'SQL')), 'sets_datestyle?: a quoted SET after CR is refused')
+check(SmartWire.sets_datestyle?(%q(SET "datestyle" TO 'SQL)), 'sets_datestyle?: the unsure fallback reads a quoted name too')
+check(!SmartWire.sets_datestyle?(%q(SET "DATE""STYLE" TO 'SQL')), 'sets_datestyle?: another quoted name is no DATESTYLE')
+check(!SmartWire.sets_datestyle?(%q(SELECT "datestyle" FROM t)), 'sets_datestyle?: a quoted column is no SET')
+check(SmartWire.statement_heads(%q("x" ; SELECT 1)) == ['', 'SELECT'], 'statement_heads: a quoted first word stays the empty head')
+e = raises(SmartWire::Error, 'SET DATESTYLE is refused') { client.query(%q(SET "datestyle" TO 'SQL')) }
+check(e, 'Client#query refuses SET "datestyle" before any send')
+
 if $failures.zero?
   puts 'ALL OK line_end_b2_test'
 else
