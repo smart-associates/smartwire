@@ -30,6 +30,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 
 try:
@@ -40,6 +41,8 @@ except ImportError:  # dev-checkout convenience
         os.path.dirname(__file__), "..", "..",
         "smartwire-python-async"))
     import smartwire_async
+
+import smartwire_async.load  # noqa: E402,F401  the bulk load (contract 7.1)
 
 try:
     from . import _sigterm
@@ -695,110 +698,21 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
     return v
 
 
-# #992: the text width of the external-table field of each non-text column
-# type. The server casts the text to the column type, as it cast the INSERT
-# literal before. The widths are tight: NPS limits the row of the external
-# table to 65535 bytes too, and wide fields (120 for each NUMERIC) made a
-# stream with long strings and many numbers pass that limit. A value that
-# is longer than its field raises before the load, with no value in the
-# text. bigint: "-9223372036854775808"; boolean: "false"; date:
-# "0044-03-15 BC"; timestamp: "0044-03-15 10:00:00.123456789 BC".
-_FIELD_WIDTH = {"bigint": 20, "integer": 11, "smallint": 6, "boolean": 5, "date": 16,
-                "timestamp": 32, "float": 32, "double precision": 32, "real": 32}
-_NULL_TOKEN = "NULL"
 _DEFAULT_BATCH = 1000
 
 
-def _field_text(col: str, v: Any) -> str:
-    """#992: one value as its field of the load file, in the text that the
-    INSERT literal held before. NPS reads a '\\' before '|', '\\', LF and CR
-    as the character itself, and the NULL token with no regard to case, so
-    a string equal to it gets a '\\' in front (measured on NPS 7.2 and 11.2)."""
-    import datetime as _dt
-    if v is None:
-        return _NULL_TOKEN
-    if isinstance(v, bool):
-        s = "true" if v else "false"
-    elif isinstance(v, int):
-        s = int.__repr__(v)
-    elif isinstance(v, float):
-        if v != v or v in (float("inf"), float("-inf")):
-            raise ValueError(f"column {col}: a value is NaN or infinite, not a finite number")
-        s = float.__repr__(v)
-    elif isinstance(v, _decimal.Decimal):
-        if not v.is_finite():
-            raise ValueError(f"column {col}: a decimal value is NaN or infinite, not a"
-                             " finite number")
-        # "f": never the exponent form ("1E+5"), which is longer than the
-        # field and which the server may refuse.
-        s = format(v, "f")
-    elif isinstance(v, (dict, list)):
-        s = json.dumps(v, ensure_ascii=False, allow_nan=False)
-    elif isinstance(v, (str, _dt.date, _dt.time)):
-        s = str(v)
-    else:
-        raise ValueError(f"column {col}: unsupported value type {type(v).__name__}")
-    if "\0" in s:
-        # NPS cannot store a NUL character; the INSERT path refused it too.
-        raise ValueError(f"column {col}: value contains a NUL character")
-    if s.upper() == _NULL_TOKEN:
-        return "\\" + s
-    return (s.replace("\\", "\\\\").replace("|", "\\|")
-            .replace("\n", "\\\n").replace("\r", "\\\r"))
-
-
-def _field_type(typ: str) -> str:
-    """#992: the external-table column type that carries a column's text."""
-    if typ.startswith("nvarchar("):
-        return typ
-    m = _re.match(r"^numeric\((\d+),(\d+)\)$", typ)
-    if m:
-        # The digits, a sign, a decimal point and a leading "0".
-        return "varchar(%d)" % (int(m.group(1)) + 3)
-    return "varchar(%d)" % _FIELD_WIDTH[typ]
-
-
-def _sql_text(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"
+def _col(c: str) -> str:
+    """The quoted upper-case column name. The stream name and the load use
+    the same form, so an unquoted `select id` finds the column and a
+    reserved word still works as a name."""
+    return '"%s"' % c.upper()
 
 
 # Row values can hold personal or secret data, and an error text goes to the
 # logs of the platform. So no error or log text of a load quotes a value.
-# The .nzlog file of NPS gives each reject as
-#   1: 2(22) [2, VARCHAR(20)] text field too long for column, "SECRET..."[O]
-# (measured on NPS 11.2): the input row, the field, its declaration and the
-# reason, then the consumed text. Only the parts before the text are used.
-# The .nzbad file holds the rejected rows themselves: it is never read.
-_NZLOG_REJECT = _re.compile(
-    r'^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([A-Za-z0-9_(), ]{1,40})\]\s+'
-    r'([A-Za-z][A-Za-z0-9 _()/.:-]{0,120}?),\s+"', _re.M)
-_NZLOG_BAD_COUNT = _re.compile(r"number of bad records:\s+(\d+)")
+# The bulk load of smartwire_async builds its reject report with the same
+# rule (contract section 7.5, rule 8).
 
-
-def _reject_report(batch_dir: str) -> str:
-    """#992: the counts and the first reject of the .nzlog file, with no
-    row content. An unreadable log is said, never hidden."""
-    try:
-        names = sorted(f for f in os.listdir(batch_dir) if ".nzlog" in f)
-    except OSError as e:
-        return f"; the reject log cannot be read ({type(e).__name__})"
-    for f in names:
-        try:
-            with open(os.path.join(batch_dir, f), encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-        except OSError as e:
-            return f"; the reject log cannot be read ({type(e).__name__})"
-        parts = []
-        count = _NZLOG_BAD_COUNT.findall(text)
-        if count:
-            parts.append(f"NPS rejected {count[-1]} row(s)")
-        m = _NZLOG_REJECT.search(text)
-        if m:
-            parts.append(f"first reject: input row {m.group(1)} of the batch, field"
-                         f" {m.group(2)} ({m.group(3)}): {m.group(4)}")
-        if parts:
-            return "; " + "; ".join(parts)
-    return "; NPS wrote no reject details"
 
 
 def _server_text(e: Exception) -> str:
@@ -813,47 +727,75 @@ def _server_text(e: Exception) -> str:
     return f"{text} (SQLSTATE {state})" if state else text
 
 
-async def _load_rows(c, work: str, name: str, cols: List[str], types: Dict[str, str],
-                     rows: List[List[Any]]) -> None:
-    """#992: load the rows with ONE transient external table statement. The
-    row count that the server reports must equal len(rows): a lost row
-    raises, never reads as a good load."""
-    batch_dir = tempfile.mkdtemp(prefix="batch_", dir=work)
+class _Stage:
+    """The name of a stage table: quoted, upper case, one for each batch."""
+
+    @staticmethod
+    def new() -> str:
+        return '"SW_AIRBYTE_STAGE_%s"' % uuid.uuid4().hex[:12].upper()
+
+
+def _check_count(name: str, want: int, got: int) -> None:
+    if got != want:
+        raise RuntimeError(f"stream {name}: the load wrote {got} rows, not {want}")
+
+
+async def _bulk(c, name: str, table: str, rows: List[List[Any]], columns,
+                create: str) -> None:
     try:
-        path = os.path.join(batch_dir, "rows.dat")
-        fields = [(f"X{i + 1}", _field_type(types[col])) for i, col in enumerate(cols)]
-        with open(path, "w", encoding="utf-8", newline="\n") as fh:
-            for row in rows:
-                texts = []
-                for (_, ftype), col, v in zip(fields, cols, row):
-                    t = _field_text(col, v)
-                    if ftype.startswith("varchar(") and len(t) > int(ftype[8:-1]):
-                        raise ValueError(f"column {col}: value of {len(t)} characters is "
-                                         f"too long for {types[col]}")
-                    texts.append(t)
-                fh.write("|".join(texts) + "\n")
-        collist = ", ".join(f'"{col}"' for col in cols)
-        sql = (f"INSERT INTO {name} ({collist}) SELECT * FROM EXTERNAL {_sql_text(path)} ("
-               + ", ".join(f"{n} {t}" for n, t in fields)
-               + ") USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\'"
-               # CTRLCHARS: without it NPS rejects a string with a control
-               # character (codes 1-31 except TAB, LF, CR), which the INSERT
-               # path stored (measured on NPS 7.2 and 11.2).
-               f" NULLVALUE '{_NULL_TOKEN}' CTRLCHARS 'TRUE' MAXERRORS 1"
-               f" LOGDIR {_sql_text(batch_dir)})")
-        try:
-            res = await c.query(sql)
-        except Exception as e:
-            # "from None": the cause holds the server text with the value,
-            # and a traceback in a log would show it.
-            raise RuntimeError(f"stream {name}: the load of {len(rows)} rows failed: "
-                               f"{_server_text(e)}{_reject_report(batch_dir)}") from None
-        got = getattr(res, "update_count", -1)
-        if got != len(rows):
-            raise RuntimeError(f"stream {name}: the load wrote {got} rows, not {len(rows)}"
-                               f"{_reject_report(batch_dir)}")
+        # max_errors=0: the first bad row fails the load.
+        res = await smartwire_async.load.load_rows(
+            c, table, rows, columns=columns, create=create, max_errors=0)
+    except Exception as e:
+        # "from None": the cause holds the server text with the value, and a
+        # traceback in a log would show it.
+        raise RuntimeError(f"stream {name}: the load of {len(rows)} rows failed: "
+                           f"{_server_text(e)}") from None
+    _check_count(name, len(rows), res.inserted)
+
+
+async def _stmt(c, name: str, sql: str):
+    """A server statement of the stage path. The CAST of a bad date text
+    fails on the server and its error text quotes the value: same rule as
+    _bulk."""
+    try:
+        return await c.query(sql)
+    except Exception as e:
+        raise RuntimeError(f"stream {name}: the load failed: {_server_text(e)}") from None
+
+
+async def _load_rows(c, name: str, cols: List[str], types: Dict[str, str],
+                     rows: List[List[Any]]) -> None:
+    """Load the rows with the bulk load of smartwire_async (contract 7.1 and
+    7.5), inside the open transaction of the run: it never commits there,
+    and a failure marks the transaction failed, so the ROLLBACK of the run
+    removes every row. The server row count must equal len(rows): a lost
+    row raises, never reads as a good load. DATE and TIMESTAMP columns go
+    through a text stage and a CAST, because the external types of NPS
+    refuse a BC value ('0044-03-15 BC')."""
+    # A JSON object or array goes in as its JSON text.
+    rows = [[json.dumps(v, ensure_ascii=False, allow_nan=False)
+             if isinstance(v, (dict, list)) else v for v in row] for row in rows]
+    dated = [c_ for c_ in cols if types[c_] in ("date", "timestamp")]
+    if not dated:
+        await _bulk(c, name, name, rows, [_col(x) for x in cols], "never")
+        return
+    stage = _Stage.new()
+    # A real table, created in this transaction: a rollback removes it.
+    await _bulk(c, name, stage, rows,
+                [(_col(x), "nvarchar(40)" if x in dated else types[x]) for x in cols],
+                "if_missing")
+    try:
+        collist = ", ".join(_col(x) for x in cols)
+        picks = ", ".join(f"CAST({_col(x)} AS {types[x]})" if x in dated else _col(x)
+                          for x in cols)
+        res = await _stmt(c, name, f"INSERT INTO {name} ({collist}) SELECT {picks} FROM {stage}")
+        _check_count(name, len(rows), getattr(res, "update_count", -1))
     finally:
-        shutil.rmtree(batch_dir, ignore_errors=True)
+        # A DROP inside a failed transaction fails too and hides the load error.
+        if not c.transaction_failed:
+            await c.execute(f"DROP TABLE {stage}")
+
 
 
 def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
@@ -890,7 +832,7 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                     raise ValueError(f"stream {name}: destination_sync_mode "
                                      f"{mode!r} is not supported "
                                      f"(use overwrite or append)")
-                ddl = ", ".join(f'"{col}" {types[col]}' for col in cols)
+                ddl = ", ".join(f"{_col(col)} {types[col]}" for col in cols)
                 if mode == "overwrite":
                     exists = await _table_exists(c, name)
                     if exists:
@@ -899,7 +841,7 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                 elif await _table_exists(c, name):
                     # Fail now, not at the first INSERT, when the table
                     # lacks a column of the stream.
-                    collist = ", ".join(f'"{col}"' for col in cols)
+                    collist = ", ".join(_col(col) for col in cols)
                     await c.query(f"SELECT {collist} FROM {name} LIMIT 0")
                 else:
                     await c.execute(f"CREATE TABLE {name} ({ddl})")
@@ -923,14 +865,14 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                     pending[name].append([_bind_value(col, types[col], data.get(col))
                                           for col in cols])
                     if len(pending[name]) >= batch_size:
-                        await _load_rows(c, work, name, cols, types, pending[name])
+                        await _load_rows(c, name, cols, types, pending[name])
                         pending[name] = []
                 elif msg.get("type") == "STATE":
                     states.append(msg)
             for name, rows in pending.items():
                 if rows:
                     cols, types = streams[name]
-                    await _load_rows(c, work, name, cols, types, rows)
+                    await _load_rows(c, name, cols, types, rows)
             await c.execute("COMMIT")
         except BaseException:
             try:

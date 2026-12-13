@@ -9,7 +9,7 @@ Run (from smartwire-drivers): python smartwire-airbyte/test/incremental_bulk_992
 
 Checks on each host:
   - a full_refresh read streams 2013 rows, and write (batch_size 500, five
-    external-table loads) makes a table equal to the source (tricky
+    bulk loads of smartwire_async) makes a table equal to the source (tricky
     strings with control characters, NULLs, a BC date, NUMERIC, TIMESTAMP);
   - an incremental read emits per-stream STATE with the last cursor; the
     next read with that STATE reads only the rows from the cursor on;
@@ -17,8 +17,8 @@ Checks on each host:
     table keeps its rows;
   - a wide stream (4 free strings that share the 15000-character budget,
     50 numbers and one integer, boolean, date, date-time and NUMERIC(12,3))
-    loads: the tight field widths keep the external table below 65535
-    bytes, and the extreme values of each type fit their fields;
+    loads: the bulk load keeps the row below the 65535 byte limit, and the
+    extreme values of each type fit;
   - an incremental read with a FLOAT cursor fails with a clear TRACE;
   - no temp directory of the destination is left.
 """
@@ -182,7 +182,7 @@ def run(label, host):
         check(label, "bad value fails the write; rows unchanged", rc == 1 and msg
               and n2 == str(N + 2), (rc, out[-1:], n2))
         check(label, "error text names the reason, not the value (#992)",
-              "external representation" in msg and "abc" not in json.dumps(out), msg)
+              "refused by the server" in msg and "column ID" in msg and "abc" not in json.dumps(out), msg)
         # The wide stream (#992 review W-S1).
         props = {"S%d" % i: {"type": ["null", "string"]} for i in range(4)}
         props.update({"N%d" % i: {"type": ["null", "number"]} for i in range(50)})
