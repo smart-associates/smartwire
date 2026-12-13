@@ -181,6 +181,40 @@ function openUnique<T>(name: string, open: (n: string) => T): [T, string] {
   throw last;
 }
 
+/**
+ * The guard of one load statement of the bulk load (contract section 7):
+ * the server may read only `file` and may write its log files only directly
+ * into `dir`; an unload is refused. `served` is true after the driver sent
+ * the whole file (DONE). `refused` is the first refusal of the guard.
+ */
+export interface LoadExpect {
+  file: string;
+  dir: string;
+  served: boolean;
+  refused: string | undefined;
+}
+
+/**
+ * A path as it goes into SQL text and as the guard compares it: without the
+ * Windows verbatim prefix \\?\ (realpath.native can give it). The server
+ * would read that prefix as a part of the file name.
+ */
+export function sqlPath(p: string): string {
+  if (p.startsWith("\\\\?\\UNC\\")) return "\\\\" + p.slice(8);
+  if (p.startsWith("\\\\?\\")) return p.slice(4);
+  return p;
+}
+
+/** The canonical form of a path for the load guard; a path that does not exist keeps its absolute form. */
+export function guardPath(p: string): string {
+  const abs = path.resolve(p);
+  try {
+    return sqlPath(realpath(abs));
+  } catch {
+    return sqlPath(abs);
+  }
+}
+
 /** A refusal of the containment check: the open returned no file. */
 class Refused extends Error {}
 
@@ -199,10 +233,22 @@ export class ExtStatement {
     private readonly o: ExtOptions,
     private readonly log: Logger,
     private readonly notice: (text: string) => void,
+    private readonly expect?: LoadExpect,
   ) {}
 
   refuse(message: string): void {
     this.refused ??= message;
+  }
+
+  /** A refusal of the load guard: the statement fails after the 'Z', and the load sees it. */
+  private guardRefuse(message: string): void {
+    this.refuse(message);
+    if (this.expect !== undefined) this.expect.refused ??= message;
+  }
+
+  /** The driver sent the whole file of the load (DONE). */
+  markServed(): void {
+    if (this.expect !== undefined) this.expect.served = true;
   }
 
   private root(): string | undefined {
@@ -396,6 +442,13 @@ export class ExtStatement {
    * statement then fails after the 'Z'.
    */
   openUnload(asked: string): Sink {
+    if (this.expect !== undefined) {
+      // Contract section 7: the load statement of the helper writes no
+      // client file. The data goes to no file (an in-memory sink).
+      this.guardRefuse(`unload refused: the server asked to write ${JSON.stringify(asked)} during a load from the ` +
+        "driver's own temporary file; that statement writes no client file");
+      return new Sink(undefined, asked);
+    }
     const target = this.checkedPath(asked);
     if (target === undefined) return new Sink(undefined, asked);
     let isFifo: boolean;
@@ -454,6 +507,18 @@ export class ExtStatement {
    * cannot be written is dropped. A warning and a notice name each case.
    */
   openLog(asked: string): Sink {
+    if (this.expect !== undefined) {
+      const base = path.basename(asked);
+      if (!base || base === "." || base === ".." || /[\\/]$/.test(asked) || guardPath(path.dirname(asked)) !== this.expect.dir) {
+        // Contract section 7 (review of PR #1110, N1): during a load of the
+        // helper, the server writes its log files only into the private
+        // work directory (the LOGDIR of the statement). Another path fails
+        // the load, so that its transaction rolls back; nothing is written.
+        this.guardRefuse(`external table: the server asked to write the log file ${JSON.stringify(asked)} outside the ` +
+          `work directory ${JSON.stringify(this.expect.dir)} of the load; the driver refuses it`);
+        return new Sink(undefined, asked);
+      }
+    }
     const tell = (note: string): void => {
       this.log.warn(`smartwire: ${note}`);
       this.notice(note);
@@ -503,6 +568,14 @@ export class ExtStatement {
    * error throws.
    */
   openLoad(asked: string, block: number): LoadFile | undefined {
+    if (this.expect !== undefined && guardPath(asked) !== this.expect.file) {
+      // Contract section 7: the load helper wrote exactly one file for this
+      // statement. The server must not read another client file through
+      // the helper, also when localDataDir is not set.
+      this.guardRefuse(`external-table path refused: the load helper sent the file ${JSON.stringify(this.expect.file)}, ` +
+        `and the server asked for ${JSON.stringify(asked)}`);
+      return undefined;
+    }
     const target = this.checkedPath(asked);
     if (target === undefined) return undefined;
     if (!(block >= 1 && block <= MAX_EXT_BLOCK)) {

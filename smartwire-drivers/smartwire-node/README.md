@@ -208,6 +208,67 @@ failed set, from 0), `error.batchIndexes` (all sets that the external table
 refused) and `error.batchRowCount`. Options: `timeout` and `signal` for the
 whole batch, and `bulkRows` (0 turns the external-table path off).
 
+### Bulk load: `loadRows` and `loadCsv`
+
+```js
+const { loadRows, loadCsv } = require("smartwire");
+
+// Rows from memory. The table ORDERS does not exist: the load creates it.
+const r = await loadRows(conn, "orders", [[1, "Anna", 12.5], [2, "Ben", null]], { columns: ["id", "name", "amount"] });
+// r.inserted: 2, r.rejected: 0, r.created: true, r.table: '"ADMIN"."ORDERS"'
+
+// A CSV file with a header line, into the same table.
+const c = await loadCsv(conn, "orders", "/data/orders.csv", { maxErrors: 10 });
+// c.badRows: the rows that the server refused, each with its CSV line
+```
+
+Both functions load through ONE external-table statement
+`INSERT INTO t (...) SELECT * FROM EXTERNAL '<file>' (...) USING (...)`.
+The driver writes the rows to a file with mode 0600 in a new directory with
+mode 0700 (inside `localDataDir` when it is set) and removes both at the end.
+The rules come from the file `bulk-load.json` of the package: the USING
+options, the type of a new column, the reading of a CSV value and the
+escapes of a value.
+
+- Names follow the catalog rule: a plain name folds to the
+  identifier_case of the server (`orders` loads ORDERS), and a name in
+  double quotes keeps its case (`'"Orders"'`). The load refuses `""`, a
+  plain name with a double quote inside, a quote with no end and a plain
+  name with a `.` (`sales.orders`): use the option `schema`, or write the
+  name in double quotes. Two names that are one column are an error.
+- `inserted` comes from the command tag of the INSERT. `maxErrors` (default
+  0) is the number of bad rows that the load may leave out: with 0, one bad
+  row fails the load and no row is inserted. A row is never dropped in
+  silence: a refused row is in `result.badRows` or in `error.badRows`.
+- With no open transaction, the load runs CREATE TABLE and the INSERT in
+  one transaction of its own. In your open transaction, the load never
+  commits; after a failure, call `rollback()`. A table that the load
+  created does not stay after a failed load.
+- A new table takes its types from `columns` pairs (`["amount",
+  "NUMERIC(12,2)"]`) or from every value of the rows or the file: integer
+  BIGINT (NUMERIC beyond it), other numbers DOUBLE PRECISION, booleans
+  BOOLEAN, text NVARCHAR, a `Buffer` VARBINARY. An existing table keeps its
+  types. A `Date` is refused, as in a parameter: give the timestamp as text
+  and the column type in `columns`. A plain object or an array loads as
+  JSON text.
+- VARCHAR and CHAR get LATIN9 bytes, NVARCHAR, NCHAR and the JSON types get
+  UTF-8. A character that the column cannot hold is an error that names the
+  row and the column; the driver never replaces a character.
+- loadCsv reads UTF-8 (a BOM is removed). An unquoted empty field is NULL,
+  a quoted empty field (`""`) is the empty string, and an empty line is
+  skipped. Options: `header` (default true), `delimiter` (default `,`),
+  `quote` (default `"`, null for none).
+- During the load statement the server may read only the file of the load
+  and may write its log files only into the directory of the load. A
+  request for another file and an unload are refused, and the load fails.
+- Options of both functions: `columns`, `schema` (default: the current
+  schema), `create` (`"if_missing"` or `"never"`), `maxErrors`, `timeout`
+  and `signal`. Errors: `LoadError` (a wrong call or value; nothing is
+  loaded), `BadRowsError` (more bad rows than `maxErrors`), `LoadRulesError`
+  (the rules file), `CatalogNotFoundError` (a missing table with
+  `create: "never"`). Another server error keeps its own text and
+  `sqlstate` (57014 after a cancel), with the bad rows in `error.badRows`.
+
 ### `Catalog`
 
 ```js

@@ -33,6 +33,10 @@ export interface BatchHost {
   batchEnv(): { localDataDir: string | undefined; log: Logger; closeNow(): void };
   /** @internal The one name rule of the driver (Catalog.resolveName). */
   resolveName(name: string): Promise<string>;
+  /** @internal The load guard: the server may read only this file (see Connection.expectLoad). */
+  expectLoad(file: string): void;
+  /** @internal */
+  endLoadExpect(): { served: boolean; refused: string | undefined };
 }
 
 /** Test hooks. */
@@ -340,10 +344,25 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
     const load = `INSERT INTO ${table} SELECT * FROM EXTERNAL '${lit(data)}' SAMEAS ${table} ` +
       "USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\' NULLVALUE '\\N' ENCODING 'internal' " +
       `DATESTYLE 'YMD' DATEDELIM '-' CTRLCHARS TRUE CRINSTRING TRUE MAXERRORS ${n} LOGDIR '${lit(work)}')`;
-    let loaded: number;
+    let loaded = 0;
+    let failure: unknown;
+    // The guard of the bulk load (contract section 7): during this statement
+    // the server may read only this file, write its logs only into `work`,
+    // and may not unload.
+    conn.expectLoad(data);
     try {
       loaded = await conn.execute(load, undefined, options);
     } catch (e) {
+      failure = e;
+    }
+    const guard = conn.endLoadExpect();
+    if (guard.refused !== undefined) {
+      // The server asked for another file, a log file elsewhere or an
+      // unload. The batch fails: a run as statements would hide that.
+      throw new SmartWireError(`executeBatch: the external-table load was refused: ${guard.refused}`, { cause: failure });
+    }
+    if (failure !== undefined) {
+      const e = failure;
       // A statement error (for example a NUMERIC overflow in the INSERT)
       // names no set. Roll back and run every set as a statement: that
       // error then names the exact set. A cancel, a timeout or a lost
@@ -357,6 +376,8 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
       await conn.begin();
       return 0;
     }
+    // A count from a file that the driver did not send is no proof of a load.
+    if (!guard.served) throw new SmartWireError("executeBatch: the server did not read the client file of the external-table load");
     if (loaded === n) return n;
     throw badRows(work, n, loaded);
   } finally {

@@ -1,6 +1,6 @@
 // Error classes of the smartwire Node.js driver.
 
-import type { Result } from "./types";
+import type { LoadBadRow, Result } from "./types";
 
 /**
  * The server's error text, or a clear client-side message.
@@ -26,6 +26,11 @@ export class SmartWireError extends Error {
    * a rolled-back batch; -1 when the outcome of the COMMIT is not known.
    */
   batchRowCount?: number;
+  /**
+   * loadRows and loadCsv: the bad rows that the server logged for a failed
+   * load, also when the error is another server error (for example 57014).
+   */
+  badRows?: LoadBadRow[];
 
   constructor(message: string, options: { sqlstate?: string; results?: Result[]; cause?: unknown } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });

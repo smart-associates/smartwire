@@ -41,6 +41,7 @@
     "dist/",
     "session-settings.json",
     "catalog-queries.json",
+    "bulk-load.json",
     "README.md",
     "LICENSE"
   ],

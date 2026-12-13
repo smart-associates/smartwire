@@ -12,7 +12,7 @@ import { Catalog } from "./catalog";
 import { parseCharVarcharEncoding, parseJsonEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
 import { CommitOutcomeUnknownError, SmartWireError, TransactionRolledBackError } from "./errors";
-import { checkExtOptions, ExtStatement, extHooks, MAX_EXT_NAME, type ExtOptions, type LoadFile, type Sink } from "./exttab";
+import { checkExtOptions, ExtStatement, extHooks, guardPath, MAX_EXT_NAME, type ExtOptions, type LoadExpect, type LoadFile, type Sink } from "./exttab";
 import { kerberosError, kerberosLoader, servicePrincipal, stripGss, wrapGss, type GssClient, type KerberosModule } from "./kerberos";
 import { resolveSettings, settingStatements } from "./session";
 import {
@@ -222,6 +222,8 @@ export class Connection {
   private extOpts: ExtOptions = { localDataDir: undefined, unloadOverwrite: false, unloadTimestamp: false };
   /** The external-table file state of the running statement. */
   private ext: ExtStatement | undefined;
+  /** The guard of a load statement of the bulk load (expectLoad); undefined at every other time. */
+  private loadExpect: LoadExpect | undefined;
   /** #292: the guard of a failed load. */
   private loadGuard: { timers: NodeJS.Timeout[]; fired: boolean; sent: number } | undefined;
   /** True when a statement of the caller can have changed the session (see changesSession). */
@@ -835,6 +837,25 @@ export class Connection {
    */
   resolveName(name: string): Promise<string> {
     return new Catalog(this).resolveName(name);
+  }
+
+  /**
+   * @internal Before ONE load statement from the driver's own temporary
+   * file (the bulk load and the external-table path of executeBatch): the
+   * server may read only `file`, may write its log files only into the
+   * directory of `file`, and may not unload. Any other request is refused,
+   * and the statement fails after its 'Z'. endLoadExpect() ends it.
+   */
+  expectLoad(file: string): void {
+    const canonical = guardPath(file);
+    this.loadExpect = { file: canonical, dir: path.dirname(canonical), served: false, refused: undefined };
+  }
+
+  /** @internal End expectLoad(): served is true when the driver sent the whole file; refused is the first refusal. */
+  endLoadExpect(): { served: boolean; refused: string | undefined } {
+    const e = this.loadExpect;
+    this.loadExpect = undefined;
+    return { served: e?.served ?? false, refused: e?.refused };
   }
 
   /** @internal What executeBatch needs. */
@@ -1743,6 +1764,8 @@ export class Connection {
       const done = Buffer.alloc(4);
       done.writeInt32BE(EXTAB_DONE, 0);
       this.write(done);
+      // The load helper checks that the server read its file.
+      ext.markServed();
     } finally {
       stop.dispose();
       const close = f.fd;
@@ -1812,7 +1835,7 @@ export class Connection {
     const ext = new ExtStatement(this.extOpts, this.log, (text) => {
       addNotices(res.notices, text);
       addNotices(this.notices, text);
-    });
+    }, this.loadExpect);
     this.ext = ext;
     let unload: Sink | undefined;
     const r = this.reader;

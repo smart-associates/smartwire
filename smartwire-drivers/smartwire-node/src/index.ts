@@ -12,6 +12,10 @@ export { Pool, type PoolOptions, type PoolStats } from "./pool";
 export { SmartWireError, CommitOutcomeUnknownError, TransactionRolledBackError } from "./errors";
 export { literal, renderParams } from "./sql";
 export { Catalog, CatalogError, CatalogNotFoundError, type CatalogParams, type CatalogRow, type TableKeys } from "./catalog";
+export {
+  loadRows, loadCsv, valueKind, LoadError, LoadRulesError, BadRowsError,
+  type LoadResult, type LoadOptions, type LoadCsvOptions, type LoadColumn, type LoadRow, type ValueKind,
+} from "./load";
 export type {
-  BatchOptions, BatchResult, CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
+  BatchOptions, BatchResult, CharVarcharEncoding, Column, ConnectOptions, JsonEncoding, LoadBadRow, Logger, QueryOptions, Result, Row, RowMode, SslVerify, StreamOptions, Value,
 } from "./types";

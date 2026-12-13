@@ -28,7 +28,8 @@ export interface CatalogHost {
 }
 
 interface ParamDef { name: string; kind: "value" | "like" | "int" | "identifier"; default?: unknown; required?: boolean }
-interface Ranged { rule_order: number; is_active: boolean; min_nps: string | null; max_nps: string | null }
+/** @internal */
+export interface Ranged { rule_order: number; is_active: boolean; min_nps: string | null; max_nps: string | null }
 interface QueryRow extends Ranged {
   key: string; view: string | null; xdb_view: string | null; empty_means: "not_found" | "empty"; sql: string;
   params: ParamDef[]; columns: string[];
@@ -153,8 +154,8 @@ function cmp(a: number[], b: number[]): number {
   return 0;
 }
 
-/** A bound compares on as many numbers as it has: max_nps "7.2" holds 7.2.1.11. */
-function inRange(row: Ranged, version: number[]): boolean {
+/** @internal A bound compares on as many numbers as it has: max_nps "7.2" holds 7.2.1.11. */
+export function inRange(row: Ranged, version: number[]): boolean {
   if (row.min_nps !== null && row.min_nps !== undefined) {
     const b = parseNpsVersion(row.min_nps);
     if (cmp(version.slice(0, b.length), b) < 0) return false;
