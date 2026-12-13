@@ -185,9 +185,13 @@ if (nzchar(Sys.which("pkg-config"))) {
     empty <- file.path(work, paste0("pc_empty_", n_cfg)); dir.create(empty)
     file.copy(file.path(here, c("configure", "src")), d, recursive = TRUE)
     owd <- setwd(d); on.exit(setwd(owd))
+    # SMARTWIRE_R_OPENSSL_DIRS is set in both runs. The pkg-config of
+    # freedesktop.org (unlike pkgconf) also fails --exists for a missing
+    # Requires.private; configure then goes on to the folder scan, which
+    # must find the same prefix and keep the same plain flags.
     env <- c(paste0("R_HOME=", R.home()), "PKG_CONFIG_PATH=", "SMARTWIRE_R_WITHOUT_KERBEROS=1",
-             if (scan) c(paste0("PKG_CONFIG_LIBDIR=", empty), paste0("SMARTWIRE_R_OPENSSL_DIRS=", p))
-             else paste0("PKG_CONFIG_LIBDIR=", p, "/lib/pkgconfig"))
+             paste0("SMARTWIRE_R_OPENSSL_DIRS=", p),
+             paste0("PKG_CONFIG_LIBDIR=", if (scan) empty else file.path(p, "lib", "pkgconfig")))
     out <- suppressWarnings(system2("sh", "configure", stdout = TRUE, stderr = TRUE, env = env))
     l <- grep("OpenSSL flags:|The link test used:", out, value = TRUE)
     stopifnot(length(l) == 1L)
