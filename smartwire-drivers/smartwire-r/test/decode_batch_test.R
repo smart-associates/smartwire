@@ -15,6 +15,9 @@
 #    around a message of another type, a decode error in the middle of a
 #    run (the text names the column), and a streamed fetch that never holds
 #    more rows than it asks for.
+# 3. (PR #1105 review) The lost-position branch of .sw_stream_drain() sets
+#    the error: sw_clear_result() and sw_close() raise it, with the
+#    transaction warning.
 #
 # Run: Rscript test/decode_batch_test.R (it builds the package into a temp
 # library; needs a compiler, OpenSSL and python3).
@@ -186,4 +189,32 @@ for (w in ways) for (compiled in c(FALSE, TRUE)) {
 }
 check(length(unique(errs)) == 1L, "the bad row gives the same error text on every path")
 
+# ---- 3. (PR #1105 review) the lost position of a stream is an error ------------
+# A stream whose position is lost (con$framing_ok FALSE: a stop in the middle
+# of a message) is cancelled and closed by .sw_stream_drain(). Before the
+# fix, sw_clear_result() and sw_close() then returned with no error, and no
+# warning said that the server rolls the open transaction back.
+options(smartwire.cancel_seconds = 1, smartwire.drain_seconds = 2)
+lost_case <- function(end_call) {
+  con <- connect(srv_tls, 3L)
+  con$in_tx <- TRUE                                      # as after BEGIN
+  res <- sw_send_query(con, "MIDCLOSE")                  # T, then a row cut in two, then a close
+  con$framing_ok <- FALSE                                # the position is lost
+  w <- character(0)
+  e <- withCallingHandlers(tryCatch({ end_call(con, res); "no error" },
+                                    error = function(e) conditionMessage(e)),
+                           warning = function(x) { w <<- c(w, conditionMessage(x))
+                                                   invokeRestart("muffleWarning") })
+  list(err = e, warn = w, con = con)
+}
+for (end in list(list(name = "sw_clear_result()", f = function(con, res) sw_clear_result(res)),
+                 list(name = "sw_close()", f = function(con, res) sw_close(con)))) {
+  r <- lost_case(end$f)
+  check(grepl("stopped in the middle of a message", r$err, fixed = TRUE) &&
+          grepl("rolls back the open transaction", r$err, fixed = TRUE),
+        paste(end$name, "after a lost position raises the error"))
+  check(any(grepl("inside a transaction makes the server roll it back", r$warn, fixed = TRUE)),
+        paste(end$name, "after a lost position inside a transaction warns of the rollback"))
+  check(isTRUE(r$con$closed) && !isTRUE(r$con$in_tx), paste(end$name, "leaves the connection closed"))
+}
 cat("decode_batch_test: all checks passed\n")

@@ -1592,10 +1592,13 @@ print.smartwire_result <- function(x, ...) {
       .sw_stream_drain(res, cancel = FALSE)
       res$state <- "failed"; res$st$rows <- list()
       res$why <- if (!is.null(res$drain_err)) res$drain_err
-                 else if (!is.null(res$lost_why)) res$lost_why
                  else "the fetch was interrupted"
       res$why_sqlstate <- if (is.null(res$drain_err)) NULL else "08006"
-      if (!is.null(res$drain_err)) stop(.sw_error(res$drain_err, sqlstate = "08006"))
+      # A lost position (res$lost_why) is cancelled and closed already: the
+      # caller gets the interrupt that it asked for, and the next fetch
+      # gets the error (res$why).
+      if (!is.null(res$drain_err) && is.null(res$lost_why))
+        stop(.sw_error(res$drain_err, sqlstate = "08006"))
       signalCondition(structure(class = c("interrupt", "condition"),
                                 list(message = "interrupted", call = NULL)))
       invokeRestart("abort")
@@ -1693,10 +1696,19 @@ print.smartwire_result <- function(x, ...) {
   # the statement before the close.
   if (!isTRUE(con$framing_ok)) {
     st$rows <- list()
+    # (PR #1105 review) The cancel goes also for an early end here, so the
+    # warning of a cancel inside a transaction applies, as below.
+    if (isTRUE(con$in_tx))
+      .sw_warn("the cancel request inside a transaction makes the server roll it back")
     .sw_lost_position_close(con)
     res$lost_why <- paste0("the stream stopped in the middle of a message; the driver ",
-                           "cancelled the statement and closed the connection")
+                           "cancelled the statement and closed the connection",
+                           if (isTRUE(con$in_tx)) ", and the server rolls back the open transaction")
     con$broken <- res$lost_why
+    # (PR #1105 review) The connection is closed: an error for the caller
+    # (sw_clear_result(), sw_close() through con$close_err, an interrupted
+    # fetch), never a clean end.
+    res$drain_err <- res$lost_why
     con$in_tx <- FALSE; con$tx_failed <- FALSE
     if (identical(con$stream, res)) con$stream <- NULL
     return(FALSE)
