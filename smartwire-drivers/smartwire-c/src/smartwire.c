@@ -5135,6 +5135,22 @@ int smartwire_transaction(smartwire_conn *c, smartwire_tx_fn fn, void *arg)
     c->in_tx_block = 1;
     int frc = fn(c, arg);
     c->in_tx_block = 0;
+    /* A stream that fn left open would make COMMIT and ROLLBACK fail with
+     * SW_STREAM_BUSY and leave the server transaction open. Close it first
+     * (this reads and drops the rest of its rows). A failed drain fails the
+     * block, so the transaction is rolled back. */
+    int stream_failed = 0;
+    if (c->stream) {
+        if (smartwire_stream_close(c->stream) != 0) stream_failed = 1;
+        c->stream = NULL;   /* no-op when the close cleared it; guards a failed drain */
+    }
+    if (frc == 0 && stream_failed) {
+        const char *why = "smartwire_transaction: a stream left open by the block failed while it was closed, "
+                          "the transaction is rolled back";
+        int had = smartwire_rollback(c);
+        nz_set_err(c, "%s%s", why, had ? "; the ROLLBACK also failed" : "");
+        return -1;
+    }
     if (frc != 0) {
         char why[256];
         snprintf(why, sizeof why, "smartwire_transaction: the block returned %d, the transaction is rolled back", frc);

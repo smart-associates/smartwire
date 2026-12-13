@@ -2244,6 +2244,18 @@ class Cursor():
         except TypeError as e:
             self._unexecuted(e)
 
+    def fetch_arrow(self):
+        """The rest of the result set as a pyarrow Table (typed columns).
+        Needs pip install 'smartwire[arrow]'."""
+        from smartwire import _arrow
+        return _arrow.fetch_arrow(self)
+
+    def fetch_dataframe(self):
+        """The rest of the result set as a pandas DataFrame with
+        Arrow-backed dtypes. Needs pip install 'smartwire[pandas]'."""
+        from smartwire import _arrow
+        return _arrow.fetch_dataframe(self)
+
     def _unexecuted(self, exc):
         """#408: a TypeError or AttributeError means "not executed" only
         when no statement ran. A streamed fetch decodes rows, and a decode

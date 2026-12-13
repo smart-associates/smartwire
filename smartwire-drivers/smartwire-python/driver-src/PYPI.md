@@ -214,6 +214,45 @@ The driver sends the `REMOTESOURCE` value that each NPS generation accepts.
 unload never replaces a file that exists unless you connect with
 `unload_overwrite=True`.
 
+## Arrow and pandas
+
+pyarrow and pandas are optional. Install `pip install 'smartwire[arrow]'` or
+`pip install 'smartwire[pandas]'`. `import smartwire` works without them. A
+function that needs a missing package raises `ImportError` with the pip
+command.
+
+```python
+import smartwire, pyarrow as pa
+
+smartwire.load_arrow(conn, table, "SALES")            # pyarrow Table, RecordBatch or RecordBatchReader
+smartwire.load_dataframe(conn, df, "SALES")           # pandas DataFrame
+
+cur.execute("SELECT * FROM SALES")
+table = cur.fetch_arrow()                             # pyarrow Table, one typed column per column
+cur.execute("SELECT * FROM SALES")
+df = cur.fetch_dataframe()                            # pandas DataFrame, Arrow-backed dtypes
+```
+
+Both loads use the bulk load of `load_rows()` (same `schema`, `create` and
+`max_errors` keywords, same result, same rules). A new table gets the NPS
+type of each Arrow type. An existing table keeps its own types.
+
+| Arrow type | NPS type |
+|---|---|
+| int8, int16, int32, int64 | BYTEINT, SMALLINT, INTEGER, BIGINT |
+| float32, float64 | REAL, DOUBLE PRECISION |
+| decimal128(p, s) | NUMERIC(p, s), p up to 38, s 0 or more |
+| string, large_string | NVARCHAR(n), n from the longest value (NVARCHAR(255) when no value) |
+| bool | BOOLEAN |
+| date32 | DATE |
+| time64[us] | TIME |
+| timestamp[us], with or without a time zone | TIMESTAMP (a zone-aware value is stored as its UTC time) |
+| timestamp[s], timestamp[ms] | TIMESTAMP (widened to microseconds, no loss) |
+| timestamp[ns] | TIMESTAMP only when every value is a whole number of microseconds |
+| binary, large_binary | VARBINARY(n) (a 0x00 byte cannot load: the bulk load refuses it) |
+
+Unsupported Arrow types, NaN and lossy timestamps are refused with a `ProgrammingError`. The driver never changes a value to make it fit.
+
 ## Links
 
 - Full documentation: [smartwire-python README](https://github.com/smart-associates/smartwire/blob/main/smartwire-drivers/smartwire-python/README.md)

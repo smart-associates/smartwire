@@ -44,8 +44,10 @@ final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWi
     static final String ABORT_STATE = "*ABORT STATE*";
     /** #140: per _x view, whether its _xdb form is readable for this user (probed once). */
     final java.util.Map<String, Boolean> xdbReadable = new java.util.concurrent.ConcurrentHashMap<>();
-    /** #184: the batch fast path is on (connection property batchExternalTable; default off). */
+    /** #184: the batch fast path is on (connection property batchLoad; default on, from batchLoadThreshold rows). */
     boolean batchExternalTable;
+    /** The fast path needs at least this many rows in the batch (smaller batches run the loop). */
+    int batchLoadThreshold = 1;
 
     static final java.util.logging.Logger LOG =
         java.util.logging.Logger.getLogger("biz.smartassociates.smartwire.jdbc");
@@ -250,6 +252,7 @@ final class SmartWireConnection implements Connection, SmartWireCatalog, SmartWi
         this.wire.jsonEncoding = WireConnection.JsonEncoding.valueOf(p.jsonEncoding.toUpperCase(java.util.Locale.ROOT));   // #1063
         applyKeepAlive(p, this.wire);   // #257
         this.batchExternalTable = p.batchExternalTable;
+        this.batchLoadThreshold = p.batchLoadThreshold;
         this.wire.winSsoHelper = p.winSsoHelper;
         this.wire.winSsoHelperPath = p.winSsoHelperPath;
         String user = resolveUser(p);   // #141: before the socket opens
