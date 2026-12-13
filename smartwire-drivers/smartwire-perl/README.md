@@ -531,6 +531,7 @@ this. Use a `local_data_dir` that only the driver user can write.
 - **Fix (batch B2): the parser abort of a load.** When the bad rows of a load reach MAXERRORS, NPS sends a parser abort. The driver now reads the answer to its end, raises the server error and keeps the connection. Before, it cancelled and closed the connection. On NPS 7.2 a close in the middle of a statement can restart the appliance.
 - **Fix (batch B2): `SET "DATESTYLE"`.** The refusal of `SET DATESTYLE` also reads a parameter name in double quotes, in any case.
 - **Fix (batch B2): "busy: a streamed result is open".** A caller that read the last row of a stream and did not fetch past it got this error on the next statement. The driver now ends a stream whose complete answer is already received.
+- **Fix (batch B2): connect on Windows.** With Strawberry Perl 5.42 every connect failed with `setsockopt tcp_keepalive_interval: Invalid argument`. The keepalive options now keep their place, and Windows keeps its keepalive default with one WARNING.
 - **Fix (batch B2): white space around a catalog name.** The name fold removes white space at the start and the end of a name, before the quote check.
 - **Faster row decode.** `SELECT *` over 1.5 million rows of 10 columns (NUMERIC, DOUBLE, DATE, TIMESTAMP, text) took 252 s before and takes 53 s now (median of 3 runs, with a per-row checksum in the test client); `SELECT id` took 21 s and takes 16 s. NUMERIC up to 18 digits no longer builds a `Math::BigInt` object, and the LATIN9 and UTF-8 text decode has fast paths for text with no special bytes. Values are unchanged.
 - **Fix: external-table DDL.** A DDL text with a nested `{name:literal}` part no longer quotes the value twice.
@@ -597,7 +598,7 @@ my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
 | `$sth->fetchrow_arrayref` | array reference, or undef at the end | The base of every `fetch*` method. A streamed result reads each row from the socket. |
 | `$sth->rows` | integer | Rows affected, or the rows of the result. For a stream, the rows fetched so far. |
 | `$sth->finish` | `1` | End the statement. An open stream is read to its end and dropped. It sends no cancel. |
-| `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. |
+| `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. On Windows, Perl delivers an alarm only after a blocking read returns, so an alarm handler cannot stop a running statement there. |
 | `$sth->{NAME}` | array reference | Column names after `execute`. |
 | `$sth->{TYPE}`, `{PRECISION}`, `{SCALE}`, `{NULLABLE}` | array reference | DBI SQL type, declared size and scale (`undef` when not known), and 2 (not known) for each column. See [Column types](#column-types-984). |
 | `$sth->more_results` | `1` or `''` | Move to the next result set of a text with several statements. |
