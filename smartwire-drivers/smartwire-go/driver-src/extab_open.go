@@ -28,20 +28,16 @@ func isWriteFlag(flag int) bool {
 // canonical root, that is, its directory is not the root itself (#122). An
 // unresolvable directory counts as below, so the caller refuses.
 func belowSubdir(root, path string) bool {
-	dir := filepath.Dir(path)
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := resolvePlain(filepath.Dir(plainPath(path)))
 	if err != nil {
 		return true
 	}
-	if real, err = filepath.Abs(real); err != nil {
-		return true
-	}
-	return filepath.Clean(real) != filepath.Clean(root)
+	return filepath.Clean(real) != filepath.Clean(plainPath(root))
 }
 
 // pathInside reports whether real is root or lies below it.
 func pathInside(root, real string) bool {
-	real = filepath.Clean(real)
+	root, real = plainPath(root), filepath.Clean(plainPath(real))
 	if runtime.GOOS == "windows" { // NTFS names compare without case
 		root, real = strings.ToLower(root), strings.ToLower(real)
 	}
@@ -65,6 +61,38 @@ const maxLogSuffix = 1000
 // It returns the file and the name it used.
 func (cn *conn) openLogUnique(path string) (*os.File, string, error) {
 	return cn.openUniqueName(path)
+}
+
+// openLoadLog creates a log file of the server in the work directory of a
+// load (LOCAL_DATA_DIR LOGS OFF LINUX, review of jdbc #1117). The driver
+// made that directory itself (mode 0700), so the file is created relative
+// to a handle of the directory (os.Root), exclusively, with mode 0600 and
+// with no link follow, on every platform. Before, with localdatadir set,
+// the open went through the descriptor walk of openBeneath, which exists
+// only on Linux with /proc: on Windows and macOS the log was refused, and
+// the bad rows of a failed load were lost. When the name exists, name.2,
+// name.3 and so on are tried (#656). It returns the file and the path used.
+func openLoadLog(dir, base string) (*os.File, string, error) {
+	r, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer r.Close()
+	for n := 1; n <= maxLogSuffix; n++ {
+		name := base
+		if n > 1 {
+			name = fmt.Sprintf("%s.%d", base, n)
+		}
+		f, err := r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return f, filepath.Join(dir, name), nil
+	}
+	return nil, "", fmt.Errorf("%w: %q and the names %q.2 to .%d exist already (#656)", errExtTabRefused, base, base, maxLogSuffix)
 }
 
 // timeNow is time.Now; a test can fix the clock.
@@ -101,12 +129,28 @@ func (cn *conn) extTabRoot() string {
 	if cfg == "" {
 		return ""
 	}
-	root, err := filepath.EvalSymlinks(cfg)
+	root, err := resolvePlain(cfg)
 	if err != nil {
 		return ""
 	}
-	root, _ = filepath.Abs(root)
 	return root
+}
+
+// resolvePlain resolves p through every symbolic link to an absolute path
+// in the normal form. WINDOWS CONTAINMENT (review of #1126): the \\?\
+// prefix is removed BEFORE the resolve, so that a ".." inside a verbatim
+// path is normalised before any inside-root check, and again AFTER it, so
+// that the result compares with the other paths of the driver. On other
+// platforms no path starts with the prefix, and plainPath changes nothing.
+func resolvePlain(p string) (string, error) {
+	real, err := filepath.EvalSymlinks(plainPath(p))
+	if err != nil {
+		return "", err
+	}
+	if real, err = filepath.Abs(real); err != nil {
+		return "", err
+	}
+	return plainPath(real), nil
 }
 
 // openExtTab opens a path that checkedExtTabPath accepted (#51).
@@ -266,11 +310,8 @@ func (cn *conn) openExtTabFlag(path string, forWrite bool, flag int) (*os.File, 
 		return nil, fmt.Errorf("%w: the server asked for %q, but the opened file is %q, outside the configured localdatadir (#98)", errExtTabRefused, path, real)
 	}
 	if !forWrite {
-		real, err := filepath.EvalSymlinks(path)
-		if err == nil {
-			real, err = filepath.Abs(real)
-		}
-		if root == "" || err != nil || (real != root && !strings.HasPrefix(real, root+string(filepath.Separator))) {
+		real, err := resolvePlain(path)
+		if root == "" || err != nil || !pathInside(root, real) {
 			f.Close()
 			return nil, refuse(fmt.Sprintf("which resolves to %q, outside the configured localdatadir", real))
 		}
