@@ -37,6 +37,13 @@ static int ins_commit_sql(smartwire_conn *c, void *a)
     return 0;
 }
 
+static int ins_stream_left_open(smartwire_conn *c, void *a)
+{
+    (void)a;
+    ins(c, NULL);
+    return smartwire_stream_open(c, "SELECT a FROM ICX_C_T") ? 0 : 1;   /* left open on purpose */
+}
+
 int main(void)
 {
     if (!getenv("SMARTWIRE_TEST_HOSTS") || !getenv("SMARTWIRE_TEST_USER") ||
@@ -56,6 +63,11 @@ int main(void)
     int rc = smartwire_transaction(c, ins_commit_sql, &refused);
     CHECK(refused == 1 && rc == 0 && count(c) == 2, "COMMIT in the block refused, transaction still active, block commits at its end (rows %ld)", count(c));
 
+    long before = count(c);
+    rc = smartwire_transaction(c, ins_stream_left_open, NULL);
+    CHECK(rc == 0 && smartwire_transaction_status(c) == SMARTWIRE_TX_IDLE && count(c) == before + 1,
+          "stream left open in the block: closed, COMMIT done, tx idle (rc %d, %s)", rc, smartwire_error(c));
+
     const char *v[] = { "42" };
     smartwire_result *r = smartwire_query_params(c, "SELECT /* a /* ? */ b */ ?", 1, v);
     CHECK(r && strcmp(smartwire_value(r, 0, 0), "42") == 0, "nested comment: one value bound, the '?' in the comment is not (%s)", r ? "" : smartwire_error(c));
@@ -67,7 +79,7 @@ int main(void)
     r = smartwire_callproc(c, "ICX_C_P", 1, pv);
     CHECK(r && strcmp(smartwire_value(r, 0, 0), "42") == 0, "callproc: 41 + 1 = 42 (%s)", r ? "" : smartwire_error(c));
     if (r) smartwire_result_free(r);
-    CHECK(smartwire_callproc(c, "ICX_C_P; DROP TABLE ICX_C_T", 0, NULL) == NULL && count(c) == 2, "callproc: a bad name is refused, the table is still there");
+    CHECK(smartwire_callproc(c, "ICX_C_P; DROP TABLE ICX_C_T", 0, NULL) == NULL && count(c) == 3, "callproc: a bad name is refused, the table is still there");
 
     run(c, "DROP PROCEDURE ICX_C_P(INTEGER)");
     run(c, "DROP TABLE ICX_C_T IF EXISTS");
