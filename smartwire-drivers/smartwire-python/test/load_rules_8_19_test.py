@@ -114,8 +114,15 @@ def test_same_file_needs_a_real_inode():
         conn._unload_created = [(name, fh, st, None)]
         zero = types.SimpleNamespace(st_mode=st.st_mode, st_dev=st.st_dev,
                                      st_ino=0)
+        warn = lf._Warnings()
+        conn.log = logging.getLogger("rules-8-19-inode")
+        conn.log.propagate = False
+        conn.log.addHandler(warn)
         with mock.patch.object(os, "stat", return_value=zero):
             conn._remove_failed_unloads(RuntimeError("x"))
+        conn.log.removeHandler(warn)
+        assert any("cannot prove same file: inode 0" in t
+                   for t in warn.texts), warn.texts
         assert os.path.exists(name), "a file of inode 0 was removed"
     print("ok   rules 13/17: inode 0 never proves the same file")
 

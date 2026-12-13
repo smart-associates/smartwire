@@ -761,10 +761,16 @@ The result is a `LoadResult` with `table`, `sent`, `inserted`, `rejected`
   error of the INSERT keeps its own class and SQLSTATE, with the logged
   bad rows in its `bad_rows` attribute.
 - The WARNING of a left-out row and the message of `BadRowsError` name the
-  row, the column, the type and the error class, never the value. The full
+  row, the column and the type, then "refused by the server". They never
+  carry the value or any part of the server reason. The full
   server reason (it can quote the field) is in `bad_rows` and in the DEBUG
   log. A value that the driver refuses is named by its row, its column and
   the code point of the character, never by its text.
+- With autocommit off, a load that fails after the INSERT ran (bad rows,
+  a count above the rows sent, a file the server never read, a log outside
+  the work directory) marks your transaction failed. `commit()` raises
+  `TransactionRolledBackError`; `rollback()` works and also removes a table
+  that the load created.
 - Blanks around a plain name are not part of it, as in SQL: the CSV header
   `id, name` loads the columns `ID` and `NAME`. A quoted name keeps the
   blanks inside its quotes.

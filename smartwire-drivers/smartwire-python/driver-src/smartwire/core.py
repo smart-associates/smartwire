@@ -2633,17 +2633,6 @@ _BULK_BAD_RE = re.compile(
     r"^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*)\]\s*(.*)$")
 
 
-def _bad_row_error_class(reason):
-    """The error class of an NPS bad-row reason: the text before the quoted
-    field content ('month greater than 12, "2024-13-45"[|]' gives 'month
-    greater than 12'). LOG PRIVACY and EXCEPTION PRIVACY (security review
-    of jdbc #1117): a WARNING or INFO line and an exception message name
-    the row, the column and this class, never the field content."""
-    cut = min([i for i in (reason.find('"'), reason.find("'"),
-                           reason.find("[")) if i >= 0] or [len(reason)])
-    return reason[:cut].rstrip(" ,:")
-
-
 class _NotBulk(Exception):
     """#842: a value or a statement that the bulk path does not take; the
     batch runs on the per-set path."""
@@ -6001,6 +5990,11 @@ class Connection():
                 now = os.stat(base, follow_symlinks=False, **kw)
                 if (not stat.S_ISREG(now.st_mode)
                         or not _same_file(now, st)):
+                    if now.st_ino == 0 or st.st_ino == 0:
+                        self.log.warning("unload failed: cannot prove same "
+                                         "file: inode 0 for %r; the driver "
+                                         "does not remove it (#862)", name)
+                        continue
                     self.log.warning("unload failed: the name %r now points "
                                      "at another file; the driver does not "
                                      "remove it (#862)", name)
@@ -7592,7 +7586,10 @@ class Connection():
         if real is not None and not self._inside_root(real):
             why = "the opened file is %r, outside local_data_dir" % (real,)
         elif before is not None and not _same_file(st, before):
-            why = "the file changed between the check and the open"
+            if st.st_ino == 0 or before.st_ino == 0:
+                why = "cannot prove same file: inode 0"
+            else:
+                why = "the file changed between the check and the open"
         elif stat.S_ISFIFO(st.st_mode):
             pass
         elif fifo:
