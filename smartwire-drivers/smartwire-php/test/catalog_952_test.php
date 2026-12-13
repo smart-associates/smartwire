@@ -421,6 +421,7 @@ $lib = fake_lib();
 $TCOLS = [['DATABASE', 1043], ['SCHEMA', 1043], ['TABLENAME', 1043], ['OBJTYPE', 1043], ['OWNER', 1043], ['DESCRIPTION', 1043], ['OBJID', 26]];
 $answer = function (string $sql) use ($TCOLS) {
     if ($sql === 'SELECT version() AS version') return fr_select([['VERSION', 1043]], [['Release 11.2.1.10 [Build 300]']]);
+    if ($sql === 'SELECT identifier_case') return fr_select([['IDENTIFIER_CASE', 1043]], [[$GLOBALS['idcase'] ?? 'UPPERCASE']]);
     // The new catalog views: the columns come from the row of the file whose select list the SQL has.
     foreach ($GLOBALS['doc']['queries'] as $q) {
         if (in_array($q['key'], ['table_sizes', 'sessions', 'running_queries', 'query_history', 'users', 'groups', 'group_members',
@@ -468,14 +469,14 @@ $nz = SmartWire::connect('127.0.0.1', 'DB', 'u', 'p', $port, 1, $lib);
 
 $rows = $nz->tables('ADMIN', 'I952%');
 $sent = fake_sql($log);
-check($sent === ['SELECT version() AS version',
+check($sent === ['SELECT version() AS version', 'SELECT identifier_case',
     "SELECT database, schema, tablename, objtype, owner, description, objid FROM _v_table WHERE schema LIKE 'ADMIN' AND tablename LIKE 'I952%' AND objtype LIKE '%' AND objid > 200000 ORDER BY database, schema, tablename"],
-    'tables() reads the version, then sends the query of the file with the values as literals');
+    'tables() reads the version and the identifier_case, then sends the query of the file with the values as literals');
 check($rows === [['database' => 'DB', 'schema' => 'ADMIN', 'tablename' => 'I952_T', 'objtype' => 'TABLE', 'owner' => 'ADAM',
                   'description' => null, 'objid' => 300001]], 'rows are keyed by the lower-case names of the file; an object id (OID) is an int, NULL is null');
 check($nz->query('SELECT 1')[0]['N'] === '7', 'the catalog call does not change the value mode of the connection');
 
-$nz->tables("x' OR '1'='1", null, 'Db "q" ?');
+$nz->tables('"x\' OR \'1\'=\'1"', null, '"Db ""q"" ?"');     // quoted: the names keep their case
 $sent = fake_sql($log);
 check(str_contains(end($sent), "FROM \"Db \"\"q\"\" ?\".._v_table WHERE schema LIKE 'x'' OR ''1''=''1' AND tablename LIKE '%'"),
       'a quote in a value is doubled; a database name with a quote and a ? stays one quoted identifier');

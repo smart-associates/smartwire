@@ -289,6 +289,12 @@ final class SmartWire
     /** @var list<string> (#175) the notices of the last query call */
     private array $notices = [];
 
+    /** The command tag of the last statement that gave a result; see statusMessage(). */
+    private ?string $lastTag = null;
+
+    /** True while transaction() runs its callable: only the end of the block commits or rolls back. */
+    private bool $txBlock = false;
+
     /** @var callable|null (#175) called once per notice after each query call */
     private $noticeHandler = null;
 
@@ -477,6 +483,13 @@ final class SmartWire
      *        read this option decodes these types as UTF-8 only: null then
      *        behaves as 'utf8', and 'auto' and 'latin9' throw before any
      *        network I/O.
+     * @param callable(SmartWire): mixed|null $onConnect a callable that gets the new
+     *        connection after the login and before connect() returns, for
+     *        example to set the session up. A value that is not callable
+     *        throws a TypeError before any network I/O. If the callable throws, the
+     *        driver closes the connection and the exception goes to the
+     *        caller. It must not leave a transaction open: it throws 25001
+     *        after the close, so call commit() or rollBack() in it.
      */
     public static function connect(string $host, string $database, string $user,
                                    #[\SensitiveParameter] string $password, int $port = 5480,
@@ -489,7 +502,8 @@ final class SmartWire
                                    int $drainTimeoutMs = 60000,
                                    ?string $charVarcharEncoding = null,
                                    array $session = [],
-                                   ?string $jsonEncoding = null): self
+                                   ?string $jsonEncoding = null,
+                                   ?callable $onConnect = null): self
     {
         return self::connectOpts([
             'host' => $host, 'port' => $port, 'database' => $database,
@@ -501,6 +515,7 @@ final class SmartWire
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
             'json_encoding' => $jsonEncoding,
+            'on_connect' => $onConnect,
         ], $libPath, 'connect failed');
     }
 
@@ -521,6 +536,10 @@ final class SmartWire
                 'port must be an integer from 1 to 65535 (got ' . var_export($o['port'], true)
                 . '); nothing was sent');
         }
+        // The parameter type ?callable makes PHP refuse a wrong on_connect
+        // with a TypeError before this method runs: before the library
+        // loads and before any network I/O.
+        $onConnect = $o['on_connect'] ?? null;
         $dt = $o['drain_timeout_ms'] ?? 60000;
         if ($dt < 0 || $dt > 2147483647) {
             throw new SmartWireException('the drain timeout must be 0 (none) to 2147483647 milliseconds; nothing was sent');
@@ -621,6 +640,26 @@ final class SmartWire
             }
             $nz = new self($conn);
             $nz->setDrainTimeout($o['drain_timeout_ms'] ?? 60000);
+            if ($onConnect !== null) {
+                try {
+                    $onConnect($nz);
+                    if ($nz->inTransaction()) {
+                        // The first statement of the caller would join this
+                        // transaction.
+                        throw new SmartWireException(
+                            'on_connect left a transaction open: call commit() or rollBack() in on_connect', '25001');
+                    }
+                } catch (\Throwable $e) {
+                    // A half set-up session must not reach the caller.
+                    try {
+                        $nz->close();
+                    } catch (\Throwable $c) {
+                        error_log('SmartWire WARNING: on_connect failed, and the close of the connection failed too: '
+                                  . $c->getMessage());
+                    }
+                    throw $e;
+                }
+            }
             return $nz;
         } finally {
             foreach ($owned as $buf) \FFI::free($buf);
@@ -662,6 +701,7 @@ final class SmartWire
      * @param string|null $charVarcharEncoding (#952) see connect().
      * @param array<string, string|int|float|bool> $session (#985) see connect().
      * @param string|null $jsonEncoding (#1063) see connect().
+     * @param callable(SmartWire): mixed|null $onConnect see connect().
      */
     public static function connectKerberos(string $host, string $database,
                                    string $user = '', int $port = 5480,
@@ -674,7 +714,8 @@ final class SmartWire
                                    int $drainTimeoutMs = 60000,
                                    ?string $charVarcharEncoding = null,
                                    array $session = [],
-                                   ?string $jsonEncoding = null): self
+                                   ?string $jsonEncoding = null,
+                                   ?callable $onConnect = null): self
     {
         // kerberos = 1: smartwire ignores password by contract, so none is set.
         // errbuf (in connectOpts) includes the explicit "run kinit" text when
@@ -689,6 +730,7 @@ final class SmartWire
             'drain_timeout_ms' => $drainTimeoutMs,
             'char_varchar_encoding' => $charVarcharEncoding,
             'json_encoding' => $jsonEncoding,
+            'on_connect' => $onConnect,
         ], $libPath, 'kerberos connect failed');
     }
 
@@ -981,8 +1023,9 @@ final class SmartWire
                                 ?int $valueMode = null, ?\Closure $onEnd = null): \Generator
     {
         $this->notices = [];
+        $this->lastTag = null;
         $this->requireOpen();
-        self::refuseNulInSql($sql);
+        $this->guardSql($sql);
         $ffi = self::$ffi;
         $owned = [];
         try {
@@ -1108,8 +1151,9 @@ final class SmartWire
     public function queryMulti(string $sql): array
     {
         $this->notices = [];
+        $this->lastTag = null;
         $this->requireOpen();
-        self::refuseNulInSql($sql);
+        $this->guardSql($sql);
         return $this->afterCall(function () use ($sql): array {
             $ffi = self::$ffi;
             $results = [];
@@ -1289,7 +1333,24 @@ final class SmartWire
      */
     public function beginTransaction(): void
     {
+        $this->refuseInBlock('beginTransaction()');
         $this->txCall('smartwire_begin', 'BEGIN');
+    }
+
+    /**
+     * Inside transaction() only the end of the block commits or rolls back.
+     * An early commit() would make the rest of the block a second
+     * transaction, and an exception after it could no longer undo the
+     * committed part. A nested transaction() would need a savepoint, and
+     * NPS has none.
+     */
+    private function refuseInBlock(string $what): void
+    {
+        if ($this->txBlock) {
+            throw new SmartWireException(
+                "$what inside transaction(): the block commits or rolls back at its end; nothing was sent",
+                '25001');
+        }
     }
 
     /**
@@ -1304,6 +1365,7 @@ final class SmartWire
      */
     public function commit(): void
     {
+        $this->refuseInBlock('commit()');
         $this->txCall('smartwire_commit', 'COMMIT');
     }
 
@@ -1315,6 +1377,7 @@ final class SmartWire
      */
     public function rollBack(): void
     {
+        $this->refuseInBlock('rollBack()');
         $this->txCall('smartwire_rollback', 'ROLLBACK');
     }
 
@@ -1329,27 +1392,41 @@ final class SmartWire
      * returns, and its value. When $fn throws, roll back and throw the SAME
      * exception. A failed roll-back is logged at WARNING (error_log) and
      * never replaces the exception of $fn. A failed COMMIT throws (40000 or
-     * 08007, see commit()). Inside an open transaction it throws 25001 and
-     * does not run $fn.
+     * 08007, see commit()). If a statement of the block failed and $fn
+     * caught the error, the commit at the end sends ROLLBACK and throws
+     * 40000: a failed transaction never reads as a success.
+     *
+     * The block must start with no open transaction: NPS has no
+     * savepoints, so a nested transaction() and a call while a transaction
+     * is open (also a failed one) throw 25001 and do not run $fn. Inside
+     * the block, commit(), rollBack(), beginTransaction() and a COMMIT or
+     * ROLLBACK in the SQL text throw and send nothing.
      * @template T
      * @param callable(SmartWire): T $fn
      * @return T
      */
     public function transaction(callable $fn)
     {
-        $this->beginTransaction();
+        $this->refuseInBlock('transaction()');
+        $this->txCall('smartwire_begin', 'BEGIN');
+        $this->txBlock = true;
         try {
             $result = $fn($this);
         } catch (\Throwable $e) {
-            try {
-                $this->rollBack();
-            } catch (\Throwable $r) {
-                error_log('SmartWire WARNING: the roll-back after a failed transaction() failed: '
-                          . $r->getMessage());
+            $this->txBlock = false;
+            // Nothing to undo when the connection is closed or no transaction is open.
+            if ($this->conn !== null && $this->inTransaction()) {
+                try {
+                    $this->txCall('smartwire_rollback', 'ROLLBACK');
+                } catch (\Throwable $r) {
+                    error_log('SmartWire WARNING: the roll-back after a failed transaction() failed: '
+                              . $r->getMessage());
+                }
             }
             throw $e;
         }
-        $this->commit();
+        $this->txBlock = false;
+        $this->txCall('smartwire_commit', 'COMMIT');
         return $result;
     }
 
@@ -1357,6 +1434,7 @@ final class SmartWire
     private function txCall(string $fn, string $what): void
     {
         $this->notices = [];
+        $this->lastTag = null;
         $this->requireOpen();
         $this->afterCall(function () use ($fn, $what): void {
             if ((int) self::$ffi->$fn($this->conn) !== 0) {
@@ -1414,8 +1492,9 @@ final class SmartWire
         // (#175) Clear the notices of the previous call first, also when this
         // call is refused below before anything is sent.
         $this->notices = [];
+        $this->lastTag = null;
         $this->requireOpen();
-        self::refuseNulInSql($sql);
+        $this->guardSql($sql);
         $owned = [];
         try {
             // (#235) The try covers the parameter loop: a refused parameter
@@ -1506,7 +1585,7 @@ final class SmartWire
     public function prepare(string $sql): SmartWireStatement
     {
         $this->requireOpen();
-        self::refuseNulInSql($sql);
+        $this->guardSql($sql);
         $ffi = self::$ffi;
         $st = $ffi->smartwire_prepare($this->conn, $sql);
         if (self::isNullPtr($st)) {
@@ -1551,7 +1630,9 @@ final class SmartWire
     private function stmtExecute(\FFI\CData $st, string $sql, array $params): SmartWireResult
     {
         $this->notices = [];
+        $this->lastTag = null;
         $this->requireOpen();
+        $this->guardSql($sql);
         $ffi = self::$ffi;
         $owned = [];
         try {
@@ -1576,7 +1657,9 @@ final class SmartWire
     private function stmtBatch(\FFI\CData $st, string $sql, int $nparams, array $sets): array
     {
         $this->notices = [];
+        $this->lastTag = null;
         $this->requireOpen();
+        $this->guardSql($sql);
         // C takes one flat array of nsets * nparams values and cannot see
         // where one set ends: a set with one value too few would shift every
         // later value into the wrong column and the wrong row. So check each
@@ -1699,6 +1782,68 @@ final class SmartWire
     /** @var list<int>|null (#952) the NPS version, read once for each connection */
     private ?array $npsVersion = null;
 
+    /** (names) the identifier_case of the server, read once for each connection */
+    private ?string $identifierCase = null;
+
+    /**
+     * (names) The identifier_case of the server ('UPPERCASE' on both lab
+     * appliances). The catalog query 'identifier_case' reads it once for
+     * each connection. A value with no active identifier_folds row is an
+     * error, never a guess.
+     * @throws SmartWireException
+     */
+    public function identifierCase(): string
+    {
+        if ($this->identifierCase === null) {
+            $doc = $this->catalogDoc();
+            $row = $doc->query($doc->foldSpec()['query'], $this->npsVersion());
+            $rows = SmartWireCatalog::checkRows($row, $this->catalogRun($row, []));
+            if (count($rows) !== 1) {
+                throw new SmartWireException(sprintf('the server gave %d identifier_case rows, not 1', count($rows)));
+            }
+            $value = $rows[0]['identifier_case'] ?? null;
+            $doc->foldName($value, 'x');      // an unknown case is an error now
+            $this->identifierCase = $value;
+        }
+        return $this->identifierCase;
+    }
+
+    /**
+     * (names) Read a name the way an SQL statement reads it: a plain name
+     * folds to the identifier_case of the server (admin is ADMIN on an
+     * UPPERCASE system); a name in double quotes keeps its exact case
+     * ('"MixedCase"', and "" is one quote). Every named catalog function
+     * and the bulk load use this one function. It sends the
+     * identifier_case query once for each connection, and none for a name
+     * in quotes.
+     * @throws SmartWireException for an unknown identifier_case, a quoted
+     *         name that is not complete, or a name that is not text
+     */
+    public function foldName($name): string
+    {
+        $this->requireOpen();
+        $doc = $this->catalogDoc();
+        return $doc->foldName(is_string($name) && $name !== '' && $name[0] === '"' ? null : $this->caseFor($name), $name);
+    }
+
+    /** The identifier_case for a plain name; null for a value that is not text (foldName() refuses it). */
+    private function caseFor($name): ?string
+    {
+        return is_string($name) ? $this->identifierCase() : null;
+    }
+
+    /** (names) $params with each name and LIKE pattern folded by foldName(). */
+    private function foldParams(array $params): array
+    {
+        return $this->catalogDoc()->foldParams($params, fn() => $this->identifierCase());
+    }
+
+    /** (names) catalogQuery() of a named function: a plain name folds first. */
+    private function named(string $key, array $params = []): array
+    {
+        return $this->catalogQuery($key, $this->foldParams($params));
+    }
+
     /**
      * (#952) Use another catalog document for the catalog methods of this
      * connection: the text of a catalog-queries.json file with a row that a
@@ -1710,6 +1855,7 @@ final class SmartWire
     public function setCatalog(?string $json): void
     {
         $this->catalog = $json === null ? null : new SmartWireCatalog($json);
+        $this->identifierCase = null;     // another document can have other fold rows
     }
 
     private function catalogDoc(): SmartWireCatalog
@@ -1800,7 +1946,7 @@ final class SmartWire
     /** (#952) The databases: database, owner, objid, defschema, encoding. */
     public function databases(?string $pattern = null): array
     {
-        return $this->catalogQuery('databases', ['database_pattern' => $pattern]);
+        return $this->named('databases', ['database_pattern' => $pattern]);
     }
 
     /**
@@ -1810,7 +1956,7 @@ final class SmartWire
      */
     public function schemas(?string $pattern = null, ?string $database = null, ?int $minSchemaId = null): array
     {
-        return $this->catalogQuery('schemas', ['database' => $database, 'schema_pattern' => $pattern,
+        return $this->named('schemas', ['database' => $database, 'schema_pattern' => $pattern,
                                                'min_schemaid' => $minSchemaId]);
     }
 
@@ -1821,7 +1967,7 @@ final class SmartWire
     public function tables(?string $schemaPattern = null, ?string $tablePattern = null,
                            ?string $database = null, ?string $objtypePattern = null): array
     {
-        return $this->catalogQuery('tables', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('tables', ['database' => $database, 'schema_pattern' => $schemaPattern,
             'table_pattern' => $tablePattern, 'objtype_pattern' => $objtypePattern]);
     }
 
@@ -1829,7 +1975,7 @@ final class SmartWire
     public function views(?string $schemaPattern = null, ?string $viewPattern = null,
                           ?string $database = null): array
     {
-        return $this->catalogQuery('views', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('views', ['database' => $database, 'schema_pattern' => $schemaPattern,
                                              'view_pattern' => $viewPattern]);
     }
 
@@ -1841,7 +1987,7 @@ final class SmartWire
      */
     public function columns(string $schema, string $relation, ?string $database = null): array
     {
-        return $this->catalogQuery('columns', ['database' => $database, 'schema' => $schema,
+        return $this->named('columns', ['database' => $database, 'schema' => $schema,
                                                'relation' => $relation]);
     }
 
@@ -1853,7 +1999,7 @@ final class SmartWire
     public function procedures(?string $schemaPattern = null, ?string $procedurePattern = null,
                                ?string $database = null): array
     {
-        return $this->catalogQuery('procedures', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('procedures', ['database' => $database, 'schema_pattern' => $schemaPattern,
                                                   'procedure_pattern' => $procedurePattern]);
     }
 
@@ -1861,7 +2007,7 @@ final class SmartWire
     public function synonyms(?string $schemaPattern = null, ?string $synonymPattern = null,
                              ?string $database = null): array
     {
-        return $this->catalogQuery('synonyms', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('synonyms', ['database' => $database, 'schema_pattern' => $schemaPattern,
                                                 'synonym_pattern' => $synonymPattern]);
     }
 
@@ -1869,7 +2015,7 @@ final class SmartWire
     public function sequences(?string $schemaPattern = null, ?string $sequencePattern = null,
                               ?string $database = null): array
     {
-        return $this->catalogQuery('sequences', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('sequences', ['database' => $database, 'schema_pattern' => $schemaPattern,
                                                  'sequence_pattern' => $sequencePattern]);
     }
 
@@ -1883,7 +2029,7 @@ final class SmartWire
     public function tableSizes(?string $schemaPattern = null, ?string $tablePattern = null,
                                ?string $database = null, ?int $minObjId = null): array
     {
-        return $this->catalogQuery('table_sizes', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('table_sizes', ['database' => $database, 'schema_pattern' => $schemaPattern,
                                                    'table_pattern' => $tablePattern, 'min_objid' => $minObjId]);
     }
 
@@ -1895,14 +2041,14 @@ final class SmartWire
      */
     public function sessions(?string $userPattern = null, ?string $databasePattern = null): array
     {
-        return $this->catalogQuery('sessions', ['user_pattern' => $userPattern,
+        return $this->named('sessions', ['user_pattern' => $userPattern,
                                                 'database_pattern' => $databasePattern]);
     }
 
     /** The queries that run now (qs_sessionid, qs_sql, qs_state, ...). An empty list is a valid answer. */
     public function runningQueries(): array
     {
-        return $this->catalogQuery('running_queries');
+        return $this->named('running_queries');
     }
 
     /**
@@ -1913,26 +2059,26 @@ final class SmartWire
      */
     public function queryHistory(?string $userPattern = null, ?string $databasePattern = null): array
     {
-        return $this->catalogQuery('query_history', ['user_pattern' => $userPattern,
+        return $this->named('query_history', ['user_pattern' => $userPattern,
                                                      'database_pattern' => $databasePattern]);
     }
 
     /** The users (username, owner, createdate, ...). Without the ADMIN privilege: only the own user. */
     public function users(?string $userPattern = null): array
     {
-        return $this->catalogQuery('users', ['user_pattern' => $userPattern]);
+        return $this->named('users', ['user_pattern' => $userPattern]);
     }
 
     /** The groups that the user may see (groupname, owner, ...). */
     public function groups(?string $groupPattern = null): array
     {
-        return $this->catalogQuery('groups', ['group_pattern' => $groupPattern]);
+        return $this->named('groups', ['group_pattern' => $groupPattern]);
     }
 
     /** The (groupname, username) pairs of the groups. */
     public function groupMembers(?string $groupPattern = null, ?string $userPattern = null): array
     {
-        return $this->catalogQuery('group_members', ['group_pattern' => $groupPattern,
+        return $this->named('group_members', ['group_pattern' => $groupPattern,
                                                      'user_pattern' => $userPattern]);
     }
 
@@ -1944,7 +2090,7 @@ final class SmartWire
     public function functions(?string $schemaPattern = null, ?string $functionPattern = null,
                               ?string $database = null, ?int $minObjId = null): array
     {
-        return $this->catalogQuery('functions', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('functions', ['database' => $database, 'schema_pattern' => $schemaPattern,
             'function_pattern' => $functionPattern, 'min_objid' => $minObjId]);
     }
 
@@ -1952,7 +2098,7 @@ final class SmartWire
     public function aggregates(?string $schemaPattern = null, ?string $aggregatePattern = null,
                                ?string $database = null, ?int $minObjId = null): array
     {
-        return $this->catalogQuery('aggregates', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('aggregates', ['database' => $database, 'schema_pattern' => $schemaPattern,
             'aggregate_pattern' => $aggregatePattern, 'min_objid' => $minObjId]);
     }
 
@@ -1963,7 +2109,7 @@ final class SmartWire
     public function objects(?string $schemaPattern = null, ?string $objectPattern = null,
                             ?string $objtypePattern = null, ?string $database = null, ?int $minObjId = null): array
     {
-        return $this->catalogQuery('objects', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('objects', ['database' => $database, 'schema_pattern' => $schemaPattern,
             'object_pattern' => $objectPattern, 'objtype_pattern' => $objtypePattern, 'min_objid' => $minObjId]);
     }
 
@@ -1974,7 +2120,7 @@ final class SmartWire
     public function plainViews(?string $schemaPattern = null, ?string $viewPattern = null,
                                ?string $database = null): array
     {
-        return $this->catalogQuery('plain_views', ['database' => $database, 'schema_pattern' => $schemaPattern,
+        return $this->named('plain_views', ['database' => $database, 'schema_pattern' => $schemaPattern,
                                                    'view_pattern' => $viewPattern]);
     }
 
@@ -1985,7 +2131,7 @@ final class SmartWire
      */
     public function externalTable(string $schema, string $relation, ?string $database = null): array
     {
-        return $this->catalogQuery('external_table', ['database' => $database, 'schema' => $schema,
+        return $this->named('external_table', ['database' => $database, 'schema' => $schema,
                                                       'relation' => $relation]);
     }
 
@@ -2001,7 +2147,11 @@ final class SmartWire
      */
     public function keys(string $schema, string $relation, ?string $database = null): array
     {
-        $p = ['database' => $database, 'schema' => $schema, 'relation' => $relation];
+        $p = $this->foldParams(['database' => $database, 'schema' => $schema, 'relation' => $relation]);
+        // The key queries give no row for a table with no key and for a table
+        // that does not exist. The query 'table' tells the two cases apart
+        // and throws 42704 for a table that is not there.
+        $this->catalogQuery('table', $p);
         $out = [];
         foreach (['primary_key', 'unique_keys', 'foreign_keys', 'referencing_keys'] as $key) {
             $out[$key] = $this->catalogQuery($key, $p);
@@ -2035,6 +2185,7 @@ final class SmartWire
      */
     public function ddlStatements(string $kind, array $params): array
     {
+        $params = $this->foldParams($params);
         return $this->catalogDoc()->renderDdl($kind, $this->npsVersion(), $params,
             fn(string $key, array $p) => $this->catalogRun($this->catalogDoc()->query($key, $this->npsVersion()), $p));
     }
@@ -2093,6 +2244,11 @@ final class SmartWire
     {
         $doc = $this->catalogDoc();
         $version = $this->npsVersion();
+        if ($schema === '') {
+            throw new SmartWireException('the DDL export needs a schema name');
+        }
+        $folded = $this->foldParams(['schema' => $schema, 'database' => $database]);
+        [$schema, $database] = [$folded['schema'], $folded['database']];
         return $doc->exportDdl($version, $schema, $database, $objects, function (string $key, array $p) use ($doc, $version): array {
             $row = $doc->query($key, $version);
             return SmartWireCatalog::checkRows($row, $this->catalogRun($row, $p));
@@ -2132,6 +2288,20 @@ final class SmartWire
     }
 
     /**
+     * The command tag of the last statement, for example 'INSERT 0 5' or
+     * 'SELECT'. For a text with several statements it is the tag of the last
+     * one. It is null before the first statement, after a statement that
+     * failed, after a stream (a stream gives its rows one at a time and has
+     * no tag here) and after a transaction call. It is the same text as
+     * getTag() of the result.
+     */
+    public function statusMessage(): ?string
+    {
+        $this->requireOpen();
+        return $this->lastTag;
+    }
+
+    /**
      * (#235) Throw "connection closed" after close(). close() sets the handle
      * to null, and libsmartwire functions such as smartwire_error() and
      * smartwire_update_count() read through the handle without a NULL check:
@@ -2162,6 +2332,62 @@ final class SmartWire
                 . ', which would truncate the statement on the wire; nothing was sent'
             );
         }
+    }
+
+    /**
+     * Check the SQL text before anything is sent: no NUL byte, and, inside
+     * transaction(), no COMMIT or ROLLBACK statement. Such a statement
+     * would end the transaction in the middle of the block, and the rest of
+     * the block would run in a new transaction that the caller did not ask
+     * for; an exception after it could no longer undo the part that was
+     * committed.
+     */
+    private function guardSql(string $sql): void
+    {
+        self::refuseNulInSql($sql);
+        if ($this->txBlock && self::endsTransaction($sql)) {
+            throw new SmartWireException(
+                'COMMIT or ROLLBACK in the SQL text inside transaction(): the block commits or rolls back '
+                . 'at its end; nothing was sent', '25000');
+        }
+    }
+
+    /**
+     * True when a statement of the SQL text is COMMIT, COMMIT WORK, END,
+     * ROLLBACK or ABORT. A statement starts at the first code character and
+     * after each ';' outside literals, quoted names and comments (block
+     * comments nest). When the text cannot be split (an unterminated
+     * literal or comment), the first keyword and every ROLLBACK or ABORT
+     * word count, so that the check may refuse more, never less.
+     */
+    private static function endsTransaction(string $sql): bool
+    {
+        // Most SQL has no such word: skip the scan of a long statement.
+        if (!preg_match('/\b(?:commit|end|rollback|abort)\b/i', $sql)) {
+            return false;
+        }
+        $words = ['COMMIT', 'END', 'ROLLBACK', 'ABORT'];
+        try {
+            $code = SmartWireCatalog::codePositions($sql);
+        } catch (SmartWireException $e) {
+            if (preg_match('/\G\s*([A-Za-z_]+)/', $sql, $m)
+                && in_array(strtoupper($m[1]), ['COMMIT', 'END'], true)) {
+                return true;
+            }
+            return (bool) preg_match('/\b(?:rollback|abort)\b/i', $sql);
+        }
+        $start = true;
+        foreach ($code as $i) {
+            if ($sql[$i] === ';') {
+                $start = true;
+            } elseif ($start) {
+                $start = false;
+                if (preg_match('/\G[A-Za-z_]+/', $sql, $m, 0, $i) && in_array(strtoupper($m[0]), $words, true)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public function close(): void
@@ -2306,7 +2532,9 @@ final class SmartWire
             for ($r = 0; $r < $nrows; $r++) {
                 $rows[] = self::rowValues($res, $r, $ncols, $this->valueMode, $oids);
             }
-            return new SmartWireResult($rows, $names, self::cstr($ffi->smartwire_result_tag($res)),
+            $tag = self::cstr($ffi->smartwire_result_tag($res));
+            $this->lastTag = $tag;
+            return new SmartWireResult($rows, $names, $tag,
                                        (int) $ffi->smartwire_result_update_count($res), $oids);
         } finally {
             $ffi->smartwire_result_free($res);
@@ -3765,7 +3993,7 @@ class SmartWirePDO extends \PDO
     /**
      * Find the placeholders with the lexer rules of libsmartwire (smartwire.c
      * sw_scan_sql): skip 'literals' and "identifiers" (a doubled quote is an
-     * escape), -- comments to the end of the line and block comments. A
+     * escape), -- comments to the end of the line and block comments (they nest). A
      * '?' outside them is a positional placeholder; ':name' (letters,
      * digits, '_') is a named one, and '::' is a cast. Each :name becomes
      * '?' in the returned SQL, so libsmartwire binds it. Mixed forms throw
@@ -3805,12 +4033,14 @@ class SmartWirePDO extends \PDO
                 $out .= substr($sql, $i, $j - $i);
                 $i = $j;
             } elseif ($ch === '/' && ($sql[$i + 1] ?? '') === '*') {
-                $j = strpos($sql, '*/', $i + 2);
-                if ($j === false) {
+                // NPS block comments nest: count the depth, so that a '?' after
+                // the first closing pair of a nested comment is still inside it.
+                $j = SmartWireCatalog::skipBlockComment($sql, $i);
+                if ($j === null) {
                     return [$out . substr($sql, $i), $names === [] ? null : $names, $names === [] ? $positional : count($names)];
                 }
-                $out .= substr($sql, $i, $j + 2 - $i);
-                $i = $j + 2;
+                $out .= substr($sql, $i, $j - $i);
+                $i = $j;
             } elseif ($ch === '?') {
                 $positional++;
                 $out .= '?';
@@ -3963,6 +4193,212 @@ final class SmartWireCatalog
     }
 
     /**
+     * The end of a block comment that starts at $i (the position of its
+     * "/*"): the position after its closing "*" and "/". NPS block comments
+     * NEST (live on NPS 7.2 and 11.2): "/* a /* b *\/ c *\/" is ONE comment.
+     * So this counts the depth; a scanner that stops at the first closing
+     * pair would read the text after it as code.
+     * @return int|null null when the comment does not end
+     */
+    public static function skipBlockComment(string $text, int $i): ?int
+    {
+        $n = strlen($text);
+        $depth = 1;
+        $j = $i + 2;
+        while ($j < $n) {
+            if ($text[$j] === '/' && ($text[$j + 1] ?? '') === '*') {
+                $depth++;
+                $j += 2;
+            } elseif ($text[$j] === '*' && ($text[$j + 1] ?? '') === '/') {
+                $depth--;
+                $j += 2;
+                if ($depth === 0) {
+                    return $j;
+                }
+            } else {
+                $j++;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The positions of the code characters of an SQL text: every non-blank
+     * character outside comments. A literal or a quoted name counts once,
+     * at its opening quote. A "--" comment runs to the end of its line and
+     * a block comment nests (skipBlockComment()).
+     * @return list<int>
+     * @throws SmartWireException for a literal, quoted name or block
+     *         comment that does not end
+     */
+    public static function codePositions(string $text): array
+    {
+        $out = [];
+        $n = strlen($text);
+        for ($i = 0; $i < $n;) {
+            $ch = $text[$i];
+            if ($ch === "'" || $ch === '"') {
+                $j = $i + 1;
+                while (true) {
+                    $k = strpos($text, $ch, $j);
+                    if ($k === false) {
+                        throw new SmartWireException(sprintf('unterminated %s at offset %d',
+                            $ch === "'" ? 'string literal' : 'quoted identifier', $i));
+                    }
+                    if ($k + 1 < $n && $text[$k + 1] === $ch) {      // '' or "" inside the text
+                        $j = $k + 2;
+                        continue;
+                    }
+                    break;
+                }
+                $out[] = $i;
+                $i = $k + 1;
+            } elseif ($ch === '-' && ($text[$i + 1] ?? '') === '-') {
+                $k = strpos($text, "\n", $i);
+                $i = $k === false ? $n : $k + 1;
+            } elseif ($ch === '/' && ($text[$i + 1] ?? '') === '*') {
+                $end = self::skipBlockComment($text, $i);
+                if ($end === null) {
+                    throw new SmartWireException("unterminated /* comment at offset $i");
+                }
+                $i = $end;
+            } else {
+                if (!ctype_space($ch)) {
+                    $out[] = $i;
+                }
+                $i++;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * (names) The section identifier_folds of the document.
+     * @return array<string, mixed>
+     */
+    public function foldSpec(): array
+    {
+        $spec = $this->doc['identifier_folds'] ?? null;
+        if (!is_array($spec) || !is_array($spec['rows'] ?? null) || !is_string($spec['query'] ?? null)) {
+            throw new SmartWireException('the catalog file has no identifier_folds section');
+        }
+        return $spec;
+    }
+
+    /**
+     * The first active row of identifier_folds.rows in rule_order for the
+     * identifier_case of the server. An unknown case is an error, never a
+     * guess.
+     */
+    private function foldRow($case): array
+    {
+        $rows = [];
+        foreach ($this->foldSpec()['rows'] as $r) {
+            if (($r['is_active'] ?? false) === true && is_string($case) && ($r['identifier_case'] ?? null) === $case) {
+                $rows[] = $r;
+            }
+        }
+        if ($rows === []) {
+            throw new SmartWireException(sprintf(
+                'no active identifier_folds row for identifier_case %s', var_export($case, true)));
+        }
+        usort($rows, fn($a, $b) => ($a['rule_order'] ?? 0) <=> ($b['rule_order'] ?? 0));
+        $fold = $rows[0]['fold'] ?? null;
+        if ($fold !== 'upper' && $fold !== 'lower') {
+            throw new SmartWireException(sprintf('identifier_folds row %s has the unknown fold %s',
+                var_export($case, true), var_export($fold, true)));
+        }
+        return $rows[0];
+    }
+
+    /**
+     * Fold a text one character at a time. NPS folds each character on its
+     * own and keeps a character that has no single-character form: it
+     * stores icx_straße as ICX_STRAßE, while a fold of the whole text gives
+     * ICX_STRASSE (the same holds for the lower case of a dotted capital I).
+     * ASCII folds with a fixed table: strtoupper() of PHP 8.0 and 8.1 reads
+     * the locale. A name with another character needs ext-mbstring; without
+     * it the call throws, because an ASCII-only fold would give a wrong name
+     * in silence.
+     */
+    private static function foldEach(string $text, string $how): string
+    {
+        $ascii = $how === 'upper'
+            ? strtr($text, 'abcdefghijklmnopqrstuvwxyz', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+            : strtr($text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');
+        if (!preg_match('/[\x80-\xff]/', $text)) {
+            return $ascii;
+        }
+        if (!function_exists('mb_strtoupper')) {
+            throw new SmartWireException(
+                'a name with a character that is not ASCII needs the PHP extension mbstring to fold its case; '
+                . 'install ext-mbstring, or write the name in double quotes');
+        }
+        $chars = preg_split('//u', $text, -1, PREG_SPLIT_NO_EMPTY);
+        if ($chars === false) {
+            throw new SmartWireException('the name is not valid UTF-8');
+        }
+        $out = '';
+        foreach ($chars as $c) {
+            $f = $how === 'upper' ? mb_strtoupper($c, 'UTF-8') : mb_strtolower($c, 'UTF-8');
+            $out .= mb_strlen($f, 'UTF-8') === 1 ? $f : $c;
+        }
+        return $out;
+    }
+
+    /**
+     * (names) Read a name the way an SQL statement reads it. A plain name
+     * folds the way the server folds an unquoted name ($case is the
+     * identifier_case of the server, for example 'UPPERCASE'). A name in
+     * double quotes keeps its case: the quotes go away and a doubled quote
+     * is one quote; it needs no $case. A name that starts with a double
+     * quote must end with one, with every quote inside doubled. An unknown
+     * $case is an error.
+     * @throws SmartWireException
+     */
+    public function foldName(?string $case, $text): string
+    {
+        if (!is_string($text)) {
+            throw new SmartWireException('a name must be text, not ' . get_debug_type($text));
+        }
+        if ($text !== '' && $text[0] === '"') {
+            $body = strlen($text) >= 2 && substr($text, -1) === '"' ? substr($text, 1, -1) : null;
+            if ($body === null || strpos(str_replace('""', '', $body), '"') !== false) {
+                throw new SmartWireException(sprintf(
+                    'the quoted name %s is not complete: a quote inside must be doubled', var_export($text, true)));
+            }
+            return str_replace('""', '"', $body);
+        }
+        return self::foldEach($text, $this->foldRow($case)['fold']);
+    }
+
+    /**
+     * (names) The parameters of a named function with each name and LIKE
+     * pattern read by foldName(). A number, an object type, the arguments of
+     * a procedure and null stay as they are. $caseOf gives the
+     * identifier_case of the server; it runs only when a plain name needs
+     * it, so a call with quoted names sends no identifier_case query.
+     * @param callable(): string $caseOf
+     */
+    public function foldParams(array $params, callable $caseOf): array
+    {
+        $spec = $this->foldSpec();
+        $names = array_merge($spec['name_params'] ?? [], $spec['pattern_params'] ?? []);
+        $out = $params;
+        $case = null;
+        foreach ($params as $k => $v) {
+            if ($v === null || !in_array($k, $names, true)) {
+                continue;
+            }
+            if ($case === null && !(is_string($v) && $v !== '' && $v[0] === '"')) {
+                $case = $caseOf();
+            }
+            $out[$k] = $this->foldName($case, $v);
+        }
+        return $out;
+    }
+
+    /**
      * A name as a quoted identifier: "My Table". A double quote in the name
      * is doubled. The name is used as NPS stores it: no case folding.
      * @throws SmartWireException for an empty name or a NUL byte
@@ -4015,6 +4451,15 @@ final class SmartWireCatalog
                     }
                 }
                 $i = $j + 1;
+                continue;
+            }
+            if ($ch === '-' && ($sql[$i + 1] ?? '') === '-') {         // a comment holds no placeholder
+                $k = strpos($sql, "\n", $i);
+                $i = $k === false ? $n : $k + 1;
+                continue;
+            }
+            if ($ch === '/' && ($sql[$i + 1] ?? '') === '*') {         // block comments nest
+                $i = self::skipBlockComment($sql, $i) ?? $n;
                 continue;
             }
             if ($ch === ':') {
@@ -4194,32 +4639,133 @@ final class SmartWireCatalog
         return $v === null ? '' : (is_bool($v) ? ($v ? 'true' : 'false') : (string) $v);
     }
 
-    private static function fmt(string $template, callable $get): string
+    /** The words that open and close a procedure body in NPS DDL; the server reads the body as raw text up to the closing word. */
+    private const BODY_OPEN = 'BEGIN_PROC';
+    private const BODY_CLOSE = 'END_PROC';
+
+    /**
+     * (#944) A procedure body ({field} right after BEGIN_PROC in a template).
+     * The body is raw catalog text that the owner of the procedure wrote.
+     * The closing word inside it would end the body early, and the rest
+     * would run as SQL of the person who runs the DDL. So the word is
+     * refused in any letter case and any place, also inside a literal or a
+     * comment: the server does not lex the body.
+     */
+    private static function checkBody(string $name, string $text): string
+    {
+        if (strpos($text, "\0") !== false) {
+            throw new SmartWireException("the DDL field '$name' holds a NUL character");
+        }
+        if (stripos($text, self::BODY_CLOSE) !== false) {
+            throw new SmartWireException(sprintf(
+                "the DDL field '%s' holds the word %s, which would close the procedure body early: "
+                . 'the driver does not render this DDL', $name, self::BODY_CLOSE));
+        }
+        return $text;
+    }
+
+    /**
+     * (#944) A raw SQL fragment of the catalog ({field} with no ':ident'
+     * and no ':literal'): a column default, a view definition, a type text.
+     * Another user can own the object, so the text is not trusted. It must
+     * stay ONE piece of ONE statement: the lexer must find no ';' outside a
+     * literal, a quoted name or a comment, no literal, name or block
+     * comment that does not end, and no '--' comment that runs to the end
+     * of the text (it would take the rest of the DDL line with it).
+     * $final is true for a fragment that ends its statement (a view
+     * definition): the catalog text may end with one ';'.
+     */
+    private static function checkFragment(string $name, string $text, bool $final): string
+    {
+        if (strpos($text, "\0") !== false) {
+            throw new SmartWireException("the DDL field '$name' holds a NUL character");
+        }
+        // The mark is a code character after the text. When it is not the
+        // last code position, a comment or a literal swallowed it.
+        $probe = $text . " \x01";
+        try {
+            $code = self::codePositions($probe);
+        } catch (SmartWireException $e) {
+            throw new SmartWireException(sprintf(
+                "the DDL field '%s' is not complete SQL text (%s): the driver does not render this DDL",
+                $name, $e->getMessage()));
+        }
+        if ($code === [] || end($code) !== strlen($probe) - 1) {
+            throw new SmartWireException(
+                "the DDL field '$name' ends inside a '--' comment: the driver does not render this DDL");
+        }
+        array_pop($code);
+        if ($final && $code !== [] && $probe[end($code)] === ';') {
+            array_pop($code);
+        }
+        foreach ($code as $i) {
+            if ($probe[$i] === ';') {
+                throw new SmartWireException(
+                    "the DDL field '$name' holds a ';' outside a literal: it would start a second "
+                    . 'statement, so the driver does not render this DDL');
+            }
+        }
+        return $text;
+    }
+
+    /**
+     * Fill the placeholders of a DDL template. A name in $composed is text
+     * that this class built from checked pieces (a part, a list). $ends is
+     * true only for the template of a clause whose text is the end of its
+     * statement: a raw fragment at the end of such a template may end with
+     * one ';' (a view definition does).
+     */
+    private static function fmt(string $template, callable $get, array $composed = [], bool $ends = false): string
     {
         return preg_replace_callback('/\{([a-z_][a-z0-9_]*)(?::(ident|literal))?\}/',
-            function (array $m) use ($get) {
-                $v = $get($m[1]);
-                $how = $m[2] ?? '';
+            function (array $m) use ($get, $composed, $ends, $template) {
+                $name = $m[1][0];
+                $how = $m[2][0] ?? '';
+                $v = $get($name);
+                if ($v === null && $how !== '') {
+                    // A NULL must never become a quoted name or an empty
+                    // literal in DDL. A rule that can meet a NULL uses
+                    // if_set and leaves the clause out.
+                    throw new SmartWireException(sprintf("DDL field '%s' is NULL and cannot be %s", $name,
+                        $how === 'ident' ? 'an identifier' : 'a literal'));
+                }
                 if ($how === 'ident') {
-                    // A NULL name is '' here, and quoteIdent() refuses it:
-                    // it must never become the identifier "".
                     return self::quoteIdent(self::text($v));
                 }
-                return $how === 'literal' ? self::quoteLiteral(self::text($v)) : self::text($v);
-            }, $template);
+                if ($how === 'literal') {
+                    return self::quoteLiteral(self::text($v));
+                }
+                $text = self::text($v);
+                if (in_array($name, $composed, true)) {
+                    return $text;
+                }
+                $before = substr($template, 0, $m[0][1]);
+                if (str_ends_with(strtoupper(rtrim($before)), self::BODY_OPEN)) {
+                    return self::checkBody($name, $text);
+                }
+                $after = substr($template, $m[0][1] + strlen($m[0][0]));
+                return self::checkFragment($name, $text, $ends && trim($after) === '');
+            }, $template, -1, $count, PREG_OFFSET_CAPTURE | PREG_UNMATCHED_AS_NULL);
+    }
+
+    /** (#944) The names of text that this class built from checked pieces: the lists of a group and the parts of a clause. */
+    private static function composedNames(array $clause, array $extra): array
+    {
+        return array_merge(array_keys($extra), array_keys($clause['parts'] ?? []));
     }
 
     /** A field comes from the lists of the group, the parts, the row, the object row, then the parameters. */
     private static function lookup(array $clause, ?array $row, array $objRow, array $params, array $extra): callable
     {
         $parts = $clause['parts'] ?? [];
-        $get = function (string $name) use (&$get, $parts, $row, $objRow, $params, $extra) {
+        $composed = self::composedNames($clause, $extra);
+        $get = function (string $name) use (&$get, $parts, $row, $objRow, $params, $extra, $composed) {
             if (array_key_exists($name, $extra)) {
                 return $extra[$name];
             }
             if (isset($parts[$name])) {
                 $p = $parts[$name];
-                return self::fmt(self::passes($p, $get) ? $p['then'] : ($p['else'] ?? ''), $get);
+                return self::fmt(self::passes($p, $get) ? $p['then'] : ($p['else'] ?? ''), $get, $composed);
             }
             foreach ([$row, $objRow, $params] as $src) {
                 if ($src !== null && array_key_exists($name, $src)) {
@@ -4297,6 +4843,9 @@ final class SmartWireCatalog
             $srcRows = array_values(array_filter($hasSource ? $rows[$clause['source']] : [$objRow],
                 fn($r) => self::passes($clause, fn($f) => $r[$f] ?? null)));
             $items = [];
+            // Only the text of a clause that starts a statement, with nothing
+            // put after it, can be the end of that statement (#944).
+            $ends = !empty($clause['new_statement']) && empty($clause['suffix']) && empty($clause['separator']);
             $groupBy = $clause['group_by'] ?? null;
             if ($groupBy !== null && $groupBy !== '') {
                 $groups = [];
@@ -4312,11 +4861,13 @@ final class SmartWireCatalog
                         $extra[$listName] = implode(', ', array_map(
                             fn($r) => self::quoteIdent(self::text($r[$field] ?? null)), $grp));
                     }
-                    $items[] = self::fmt($clause['template'], self::lookup($clause, $grp[0], $objRow, $params, $extra));
+                    $items[] = self::fmt($clause['template'], self::lookup($clause, $grp[0], $objRow, $params, $extra),
+                                         self::composedNames($clause, $extra), $ends);
                 }
             } else {
                 foreach ($srcRows as $r) {
-                    $items[] = self::fmt($clause['template'], self::lookup($clause, $r, $objRow, $params, []));
+                    $items[] = self::fmt($clause['template'], self::lookup($clause, $r, $objRow, $params, []),
+                                         self::composedNames($clause, []), $ends);
                 }
             }
             if ($items !== []) {
@@ -4337,6 +4888,13 @@ final class SmartWireCatalog
                 $statements[] = $text;
                 $current = count($statements) - 1;
             } else {
+                if (str_ends_with(rtrim($statements[$current]), $term)) {
+                    // A fragment with a final ';' ended the statement (a view
+                    // definition). Text after it would be a second statement.
+                    throw new SmartWireException(sprintf(
+                        '%s %s: the clause %s adds text after the end of a statement', $name, $shown,
+                        var_export($cname, true)));
+                }
                 $statements[$current] .= $text;
             }
         }
