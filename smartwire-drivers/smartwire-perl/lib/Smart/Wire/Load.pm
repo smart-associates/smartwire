@@ -66,7 +66,7 @@ use Scalar::Util ();
 use Smart::Wire::Catalog ();
 use Smart::Wire::Client ();
 
-our $VERSION = '0.2.11';
+our $VERSION = '0.2.15';
 our $FILE_NAME = 'bulk-load.json';
 our $SUPPORTED_FILE_VERSION = 1;    # the 'version' of the file layout that this reader knows
 

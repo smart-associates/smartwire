@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`0.2.14`)
+# smartwire-sqlalchemy - Smart Associates build for IBM® Netezza® (`0.2.15`)
 
 The SQLAlchemy dialect for IBM Netezza Performance Server (NPS) and IBM
 PureData System for Analytics. Install it with `pip install smartwire-sqlalchemy`.
@@ -37,8 +37,8 @@ pip install smartwire-sqlalchemy        # from PyPI, from 0.2.12; installs smart
 Or install the two wheels in `wheels/`, the driver first:
 
 ```bash
-pip install wheels/smartwire-0.2.14-py3-none-any.whl
-pip install wheels/smartwire_sqlalchemy-0.2.14-py3-none-any.whl
+pip install wheels/smartwire-0.2.15-py3-none-any.whl
+pip install wheels/smartwire_sqlalchemy-0.2.15-py3-none-any.whl
 ```
 
 From 0.2.12 the version is the SmartWire release number (before:
@@ -78,7 +78,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.14 while the old
+**Warning:** if you install `smartwire-python` 0.2.15 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -92,11 +92,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.14 below the
+2. Install the package with the version pinned. pip sorts 0.2.15 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire-sqlalchemy==0.2.14"
+   pip install "smartwire-sqlalchemy==0.2.15"
    ```
 
 3. Make sure that the import works:
@@ -430,7 +430,7 @@ Compared with IBM nzalchemy at fork point `a844fbe`. The upstream files are `nza
 | NEW | `smartwire.python` and bare `smartwire` registry names | None | Registered in code, so `create_engine` works on a source install |
 | NEW | `nzdbapi` registry name | None | Lets SQLAlchemy check `nzdbapi_*` table options |
 | NEW | `NetezzaImpl` for Alembic (`smartwire_sqlalchemy.alembic_impl`) | `KeyError: 'nzdbapi'` | Registered when Alembic is installed |
-| NEW | `__version__` | `"11.1.1"` | `"0.2.14"`, the SmartWire release number (`"11.1.1+smart.23"` before #941) |
+| NEW | `__version__` | `"11.1.1"` | `"0.2.15"`, the SmartWire release number (`"11.1.1+smart.23"` before #941) |
 | REMOVED | `nzalchemy.base.getFileName()` and the import-time log file | A log file lock per process | None; the package opens no file at import |
 | REMOVED | URL schemes `netezza`, `netezza+nzpy`, `netezza+pyodbc` | Registered | Not registered (change the scheme) |
 

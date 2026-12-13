@@ -83,7 +83,7 @@ from smartwire import catalog as _catalog
 # there. The pin in setup.py stops pip; this check stops a manual mix.
 if not hasattr(_catalog, "fold_name"):
     raise ImportError(
-        "smartwire_sqlalchemy 0.2.14 needs smartwire 0.2.14 or later (the "
+        "smartwire_sqlalchemy needs smartwire 0.2.14 or later (the "
         "installed smartwire does not fold a plain catalog name): run "
         "'pip install --upgrade \"smartwire>=0.2.14\"'")
 

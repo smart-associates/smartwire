@@ -12,7 +12,7 @@ use strict;
 use warnings;
 use JSON::PP ();
 
-our $VERSION = '0.2.11';
+our $VERSION = '0.2.15';
 
 my $RULES;
 

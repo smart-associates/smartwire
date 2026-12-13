@@ -49,7 +49,7 @@ use JSON::PP ();
 use Scalar::Util ();
 use Smart::Wire::Client ();    # the SQL scanner that checks catalog text (#944)
 
-our $VERSION = '0.2.11';
+our $VERSION = '0.2.15';
 our $FILE_NAME = 'catalog-queries.json';
 our $SUPPORTED_FILE_VERSION = 1;    # the 'version' of the file layout that this reader knows
 
