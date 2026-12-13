@@ -8,8 +8,10 @@
 # SQL text and the same DDL text for the same rows.
 #
 # The rules of the parameter contract of the file:
-# * A name is the name as NPS stores it: an unquoted name is upper case, a
-#   quoted name keeps its case. These functions do not fold the case.
+# * (section 5.1) A named function reads a name as SQL reads it: a plain name
+#   folds to the identifier case of the server (the section identifier_folds
+#   of the file), a name in double quotes keeps its case. The generic
+#   sw_catalog_query() does not fold: it takes a name as NPS stores it.
 # * A pattern is a LIKE pattern. sw_like_escape() makes a pattern that
 #   matches one name exactly. NULL means "every name".
 # * A value goes into the SQL text through the safe literal function of the
@@ -295,6 +297,93 @@ sw_nps_version <- function(con) {
   con$db_version <- txt
   con$nps_version <- v
   v
+}
+
+# ---- names (section 5.1) ---------------------------------------------------------
+
+.sw_cat_folds <- function(doc) {
+  spec <- doc$identifier_folds
+  if (!is.list(spec) || !is.list(spec$rows) || !is.character(spec$query) ||
+      length(spec$query) != 1L)
+    .sw_cat_stop("the catalog file has no identifier_folds section")
+  spec
+}
+
+# The first active row of identifier_folds$rows (rule_order) for the
+# identifier_case of the server. An unknown case is an error, never a guess.
+.sw_cat_fold_row <- function(doc, case) {
+  rows <- Filter(function(r) isTRUE(r$is_active) && identical(r$identifier_case, case),
+                 .sw_cat_folds(doc)$rows)
+  if (!is.character(case) || length(case) != 1L || !length(rows))
+    .sw_cat_stop("no active identifier_folds row for identifier_case ",
+                 if (is.character(case) && length(case) == 1L) paste0("'", case, "'") else "(none)")
+  row <- rows[[order(vapply(rows, function(r) as.numeric(r$rule_order), 0))[1]]]
+  if (!(identical(row$fold, "upper") || identical(row$fold, "lower")))
+    .sw_cat_stop("identifier_folds row '", case, "' has the unknown fold '", format(row$fold), "'")
+  row
+}
+
+# One character at a time, as NPS folds: a character with no single-character
+# form stays (icx_straße is stored as ICX_STRAßE).
+.sw_cat_fold_text <- function(text, fold) {
+  f <- if (identical(fold, "upper")) toupper else tolower
+  ch <- strsplit(enc2utf8(text), "", fixed = TRUE)[[1]]
+  out <- vapply(ch, function(c) { r <- f(c); if (nchar(r) == 1L) r else c }, "", USE.NAMES = FALSE)
+  paste(out, collapse = "")
+}
+
+.SW_CAT_BLANKS <- "^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$"
+
+# A plain name folds; a name in double quotes keeps its case (the quotes go,
+# "" is one quote). A name that starts with a quote must end with one.
+.sw_cat_fold_name <- function(doc, case, text) {
+  if (!is.character(text) || length(text) != 1L || is.na(text))
+    .sw_cat_stop("a name must be one text (not NA), not ",
+                 if (is.character(text)) paste("length", length(text)) else class(text)[1])
+  text <- gsub(.SW_CAT_BLANKS, "", text)
+  if (startsWith(text, '"')) {
+    n <- nchar(text)
+    body <- if (n >= 2L && endsWith(text, '"')) substr(text, 2L, n - 1L) else NULL
+    if (is.null(body) || grepl('"', gsub('""', "", body, fixed = TRUE), fixed = TRUE))
+      .sw_cat_stop("the quoted name ", text, " is not complete: a quote inside must be doubled")
+    return(gsub('""', '"', body, fixed = TRUE))
+  }
+  .sw_cat_fold_text(text, .sw_cat_fold_row(doc, case)$fold)
+}
+
+# The identifier_case of the server, read once for each connection.
+.sw_cat_identifier_case <- function(con) {
+  con <- .sw_cat_con(con)
+  if (!is.null(con$identifier_case)) return(con$identifier_case)
+  doc <- .sw_cat_doc()
+  spec <- .sw_cat_folds(doc)
+  df <- .sw_cat_fetch(con, doc, spec$query, sw_nps_version(con), list())
+  if (nrow(df) != 1L)
+    .sw_cat_stop("the server gave ", nrow(df), " identifier_case rows, not 1")
+  value <- df$identifier_case[1]
+  .sw_cat_fold_row(doc, value)      # an unknown case is an error now
+  con$identifier_case <- value
+  value
+}
+
+# The parameters of a named function with each name and LIKE pattern read by
+# .sw_cat_fold_name(). A NULL, a number, an object type and the arguments of
+# a procedure stay as they are; a wrong type is refused later with the rest.
+.sw_cat_fold_params <- function(con, params) {
+  doc <- .sw_cat_doc()
+  spec <- .sw_cat_folds(doc)
+  names_ok <- c(unlist(spec$name_params), unlist(spec$pattern_params))
+  case <- NULL
+  for (k in names(params)) {
+    v <- params[[k]]
+    if (!(k %in% names_ok) || is.null(v)) next
+    if (is.character(v) && length(v) == 1L && !is.na(v) &&
+        !startsWith(gsub(.SW_CAT_BLANKS, "", v), '"') && is.null(case))
+      case <- .sw_cat_identifier_case(con)      # only for a plain name
+    params[[k]] <- if (is.character(v) && length(v) == 1L && !is.na(v))
+      .sw_cat_fold_name(doc, case, v) else v
+  }
+  params
 }
 
 # ---- SQL building -----------------------------------------------------------------
@@ -587,8 +676,10 @@ sw_catalog_query <- function(con, key, ..., all_databases = FALSE) {
   params
 }
 
+# A named function: each name and LIKE pattern is read by section 5.1 first.
 .sw_cat_list <- function(con, key, params, all_databases)
-  do.call(sw_catalog_query, c(list(con, key), params, list(all_databases = all_databases)))
+  do.call(sw_catalog_query, c(list(con, key), .sw_cat_fold_params(con, params),
+                              list(all_databases = all_databases)))
 
 sw_databases <- function(con, pattern = NULL)
   .sw_cat_list(con, "databases", list(database_pattern = pattern), FALSE)
@@ -641,8 +732,9 @@ sw_sequences <- function(con, pattern = NULL, schema_pattern = NULL, database = 
 
 sw_columns <- function(con, relation, schema = NULL, database = NULL) {
   con <- .sw_cat_con(con)
-  sw_catalog_query(con, "columns", database = database, schema = .sw_cat_schema(con, schema),
-                   relation = relation)
+  p <- .sw_cat_fold_params(con, list(database = database, schema = schema, relation = relation))
+  sw_catalog_query(con, "columns", database = p$database, schema = .sw_cat_schema(con, p$schema),
+                   relation = p$relation)
 }
 
 .SW_CAT_KEY_QUERIES <- c("primary_key", "unique_keys", "foreign_keys", "referencing_keys")
@@ -653,7 +745,9 @@ sw_keys <- function(con, relation, schema = NULL, database = NULL) {
   con <- .sw_cat_con(con)
   doc <- .sw_cat_doc()
   version <- sw_nps_version(con)
-  params <- list(database = database, schema = .sw_cat_schema(con, schema), relation = relation)
+  p <- .sw_cat_fold_params(con, list(database = database, schema = schema, relation = relation))
+  params <- list(database = p$database, schema = .sw_cat_schema(con, p$schema),
+                 relation = p$relation)
   # (#1018) The key queries give no row for a table with no key AND for a
   # table that does not exist. The 'table' query tells the two apart, so
   # "no keys" never hides a wrong name.
@@ -833,6 +927,13 @@ sw_keys <- function(con, relation, schema = NULL, database = NULL) {
   if (length(extra))
     .sw_cat_stop("sw_ddl('", kind, "') has no parameter ", paste(extra, collapse = ", "),
                  " (it has: ", if (length(own) > 1L) paste(own[-1], collapse = ", ") else "none", ")")
+  # (section 5.1) The name, schema and database fold first, under the
+  # parameter name of the DDL row. The session default of a NULL schema or
+  # database is a stored name and does not fold.
+  given <- list(); given[own[1]] <- list(name)
+  given["schema"] <- list(schema); given["database"] <- list(database)
+  given <- .sw_cat_fold_params(con, given)
+  name <- given[[own[1]]]; schema <- given$schema; database <- given$database
   required <- function(nm) any(vapply(obj$params, function(p) identical(p$name, nm) && isTRUE(p$required), TRUE))
   session <- NULL
   if ("schema" %in% defs && is.null(schema)) {

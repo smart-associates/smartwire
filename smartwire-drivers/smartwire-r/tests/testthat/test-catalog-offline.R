@@ -97,8 +97,11 @@ test_that("a failed catalog read is an error, never 'no tables'", {
 test_that("the sw_* catalog functions take a DBI connection", {
   f <- cat_fake(); on.exit(fake_close(f))
   f$con$nps_version <- c(11L, 2L, 1L, 10L)
+  # (section 5.1) A plain pattern folds with the identifier_case of the
+  # server: the connection has read it, so no extra query is sent.
+  f$con$identifier_case <- "UPPERCASE"
   fake_serve(f, cat_answer(TABLE_COLS, list(c("TESTDB", "ADMIN", "T1", "TABLE", "OWNER", NA, "200101"))))
-  expect_identical(sw_tables(f$conn, "T%")$tablename, "T1")
+  expect_identical(sw_tables(f$conn, "t%")$tablename, "T1")
   sent <- sent_n(f, 1)
   expect_match(sent, "tablename LIKE 'T%'", fixed = TRUE)
   expect_identical(.sw_catalog_sql("tables", list(), version = c(11L, 2L)), .sw_catalog_sql("tables"))
