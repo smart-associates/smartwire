@@ -120,6 +120,17 @@ for h in hosts
         check(e isa ErrorException && count_rows(c, "ICX_JULIA_B2_TX") == 0 && !c.in_tx,
               "5: the rollback of the caller's transaction removes the loaded rows: $(emsg(e))")
 
+        # 5b. a load that fails in the caller's transaction marks it failed
+        SW.execute(c, "BEGIN")
+        SW.execute(c, "INSERT INTO ICX_JULIA_B2_TX VALUES (9)")
+        e = threw(() -> SW.load_rows(c, "icx_julia_b2_m", [(7, "toolong")]))
+        check(e isa SW.SmartWireError && c.in_tx && c.tx_failed, "5b: a failed load in the caller's transaction marks it failed: $(emsg(e))")
+        e = threw(() -> SW.execute(c, "COMMIT"))
+        # COMMIT of a failed transaction throws 40000; the driver rolls it back (#237).
+        check(e isa SW.SmartWireError && occursin("not committed", e.msg) && !c.in_tx, "5b: COMMIT then throws, nothing is committed: $(emsg(e))")
+        check(count_rows(c, "ICX_JULIA_B2_TX") == 0 && count_rows(c, "ICX_JULIA_B2_M") == 2,
+              "5b: the caller's row and the load are both rolled back")
+
         # 6. a plain lower-case name with U+00DF
         SW.execute(c, "CREATE TABLE icx_julia_b2_straße (ID INTEGER) DISTRIBUTE ON RANDOM")
         r = SW.load_rows(c, "icx_julia_b2_straße", [(1,), (2,), (3,)])
