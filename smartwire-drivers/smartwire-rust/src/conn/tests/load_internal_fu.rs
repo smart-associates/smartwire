@@ -33,3 +33,73 @@ fn csv_errors_hold_no_value() {
     assert!(e.message().contains("U+005A") && !e.message().contains("'Z'"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- RULE KEYS (contract 7.5 rule 11) ----------------------------------------
+
+/// The shipped file with one text replaced, parsed.
+fn doc_with(from: &str, to: &str) -> Json {
+    let text = include_str!("../../bulk-load.json");
+    assert!(text.contains(from), "the shipped file has no {from:?}");
+    Json::parse(&text.replacen(from, to, 1)).unwrap()
+}
+
+#[test]
+fn shipped_rules_file_passes_the_key_check() {
+    check_document(document().unwrap()).unwrap();
+}
+
+/// One bad copy of the file for each of the five checks: the file is refused.
+#[test]
+fn rule_keys_are_refused() {
+    let cases = [
+        ("(a) stat", r#""stat": "min_value""#, r#""stat": "min_valu""#),
+        ("(a) limit key", r#"{"stat": "precision", "max": 38}"#, r#"{"stat": "precision", "maxx": 38}"#),
+        ("(b) template", "NUMERIC({precision},{scale})", "NUMERIC({precison},{scale})"),
+        ("(c) option", "{logdir}", "{log_dir}"),
+        ("(d) ignore_case", r#""ignore_case": true"#, r#""ignore_case": "yes""#),
+        ("(e) escape", r#""escape": "\\""#, r#""escape": "\\\\""#),
+    ];
+    for (what, from, to) in cases {
+        let text = include_str!("../../bulk-load.json");
+        if !text.contains(from) { panic!("{what}: the shipped file lacks {from:?}"); }
+        let doc = doc_with(from, to);
+        let e = check_document(&doc).expect_err(what);
+        assert!(e.message().contains("does not implement it"), "{what}: {}", e.message());
+    }
+}
+
+/// A row that is switched off may name a value that the driver does not know.
+#[test]
+fn inactive_rows_are_not_key_checked() {
+    let doc = doc_with(r#""kind": "integer", "template": "BIGINT""#, r#""kind": "integer", "template": "BIGINT{nope}""#);
+    // The BIGINT row is active, so this one is refused ...
+    assert!(check_document(&doc).is_err());
+    // ... and the same text in a row with is_active false is not.
+    let text = include_str!("../../bulk-load.json");
+    let i = text.find(r#""kind": "integer", "template": "BIGINT""#).unwrap();
+    let start = text[..i].rfind("{\"rule_order\"").unwrap();
+    let mut t = text.to_string();
+    let row_end = i;
+    let head = &text[start..row_end];
+    let off = head.replacen("\"is_active\": true", "\"is_active\": false", 1);
+    t.replace_range(start..row_end, &off);
+    let t = t.replacen(r#""template": "BIGINT""#, r#""template": "BIGINT{nope}""#, 1);
+    check_document(&Json::parse(&t).unwrap()).unwrap();
+}
+
+/// (TYPE-RULE MESSAGE) The error that no type rule fits names no min_value or
+/// max_value: they are field values.
+#[test]
+fn no_type_rule_message_holds_a_value() {
+    let n = "1234567890123456789012345678901234567890";
+    assert_eq!(n.len(), 40);
+    let mut c = Col::new("A".to_string(), None);
+    c.kinds.insert(Kind::Integer);
+    c.observe_int_text(n);
+    let e = type_for(document().unwrap(), &[11, 2], &c, "integer", "load_rows");
+    let e = e.expect_err("40 digits fit no type rule");
+    {
+        assert!(!e.message().contains("min_value") && !e.message().contains("max_value") && !e.message().contains("1234567"),
+                "{}", e.message());
+    }
+}

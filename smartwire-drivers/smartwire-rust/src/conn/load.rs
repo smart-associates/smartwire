@@ -640,6 +640,108 @@ fn check_document(doc: &Json) -> Result<()> {
     for name in ["escape_rules", "csv_rules"] {
         if !matches!(doc.get(name), Some(Json::Obj(_))) { return Err(rules_err(format!("{name:?} must be an object"))); }
     }
+    check_rule_keys(doc)
+}
+
+/// (RULE KEYS, contract 7.5 rule 11) The statistics that a type rule may
+/// name: the only ones that `Col::stat` knows.
+const STATS: [&str; 6] = ["min_value", "max_value", "precision", "scale", "max_chars", "max_bytes"];
+
+/// Every key and value of the rules file that this reader depends on is one
+/// that it implements; anything else is an error when the file loads. WHY:
+/// a typo such as the stat `min_valu` or the placeholder `{precison}` would
+/// otherwise give a silent wrong type or no limit at all. The checks of the
+/// rows apply to ACTIVE rows only: a row that is switched off may name a
+/// value that this driver does not implement yet. The same five checks as
+/// the Python `_check_rule_keys`: (a) limit stats and keys, (b) template
+/// placeholders, (c) using_options placeholders, (d) ignore_case is a
+/// boolean, (e) escape is one character.
+fn check_rule_keys(doc: &Json) -> Result<()> {
+    let bad = |what: String| rules_err(format!("{what}; this driver does not implement it"));
+    let on = |name: &str| jarr(doc, name).iter()
+        .filter(|r| matches!(r.get("is_active"), Some(Json::Bool(true)))).collect::<Vec<_>>();
+    // The placeholders {name} of a text.
+    let holes = |t: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = t;
+        while let Some(open) = rest.find('{') {
+            let tail = &rest[open + 1..];
+            let end = tail.find(|c: char| !(c.is_ascii_lowercase() || c == '_')).unwrap_or(tail.len());
+            if end > 0 && tail[end..].starts_with('}') { out.push(tail[..end].to_string()); rest = &tail[end + 1..]; }
+            else { rest = tail; }
+        }
+        out
+    };
+    if let Some(Json::Obj(csv)) = doc.get("csv_rules") {
+        for (k, _) in csv {
+            if !["encoding", "strip_bom", "unquoted_empty", "quoted_empty", "record_ends", "skip_empty_lines",
+                 "conflict_kind", "about"].contains(&k.as_str()) {
+                return Err(bad(format!("csv_rules has the key {k:?}")));
+            }
+        }
+        for k in ["strip_bom", "skip_empty_lines"] {
+            if !matches!(csv.iter().find(|(n, _)| n == k).map(|(_, v)| v), Some(Json::Bool(_))) {
+                return Err(bad(format!("csv_rules.{k} is not true or false")));
+            }
+        }
+        let ends: Vec<&str> = jarr(doc.get("csv_rules").unwrap_or(&Json::Null), "record_ends").iter()
+            .filter_map(|e| if let Json::Str(s) = e { Some(s.as_str()) } else { None }).collect();
+        let mut sorted = ends.clone();
+        sorted.sort_unstable();
+        if ends.len() != 3 || sorted != ["\n", "\r", "\r\n"] {
+            return Err(bad("csv_rules.record_ends is not [CR LF, LF, CR]".to_string()));
+        }
+    }
+    if let Some(Json::Obj(esc)) = doc.get("escape_rules") {
+        for (k, _) in esc {
+            if !["delimiter", "escape", "null_marker", "record_end", "escaped_characters", "refused_characters",
+                 "about", "proof"].contains(&k.as_str()) {
+                return Err(bad(format!("escape_rules has the key {k:?}")));
+            }
+        }
+        let e = doc.get("escape_rules").and_then(|r| jstr(r, "escape"));
+        if e.is_none_or(|e| e.chars().count() != 1) { return Err(bad("escape_rules.escape is not one character".to_string())); }
+    }
+    for r in on("column_encodings") {
+        if !matches!(jstr(r, "encoding"), Some("latin9" | "utf-8" | "ascii" | "binary")) {
+            return Err(bad(format!("column_encodings has the encoding {:?}", jstr(r, "encoding"))));
+        }
+    }
+    for r in on("float_text_rules") {
+        if !matches!(jstr(r, "form"), Some("positional" | "shortest")) {
+            return Err(bad(format!("float_text_rules has the form {:?}", jstr(r, "form"))));
+        }
+    }
+    for r in on("text_rules") {
+        let k = jstr(r, "kind").unwrap_or("");
+        if Kind::from_name(k).is_none_or(|k| k == Kind::Bytes) {
+            return Err(bad(format!("text_rules has the kind {k:?}, which cannot come from CSV text")));
+        }
+    }
+    for r in on("value_refusals") {
+        if !matches!(r.get("ignore_case"), Some(Json::Bool(_))) {
+            return Err(bad("value_refusals.ignore_case is not true or false".to_string()));
+        }
+    }
+    for r in on("type_rules") {
+        for lim in jarr(r, "limits") {
+            let ok_keys = matches!(lim, Json::Obj(m) if m.iter().all(|(k, _)| ["stat", "min", "max"].contains(&k.as_str())));
+            if !ok_keys || !jstr(lim, "stat").is_some_and(|s| STATS.contains(&s)) {
+                return Err(bad(format!("type_rules has a limit on the stat {:?} (known stats: {}; keys stat, min, max)",
+                                       jstr(lim, "stat"), STATS.join(", "))));
+            }
+        }
+        for name in holes(jstr(r, "template").unwrap_or("")) {
+            if !STATS.contains(&name.as_str()) { return Err(bad(format!("type_rules has the template placeholder {{{name}}}"))); }
+        }
+    }
+    for r in on("using_options") {
+        for name in holes(jstr(r, "value").unwrap_or("")) {
+            if name != "maxerrors" && name != "logdir" {
+                return Err(bad(format!("using_options has the placeholder {{{name}}}")));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1122,7 +1224,8 @@ fn type_for(doc: &Json, version: &[u32], col: &Col, kind: &str, label: &str) -> 
             return fill(template, "type_rules", &pairs);
         }
     }
-    let stats: Vec<String> = ["max_bytes", "max_chars", "max_value", "min_value", "precision", "scale"].iter()
+    // (TYPE-RULE MESSAGE) min_value and max_value are field values: they stay out.
+    let stats: Vec<String> = ["max_bytes", "max_chars", "precision", "scale"].iter()
         .map(|s| format!("{s}={}", col.stat(s).map_or("None".to_string(), |v| v.to_string()))).collect();
     Err(rules_err(format!("{label}: no type rule fits the {kind} values of column {} ({}); give its type in columns",
                           col.name, stats.join(", "))))
