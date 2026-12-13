@@ -679,6 +679,73 @@ or a COMMIT inside a nested comment is no statement end, no placeholder and
 no COMMIT. Before 0.3.30 a nested comment raised an error. smartwire_arrow
 reads the ORDER BY of an unload the same way.
 
+A `--` comment ends at the first CR or LF, as on NPS (checked on NPS 7.2
+and 11.2: `SELECT 1 AS a --x` CR `, 2 AS b` gives two columns). Every
+scanner uses this rule. So a `?` after `--c` CR is bound, and the text
+`SELECT 1 --'` CR `, '` LF ` ?` is refused before the send: after the CR
+the server reads an unterminated literal, and the driver does too. The SET
+DATESTYLE guard reads the words of each statement with the same scanner,
+so `SET /* c */ DATESTYLE` and `SET --c` CR `DATESTYLE` are refused before
+the send.
+
+## Bulk load: load_rows() and load_csv() (0.3.30, CATALOG-AND-LOAD.md section 7)
+
+```python
+from smartwire_async import load
+
+res = await load.load_rows(conn, "orders", [(1, "a"), (2, "b")],
+                           columns=["id", "name"])
+print(res.inserted, res.rejected)            # 2 0
+
+res = await load.load_csv(conn, "orders", "/data/orders.csv", max_errors=5)
+for bad in res.bad_rows:                     # up to 5 bad rows are left out
+    print(bad["line"], bad["column"], bad["reason"])
+```
+
+- Each call runs ONE statement, `INSERT INTO t SELECT * FROM EXTERNAL
+  '<file>' (...) USING (...)`, from a private temporary file with
+  `REMOTESOURCE 'odbc'`. It works on NPS 7.2 and 11.2. The rules (the SQL,
+  the USING options, the type of a new column, the CSV reading, the
+  encoding and the escaping of a value) are rows of `bulk-load.json` in the
+  package.
+- `inserted` comes from the INSERT command tag, never from the rows sent.
+  `rejected` is `sent - inserted`. With `max_errors=0` (the default) one bad
+  row fails the load and nothing is inserted (`BadRowsError`, with
+  `bad_rows`). With `max_errors=n` up to n bad rows are left out, and the
+  result counts and names them. A row is never dropped in silence.
+- A table that does not exist is created (`create="if_missing"`, the
+  default; `create="never"` raises). The type of each column comes from
+  `columns=[("id", "INTEGER"), ...]` or from every value of the rows or the
+  file. For an existing table, the table's types decide. A view is refused.
+- Names: a plain name folds to the `identifier_case` of the server, so
+  `orders` loads ORDERS. A name in double quotes keeps its case. An empty
+  quoted name, a plain name with a double quote and a lone quote are
+  refused. Two column names that are one name are refused before any file
+  is written.
+- Transactions: with no open transaction, the helper runs CREATE TABLE and
+  the INSERT in one transaction of its own. In your transaction (`begin()`
+  or `async with conn.transaction()`) it never commits. A table that the
+  helper created does not stay after a failed load.
+- Values: CHAR and VARCHAR go as LATIN9, NCHAR, NVARCHAR and JSON as UTF-8.
+  A character that LATIN9 cannot hold, a NUL, an infinite REAL and a
+  datetime with a time zone raise `DataError` with the row and the column;
+  nothing is sent. In a CSV file an unquoted empty field is NULL and `""`
+  is the empty string.
+- Files: the temporary directory (mode 0700) and file (mode 0600) are
+  inside `local_data_dir` when it is set, and are deleted in every case.
+  During the load the driver serves only that file, takes the server's log
+  files only into that directory, and refuses any other file and any
+  unload; the load then fails.
+- The event loop: the rows and the CSV file are read, and the temporary
+  file is written, in a worker thread (`asyncio.to_thread`). The driver
+  sends the file one server block at a time and gives the other tasks a
+  turn after each block. Do not change the list of rows until the call
+  returns.
+- Errors: `load.ProgrammingError`, `load.DataError`, `load.BadRowsError`,
+  `load.OperationalError`, `load.ClientFileError` and `load.LoadRulesError`.
+  Each one is a `SmartWireError`. A refusal of a server file request and a
+  server error are `SmartWireError`.
+
 ## Column sizes (0.3.14, #577)
 
 `Result.column_info` holds one `Column` per result column: `name`,

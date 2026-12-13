@@ -107,3 +107,27 @@ extension", has one example each.
 - `connect(on_connect=)`, `conn.callproc()`, `Pool.stats()` and
   `RowStream.rownumber` exist. `Result.command_tag` is the status message.
 - Every statement scanner counts the depth of nested `/* */` comments.
+- A `--` comment ends at the first CR or LF in every scanner, as on NPS.
+  The SET DATESTYLE guard uses the scanner, so a comment between the words
+  does not hide the statement.
+
+## Bulk load (0.3.30, CATALOG-AND-LOAD.md section 7)
+
+`smartwire_async.load` has two coroutines. README.md, "Bulk load", has the
+rules.
+
+```python
+from smartwire_async import load
+res = await load.load_rows(conn, "orders", [(1, "a")], columns=["id", "name"])
+res = await load.load_csv(conn, "orders", "/data/orders.csv", max_errors=5)
+res.inserted, res.rejected, res.bad_rows
+```
+
+- One external-table INSERT from a private temporary file. `inserted` is
+  from the command tag. `max_errors=0` fails the load on one bad row.
+- No open transaction: CREATE and INSERT run in the helper's own
+  transaction. An open transaction: the helper never commits.
+- Names fold like SQL (`catalog.fold_name`). During the load the server can
+  read only the helper's file and write logs only into its directory.
+- The rows, the CSV file and the temporary file are handled in a worker
+  thread, so the event loop stays free.
