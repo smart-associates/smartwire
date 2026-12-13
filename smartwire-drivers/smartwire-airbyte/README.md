@@ -221,6 +221,7 @@ IBM Netezza engineering. Part of our native-drivers programme.
 
 ## Destination rules
 
+- An existing table keeps its own column names: each field maps to the exact name, else to the one case-insensitive match, else the write is refused. A new table uses the field names as given.
 - Each batch of `batch_size` records is one `load_rows` call inside the
   transaction of the run. DATE and TIMESTAMP columns load as text into a
   stage table, then an INSERT SELECT casts them (BC dates). The connector

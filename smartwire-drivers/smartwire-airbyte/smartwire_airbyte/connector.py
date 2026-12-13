@@ -701,11 +701,36 @@ def _bind_value(col: str, typ: str, v: Any) -> Any:
 _DEFAULT_BATCH = 1000
 
 
-def _col(c: str) -> str:
-    """The quoted upper-case column name. The stream name and the load use
-    the same form, so an unquoted `select id` finds the column and a
-    reserved word still works as a name."""
-    return '"%s"' % c.upper()
+def _col(name: str) -> str:
+    """The quoted column name, exactly as the table has it."""
+    return '"%s"' % name.replace('"', '""')
+
+
+async def _existing_columns(c, name: str) -> List[str]:
+    """The real column names of an existing table, from the catalog."""
+    res = await c.query_params(
+        "SELECT attname FROM _v_relation_column WHERE name = UPPER(?) "
+        "AND schema = CURRENT_SCHEMA ORDER BY attnum", [name])
+    return [r[0] for r in res.rows]
+
+
+def _map_columns(stream: str, cols: List[str], existing: List[str]) -> Dict[str, str]:
+    """Map each source field to the column of the existing table: the exact
+    name first, then the one case-insensitive match. A field with no match
+    or with several matches is refused. The text has no row value."""
+    out: Dict[str, str] = {}
+    for col in cols:
+        if col in existing:
+            out[col] = col
+            continue
+        hits = [e for e in existing if e.upper() == col.upper()]
+        if len(hits) != 1:
+            raise ValueError(
+                f"stream {stream}: field {col} matches "
+                f"{'no column' if not hits else str(len(hits)) + ' columns'} "
+                "of the existing table")
+        out[col] = hits[0]
+    return out
 
 
 # Row values can hold personal or secret data, and an error text goes to the
@@ -765,7 +790,7 @@ async def _stmt(c, name: str, sql: str):
 
 
 async def _load_rows(c, name: str, cols: List[str], types: Dict[str, str],
-                     rows: List[List[Any]]) -> None:
+                     rows: List[List[Any]], names: Dict[str, str]) -> None:
     """Load the rows with the bulk load of smartwire_async (contract 7.1 and
     7.5), inside the open transaction of the run: it never commits there,
     and a failure marks the transaction failed, so the ROLLBACK of the run
@@ -778,16 +803,16 @@ async def _load_rows(c, name: str, cols: List[str], types: Dict[str, str],
              if isinstance(v, (dict, list)) else v for v in row] for row in rows]
     dated = [c_ for c_ in cols if types[c_] in ("date", "timestamp")]
     if not dated:
-        await _bulk(c, name, name, rows, [_col(x) for x in cols], "never")
+        await _bulk(c, name, name, rows, [_col(names[x]) for x in cols], "never")
         return
     stage = _Stage.new()
     # A real table, created in this transaction: a rollback removes it.
     await _bulk(c, name, stage, rows,
-                [(_col(x), "nvarchar(40)" if x in dated else types[x]) for x in cols],
+                [(_col(names[x]), "nvarchar(40)" if x in dated else types[x]) for x in cols],
                 "if_missing")
     try:
-        collist = ", ".join(_col(x) for x in cols)
-        picks = ", ".join(f"CAST({_col(x)} AS {types[x]})" if x in dated else _col(x)
+        collist = ", ".join(_col(names[x]) for x in cols)
+        picks = ", ".join(f"CAST({_col(names[x])} AS {types[x]})" if x in dated else _col(names[x])
                           for x in cols)
         res = await _stmt(c, name, f"INSERT INTO {name} ({collist}) SELECT {picks} FROM {stage}")
         _check_count(name, len(rows), getattr(res, "update_count", -1))
@@ -833,6 +858,7 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                                      f"{mode!r} is not supported "
                                      f"(use overwrite or append)")
                 ddl = ", ".join(f"{_col(col)} {types[col]}" for col in cols)
+                names = {col: col for col in cols}
                 if mode == "overwrite":
                     exists = await _table_exists(c, name)
                     if exists:
@@ -841,11 +867,10 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                 elif await _table_exists(c, name):
                     # Fail now, not at the first INSERT, when the table
                     # lacks a column of the stream.
-                    collist = ", ".join(_col(col) for col in cols)
-                    await c.query(f"SELECT {collist} FROM {name} LIMIT 0")
+                    names = _map_columns(name, cols, await _existing_columns(c, name))
                 else:
                     await c.execute(f"CREATE TABLE {name} ({ddl})")
-                streams[name] = (cols, types)
+                streams[name] = (cols, types, names)
                 pending[name] = []
             # #992: a SIGTERM while the destination waits for input ends
             # the run at once; no statement is in flight then.
@@ -860,19 +885,19 @@ def cmd_write(cfg: Dict[str, Any], catalog: Dict[str, Any], stream_in) -> int:
                     if name not in streams:
                         raise ValueError(f"RECORD for stream {name!r} that is "
                                          f"not in the configured catalog")
-                    cols, types = streams[name]
+                    cols, types, names = streams[name]
                     data = rec["data"]
                     pending[name].append([_bind_value(col, types[col], data.get(col))
                                           for col in cols])
                     if len(pending[name]) >= batch_size:
-                        await _load_rows(c, name, cols, types, pending[name])
+                        await _load_rows(c, name, cols, types, pending[name], names)
                         pending[name] = []
                 elif msg.get("type") == "STATE":
                     states.append(msg)
             for name, rows in pending.items():
                 if rows:
-                    cols, types = streams[name]
-                    await _load_rows(c, name, cols, types, rows)
+                    cols, types, names = streams[name]
+                    await _load_rows(c, name, cols, types, rows, names)
             await c.execute("COMMIT")
         except BaseException:
             try:

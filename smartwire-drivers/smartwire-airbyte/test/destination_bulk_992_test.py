@@ -22,6 +22,7 @@ from smartwire_airbyte import connector  # noqa: E402
 
 _fake_bulk.install()
 LOG, CFGS = [], []
+EXISTING = {}
 MODE = {"stmt_fail": None}
 SECRET = "SECRET-4711"
 
@@ -53,7 +54,12 @@ class _Conn:
 
     async def query_params(self, sql, params):
         LOG.append((sql, params))
-        return _Res()
+        res = _Res()
+        if "_v_relation_column" in sql:
+            res.rows = [[c] for c in EXISTING[params[0].upper()]]
+        elif "_v_table" in sql and params[0].upper() in EXISTING:
+            res.rows = [["1"]]
+        return res
 
     async def close(self):
         pass
@@ -78,12 +84,12 @@ def check(label, cond, detail=""):
         failures += 1
 
 
-def write(props, records, cfg=None):
+def write(props, records, cfg=None, mode="append"):
     LOG.clear()
     CFGS.clear()
     _fake_bulk.reset()
     cat = {"streams": [{"stream": {"name": "s1", "json_schema": {"properties": props}},
-                        "destination_sync_mode": "append"}]}
+                        "destination_sync_mode": mode}]}
     lines = io.StringIO("\n".join(json.dumps(r) if isinstance(r, dict) else r for r in records))
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -115,14 +121,14 @@ rc, msgs = write({"id": I, "s": S}, [rec({"id": 1, "s": "a"}), rec({"id": 2}),
                                      {"type": "STATE", "state": {"data": {"x": 1}}}])
 call = _fake_bulk.CALLS[0] if _fake_bulk.CALLS else {}
 check("rows to load_rows: names, create never, max_errors 0", rc == 0
-      and call.get("table") == "s1" and call.get("columns") == ['"ID"', '"S"']
+      and call.get("table") == "s1" and call.get("columns") == ['"id"', '"s"']
       and call.get("create") == "never" and call.get("max_errors") == 0, (call, trace(msgs)))
 check("load_rows runs inside the transaction", call.get("in_tx") is True and LOG[0] == "BEGIN", call)
 check("rows as text; a missing key is NULL", rows() == [["1", "a"], ["2", None]], rows())
 check("STATE echoed after COMMIT", LOG[-1] == "COMMIT" and msgs[-1]["type"] == "STATE", (LOG, msgs))
-check("CREATE TABLE has quoted upper-case columns",
-      any(isinstance(x, str) and x.startswith("CREATE TABLE s1") and '"ID" bigint' in x
-          and '"S" nvarchar' in x for x in LOG), LOG)
+check("CREATE TABLE keeps the source case of the columns",
+      any(isinstance(x, str) and x.startswith("CREATE TABLE s1") and '"id" bigint' in x
+          and '"s" nvarchar' in x for x in LOG), LOG)
 check("no INSERT ... VALUES and no EXTERNAL statement of its own",
       not any("VALUES" in str(x) or "EXTERNAL" in str(x) for x in LOG), LOG)
 
@@ -179,14 +185,14 @@ call = _fake_bulk.CALLS[0] if _fake_bulk.CALLS else {}
 stage = call.get("table", "")
 check("dated stream: stage table, text columns, create if_missing", rc == 0
       and stage.startswith('"SW_AIRBYTE_STAGE_') and call["create"] == "if_missing"
-      and call["columns"] == [('"ID"', "bigint"), ('"D"', "nvarchar(40)"),
-                              ('"T"', "nvarchar(40)")], call)
+      and call["columns"] == [('"id"', "bigint"), ('"d"', "nvarchar(40)"),
+                              ('"t"', "nvarchar(40)")], call)
 check("BC date text reaches the stage as '0044-03-15 BC'", rows()[0][1] == "0044-03-15 BC"
       and rows()[0][2] == "2024-01-01 10:00:00.5", rows())
 ins = [x for x in LOG if isinstance(x, str) and x.startswith("INSERT INTO s1")]
 check("INSERT SELECT casts the dated columns only", len(ins) == 1
-      and 'CAST("D" AS date)' in ins[0] and 'CAST("T" AS timestamp)' in ins[0]
-      and "CAST(\"ID\"" not in ins[0] and ins[0].endswith("FROM " + stage), ins)
+      and 'CAST("d" AS date)' in ins[0] and 'CAST("t" AS timestamp)' in ins[0]
+      and 'CAST("id"' not in ins[0] and ins[0].endswith("FROM " + stage), ins)
 check("stage dropped after the load", "DROP TABLE " + stage in LOG, LOG)
 check("dated stream committed", LOG[-1] == "COMMIT", LOG)
 
@@ -207,6 +213,47 @@ rc, msgs = write({"d": D}, [rec({"d": "2020-02-29"})])
 _fake_bulk.MODE["insert_off"] = 0
 check("stage INSERT count mismatch fails", rc == 1 and "0 rows, not 1" in trace(msgs)
       and "COMMIT" not in LOG, (trace(msgs), LOG))
+
+# 6c. An existing table (an older version made it with lower-case or
+#     mixed-case quoted columns, or the user with upper case): append maps
+#     each field to the real column; no CREATE, no DROP.
+for existing, want in ((["id", "Name"], ['"id"', '"Name"']), (["ID", "NAME"], ['"ID"', '"NAME"']),
+                       (["Id", "Other", "name"], ['"Id"', '"name"'])):
+    EXISTING["S1"] = existing
+    rc, msgs = write({"id": I, "Name": S}, [rec({"id": 1, "Name": "a"})])
+    call = _fake_bulk.CALLS[0] if _fake_bulk.CALLS else {}
+    check("append to existing %s: real column names to load_rows" % existing, rc == 0
+          and call.get("columns") == want and call.get("create") == "never"
+          and not any(isinstance(x, str) and x.startswith(("CREATE", "DROP")) for x in LOG),
+          (call, trace(msgs), LOG))
+EXISTING["S1"] = ["id", "d", "Name"]
+rc, msgs = write({"id": I, "d": D}, [rec({"id": 1, "d": "-0043-03-15"})])
+ins = [x for x in LOG if isinstance(x, str) and x.startswith("INSERT INTO s1")]
+check("append to existing, dated: stage INSERT uses the real names", rc == 0 and len(ins) == 1
+      and ins[0].startswith('INSERT INTO s1 ("id", "d") SELECT "id", CAST("d" AS date)'), (ins, trace(msgs)))
+# exact name first: "id" and "ID" both exist, the field "id" takes "id".
+EXISTING["S1"] = ["ID", "id"]
+rc, msgs = write({"id": I}, [rec({"id": 1})])
+check("exact name wins over a case-insensitive match", rc == 0
+      and _fake_bulk.CALLS[0]["columns"] == ['"id"'], (trace(msgs), _fake_bulk.CALLS))
+EXISTING["S1"] = ["ID", "Id"]
+rc, msgs = write({"id": I}, [rec({"id": SECRET})])
+check("ambiguous field: refused, no value, no load, ROLLBACK", rc == 1 and "field id matches 2"
+      in trace(msgs) and SECRET not in json.dumps(msgs) and not _fake_bulk.CALLS
+      and "ROLLBACK" in LOG and "COMMIT" not in LOG, (trace(msgs), LOG))
+EXISTING["S1"] = ["x"]
+rc, msgs = write({"id": I}, [rec({"id": 1})])
+check("field with no column: refused, no load", rc == 1 and "field id matches no column"
+      in trace(msgs) and not _fake_bulk.CALLS and "COMMIT" not in LOG, trace(msgs))
+# overwrite: the table is made new, in the source case, whatever existed.
+EXISTING["S1"] = ["ID"]
+rc, msgs = write({"id": I, "Name": S}, [rec({"id": 1, "Name": "a"})], mode="overwrite")
+call = _fake_bulk.CALLS[0] if _fake_bulk.CALLS else {}
+check("overwrite: DROP, CREATE in the source case, load with the source names", rc == 0
+      and "DROP TABLE s1" in LOG and any(isinstance(x, str) and x.startswith("CREATE TABLE s1")
+      and '"id" bigint' in x and '"Name" nvarchar' in x for x in LOG)
+      and call.get("columns") == ['"id"', '"Name"'], (call, LOG))
+EXISTING.clear()
 
 # 7. JSON for dict and list.
 rc, msgs = write({"o": {"type": ["null", "object"]}, "a": {"type": ["null", "array"]}},

@@ -36,6 +36,7 @@ import smartwire_async as sa  # noqa: E402
 from smartwire_airbyte import connector as C  # noqa: E402
 
 SRC, SEED, DST, WIDE = "I992_SRC", "I992_SEED", "I992_DST", "I992_WIDE"
+LOWER = "I992_LOWER"
 TRICKY = ["NULL", "null", "", "a|b", "a\\b", "x" + chr(10) + "y", "x" + chr(13) + "z",
           "€ uro", "\\NULL", "tab" + chr(9) + "x", "bell" + chr(7), chr(1) + chr(31)]
 N = len(TRICKY) + 1 + 2000  # tricky rows, the NULL row, the generated rows
@@ -99,7 +100,7 @@ def setup(host):
 
 
 def teardown(host):
-    asyncio.run(sql_all(host, ["DROP TABLE %s" % t for t in (SRC, SEED, DST, WIDE)],
+    asyncio.run(sql_all(host, ["DROP TABLE %s" % t for t in (SRC, SEED, DST, WIDE, LOWER)],
                          ignore=True))
 
 
@@ -213,6 +214,27 @@ def run(label, host):
                 "0044-03-15 BC", "2024-01-01 09:20:30.123456", "-123456789.125"]
         check(label, "wide stream loads; extreme values fit their fields",
               rc == 0 and got == [want], (rc, out[-1:], got))
+        # An existing table with lower-case and mixed-case quoted columns (an
+        # older version made such tables): append maps the fields to them.
+        asyncio.run(sql_all(host, ['CREATE TABLE %s ("id" bigint, "Name" nvarchar(20), "d" date)'
+                                   % LOWER]))
+        lprops = {"ID": {"type": ["null", "integer"]}, "NAME": {"type": ["null", "string"]},
+                  "D": {"type": ["null", "string"], "format": "date"}}
+        lcat = {"streams": [{"stream": {"name": LOWER, "json_schema": {"properties": lprops}},
+                             "destination_sync_mode": "append"}]}
+        lrec = json.dumps({"type": "RECORD", "record": {"stream": LOWER, "emitted_at": 1,
+                           "data": {"ID": 7, "NAME": "n7", "D": "-0043-03-15"}}})
+        rc, out = capture(C.cmd_write, {**creds(host)}, lcat, io.StringIO(lrec))
+        got = asyncio.run(rows_of(host, 'SELECT "id", "Name", "d" FROM %s' % LOWER)) \
+            if rc == 0 else None
+        check(label, "append to a lower-case column table (BC date via stage)", rc == 0
+              and got == [["7", "n7", "0044-03-15 BC"]], (rc, out[-1:], got))
+        lbad = {"streams": [{"stream": {"name": LOWER, "json_schema": {"properties": {
+            "NOPE": {"type": ["null", "string"]}}}}, "destination_sync_mode": "append"}]}
+        rc, out = capture(C.cmd_write, {**creds(host)}, lbad, io.StringIO(
+            lrec.replace("ID", "NOPE")))
+        check(label, "a field with no column is refused", rc == 1 and "NOPE matches no column"
+              in out[-1]["trace"]["error"]["message"], out[-1:])
         # A FLOAT cursor is refused before the stream (rounded text).
         fcfg = {**creds(host), "streams": [{"name": "F", "sql": "SELECT id, CAST(id AS FLOAT8)"
                                             " AS f FROM %s" % SRC}]}

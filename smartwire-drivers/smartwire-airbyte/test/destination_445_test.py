@@ -18,6 +18,7 @@ from smartwire_airbyte import connector  # noqa: E402
 LOG = []
 _fake_bulk.install()
 EXISTING = set()
+COLUMNS = {}
 
 
 class _Res:
@@ -38,6 +39,8 @@ class _Conn:
 
     async def query_params(self, sql, params):
         LOG.append((sql, params))
+        if "_v_relation_column" in sql:
+            return _Res([[c] for c in COLUMNS.get(params[0].upper(), ["a"])])
         if "_v_table" in sql:
             return _Res([["1"]] if params[0].upper() in EXISTING else [])
         return _Res([])
@@ -114,7 +117,7 @@ assert rc == 0 and LOG[-1] == "COMMIT" and msgs[-1]["type"] == "STATE", (LOG, ms
 EXISTING.add("S1")
 rc, _ = write({"a": S}, [rec({"a": "x"})], mode="append")
 assert rc == 0 and not any(isinstance(x, str) and x.startswith(("DROP", "CREATE")) for x in LOG), LOG
-assert any(isinstance(x, str) and x.startswith('SELECT "A" FROM s1 LIMIT 0') for x in LOG), LOG
+assert any(isinstance(x, tuple) and "_v_relation_column" in x[0] for x in LOG), LOG
 rc, _ = write({"a": S}, [rec({"a": "x"})], mode="overwrite")
 assert any(isinstance(x, str) and x == "DROP TABLE s1" for x in LOG)
 rc, msgs = write({"a": S}, [rec({"a": "x"})], mode="append_dedup")
