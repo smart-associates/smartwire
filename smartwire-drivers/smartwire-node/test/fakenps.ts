@@ -355,3 +355,14 @@ export async function until(cond: () => boolean, ms = 3000): Promise<void> {
     await new Promise((r) => setTimeout(r, 5));
   }
 }
+
+/**
+ * The answer of the catalog reads that a name fold needs (contract section
+ * 5.1): the version query and the identifier_case query. undefined for any
+ * other SQL.
+ */
+export function catalogReads(sql: string, identifierCase = "UPPERCASE", version = "Release 11.2.1.10 [Build 300]"): Buffer | undefined {
+  if (sql === "SELECT version() AS version") return Buffer.concat([T([{ name: "VERSION", oid: 1043 }]), D([version]), C("SELECT 1"), Z()]);
+  if (sql === "SELECT identifier_case") return Buffer.concat([T([{ name: "IDENTIFIER_CASE", oid: 1043 }]), D([identifierCase]), C("SELECT 1"), Z()]);
+  return undefined;
+}

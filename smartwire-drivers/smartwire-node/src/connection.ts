@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import * as tls from "node:tls";
 import { executeBatch } from "./batch";
+import { Catalog } from "./catalog";
 import { parseCharVarcharEncoding, parseJsonEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
 import { CommitOutcomeUnknownError, SmartWireError, TransactionRolledBackError } from "./errors";
@@ -824,6 +825,16 @@ export class Connection {
    */
   executeBatch(sql: string, sets: readonly (readonly unknown[])[], options?: BatchOptions): Promise<BatchResult> {
     return executeBatch(this, sql, sets, options);
+  }
+
+  /**
+   * @internal The name as NPS stores it, by the ONE name rule of the
+   * driver (Catalog.resolveName, contract section 5.1): a plain name folds
+   * to the identifier_case of the server, a quoted name keeps its case.
+   * executeBatch and the bulk load use it, so that no code has a second fold.
+   */
+  resolveName(name: string): Promise<string> {
+    return new Catalog(this).resolveName(name);
   }
 
   /** @internal What executeBatch needs. */

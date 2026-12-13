@@ -15,6 +15,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { CatalogError } from "./catalog";
 import { SmartWireError } from "./errors";
 import { firstKeyword, renderParams, txEndStatements } from "./sql";
 import type { BatchOptions, BatchResult, Column, Logger, QueryOptions } from "./types";
@@ -30,6 +31,8 @@ export interface BatchHost {
   query(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<{ columns: Column[] }>;
   /** @internal */
   batchEnv(): { localDataDir: string | undefined; log: Logger; closeNow(): void };
+  /** @internal The one name rule of the driver (Catalog.resolveName). */
+  resolveName(name: string): Promise<string>;
 }
 
 /** Test hooks. */
@@ -251,8 +254,8 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
   const table = m[1];
   const width = m[3].split(",").length;
   // SAMEAS needs the file columns in the table order: the INSERT must name
-  // all columns in that order, or none. NPS folds an unquoted name to upper
-  // case; a quoted mixed-case column does not match an unquoted name.
+  // all columns in that order, or none. NPS folds an unquoted name to its
+  // identifier_case; a quoted mixed-case column does not match an unquoted name.
   let cols: Column[];
   try {
     cols = (await conn.query(`SELECT * FROM ${table} LIMIT 0`, undefined, { ...options, rowMode: "array" })).columns;
@@ -261,7 +264,21 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
     throw new SetFailure(e, 0);
   }
   if (cols.length !== width) return 0;
-  if (m[2] !== undefined && m[2].split(",").some((c, k) => c.trim().toUpperCase() !== cols[k].name)) return 0;
+  if (m[2] !== undefined) {
+    // The fold of the catalog (contract section 5.1), never a fold of its
+    // own: toUpperCase() was wrong on a LOWERCASE server, and a second fold
+    // can read one name in two ways.
+    const names: string[] = [];
+    try {
+      for (const c of m[2].split(",")) names.push(await conn.resolveName(c.trim()));
+    } catch (e) {
+      if (!(e instanceof CatalogError)) throw new SetFailure(e, 0);
+      // The statements need no fold: the server folds their names itself.
+      env.log.warn(`smartwire: executeBatch: the column names cannot be read (${e.message}); the sets run as statements`);
+      return 0;
+    }
+    if (names.some((n, k) => n !== cols[k].name)) return 0;
+  }
 
   // The lines of the sets that the file can carry, up to the first that it cannot.
   const lines: string[] = [];

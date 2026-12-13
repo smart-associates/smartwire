@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { connect, Pool, type Connection, type SmartWireError } from "../src/index";
 import { batchHooks, bulkText } from "../src/batch";
-import { C, E, FakeNps, T, Z, target, type FakeSession } from "./fakenps";
+import { C, catalogReads, E, FakeNps, T, Z, target, type FakeSession } from "./fakenps";
 
 const warnings: string[] = [];
 const log = { warn: (m: string): void => { warnings.push(m); } };
@@ -195,9 +195,11 @@ describe("executeBatch: the external-table path", () => {
   interface Seen { file?: string; data?: string; dirMode?: number; fileMode?: number; work?: string }
 
   /** Answers the probe and the load; `loaded` is the row count of the load tag. */
-  function loader(seen: Seen, loaded?: number, logText?: string): Handler {
+  function loader(seen: Seen, loaded?: number, logText?: string, identifierCase = "UPPERCASE", answer = probe): Handler {
     return async (q, s) => {
-      if (q.startsWith("SELECT * FROM")) return probe;
+      if (q.startsWith("SELECT * FROM")) return answer;
+      const cat = catalogReads(q, identifierCase);
+      if (cat !== undefined) return cat;
       const m = /^INSERT INTO (\S+) SELECT \* FROM EXTERNAL '([^']+)' SAMEAS \1 USING \(REMOTESOURCE 'odbc' .* MAXERRORS (\d+) LOGDIR '([^']+)'\)$/.exec(q);
       if (m === null) return undefined;
       seen.file = m[2];
@@ -220,9 +222,10 @@ describe("executeBatch: the external-table path", () => {
     const r = await c.executeBatch("insert into T (id, name, amt) values (?, ?, ?)", sets);
     assert.equal(r.rowCount, 20);
     assert.equal(r.bulk, 20);
-    assert.equal(sql.length, 4, "BEGIN, the probe, one load, COMMIT");
-    assert.equal(sql[0], "BEGIN");
-    assert.equal(sql[3], "COMMIT");
+    // The column list folds with the catalog rule: the version and the
+    // identifier_case are read once for the connection.
+    assert.deepEqual(sql.filter((q) => !q.startsWith("INSERT")), ["BEGIN", "SELECT * FROM T LIMIT 0", "SELECT version() AS version", "SELECT identifier_case", "COMMIT"]);
+    assert.equal(sql.filter((q) => q.startsWith("INSERT")).length, 1, "one load statement");
     const lines = (seen.data as string).split(/(?<!\\)\n/);
     assert.equal(lines[0], "0|n0|1.5");
     assert.equal(lines[3], "3|a\\|b\\\\c\\\nd|\\N", "the delimiter, the escape and the line end are escaped; NULL is \\N");
@@ -270,6 +273,24 @@ describe("executeBatch: the external-table path", () => {
     const { c } = await open(loader(seen));
     assert.equal((await c.executeBatch("INSERT INTO T (NAME, ID, AMT) VALUES (?, ?, ?)", rows(20).map(([a, b, x]) => [b, a, x]))).bulk, 0);
     assert.equal((await c.executeBatch("INSERT INTO T (ID, NAME) VALUES (?, ?)", rows(20).map(([a, b]) => [a, b]))).bulk, 0);
+  });
+
+  it("the column list folds with the catalog rule (one fold), so a LOWERCASE server loads lower-case columns in bulk", async () => {
+    const seen: Seen = {};
+    const lower = Buffer.concat([T([{ name: "id", oid: INT4 }, { name: "name", oid: VARCHAR }, { name: "amt", oid: NUMERIC, typmod: numTypmod(10, 2) }]), C("SELECT 0"), Z()]);
+    const { c } = await open(loader(seen, undefined, undefined, "LOWERCASE", lower));
+    // toUpperCase() gave ID, which is not the stored name id: the batch ran as statements.
+    assert.equal((await c.executeBatch("INSERT INTO T (ID, Name, amt) VALUES (?, ?, ?)", rows(20))).bulk, 20);
+  });
+
+  it("an identifier_case that no catalog row knows: a warning, and the sets run as statements", async () => {
+    const seen: Seen = {};
+    const { c, sql } = await open(loader(seen, undefined, undefined, "MIXEDCASE"));
+    const r = await c.executeBatch("INSERT INTO T (ID, NAME, AMT) VALUES (?, ?, ?)", rows(20));
+    assert.equal(r.bulk, 0);
+    assert.equal(r.rowCount, 20);
+    assert.equal(sql.some((q) => q.includes("EXTERNAL")), false);
+    assert.ok(warnings.some((w) => /column names cannot be read.*identifier_case "MIXEDCASE"/.test(w)), warnings.join("\n"));
   });
 
   it("a load that skipped rows never reads as a success: the error names the sets from the load log", async () => {
