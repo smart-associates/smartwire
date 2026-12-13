@@ -174,7 +174,29 @@ internal sealed class LoadRules
                 throw Bad($"text_rules has the kind '{S(r, "kind")}', which cannot come from CSV text");
         foreach (var r in root.GetProperty("value_refusals").EnumerateArray())
             if (!IsBool(r, "ignore_case")) throw Bad("value_refusals.ignore_case is not true or false");
+
+        // RULE KEYS (contract 7.5 rule 11, checks a to c; active rows only):
+        // a limit stat or a placeholder that the reader does not know would
+        // make a rule never match or a statement fail late. Refuse the file.
+        static bool Active(JsonElement r) => r.TryGetProperty("is_active", out var a) && a.ValueKind == JsonValueKind.True;
+        foreach (var r in root.GetProperty("type_rules").EnumerateArray().Where(Active))
+        {
+            foreach (var lim in r.GetProperty("limits").EnumerateArray())
+            {
+                foreach (var p in lim.EnumerateObject())
+                    if (p.Name is not ("stat" or "min" or "max")) throw Bad($"type_rules has the limit key '{p.Name}'");
+                if (S(lim, "stat") is not { } st || !KnownStats.Contains(st)) throw Bad($"type_rules has the limit stat '{S(lim, "stat")}'");
+            }
+            foreach (Match m in Placeholder.Matches(S(r, "template") ?? ""))
+                if (!KnownStats.Contains(m.Groups[1].Value)) throw Bad($"type_rules has the placeholder '{{{m.Groups[1].Value}}}'");
+        }
+        foreach (var r in root.GetProperty("using_options").EnumerateArray().Where(Active))
+            foreach (Match m in Placeholder.Matches(S(r, "value") ?? ""))
+                if (m.Groups[1].Value is not ("maxerrors" or "logdir")) throw Bad($"using_options has the placeholder '{{{m.Groups[1].Value}}}'");
     }
+
+    private static readonly HashSet<string> KnownStats = new(StringComparer.Ordinal)
+        { "min_value", "max_value", "precision", "scale", "max_chars", "max_bytes" };
 
     internal JsonElement Section(string name) => Doc.GetProperty(name);
 
@@ -1045,7 +1067,7 @@ internal static class BulkLoad
         // the caller's transaction it never commits.
         bool ownTx = !conn.InTransaction;
         SmartWireTransaction? tx = null;
-        bool created = false, commitTried = false;
+        bool created = false, commitTried = false, insertRan = false;
         IReadOnlyList<SmartWireBadRow> bad = Array.Empty<SmartWireBadRow>();
         long inserted;
         try
@@ -1067,6 +1089,7 @@ internal static class BulkLoad
                 // The debug line lets an operator check the path the server gets.
                 SessionSettings.Debug?.Invoke($"smartwire: {label}: {insertSql}");
                 wire.LoadExpect(data);
+                insertRan = true;
                 try
                 {
                     await RunA(conn, tx, insertSql, async, ct, cmd => tag = cmd.StatusMessage).ConfigureAwait(false);
@@ -1134,6 +1157,11 @@ internal static class BulkLoad
             }
             else if (created && !ownTx)
                 await DropCreatedA(conn, doc.Statement("drop_table", version, new Dictionary<string, string> { ["table"] = qualified }), qualified, label, async).ConfigureAwait(false);
+            // FAILED LOAD IN CALLER TX (contract 7.5 rule 18): the server's
+            // INSERT may have run in the caller's transaction. The driver
+            // failed the load, so the caller must not commit those rows:
+            // only Rollback() may run, and Commit() throws.
+            if (!ownTx && insertRan) conn.MarkTxFailedByLoad();
             throw;
         }
         finally { tx?.Dispose(); }

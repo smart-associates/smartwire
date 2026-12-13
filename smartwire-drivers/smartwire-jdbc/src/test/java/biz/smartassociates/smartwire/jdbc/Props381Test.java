@@ -16,7 +16,7 @@ public class Props381Test {
 
     public static void main(String[] args) throws Exception {
         // 1. No value in any value-check error.
-        String[] keys = {"securityLevel", "sslVerify", "remoteSourceRewrite", "batchExternalTable", "tcpKeepAlive",
+        String[] keys = {"securityLevel", "sslVerify", "remoteSourceRewrite", "batchLoad", "batchExternalTable", "tcpKeepAlive",
             "tcpKeepAliveIdle", "tcpKeepAliveInterval", "tcpKeepAliveCount", "kerberos", "requireForwardSecrecy",
             "connectTimeout", "loginTimeout"};
         for (String k : keys) {

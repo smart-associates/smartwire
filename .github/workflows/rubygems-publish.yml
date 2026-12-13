@@ -143,6 +143,7 @@ jobs:
       - run: ruby smartwire-ruby/test/auth_code2_786_test.rb
       - run: ruby smartwire-ruby/test/exttab_name_cap_115_test.rb
       - run: ruby smartwire-ruby/test/placeholder_scan_80_test.rb
+      - run: ruby smartwire-ruby/test/load_rules_7_5_test.rb
       - run: ruby smartwire-ruby/test/gssapi_candidates_114_test.rb
       - run: ruby smartwire-ruby/test/extab_error_292_test.rb
       - run: ruby smartwire-ruby/test/keepalive_257_test.rb

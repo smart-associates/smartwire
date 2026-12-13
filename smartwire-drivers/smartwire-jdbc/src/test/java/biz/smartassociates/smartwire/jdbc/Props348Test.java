@@ -84,7 +84,7 @@ public class Props348Test {
         DriverPropertyInfo[] info = new SmartWireDriver().getPropertyInfo("jdbc:smartwire://h:5480/DB?sslverify=ca", new Properties());
         String[] want = {"user", "password", "securityLevel", "sslVerify", "sslRootCert", "kerberos", "krb5Keytab",
             "krb5Principal", "localDataDir", "requireForwardSecrecy", "remoteSourceRewrite", "winSsoHelper",
-            "winSsoHelperPath", "batchExternalTable", "tcpKeepAlive", "tcpKeepAliveIdle", "tcpKeepAliveInterval",
+            "winSsoHelperPath", "batchLoad", "batchLoadThreshold", "batchExternalTable", "tcpKeepAlive", "tcpKeepAliveIdle", "tcpKeepAliveInterval",
             "tcpKeepAliveCount", "session.query_timeout"};
         for (String w : want) {
             DriverPropertyInfo d = find(info, w);

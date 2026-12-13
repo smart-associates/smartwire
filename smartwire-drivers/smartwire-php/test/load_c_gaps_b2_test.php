@@ -3,8 +3,8 @@
  * Offline test of the load rules of batch B2 that libsmartwire must keep,
  * through the PHP load (CATALOG-AND-LOAD.md 7.2 and the B2 brief). The PHP
  * layer cannot keep them alone: libsmartwire reads the protocol and serves
- * the files. This test FAILS with libsmartwire 0.2.12 and is NOT in the CI
- * step yet; it goes there with the C batch that adds the rules:
+ * the files. This test runs in the CI step; it needs a libsmartwire with the
+ * load guard (smartwire_load_guard_begin/end):
  *
  *   1. PARSER ABORT: when the bad rows reach MAXERRORS the server sends 'x',
  *      then 'e' (a log), 'E' and 'Z'. The library must read on to 'Z',

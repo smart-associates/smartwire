@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Added: the batch fast path is automatic.** A `PreparedStatement` batch of
+  a plain `INSERT ... VALUES (?, ...)` with 1000 rows or more loads through one
+  external table. New properties: `batchLoad` (default `true`) and
+  `batchLoadThreshold` (default 1000). `batchExternalTable=true` stays as the
+  old name for a threshold of 1. Every value the fast path cannot store exactly
+  still runs the row-by-row loop. Measured, 5000 rows in one transaction on
+  NPS 11.2: 62 s loop, 1.4 s fast path.
+
 - **Fixed: bulk load rules 8, 11, 14, 16, 18 and 19 of CATALOG-AND-LOAD.md
   7.5.** An exception message of a load holds no part of a field value (no
   year, no character, no server reason). The reader of `bulk-load.json`
