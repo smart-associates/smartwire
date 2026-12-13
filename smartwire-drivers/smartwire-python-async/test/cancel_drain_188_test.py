@@ -66,6 +66,7 @@ class FakeNps:
         self.late_cancel = False     # apply the cancel late, as a busy server can
         self.pending_cancel = False
         self.hang_rollback = False
+        self.slow_begin = False      # BEGIN answers after 0.3 s
         self.hang_seconds = 30       # HANG answers "late" after this with no cancel
 
     async def serve(self, reader, writer):
@@ -98,6 +99,9 @@ class FakeNps:
                 elif u == "QUICK":   # ends by itself just after the caller's timeout
                     await asyncio.sleep(0.15)
                     writer.write(select("quick") + z())
+                elif u == "BEGIN" and self.slow_begin:
+                    await asyncio.sleep(0.3)
+                    writer.write(tag(u) + z())
                 elif u == "ROLLBACK" and self.hang_rollback:
                     await asyncio.sleep(30)
                 elif u == "HANG":
@@ -265,6 +269,40 @@ async def t_transaction_block_task_cancel(conn, nps):
     check(r.rows == [["6"]], "in step after the cancelled block")
 
 
+async def t_new_block_while_the_rollback_drains(conn, nps):
+    # TRANSACTION GUARD RULE (review of go #1113): block A is cancelled
+    # during its BEGIN. The drain task reads the late BEGIN and then sends
+    # the driver's own ROLLBACK. Block B starts before the drain ends, so
+    # the guard flag of a block is set when that ROLLBACK goes out. The
+    # ROLLBACK must never meet the guard: else A's transaction stays open,
+    # and B runs inside it.
+    nps.slow_begin = True
+
+    async def block_a():
+        async with conn.transaction():
+            check(False, "block A must not run")
+    task = asyncio.ensure_future(block_a())
+    while ("sql", "BEGIN") not in nps.events:
+        await asyncio.sleep(0.005)
+    task.cancel()
+    try:
+        await task
+        check(False, "block A must end with CancelledError")
+    except asyncio.CancelledError:
+        pass
+    nps.slow_begin = False
+    check(conn._recovery is not None and not conn._recovery.done(),
+          "the drain of A's BEGIN still runs when block B starts")
+    async with conn.transaction():
+        r = await conn.query("SELECT 9")
+        check(r.rows == [["9"]], "block B runs")
+    sqls = [e[1] for e in nps.events if e[0] == "sql"]
+    check(sqls == ["BEGIN", "ROLLBACK", "BEGIN", "SELECT 9", "COMMIT"],
+          f"A is rolled back before B begins: {sqls}")
+    check(not conn._closed and not conn.in_transaction and not conn._tx_block,
+          "the connection is usable and no transaction is open")
+
+
 async def t_transaction_block_cancel_outside_a_statement(conn, nps):
     # The cancel lands while the block awaits other code (no drain): the
     # block rolls back itself, and the guard must not refuse it.
@@ -412,6 +450,7 @@ async def main():
              (t_drain_timeout_closes, True), (t_no_key_drains, False),
              (t_close_during_query, True), (t_transaction_block_cancel, True),
              (t_transaction_block_task_cancel, True),
+             (t_new_block_while_the_rollback_drains, True),
              (t_transaction_block_cancel_outside_a_statement, True),
              (t_transaction_block_query_timeout, True),
              (t_protocol_error_closes_at_once, True)]
