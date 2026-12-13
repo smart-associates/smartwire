@@ -42,7 +42,7 @@ fn statements(sql: &str) -> Option<Vec<Vec<Tok>>> {
         let c = b[i];
         if c.is_ascii_whitespace() { i += 1; }
         else if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' { i += 1; }
+            i = crate::sqllex::line_comment_end(b, i);
         } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
             i = crate::sqllex::skip_block_comment(b, i)?;
         } else if c == b'\'' || c == b'"' {

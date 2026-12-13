@@ -235,7 +235,7 @@ pub(crate) fn build(row: &Json, params: &[(&str, &str)]) -> Result<(String, Vec<
         }
         // A `:name` in a comment is text, not a parameter.
         if c == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < b.len() && b[i] != b'\n' { i += 1; }
+            i = crate::sqllex::line_comment_end(b, i);
             continue;
         }
         if c == b'/' && b.get(i + 1) == Some(&b'*') {
@@ -484,7 +484,7 @@ pub fn check_fragment(text: &str, final_semicolon: bool) -> std::result::Result<
                 i += 1;
             }
         } else if ch == b'-' && b.get(i + 1) == Some(&b'-') {
-            while i < n && b[i] != b'\n' && b[i] != b'\r' { i += 1; }
+            i = crate::sqllex::line_comment_end(b, i);
             if i >= n { return Err("a -- comment that runs to the end of the value".into()); }
         } else if ch == b'/' && b.get(i + 1) == Some(&b'*') {
             // NPS block comments nest: the depth is counted.

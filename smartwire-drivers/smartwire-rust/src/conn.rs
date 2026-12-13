@@ -1030,7 +1030,7 @@ fn is_single_commit(sql: &str) -> bool {
     let mut i = 0;
     while i < b.len() {
         if b[i..].starts_with(b"--") {
-            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            i = sqllex::line_comment_end(b, i);
             text.push(' ');
         } else if b[i..].starts_with(b"/*") {
             match sqllex::skip_block_comment(b, i) { Some(e) => i = e, None => return false }
@@ -1067,7 +1067,7 @@ fn sets_datestyle(sql: &str) -> bool {
         while i < b.len() {
             if b[i].is_ascii_whitespace() || b[i] == b';' { i += 1; }
             else if b[i..].starts_with(b"--") {
-                i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+                i = sqllex::line_comment_end(b, i);
             } else if b[i..].starts_with(b"/*") {
                 i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
             } else { break; }
@@ -1115,7 +1115,7 @@ fn sets_datestyle(sql: &str) -> bool {
             start = true;
             i += 1;
         } else if b[i..].starts_with(b"--") {
-            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            i = sqllex::line_comment_end(b, i);
         } else if b[i..].starts_with(b"/*") {
             i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
         } else {
@@ -1143,7 +1143,7 @@ fn first_keyword_is(sql: &str, kw: &str) -> bool {
     while i < b.len() {
         if b[i].is_ascii_whitespace() { i += 1; }
         else if b[i..].starts_with(b"--") {
-            i = b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |e| i + e + 1);
+            i = sqllex::line_comment_end(b, i);
         } else if b[i..].starts_with(b"/*") {
             match sqllex::skip_block_comment(b, i) { Some(e) => i = e, None => return false }
         } else { break; }
@@ -4004,7 +4004,7 @@ fn has_statement_separator(sql: &str) -> bool {
                 }
                 i += 1;
             }
-            b'-' if b.get(i + 1) == Some(&b'-') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'-' if b.get(i + 1) == Some(&b'-') => i = sqllex::line_comment_end(b, i),
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 i = sqllex::skip_block_comment(b, i).unwrap_or(b.len());
             }
@@ -4044,9 +4044,8 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
                     i += 1;
                 }
             }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' { i += 1; }
-            }
+            // The comment ends at the first CR or LF, as on the server.
+            b'-' if b.get(i + 1) == Some(&b'-') => i = sqllex::line_comment_end(b, i),
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 // NPS block comments nest: count the depth.
                 i = sqllex::skip_block_comment(b, i)
@@ -8887,6 +8886,8 @@ END_PROC;";
     /// The catalog extension and the DDL export (CATALOG-AND-LOAD.md sections 3 to 5).
     mod catalog_ext;
     mod small_api_b1;
+    /// The LINE END rule: a `--` comment ends at the first CR or LF.
+    mod line_end_b2;
 }
 
 /// Adapter that lets the TLS layer own the pre-upgrade stream box (keeping
