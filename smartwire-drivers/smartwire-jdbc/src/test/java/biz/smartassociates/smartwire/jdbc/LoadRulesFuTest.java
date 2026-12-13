@@ -33,6 +33,7 @@ public class LoadRulesFuTest {
         ruleKeys();
         exceptionPrivacy();
         failedLoadInCallerTransaction();
+        drainAfterErrorFrames();
         System.out.println("[OK] LoadRulesFuTest: " + BulkLoadB2Test.checks + " checks passed");
     }
 
@@ -209,6 +210,38 @@ public class LoadRulesFuTest {
         } finally {
             BulkLoad.removeTree(other, "test");
         }
+    }
+
+    /**
+     * RULES 14, 16, 19: after the 'E' frame of a failed or cancelled load, the
+     * drain reads an 'e' log file frame, an 'x' parser abort with a non-zero
+     * field and a late 'l' file request, each by its own layout, to 'Z'. The
+     * late 'l' gets the error frame and no file. The connection stays usable.
+     * Before, the drain read every frame as [marker][length][body]: the 'x'
+     * field and the 'e' directory length were taken as body lengths.
+     */
+    static void drainAfterErrorFrames() throws Exception {
+        for (String frame : new String[]{"e", "x", "l"})
+            for (String how : new String[]{"server error", "cancel"}) {
+                String what = "frame " + frame + " after " + how;
+                try (LoadNps srv = new LoadNps()) {
+                    srv.addTable("ADMIN", "ICX_FU", "TABLE", "I", "INTEGER");
+                    srv.addTable("ADMIN", "ICX_C", "TABLE", "I", "INTEGER", "T", "VARCHAR(1)");   // the table of cancelLoad
+                    srv.lateFrame = frame;
+                    SmartWireConnection c = srv.connection();
+                    if (how.equals("cancel")) {
+                        srv.waitCancel = true;
+                        raises(SQLException.class, what, () -> BulkLoadB2Test.cancelLoad(c));
+                    } else {
+                        srv.errorAfterFile = "Permission denied on the table";
+                        raises(SQLException.class, what, () -> c.loadRows("ICX_FU", rows(row(1))));
+                    }
+                    if (frame.equals("l")) check(srv.lateLoadRefused, "the late file request got the error frame: " + what);
+                    srv.lateFrame = null; srv.errorAfterFile = null; srv.waitCancel = false;
+                    check(c.loadRows("ICX_FU", rows(row(2))).getInserted() == 1, "the connection is in step after: " + what);
+                    check(!c.isClosed(), "the connection stays open: " + what);
+                }
+            }
     }
 
     /** No exception in the chain holds the text. */

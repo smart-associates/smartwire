@@ -2731,9 +2731,45 @@ public final class WireConnection {
         while(true){
             int r=readByte();
             readN(4);                          // marker
+            // 7.5 rules 14, 16, 19: the external-table frames have their own
+            // layouts. Read as [len][body] they misframe: the 'x' field is no
+            // length, and the 'e' body starts with a directory length. A
+            // misframed drain ends in a close, and a close in a query restarts
+            // NPS 7.2 (#188). So each type is read by its own layout, to 'Z'.
+            if(r=='x'){ readN(4); continue; }                // parser abort: one 4-byte field, any value
+            if(r=='e'){ skipLogFile(); continue; }           // server log file: read to a null sink
+            if(r=='l'){ refuseLateLoadRequest(); continue; } // late file request: the error frame, no file
             readN(readI32());                  // skip body ('I' too has a length: #149)
             if(r=='Z') return;
         }
+    }
+
+    /** Reads one 'e' log file frame (after its marker) and keeps nothing. */
+    private void skipLogFile() throws IOException {
+        readN(readLen(0, MAX_EXT_NAME, "log directory length"));
+        readExtName(new StringBuilder(), "log file name");
+        readI32();                             // log type
+        while(true){
+            int n=readLen(0, MAX_EXT_BLOCK, "log block length");
+            if(n==0) return;
+            readN(n);
+        }
+    }
+
+    /**
+     * A late 'l' (file request) in a drain, after a cancel, a timeout or an
+     * error: the statement is over, so the driver sends the error frame and
+     * never a file, and reads on to 'Z'. The connection stays open.
+     */
+    private void refuseLateLoadRequest() throws IOException {
+        readN(4);                        // message length field
+        readExtName(new StringBuilder(), "load file name");
+        readN(4);                        // host version
+        out.write(new byte[]{0,0,0,1}); out.flush();   // client version = 1
+        readN(4);                        // format
+        readI32();                       // block size
+        out.write(EXT_LOAD_ERROR_FRAME);
+        out.flush();
     }
 
     /** Extract the affected-row count from a command tag. Tags look like
