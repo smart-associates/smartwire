@@ -1009,6 +1009,23 @@ jobs:
       # (#988) TLS and Kerberos are compiled code: the package links to
       # OpenSSL and to the krb5 GSS-API library, found with pkg-config.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends r-base-core r-cran-dbi r-cran-bit64 r-cran-blob r-cran-hms r-cran-testthat gcc make pkg-config libssl-dev libkrb5-dev openssl python3
+      # (PR #1105) No job builds the R package on Windows. The mingw-w64
+      # cross compiler compiles the Windows code of src/smartwire.c (Winsock,
+      # the Windows trust store, the OpenSSL init guard) with the R and
+      # OpenSSL headers of this host. A warning fails the step.
+      - name: R compiled code, Windows branch (mingw-w64)
+        working-directory: smartwire-drivers/smartwire-r
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          inc=$(mktemp -d)
+          mkdir -p "$inc/openssl"
+          cp -r /usr/include/openssl/. "$inc/openssl/"
+          if [ -d "/usr/include/$(gcc -dumpmachine)/openssl" ]; then
+            cp -r "/usr/include/$(gcc -dumpmachine)/openssl/." "$inc/openssl/"
+          fi
+          x86_64-w64-mingw32-gcc -std=gnu11 -O2 -Wall -Werror -DSW_HAVE_TLS \
+            -I"$(R RHOME)/include" -I/usr/share/R/include -I"$inc" \
+            -c src/smartwire.c -o "$inc/smartwire.o"
       - run: Rscript test/unit_tests.R
         working-directory: smartwire-drivers/smartwire-r
       - run: Rscript test/logfile_524_test.R
