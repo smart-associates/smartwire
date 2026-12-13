@@ -163,12 +163,13 @@ def run(label, host, db):
         cur.execute("SELECT current_schema, current_user, current_sid")
         schema, user, sid = cur.fetchall()[0]
         query_checks(label, r, conn, db, schema, user, sid)
+        fold_each_character(label, r, conn, schema)
         external_round_trip(label, r, conn, db, schema)
         export_round_trip(label, r, conn, db, schema)
         full_export_info(label, r, conn, db, schema)
     finally:
         drop_all(cur)
-        cur.execute("SELECT count(*) FROM _v_objects WHERE objname LIKE 'ICX\\_CAT\\_%'")
+        cur.execute("SELECT count(*) FROM _v_objects WHERE objname LIKE 'ICX\\_CAT\\_%' OR objname LIKE 'ICX\\_R2\\_%'")
         left = cur.fetchall()[0][0]
         check(label, "every ICX_CAT_* object dropped", left == 0, "%s left" % left)
         conn.close()
@@ -300,6 +301,26 @@ def query_checks(label, r, conn, db, schema, user, sid):
 def ext_snapshot(r, db, schema, name):
     return (r.fetch("external_table", {"database": db, "schema": schema, "relation": name}),
             r.fetch("columns", {"database": db, "schema": schema, "relation": name}))
+
+
+def fold_each_character(label, r, conn, schema):
+    """NPS folds each character of an unquoted name on its own: icx_r2_straße is stored as ICX_R2_STRAßE (the
+    sharp s has no single-character upper case). A fold of the whole text (ICX_R2_STRASSE) finds nothing."""
+    stored = "ICX_R2_STRA\u00dfE"
+    r.cur.execute("CREATE TABLE icx_r2_stra\u00dfe (id INTEGER)")
+    try:
+        _, rows = r.run_sql("SELECT tablename FROM _v_table WHERE schema = ? AND tablename LIKE 'ICX\\_R2\\_%'",
+                            (schema,))
+        check(label, "NPS stores the unquoted name with the sharp s kept", [x["tablename"] for x in rows] == [stored],
+              str([x["tablename"] for x in rows]))
+        got = catalog.columns(conn, "icx_r2_stra\u00dfe", schema)
+        check(label, "columns() finds the table by the plain lower-case name",
+              [x["attname"] for x in got] == ["ID"], str(got)[:90])
+        tables = catalog.tables(conn, "icx_r2\\_stra\u00dfe", schema_pattern=schema)
+        check(label, "tables() finds the table by a plain lower-case pattern",
+              [x["tablename"] for x in tables] == [stored], str(tables)[:90])
+    finally:
+        r.cur.execute("DROP TABLE icx_r2_stra\u00dfe")
 
 
 def external_round_trip(label, r, conn, db, schema):
