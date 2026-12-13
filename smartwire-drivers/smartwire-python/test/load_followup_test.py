@@ -820,6 +820,28 @@ def test_blanks_around_a_plain_name_are_not_part_of_it():
           "and the load")
 
 
+# ------------------------------------------------------- PARSER ABORT
+
+def test_parser_abort_then_error_reads_on_to_z():
+    # CATALOG-AND-LOAD.md 7.5 rule 2: when the bad rows reach MAXERRORS the
+    # server sends 'x' (parser abort), then the error 'E' and 'Z'. The
+    # driver reads on to 'Z', raises the server error from 'E' and keeps
+    # the connection usable. A driver that stops at 'x' can restart NPS 7.2.
+    import hostile_frames_739_test as h
+    err = h.fr(b"E", b"ERROR:  External Table : count of bad input rows "
+                     b"reached maxerrors limit\n\0")
+    good = h.P + h.ONE + h.fr(b"D", b"\x80" + h.val(b"r2")) + \
+        h.tag(b"SELECT") + h.Z
+    out, conn = h.run([b"x" + b"\0" * 8 + err + h.Z, good],
+                      sqls=("insert 1", "select 2"))
+    assert out[0][0] is core.ServerProgrammingError, out
+    assert "reached maxerrors limit" in out[0][1], out
+    assert out[1] == ("ok", (["r2"],)), out
+    assert conn._sock is not None
+    print("ok   PARSER ABORT: x, E, Z gives the server error; the "
+          "connection stays usable")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -842,3 +864,4 @@ if __name__ == "__main__":
     test_csv_line_map_is_sparse()
     test_unknown_rule_key_or_value_is_refused()
     test_blanks_around_a_plain_name_are_not_part_of_it()
+    test_parser_abort_then_error_reads_on_to_z()
