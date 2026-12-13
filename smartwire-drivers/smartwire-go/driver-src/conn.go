@@ -3371,6 +3371,9 @@ func (res *rows) Res_get_dbos_column_descriptions(r *readBuf) {
 }
 
 func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeErr error) {
+	// One check per row: each field writes a Debug line that nobody reads when
+	// logging is off, and the line costs a caller lookup and an allocation.
+	debugOn := logEnabled(&Debug)
 
 	// For alignment issues, the buffer is defined as Int8 array
 	// as this is used for Int8s (in date-time data-types)
@@ -3484,7 +3487,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 		// a bitmap with value of 1 denotes null column
 		if bitmap[res.dbosTupleDescriptor.field_physField[field_lf]] == 1 && res.dbosTupleDescriptor.nullsAllowed != 0 {
 			dest[field_lf] = nil
-			elog.Debugf(chopPath(funName()), "field=%d, value= NULL", cur_field+1)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, value= NULL", cur_field+1)
+			}
 			cur_field++
 			continue
 		}
@@ -3570,7 +3575,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// (upstream string(byteBuf) corrupted €/Š/ž/œ/Ÿ). #946: the
 			// connection key char_varchar_encoding selects the decode.
 			dest[field_lf] = decodeChar(byteBuf)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=CHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=CHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeVarFixedChar:
 			// CHAR stored varying: LATIN9 on the wire, exactly like CHAR and
@@ -3587,7 +3594,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				decoded += strings.Repeat(" ", fldlen-cursize)
 			}
 			dest[field_lf] = decoded
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=VARFIXEDCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeNChar:
 			// UTF-8 on the wire. Pad to fldlen CHARACTERS (code points), not
@@ -3609,7 +3618,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				decoded += strings.Repeat(" ", fldlen-cps)
 			}
 			dest[field_lf] = decoded
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeVarChar:
 			// Smart Associates fork: VARCHAR is LATIN9 — split out of the
@@ -3621,7 +3632,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			byteBuf := append([]byte(nil), fieldDataP.next(cursize)...)
 			dest[field_lf] = decodeChar(byteBuf) // #946: char_varchar_encoding
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=VARCHAR, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeNVarChar:
 			// GH #428: NVARCHAR is UTF-8 text, a string, as on the text row
@@ -3630,7 +3643,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			fieldDataP.next(2)
 			dest[field_lf] = decodeUTF8(fieldDataP.next(cursize), "NVARCHAR")
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NVARCHAR, len=%d ", cur_field+1, fldlen)
+			}
 
 		case NzTypeVarBinary:
 			// #374: VARBINARY is bytes. It shared the string block below, so a
@@ -3640,7 +3655,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			fieldDataP.next(2)
 			dest[field_lf] = append([]byte{}, fieldDataP.next(cursize)...)
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=VARBINARY, len=%d ", cur_field+1, fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=VARBINARY, len=%d ", cur_field+1, fldlen)
+			}
 
 		case NzTypeGeometry:
 			fallthrough
@@ -3664,29 +3681,39 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				dest[field_lf] = string(byteBuf)
 			}
 			fldlen = cursize
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=%s, value=%s, len=%d ", cur_field+1, dataType[fldtype], dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt8: //int64
 			byteBuf := fieldDataP.next(fldlen)
 			dest[field_lf] = int64(binary.LittleEndian.Uint64(fixedField(byteBuf, 8)))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt8, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt8, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt: //int32
 			byteBuf := fieldDataP.next(fldlen)
 			// #374: int64 for every integer type, the database/sql
 			// convention and what the text row decoder already returns.
 			dest[field_lf] = int64(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt(Int4), value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt2: //int16
 			byteBuf := fieldDataP.next(fldlen)
 			dest[field_lf] = int64(int16(binary.LittleEndian.Uint16(fixedField(byteBuf, 2))))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt2, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeInt1: //int8
 			byteBuf := fieldDataP.next(fldlen)
 			dest[field_lf] = int64(int8(fixedField(byteBuf, 1)[0]))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeInt1, value=%d, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeDouble: //double precision 64bits
 			byteBuf := fieldDataP.next(fldlen)
@@ -3696,7 +3723,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// 123456789012345.6 -> 123456789012346). doc.go promises float64,
 			// and REAL already returns float32.
 			dest[field_lf] = math.Float64frombits(bits)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeDouble, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeFloat: //double precision 32bits
 			byteBuf := fieldDataP.next(fldlen)
@@ -3704,7 +3733,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// GH #428: float64, as the text row path gives for FLOAT4. The
 			// widening is exact, so no digit changes.
 			dest[field_lf] = float64(math.Float32frombits(bits))
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeFloat, value=%f, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeFloat, value=%f, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 
 		case NzTypeDate:
 			{
@@ -3722,7 +3753,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				// year, so a BC date has year <= 0 (1 BC is year 0, 44 BC is
 				// -43), exactly as ParseTimestamp gives for "0044-03-15 BC".
 				dest[field_lf] = dbosTime428(date_value.year, date_value.month, date_value.day, 0, 0, 0, 0)
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				if debugOn {
+					elog.Debugf(chopPath(funName()), "field=%d, datatype=DATE, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				}
 				//fldlen = memsize
 			}
 			break
@@ -3741,7 +3774,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				// time2struct drops.
 				dest[field_lf] = time.Date(0, time.January, 1, int(time_value.hour), int(time_value.minute),
 					int(time_value.second), int(workspace%1000000)*1000, time.UTC)
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				if debugOn {
+					elog.Debugf(chopPath(funName()), "field=%d, datatype=TIME, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				}
 				fldlen = memsize
 			}
 			break
@@ -3756,7 +3791,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			byteBuf := fieldDataP[fldlen-4 : fldlen]
 			interval.month = int(int32(binary.LittleEndian.Uint32(fixedField(byteBuf, 4))))
 			dest[field_lf] = IntervalToText(&interval)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=INTERVAL, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=INTERVAL, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 			break
 
 		case NzTypeTimeTz:
@@ -3774,7 +3811,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			// the Go offset is -zone.
 			dest[field_lf] = time.Date(0, time.January, 1, 0, 0, 0, 0,
 				time.FixedZone("", -timetz_value.zone)).Add(time.Duration(timetz_value.time) * time.Microsecond)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMETZ, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 			break
 
 		case NzTypeTimestamp:
@@ -3812,7 +3851,9 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 				dest[field_lf] = dbosTime428(timestamp_value.year, timestamp_value.month, timestamp_value.day,
 					timestamp_value.hour, timestamp_value.minute, timestamp_value.second, timestamp_value.fraction)
 				fldlen = memsize
-				elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				if debugOn {
+					elog.Debugf(chopPath(funName()), "field=%d, datatype=TIMESTAMP, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+				}
 			}
 			break
 
@@ -3849,14 +3890,18 @@ func (res *rows) Res_read_dbos_tuple(body readBuf, dest []driver.Value) (decodeE
 			nValStr := get_str_from_var(&buffer, buffer.rscale)
 			dest[field_lf] = nValStr
 			fldlen = len(nValStr)
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeNumeric, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=NzTypeNumeric, value=%s, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 			break
 
 		case NzTypeBool:
 			// #374: a Go bool, as the text row decoder gives. The raw byte
 			// (uint8 1/0) read as a number in a Scan into interface{}.
 			dest[field_lf] = fieldDataP.byte() != 0
-			elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			if debugOn {
+				elog.Debugf(chopPath(funName()), "field=%d, datatype=BOOL, value=%v, len=%d ", cur_field+1, dest[field_lf], fldlen)
+			}
 		}
 		cur_field++
 	}

@@ -323,7 +323,7 @@ var callerLookups atomic.Int64
 // funName returns "" when every log level is off: the name is only text for
 // a log line, and runtime.Caller cost 62% of the CPU of a SELECT * (#perf).
 func funName(depthList ...int) string {
-	if false {
+	if !anyLogEnabled() {
 		return ""
 	}
 	callerLookups.Add(1)
