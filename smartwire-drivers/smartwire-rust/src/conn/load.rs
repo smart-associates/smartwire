@@ -489,6 +489,9 @@ impl Connection {
         let kept = if own_tx { "; the load is rolled back" }
                    else { "; the INSERT ran in your open transaction: call rollback()" };
         let mut created = false;
+        // True once the INSERT was sent: from then on the server may have
+        // inserted rows.
+        let insert_ran = std::cell::Cell::new(false);
         // Warnings of the body are written after the transaction ends: the
         // COMMIT or ROLLBACK is a new call and clears notices().
         let mut warns: Vec<String> = Vec::new();
@@ -512,6 +515,7 @@ impl Connection {
             c.load_expect = Some(LoadExpect { file: canon_data.clone(), dir: work.to_path_buf(), served: false,
                                               warnings: Vec::new(), #[cfg(windows)] work: work_dir,
                                               memory_logs: Vec::new() });
+            insert_ran.set(true);
             let r = c.query(&insert_sql);
             let expect = c.load_expect.take();
             let served = expect.as_ref().is_some_and(|e| e.served);
@@ -578,6 +582,15 @@ impl Connection {
                 let drop_sql = statement(doc, version, "drop_table", &[("table", qualified)])?;
                 self.drop_created(label, qualified, &drop_sql);
             }
+            // (FAILED LOAD IN CALLER TX, contract 7.5 rule 18) The driver
+            // failed the load after the server's INSERT may have run (the log
+            // outside the work directory, MAXERRORS ignored, the file never
+            // read, a count above the rows sent, any other check). Rows may
+            // be in the table, so the caller's transaction must not commit:
+            // only ROLLBACK may run, and COMMIT throws. WHY: the error alone
+            // is easy to ignore, and a later COMMIT would keep the rows of a
+            // load that the driver called failed.
+            if r.is_err() && insert_ran.get() && self.in_tx { self.tx_failed = true; }
             r
         };
         for w in warns { self.load_warning(w); }

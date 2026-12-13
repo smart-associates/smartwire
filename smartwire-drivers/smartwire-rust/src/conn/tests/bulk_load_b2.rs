@@ -1338,3 +1338,38 @@ fn memory_log_limit_gives_a_warning() {
     assert_eq!(entries(&root), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---- FAILED LOAD IN CALLER TX (contract 7.5 rule 18) -------------------------
+
+/// A load that the driver fails after the INSERT may have run, inside the
+/// caller's transaction, marks that transaction failed: COMMIT throws and
+/// ROLLBACK works. The cases: the file never read, MAXERRORS ignored, a
+/// count above the rows sent.
+#[test]
+fn failed_load_in_the_callers_transaction_cannot_commit() {
+    let rows = [vec![Value::Int(1), t("a")], vec![Value::Int(2), t("toolong")]];
+    let cases: Vec<(&str, Box<dyn Fn(&Nps)>)> = vec![
+        ("file never read", Box::new(|n| n.st().read_file = false)),
+        ("MAXERRORS ignored", Box::new(|n| n.st().honour_maxerrors = false)),
+        ("count above rows sent", Box::new(|n| n.st().extra_count = 5)),
+    ];
+    for (what, setup) in cases {
+        let n = Nps::new();
+        n.add("ADMIN", "ICX_E", &[("I", "INTEGER"), ("T", "VARCHAR(1)")], "TABLE");
+        setup(&n);
+        let mut c = n.conn();
+        c.begin().unwrap();
+        let e = c.load_rows("ICX_E", &rows, &opts()).unwrap_err();
+        assert!(c.transaction_failed(), "{what}: the transaction is not marked failed: {e}");
+        let ce = c.commit().unwrap_err();
+        assert_eq!(ce.sqlstate(), Some("40000"), "{what}: {ce}");
+        assert!(!n.srv.sent().iter().any(|q| q == "COMMIT"), "{what}: COMMIT reached the server");
+        // COMMIT threw and rolled back; a second failed load shows ROLLBACK works.
+        assert!(!c.in_transaction(), "{what}");
+        c.begin().unwrap();
+        c.load_rows("ICX_E", &rows, &opts()).unwrap_err();
+        assert!(c.transaction_failed(), "{what}");
+        c.rollback().unwrap_or_else(|e| panic!("{what}: ROLLBACK must work: {e}"));
+        assert!(!c.in_transaction() && !c.transaction_failed(), "{what}");
+    }
+}
