@@ -134,9 +134,9 @@ stopifnot(!is.na(i), !is.na(w), !is.na(win), win < w, win < i, min(ossl) == i,
                       fixed = TRUE)) == 1L)
 # (PR #1105 review L-6) A "Disallowed" store that cannot be opened gives a
 # warning after the roots load: the fail-open is visible.
-nf <- first(tls_body, "if (no_filter)")
+nf <- first(tls_body, "if (no_filter && !sw_warned_no_filter)")
 stopifnot(!is.na(nf), nf > first(tls_body, "sw_load_windows_roots(io->ctx, &no_filter)"),
-          grepl("Rf_warning(", tls_body[nf + 1L], fixed = TRUE))
+          any(grepl("Rf_warning(\"smartwire: ", tls_body[nf + 1L:5L], fixed = TRUE)))
 # (PR #1105 review L-8) A failed wait (select() or poll() error) is -1, never
 # "ready": sw_poll() returns 1 only when the socket is ready, once for each
 # platform. Each caller handles -1 within a few lines with an error, so no

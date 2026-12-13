@@ -187,7 +187,7 @@ static int sw_load_windows_roots(SSL_CTX *ctx, int *no_filter)
     HCERTSTORE bad = CertOpenSystemStoreW(0, L"Disallowed");
     if (!bad) {
         DWORD le = GetLastError();
-        *no_filter = le ? (int)le : -1;
+        *no_filter = le ? (int)le : -1;   /* -1: Windows gave no error number */
     }
     X509_STORE *xs = SSL_CTX_get_cert_store(ctx);
     PCCERT_CONTEXT c = NULL;
@@ -635,10 +635,16 @@ SEXP sw_r_io_tls(SEXP ptr, SEXP host_, SEXP port_, SEXP verify_, SEXP root_, SEX
 #ifdef _WIN32
     /* Fail-open must be visible: the roots loaded, but a root that Windows
      * marks as untrusted was not filtered out. */
-    if (no_filter)
-        Rf_warning("the Windows \"Disallowed\" certificate store could not be opened "
-                   "(Windows error %d): the trusted roots were loaded without that filter",
-                   no_filter);
+    /* Said once for each R process: the store stays closed for this user. */
+    static int sw_warned_no_filter = 0;
+    if (no_filter && !sw_warned_no_filter) {
+        sw_warned_no_filter = 1;
+        char code[48];
+        if (no_filter > 0) snprintf(code, sizeof code, "Windows error %d", no_filter);
+        else snprintf(code, sizeof code, "no Windows error number");
+        Rf_warning("smartwire: the Windows \"Disallowed\" certificate store could not be "
+                   "opened (%s): the trusted roots were loaded without that filter", code);
+    }
 #endif
     io->ssl = SSL_new(io->ctx);
     if (!io->ssl) Rf_error("SSL_new failed");
