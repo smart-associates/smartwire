@@ -498,6 +498,12 @@ check(haskey(f9.tables, ("ADMIN", "ICX_STRAßE")) && first.(f9.tables[("ADMIN", 
       "7: blanks around a plain name go (NAME TRIM); ß stays in the upper-case table name")
 r = SW.load_rows(c9, "\"a.b\"", [(1,)]; columns=["\"x.y\""])
 check(haskey(f9.tables, ("ADMIN", "a.b")), "7: a quoted name with '.' is one name")
+r = SW.load_rows(c9, "icx_q", [(1,)]; columns=["\" a \""])
+check(first.(f9.tables[("ADMIN", "ICX_Q")].cols) == [" a "], "7: a quoted name keeps the blanks inside its quotes")
+hdr = joinpath(mktempdir(), "h.csv"); write(hdr, "id, name\n1,x\n")
+r = SW.load_csv(c9, "icx_hdr", hdr)
+check(first.(f9.tables[("ADMIN", "ICX_HDR")].cols) == ["ID", "NAME"], "7: the CSV header 'id, name' gives ID and NAME (NAME TRIM)")
+rm(dirname(hdr); recursive=true)
 n0 = length(f9.seen)
 for (what, thunk) in [("plain dotted table", () -> SW.load_rows(c9, "sales.orders", [(1,)]; columns=["id"])),
                       ("dotted schema", () -> SW.load_rows(c9, "t", [(1,)]; columns=["id"], schema="a.b")),
