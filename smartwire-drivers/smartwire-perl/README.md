@@ -109,6 +109,15 @@ handler and to `disconnect`.
   or with the notice `COMMIT ignored` during the drain gives `40000`.
 - `$sth->cancel` acts only on the statement of that handle. While another
   handle of the connection streams a result, it does nothing and returns 0.
+- Limit of Perl: a `die` from an alarm handler while the driver sends the
+  file of a load (`load_rows`, `load_csv`, an external table) cannot end the
+  upload cleanly. The `die` can stop a write in the middle of a data frame,
+  and the driver cannot know which bytes went out, so an error frame could
+  corrupt the stream. The driver cannot drain to `Z` there: it sends the
+  cancel, closes the connection, and writes a WARNING ("interrupted where
+  the stream position is not known"). The server rolls back the load. Open a
+  new connection after such a timeout. A timeout during the answer of the
+  load (after the upload) drains to `Z` and keeps the connection.
 - Limit of Perl: the driver has no thread and no timer of its own, because
   the alarm belongs to the caller. So the driver checks the 30 s bound each
   time it runs: at each message that it reads, at each fetch, at `finish`,

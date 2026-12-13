@@ -226,7 +226,10 @@ sub _check_document {
     # (d) value_refusals.ignore_case is true or false;
     # (e) escape_rules.escape is one character (checked above).
     for my $r (grep { $_->{is_active} } @{ $doc->{type_rules} }) {
-        for my $lim (@{ ref $r->{limits} eq 'ARRAY' ? $r->{limits} : defined $r->{limits} ? [$r->{limits}] : [] }) {
+        # A limits value that is a JSON object (not a list) was read as a list
+        # of one limit. The Python reference refuses it: limits is a list.
+        _rules('type_rules: limits must be a list') if defined $r->{limits} && ref $r->{limits} ne 'ARRAY';
+        for my $lim (@{ ref $r->{limits} eq 'ARRAY' ? $r->{limits} : [] }) {
             _rules('type_rules: a limit must have a known stat (' . join(', ', sort keys %STATS)
                    . ') and only the keys stat, min and max')
                 unless ref $lim eq 'HASH' && defined $lim->{stat} && $STATS{ $lim->{stat} }

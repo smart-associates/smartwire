@@ -44,6 +44,8 @@ for my $name (sort keys %case) {
     my $f = FakeNPS::start($h, client => $SEED);
     my $c = $f->{client};
     my @warn;
+    my @dbg;
+    local $Smart::Wire::Load::LOG = sub { push @dbg, "$_[0] $_[1]" };
     local $SIG{__WARN__} = sub { push @warn, $_[0] };
     local $SIG{ALRM} = sub { die "test timeout: the drain hung\n" };
     alarm 30;
@@ -56,6 +58,7 @@ for my $name (sort keys %case) {
     check(!$ok && "$e" =~ /disk full/, "$name: the load fails with the server text ($e)");
     check($open, "$name: the socket stays open");
     check(defined $after && $after == 42, "$name: the next query works");
+    check($name !~ /\be\b/ || (grep { /^debug the drain dropped a server log file of \d+ bytes/ } @dbg) == 1, "$name: a DEBUG line says that the drain dropped the log (@dbg)");
     check(!grep({ /did not end|closing the connection/ } @warn), "$name: no WARNING of a close (@warn)");
 }
 print $failed ? "$failed checks FAILED\n" : "all checks passed\n";

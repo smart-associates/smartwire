@@ -512,6 +512,7 @@ for my $case (['ignored MAXERRORS', { inserted => 1 }, [[1], [2]]],
     my $idx = sub { my ($list, $want) = @_; my $i = 0; for (@$list) { return $i if $want->($_); $i++ } die 'no row' };
     for my $case (
         [type_rules => sub { $_[0]{limits} = [{ stat => 'min_valu', max => 1 }] }, sub { @{ $_[0]{limits} } }, qr/a limit must have a known stat/, 'limit stat min_valu'],
+        [type_rules => sub { $_[0]{limits} = { stat => 'precision', max => 38 } }, sub { ref $_[0]{limits} eq 'ARRAY' && @{ $_[0]{limits} } }, qr/limits must be a list/, 'limits given as a JSON object'],
         [type_rules => sub { $_[0]{limits} = [{ stat => 'precision', max => 38, step => 1 }] }, sub { @{ $_[0]{limits} } }, qr/only the keys stat, min and max/, 'limit key step'],
         [type_rules => sub { $_[0]{template} = 'NUMERIC({precison},0)' }, sub { ($_[0]{template} // '') =~ /\{/ }, qr/template placeholder \{precison\}/, 'template {precison}'],
         [using_options => sub { $_[0]{value} = '{log_dir}' }, sub { ($_[0]{value} // '') =~ /\{logdir\}/ }, qr/placeholder \{log_dir\} is not known/, 'option {log_dir}'],

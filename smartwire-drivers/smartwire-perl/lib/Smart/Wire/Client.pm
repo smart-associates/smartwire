@@ -2461,13 +2461,21 @@ sub _drain_log_frame {
     $self->_drain_cname($deadline) or return 0;
     $self->_fill_until(4, $deadline) or return 0;
     $self->_take(4);
+    my $dropped = 0;
     while (1) {
         $self->_fill_until(4, $deadline) or return 0;
         my $n = unpack('l>', $self->_take(4));
-        return 1 if $n == 0;
+        if ($n == 0) {
+            # The drain gives up the statement, so the server log goes to
+            # nowhere. A DEBUG line says so: a log that vanishes must leave a trace.
+            my $log = $Smart::Wire::Load::LOG;
+            $log->('debug', "the drain dropped a server log file of $dropped bytes") if ref $log eq 'CODE';
+            return 1;
+        }
         return 0 if $n < 0 || $n > MAX_MESSAGE;
         $self->_fill_until($n, $deadline) or return 0;
         $self->_take($n);
+        $dropped += $n;
     }
 }
 
