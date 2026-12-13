@@ -840,8 +840,50 @@ final class BulkLoad {
         return k.isEmpty() ? "no reason class" : k;
     }
 
+    /**
+     * SPARSE CSV LINE MAP (review of #1117, S2): the file line of each CSV
+     * record. A long[] per record took 8 bytes a row (1.6 GB at 200M rows)
+     * and an int index overflowed at 2^31 rows. This map keeps an entry only
+     * where a record does not start on the line of the last entry plus the
+     * record distance: after a skipped empty line or a quoted line break.
+     */
+    static final class LineMap {
+        private long[] recs = new long[8], lines = new long[8];
+        private int n;
+        private long count;
+
+        void clear() { n = 0; count = 0; }
+
+        /** Record count+1 starts on line. */
+        void add(long line) {
+            count++;
+            if (n > 0 && lines[n - 1] + (count - recs[n - 1]) == line) return;
+            if (n == recs.length) {
+                recs = java.util.Arrays.copyOf(recs, n * 2);
+                lines = java.util.Arrays.copyOf(lines, n * 2);
+            }
+            recs[n] = count;
+            lines[n] = line;
+            n++;
+        }
+
+        /** The line of the 1-based record, or 0 when it is unknown. */
+        long lineOf(long record) {
+            if (record < 1 || record > count || n == 0) return 0;
+            int lo = 0, hi = n - 1;
+            while (lo < hi) {
+                int mid = (lo + hi + 1) >>> 1;
+                if (recs[mid] <= record) lo = mid; else hi = mid - 1;
+            }
+            return lines[lo] + (record - recs[lo]);
+        }
+
+        /** The number of kept entries (tests). */
+        int entries() { return n; }
+    }
+
     /** The bad rows that the server logged in the .nzlog files of the work directory. */
-    static List<SmartWireLoad.BadRow> badRows(Path work, List<Col> cols, long[] lineOf) {
+    static List<SmartWireLoad.BadRow> badRows(Path work, List<Col> cols, LineMap lineOf) {
         List<SmartWireLoad.BadRow> bad = new ArrayList<>();
         List<Path> logs = new ArrayList<>();
         try (java.util.stream.Stream<Path> s = Files.list(work)) {
@@ -865,7 +907,7 @@ final class BulkLoad {
                 try { row = Long.parseLong(m.group(1)); colNo = Integer.parseInt(m.group(2)); }
                 catch (NumberFormatException e) { continue; }
                 String col = colNo > 0 && colNo <= cols.size() ? cols.get(colNo - 1).name : Integer.toString(colNo);
-                long line2 = lineOf != null && row > 0 && row <= lineOf.length ? lineOf[(int) row - 1] : 0;
+                long line2 = lineOf == null ? 0 : lineOf.lineOf(row);
                 bad.add(new SmartWireLoad.BadRow(row, line2, col, m.group(3).trim(), m.group(4).trim()));
             }
         }
@@ -909,7 +951,7 @@ final class BulkLoad {
      */
     static SmartWireLoad.Result load(SmartWireConnection conn, String label, String table, SmartWireLoad.Options o,
                                      List<String[]> given, List<String> names, Pass1 pass1, Pass2 pass2,
-                                     String conflictKind, long[][] lineOf) throws SQLException {
+                                     String conflictKind, LineMap lineOf) throws SQLException {
         Map<String, Object> doc = document();
         int[] version = conn.loadVersion();
         // Owner rule (review of #1110): names follow the SQL identifier rules.
@@ -984,8 +1026,7 @@ final class BulkLoad {
             }
             java.util.function.Consumer<Path> hook = afterFileForTests;
             if (hook != null) hook.accept(work);
-            return execute(conn, doc, version, label, qualified, cols, createSql, data, work, sent, o.maxErrors,
-                lineOf == null ? null : lineOf[0], o);
+            return execute(conn, doc, version, label, qualified, cols, createSql, data, work, sent, o.maxErrors, lineOf, o);
         } finally {
             removeTree(work, label);
         }
@@ -1023,7 +1064,7 @@ final class BulkLoad {
 
     private static SmartWireLoad.Result execute(SmartWireConnection conn, Map<String, Object> doc, int[] version, String label,
                                                 String qualified, List<Col> cols, String createSql, Path data, Path work,
-                                                long sent, int maxErrors, long[] lineOf, SmartWireLoad.Options o) throws SQLException {
+                                                long sent, int maxErrors, LineMap lineOf, SmartWireLoad.Options o) throws SQLException {
         StringBuilder target = new StringBuilder(), ext = new StringBuilder(), options = new StringBuilder();
         for (Col c : cols) {
             target.append(target.length() == 0 ? "" : ", ").append(ident(c.name));
@@ -1248,7 +1289,7 @@ final class BulkLoad {
                 }
             }
         }
-        long[][] lineOf = {new long[16]};
+        LineMap lineOf = new LineMap();
         TextRules[] textRules = {null};
         int[] version = conn.loadVersion();
 
@@ -1286,6 +1327,7 @@ final class BulkLoad {
         };
         Pass2 pass2 = (cols, w, out) -> {
             long n = 0;
+            lineOf.clear();
             try (CsvReader rd = csv.open()) {
                 for (Record rec = rd.next(); rec != null; rec = rd.next()) {
                     List<String> f = csv.checked(rec, cols);
@@ -1297,12 +1339,10 @@ final class BulkLoad {
                         out.write(b);
                     }
                     out.write(w.end);
-                    if (n == lineOf[0].length) lineOf[0] = java.util.Arrays.copyOf(lineOf[0], lineOf[0].length * 2);
-                    lineOf[0][(int) n] = rec.line;
+                    lineOf.add(rec.line);
                     n++;
                 }
             }
-            lineOf[0] = java.util.Arrays.copyOf(lineOf[0], (int) n);
             return n;
         };
         return load(conn, label, table, o, given, names, pass1, pass2, String.valueOf(rules.get("conflict_kind")), lineOf);
