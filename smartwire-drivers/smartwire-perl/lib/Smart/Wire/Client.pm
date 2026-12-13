@@ -1983,12 +1983,20 @@ sub notices { return [ @{ $_[0]{notices} // [] } ] }
 # connection stays usable for the next statement.
 sub _drain_to_ready {
     my $self = shift;
-    while (1) {
-        my $r = $self->_next_type;
-        $self->_read(4);
-        $self->_body;    # #237: 'I' has a length and a body too
-        if ($r eq 'Z') { $self->{busy} = 0; delete @$self{qw(load_guard hold)}; return }
+    # DRAIN AFTER 'E' (review of PR #1120): the answer of a failed load can
+    # hold a parser abort 'x', a log file 'e' and a file request 'l' after
+    # the 'E'. They are not framed as type, marker, int32 length and body.
+    # The old loop read them so, took a wrong length and hung or lost the
+    # position. _drain_until reads every frame type of the load to 'Z'.
+    my $ok = eval { $self->_drain_until(Time::HiRes::time() + ($self->{drain_timeout} // 60)) };
+    if (!$ok) {
+        # Not a complete answer: the position is not known, so the socket
+        # cannot go on. The caller still raises the server error.
+        warn "smartwire: WARNING - the answer after a server error did not end; closing the connection\n";
+        $self->_close_quietly;
+        return;
     }
+    delete $self->{load_guard};
 }
 
 # ---- cancel and drain (#188) --------------------------------------------------
