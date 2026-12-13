@@ -98,6 +98,13 @@ A new row in `ddl.objects` with `object: external_table`. Sources: the
   `dataobject_quote` in `['NO']` (NPS stores a DATAOBJECT path with a single
   quote one character short).
 - A table comment, if any, renders as for a table.
+- The `view` rule has a guard too: the `view` query returns `objtype`, and
+  the guard `objtype` in `['VIEW']` refuses any other row. Reason: "a
+  materialized view, system view or management view is not rendered as CREATE
+  VIEW". An ADMIN user sees these rows in `_v_view` (live proof on NPS 11:
+  `MATERIALIZED VIEW`, `SYSTEM VIEW` and `MANAGEMENT VIEW`). A missing
+  `objtype` is refused as well. The DDL export is safe already, because
+  `plain_views` lists only `VIEW`.
 - The live proof renders the DDL of two test external tables with many
   options, drops them, runs the DDL, and compares the `_v_external` rows and
   the columns before and after. The test objects are named `ICX_*`.
@@ -229,6 +236,22 @@ drops a row in silence.
    never commits. If the helper created the table and the load fails, the
    table must not stay.
 6. Log the row count sent and the count inserted.
+
+Owner name rule for the load helper (the table, the schema and each column):
+
+1. A plain name folds to the `identifier_case` of the server. This applies to
+   a table name, a schema name, a column name, a key of a column mapping and a
+   CSV header. The rows `identifier_folds` of `bulk-load.json` give the fold.
+2. A name in double quotes keeps its case. Inside the quotes, `""` is one
+   double quote.
+3. The SQL quotes the resolved name.
+4. Two names that resolve to the same name are an error. The helper never
+   drops one of them and never picks one of them.
+
+NPS block comments nest. This is proven live. Every statement scanner (the
+`;` check of a DDL fragment, the check of a view definition and the check of a
+procedure body) must count the nesting depth of `/* ... */`. A scanner that
+ends a comment at the first `*/` reads a second statement as text.
 
 ### 7.3 `smartwire-drivers/bulk-load.json`
 

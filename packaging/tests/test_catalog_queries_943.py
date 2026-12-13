@@ -340,10 +340,20 @@ def test_render_table_refuses(doc, relation, text):
 
 
 def test_render_view_keeps_one_terminator(doc):
-    row = {"schema": "ADMIN", "viewname": "V", "description": None,
+    row = {"schema": "ADMIN", "viewname": "V", "description": None, "objtype": "VIEW",
            "definition": "SELECT T.\"ID\" FROM ADMIN.T WHERE (T.AMT > '0'::NUMERIC);"}
     stmts = cq.render_ddl(doc, "view", V72, {"schema": "ADMIN", "view": "V"}, lambda k, p: [row])
     assert stmts == ['CREATE OR REPLACE VIEW "ADMIN"."V" AS\n' + row["definition"]]
+
+
+@pytest.mark.parametrize("objtype", ["MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW", None])
+def test_render_view_guard_refuses_a_view_that_is_not_plain(doc, objtype):
+    # _v_view also lists a materialized, system and management view for an ADMIN user. The renderer must
+    # refuse them, and give no CREATE VIEW (a NULL objtype is refused too: no guard passes on a missing value).
+    row = {"schema": "ADMIN", "viewname": "M", "description": None, "objtype": objtype,
+           "definition": "SELECT A FROM ADMIN.T;"}
+    with pytest.raises(cq.CatalogError, match="not rendered as CREATE VIEW"):
+        cq.render_ddl(doc, "view", V112, {"schema": "ADMIN", "view": "M"}, lambda k, p: [row])
 
 
 def test_render_procedure(doc):
@@ -565,9 +575,9 @@ def _export_catalog():
         ("table", "CHILD"): [tab("CHILD")], ("table", "PARENT"): [tab("PARENT")],
         ("columns", "CHILD"): col, ("columns", "PARENT"): col, ("columns", "E1"): EXT_COLS,
         ("external_table", "E1"): [dict(EXT_ROW, schema="MY_S")],
-        ("view", "VA"): [{"schema": "MY_S", "viewname": "VA", "description": None,
+        ("view", "VA"): [{"schema": "MY_S", "viewname": "VA", "description": None, "objtype": "VIEW",
                           "definition": "SELECT ID FROM MY_S.VB;"}],
-        ("view", "VB"): [{"schema": "MY_S", "viewname": "VB", "description": None,
+        ("view", "VB"): [{"schema": "MY_S", "viewname": "VB", "description": None, "objtype": "VIEW",
                           "definition": "SELECT ID FROM MY_S.PARENT;"}],
         ("procedure_definition", "P"): [{"schema": "MY_S", "procedure": "P", "arguments": "(INTEGER)",
                                          "returns": "INTEGER", "varargs": False, "executedasowner": False,

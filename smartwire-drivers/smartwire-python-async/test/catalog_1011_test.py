@@ -336,6 +336,15 @@ async def t_ddl_guards(conn, nps):
     # Two object rows: refuse, never the DDL of one of them.
     nps.answers[key] = (cols, [rows[0], rows[0]])
     await raises(catalog.CatalogError, catalog.ddl(conn, "table", "I1011_R", SCHEMA), "two object rows", "2 object rows")
+    # A materialized, system or management view is in _v_view for an ADMIN
+    # user: the view rule refuses it, never a CREATE VIEW.
+    key = sql_of("view", {"schema": SCHEMA, "view": "I1011_V"})
+    cols, rows = nps.answers[key]
+    for objtype in ("MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW"):
+        nps.answers[key] = (cols, [dict(rows[0], objtype=objtype)])
+        await raises(catalog.CatalogError, catalog.ddl(conn, "view", "I1011_V", SCHEMA),
+                     "the DDL of a " + objtype, "not rendered as CREATE VIEW")
+    nps.answers[key] = (cols, rows)
     # A sequence with an unknown type OID.
     key = sql_of("sequence_attributes", {"database": DB, "schema": SCHEMA, "sequence": "I1011_SEQ"})
     cols, rows = nps.answers[key]

@@ -503,6 +503,14 @@ def test_ddl_guards():
             call["rows"][0]["data_type"] = None
     expect(E, lambda: catalog.ddl(odd, "sequence", "I944_SEQ", S,
                                   database="TESTDB"), "DATATYPE")
+    # A materialized view, a system view and a management view are in _v_view
+    # for an ADMIN user (live 2026-12-13). The view rule must refuse them: no
+    # CREATE VIEW for an object that is not a plain view.
+    for objtype in ("MATERIALIZED VIEW", "SYSTEM VIEW", "MANAGEMENT VIEW"):
+        mat = ReplayConnection()
+        mat.rows("view", schema=S, view="I944_V")[0]["objtype"] = objtype
+        expect(E, lambda: catalog.ddl(mat, "view", "I944_V", S),
+               "not rendered as CREATE VIEW")
     expect(E, lambda: catalog.ddl(c, "index", "X", S), "no active row")
     expect(E, lambda: catalog.ddl(c, None, "X", S))
     expect(E, lambda: catalog.ddl(c, "procedure", "I944_P", S), "arguments")
@@ -798,7 +806,7 @@ def _view_export_calls():
         calls.append({"key": "view",
                       "params": {"database": "DB1", "schema": "MY_S", "view": n},
                       "rows": [_row_of("view", database="DB1", schema="MY_S",
-                                       viewname=n,
+                                       viewname=n, objtype="VIEW",
                                        definition="SELECT ID FROM %s;" % src)]})
     return calls
 
