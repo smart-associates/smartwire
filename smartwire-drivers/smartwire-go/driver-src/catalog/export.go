@@ -71,8 +71,10 @@ func lessValue(a, b interface{}) bool {
 // external tables, the views, the procedures and the synonyms): the code
 // has no list of kinds.
 //
-// database "" is the database of the connection. schema is the name as
-// NPS stores it and is required. objects limits the kinds, for example
+// database "" is the database of the connection. schema is required.
+// database and schema follow the name rule of the package (FoldName): a
+// plain name folds to the identifier_case of the server, and a name in
+// double quotes keeps its case. objects limits the kinds, for example
 // []string{"table", "view"}; nil means all. A kind that the file has no
 // active row for is an error.
 //

@@ -58,6 +58,11 @@ type loadFakeNPS struct {
 	extraCount      int    // added to the count of the INSERT tag
 	tagOverride     string // the tag of the INSERT instead of INSERT 0 n
 	logDirOverride  string
+	failAfterLog    string // fail the INSERT with this text after the log
+	// shadow adds the columns of a second relation (a TEMP TABLE) to the
+	// columns answer of a table, as NPS does for a temporary table that
+	// has the name of a permanent table of another session.
+	shadow map[fakeKey][]fakeDef
 }
 
 type fakeExt struct {
@@ -263,6 +268,9 @@ func (f *loadFakeNPS) run(stmt string) bool {
 		for i, d := range f.tables[k] {
 			rows = append(rows, []any{"DB1", k[0], k[1], f.kinds[k], i + 1, d.name, d.typ, "f", nil, nil, 0, 0})
 		}
+		for i, d := range f.shadow[k] {
+			rows = append(rows, []any{"DB1", k[0], k[1], "TEMP TABLE", i + 1, d.name, d.typ, "f", nil, nil, 0, 0})
+		}
 		f.rows([]string{"DATABASE", "SCHEMA", "RELATION", "RELATION_TYPE", "ATTNUM", "ATTNAME", "FORMAT_TYPE", "ATTNOTNULL", "COLDEFAULT", "DESCRIPTION", "ATTTYPID", "ATTCOLLENG"}, rows...)
 		return true
 	}
@@ -395,6 +403,12 @@ func (f *loadFakeNPS) extDone(data []byte) {
 			good = append(good, row)
 		}
 	}
+	abort := len(bad) > 0 && f.honourMaxErrors && ext.maxErr > 0 && len(bad) >= ext.maxErr
+	if abort {
+		// The live order when the bad rows reach MAXERRORS: 'x' (parser
+		// abort), then 'e', 'E' and 'Z' (found live by the rust B2 run).
+		f.out.Write([]byte{'x', 0, 0, 0, 1, 0, 0, 0, 0})
+	}
 	if len(bad) > 0 {
 		log := "Found bad records\n\nbad #: input row #(byte offset)\n----\n"
 		for n, b := range bad {
@@ -416,8 +430,10 @@ func (f *loadFakeNPS) extDone(data []byte) {
 		e.Write(be32(0))
 		f.out.Write(e.Bytes())
 	}
-	if len(bad) > 0 && f.honourMaxErrors && ext.maxErr > 0 && len(bad) >= ext.maxErr {
+	if abort {
 		f.fail("External Table : count of bad input rows reached maxerrors limit")
+	} else if f.failAfterLog != "" {
+		f.fail(f.failAfterLog)
 	} else {
 		// Each value goes to its target column; a column that the INSERT
 		// does not name is NULL.

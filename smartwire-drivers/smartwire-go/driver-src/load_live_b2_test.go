@@ -367,6 +367,66 @@ func TestLiveBulkLoadB2(t *testing.T) {
 			res, err = LoadRows(ctx, c, `"icx_go_b2_case"`, [][]any{{2}}, &LoadOptions{Columns: []LoadColumn{{Name: `"id"`}}})
 			check("name rule: a quoted name keeps its case", err == nil && res.Created && exists("icx_go_b2_case"), err)
 
+			// 10. Review of PR #1113: the driver's own DATE, TIME and
+			// TIMESTAMP values (SELECT, then LoadRows) copy back exactly.
+			if _, err := c.ExecContext(ctx, "CREATE TABLE ICX_GO_B2_TSRC (ID INTEGER, D DATE, TM TIME, TS TIMESTAMP) DISTRIBUTE ON RANDOM"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.ExecContext(ctx, "CREATE TABLE ICX_GO_B2_TCOPY (ID INTEGER, D DATE, TM TIME, TS TIMESTAMP) DISTRIBUTE ON RANDOM"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.ExecContext(ctx, "INSERT INTO ICX_GO_B2_TSRC VALUES (1, '2024-01-02', '03:04:05.5', '2024-01-02 03:04:05.000006'), "+
+				"(2, '0001-01-01', '00:00:00', '9999-12-31 23:59:59.999999'), (3, NULL, NULL, NULL)"); err != nil {
+				// NPS 7.2 has no multi-row VALUES: one row at a time.
+				for _, v := range []string{"(1, '2024-01-02', '03:04:05.5', '2024-01-02 03:04:05.000006')",
+					"(2, '0001-01-01', '00:00:00', '9999-12-31 23:59:59.999999')", "(3, NULL, NULL, NULL)"} {
+					if _, err := c.ExecContext(ctx, "INSERT INTO ICX_GO_B2_TSRC VALUES "+v); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var copyRows [][]any
+			for _, q := range []string{"SELECT ID, D, TM, TS FROM ICX_GO_B2_TSRC ORDER BY ID"} {
+				rs, err := c.QueryContext(ctx, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for rs.Next() {
+					vals := make([]any, 4)
+					ptrs := []any{&vals[0], &vals[1], &vals[2], &vals[3]}
+					if err := rs.Scan(ptrs...); err != nil {
+						t.Fatal(err)
+					}
+					copyRows = append(copyRows, vals)
+				}
+				if err := rs.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, err = LoadRows(ctx, c, "ICX_GO_B2_TCOPY", copyRows, nil)
+			var diff int
+			if err == nil {
+				err = c.QueryRowContext(ctx, "SELECT COUNT(*) FROM ((SELECT * FROM ICX_GO_B2_TSRC EXCEPT SELECT * FROM ICX_GO_B2_TCOPY) "+
+					"UNION ALL (SELECT * FROM ICX_GO_B2_TCOPY EXCEPT SELECT * FROM ICX_GO_B2_TSRC)) X").Scan(&diff)
+			}
+			back = liveB2Rows(t, ctx, c, "SELECT ID, D::VARCHAR(30), TM::VARCHAR(30), TS::VARCHAR(30) FROM ICX_GO_B2_TCOPY ORDER BY ID")
+			check("SELECT then LoadRows: DATE, TIME and TIMESTAMP copy back exactly", err == nil && res.Inserted == 3 && diff == 0,
+				fmt.Sprintf("%v diff %d %q", err, diff, back))
+			t.Logf("copied: %q", back)
+			res, err = LoadRows(ctx, c, "ICX_GO_B2_TNEW", [][]any{copyRows[0][1:], copyRows[1][1:]},
+				&LoadOptions{Columns: []LoadColumn{{Name: "D"}, {Name: "TM"}, {Name: "TS"}}})
+			got = types("ICX_GO_B2_TNEW")
+			check("new table from the driver's values: TIMESTAMP, TIME, TIMESTAMP", err == nil && res.Inserted == 2 &&
+				reflect.DeepEqual(got, []string{"TIMESTAMP", "TIME", "TIMESTAMP"}), fmt.Sprint(err, got))
+			_, err = LoadRows(ctx, c, "ICX_GO_B2_TCOPY", [][]any{{9, time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC), nil, nil}}, nil)
+			check("a time of day into DATE is refused on the client", errors.Is(err, ErrLoadValue), err)
+
+			// 11. The rules of the rust review: a plain dotted name is
+			// refused before any statement.
+			_, err = LoadRows(ctx, c, strings.ToLower(schema)+".icx_go_b2_dot", [][]any{{1}}, &LoadOptions{Columns: []LoadColumn{{Name: "A"}}})
+			check("a plain dotted name is refused, no table", errors.Is(err, ErrLoadArgument) && !exists("ICX_GO_B2_DOT") &&
+				!exists(strings.ToUpper(schema)+".ICX_GO_B2_DOT"), err)
+
 			// 9. JSON, JSONB and JSONPATH take UTF-8 (NPS 11 only).
 			if nps11 {
 				for _, tv := range [][2]string{{"JSON", `{"a":"é€你😀|\\"}`}, {"JSONB", `{"a": "é€你😀"}`}, {"JSONPATH", `$."é€你😀"`}} {

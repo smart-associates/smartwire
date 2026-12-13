@@ -1595,6 +1595,11 @@ func (cn *conn) xferTable() error {
 		cn.failLoad(cn.extRefused)
 		return nil
 	}
+	if cn.loadFile != "" {
+		// Open the canonical path that the check compared, never the
+		// server's spelling of it: the check and the open use one path.
+		asked = cn.loadFile
+	}
 	loadFrom := cn.checkedExtTabPath(asked)
 	if loadFrom == "" {
 		// The version exchange has happened and the server waits for data
@@ -1669,21 +1674,30 @@ func sameRealPath(name, want string) bool {
 	if err != nil {
 		return false
 	}
+	// The load keeps its paths without the Windows verbatim prefix
+	// (plainPath); compare both sides in that one form.
+	real, want = plainPath(real), plainPath(want)
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(filepath.Clean(real), filepath.Clean(want))
 	}
 	return filepath.Clean(real) == filepath.Clean(want)
 }
 
-// inLoadDir reports whether path is a file directly inside the work
-// directory of the running load (cn.loadDir), after its directory part is
-// resolved.
-func (cn *conn) inLoadDir(path string) bool {
+// loadDirTarget returns the path to open for a file that the server names
+// during a load: the same base name inside the canonical work directory
+// (cn.loadDir). It returns "" when the file is not directly inside that
+// directory after its directory part is resolved. The caller opens the
+// returned path, so the check and the open use one path: the server's
+// spelling (a link in a parent directory) is never opened.
+func (cn *conn) loadDirTarget(path string) string {
 	base := filepath.Base(path)
 	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) {
-		return false
+		return ""
 	}
-	return sameRealPath(filepath.Dir(path), cn.loadDir)
+	if !sameRealPath(filepath.Dir(path), cn.loadDir) {
+		return ""
+	}
+	return filepath.Join(cn.loadDir, base)
 }
 
 /**************************************************************************
@@ -1728,7 +1742,11 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	case 3:
 		logSuffix = ".nzstats"
 	}
-	if logSuffix != "" && cn.loadDir != "" && !cn.inLoadDir(fullpath+logSuffix) {
+	loadLog := ""
+	if logSuffix != "" && cn.loadDir != "" {
+		loadLog = cn.loadDirTarget(fullpath + logSuffix)
+	}
+	if logSuffix != "" && cn.loadDir != "" && loadLog == "" {
 		// During a load from the helper's own file, the server writes its
 		// log files only into the private work directory of that file (the
 		// LOGDIR of the statement). Another path is refused: the stream is
@@ -1739,8 +1757,8 @@ func (cn *conn) getFileFromBE(logDir string, filename string, logType int) bool 
 	} else if logSuffix != "" && cn.loadDir != "" {
 		// A log file of the load, inside its work directory. The #333 move
 		// into localdatadir does not apply: the work directory is already
-		// inside it.
-		fullpath += logSuffix
+		// inside it. Open the path that the check returned.
+		fullpath = loadLog
 		var used string
 		if fh, used, err = cn.openLogUnique(fullpath); err != nil {
 			msg := fmt.Sprintf("the server's log file %q was not written: %v", fullpath, err)

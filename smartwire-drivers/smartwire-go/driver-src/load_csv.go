@@ -230,6 +230,10 @@ func LoadCSV(ctx context.Context, c *sql.Conn, table, path string, opts *CSVOpti
 					if f.null || f.s == "" {
 						return loadErr(ErrLoadArgument, "%s: the header on line %d has an empty name", label, -line)
 					}
+					// The name checks run before any statement.
+					if err := checkLoadName("a column name", f.s); err != nil {
+						return err
+					}
 					job.names = append(job.names, f.s)
 				}
 			}

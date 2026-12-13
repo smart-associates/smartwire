@@ -382,20 +382,37 @@ sends nothing.
 - A missing table is created (`Create: "never"` refuses it). The types of
   a new table come from the values, or from `LoadColumn.Type`.
 - Names follow the SQL identifier rules: `"orders"` loads `ORDERS`, and a
-  name in double quotes keeps its case.
+  name in double quotes keeps its case. The load refuses a plain name with
+  a dot, for example `sales.orders`, before it sends a statement. Give the
+  schema in `Schema`, or put the name in double quotes when the dot is part
+  of it.
 - `MaxErrors` is the number of bad rows that the load may leave out. With
   0, one bad row fails the load. The error is a `*smartwire.BadRowsError`
-  that lists each bad row with its row, CSV line, column and reason.
+  that lists each bad row with its row, CSV line, column and reason. The
+  load gives this error only when the server logged more bad rows than
+  `MaxErrors`. When the INSERT fails for another reason, for example a
+  cancel, the error is the server error with its own SQLSTATE.
 - `LoadResult.Inserted` comes from the command tag of the server, never
   from the rows sent. `Rejected` is `Sent - Inserted`.
 - Without an open transaction, the load runs in its own transaction and
   rolls back on any failure: a table that it created does not stay. In an
   open transaction (`conn.BeginTx` or `BEGIN`), the load never commits.
-  You commit or roll back.
+  You commit or roll back. After an error, rows of the load can stay in
+  your transaction: roll it back.
 - Go has no standard type for an exact decimal, a date or a time of day.
   Use `smartwire.Decimal("12.345")`, `smartwire.Date{Year: 2024, Month: 1,
-  Day: 2}` and `smartwire.TimeOfDay{Hour: 3, Minute: 4, Second: 5}`. A
-  `time.Time` must be in UTC.
+  Day: 2}` and `smartwire.TimeOfDay{Hour: 3, Minute: 4, Second: 5}`.
+- A `time.Time` must have the UTC offset 0 at its instant, for example
+  `time.UTC` or the zone of the values that this driver returns. The load
+  refuses another offset. A `time.Time` loads as a timestamp, with three
+  exceptions, so that the rows of a `SELECT` load back as they are:
+  - A `time.Time` on 0000-01-01 is the form in which the driver returns a
+    `TIME` value. It loads as a time of day, and a new column gets `TIME`.
+  - In an existing `DATE` column, a `time.Time` at midnight loads as its
+    date. The load refuses a `time.Time` with a time of day, because the
+    time would be lost.
+  - In an existing `TIME` column, only a `time.Time` on 0000-01-01 loads.
+    NPS refuses a full timestamp in a `TIME` column as a bad row.
 
 Rows:
 

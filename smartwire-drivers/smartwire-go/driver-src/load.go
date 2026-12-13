@@ -247,6 +247,19 @@ func loadValueKind(v any) (string, any, error) {
 		}
 		return kindDecimal, text, nil
 	case time.Time:
+		// The driver gives a TIME value as a time.Time on 0000-01-01 (GH
+		// #428). That date is outside the TIMESTAMP range 1 to 9999, so the
+		// shape is never a timestamp: it loads as a time of day, and a
+		// SELECT of a TIME column copies back with LoadRows. Only a zone
+		// with offset 0 counts: a TIMETZ value keeps its zone and is refused
+		// below. A DATE of 1 January 1 BC has the same shape; NPS refuses
+		// its time text in a DATE or TIMESTAMP column (a bad row).
+		if _, off := x.Zone(); off == 0 && x.Year() == 0 && x.Month() == time.January && x.Day() == 1 {
+			if x.Nanosecond()%1000 != 0 {
+				return "", nil, errors.New("a time with nanoseconds: NPS keeps microseconds")
+			}
+			return kindTime, TimeOfDay{x.Hour(), x.Minute(), x.Second(), x.Nanosecond() / 1000}, nil
+		}
 		return kindTimestamp, x, nil
 	case Date:
 		return kindDate, x, nil
@@ -269,13 +282,14 @@ func loadValueKind(v any) (string, any, error) {
 		}
 		return loadValueKind(dv)
 	}
-	return "", nil, fmt.Errorf("a %T value cannot load; give an integer, a float, Decimal, bool, time.Time (UTC), Date, TimeOfDay, string, []byte or a driver.Valuer", v)
+	return "", nil, fmt.Errorf("a %T value cannot load; give an integer, a float, Decimal, bool, time.Time (UTC offset 0), Date, TimeOfDay, string, []byte or a driver.Valuer", v)
 }
 
 // loadText returns the text form of a value of a kind (bulk-load.json
 // value_kinds), or []byte for the kind bytes. The error says why the
 // value cannot load.
-func loadText(kind string, v any, floatForm string) (any, error) {
+func loadText(kind string, v any, col *loadCol) (any, error) {
+	floatForm := col.floatForm
 	switch kind {
 	case kindBoolean:
 		if v.(bool) {
@@ -305,14 +319,29 @@ func loadText(kind string, v any, floatForm string) (any, error) {
 		return strconv.FormatFloat(f, 'g', -1, 64), nil
 	case kindTimestamp:
 		t := v.(time.Time)
-		if t.Location() != time.UTC {
-			return nil, fmt.Errorf("a time.Time in the location %q: NPS TIMESTAMP has no time zone; give the time in time.UTC", t.Location())
+		// The offset at that instant decides, not the *time.Location: the
+		// driver gives DATE and TIMESTAMP values in time.FixedZone("", 0)
+		// (dbosTime428, ParseTimestamp), and they must copy back. A time
+		// with another offset is refused: NPS TIMESTAMP has no time zone,
+		// and the load must not shift the value in silence.
+		if _, off := t.Zone(); off != 0 {
+			return nil, fmt.Errorf("a time.Time with the UTC offset %ds (location %q): NPS TIMESTAMP has no time zone; give the time in UTC", off, t.Location())
 		}
 		if t.Nanosecond()%1000 != 0 {
 			return nil, errors.New("a timestamp with nanoseconds: NPS keeps microseconds")
 		}
 		if t.Year() < 1 || t.Year() > 9999 {
 			return nil, fmt.Errorf("the year %d is outside 1 to 9999", t.Year())
+		}
+		if strings.EqualFold(col.sqlType, "DATE") {
+			// NPS refuses timestamp text in a DATE column (a bad row, live
+			// on 11.2). The driver gives a DATE as a time.Time at midnight:
+			// that loads as the date. A time of day would be lost, so it is
+			// refused on the client.
+			if t.Hour() != 0 || t.Minute() != 0 || t.Second() != 0 || t.Nanosecond() != 0 {
+				return nil, fmt.Errorf("a time.Time with a time of day (%s) cannot load into a DATE column; give Date or a time at midnight", t.Format("15:04:05.999999"))
+			}
+			return t.Format("2006-01-02"), nil
 		}
 		s := t.Format("2006-01-02 15:04:05")
 		if us := t.Nanosecond() / 1000; us != 0 {
@@ -452,18 +481,38 @@ func (c *loadCol) bindRules(d *loadDoc, v catalog.Version) error {
 
 // ---------------------------------------------------------------- names
 
-// checkLoadName refuses an empty name and a name with a NUL character.
-func checkLoadName(what, name string) error {
+// checkStoredName refuses an empty name and a name with a NUL character.
+// It also checks a name as NPS stores it (after the fold), which may hold
+// a dot.
+func checkStoredName(what, name string) error {
 	if name == "" || strings.IndexByte(name, 0) >= 0 {
 		return loadErr(ErrLoadArgument, "%s must be a non-empty name with no NUL character (got %q)", what, name)
 	}
 	return nil
 }
 
+// checkLoadName checks a name as the caller gave it: checkStoredName, and
+// a plain name must not hold a dot.
+func checkLoadName(what, name string) error {
+	if err := checkStoredName(what, name); err != nil {
+		return err
+	}
+	// A plain name with a dot (sales.orders) is not one identifier. The
+	// load quotes each name it sends, so it would load a table named
+	// "SALES.ORDERS", not ORDERS in the schema SALES. Refuse it before
+	// any statement: give the schema in Schema, or quote the whole name
+	// ("a.b") when the dot is part of it.
+	if !strings.HasPrefix(name, `"`) && strings.Contains(name, ".") {
+		return loadErr(ErrLoadArgument, `%s %q: a plain name must not hold a dot; give the schema in LoadOptions.Schema, or write the name in double quotes when the dot is part of it`, what, name)
+	}
+	return nil
+}
+
 // resolveLoadName returns the name as NPS stores it. ONE parser: the fold
 // of the catalog (Catalog.FoldName) folds a plain name and reads a name in
-// double quotes. The load is stricter than the catalog on three inputs
-// and refuses them before the call: an empty quoted name (""), a plain
+// double quotes. The load is stricter than the catalog on four inputs
+// and refuses them before the call: a plain name with a dot
+// (checkLoadName), an empty quoted name (""), a plain
 // name with a double quote inside (a"b, abc"), and a quoted name that is
 // not complete (a lone quote).
 func resolveLoadName(ctx context.Context, cat *catalog.Catalog, what, name string) (string, error) {
@@ -563,7 +612,9 @@ func checkLoadOptions(o *LoadOptions) error {
 // CREATE TABLE and the INSERT in one transaction of its own. When a
 // transaction is open on c (c.BeginTx, or BEGIN as SQL), the load runs in
 // it and never commits it; a table that the load created does not stay
-// after a failed load.
+// after a failed load. After an error in your transaction, rows of the
+// load may stay in it (for example when the INSERT ran but its answer
+// failed a check): roll the transaction back.
 func LoadRows(ctx context.Context, c *sql.Conn, table string, rows [][]any, opts *LoadOptions) (*LoadResult, error) {
 	const label = "LoadRows"
 	job, err := newLoadJob(label, table, opts)
@@ -592,6 +643,10 @@ func LoadMaps(ctx context.Context, c *sql.Conn, table string, rows []map[string]
 	}
 	if job.given == nil && len(rows) > 0 {
 		for k := range rows[0] {
+			// The name checks run before any statement, also for the keys.
+			if err := checkLoadName("a column name", k); err != nil {
+				return nil, err
+			}
 			job.names = append(job.names, k)
 		}
 		sort.Strings(job.names)
@@ -688,7 +743,7 @@ func (j *loadJob) setPasses(n int64, rowAt func(i int64, cols []*loadCol) ([]any
 				}
 				var text any
 				if kind != "" {
-					if text, err = loadText(kind, val, col.floatForm); err != nil {
+					if text, err = loadText(kind, val, col); err != nil {
 						return 0, &loadError{kind: ErrLoadValue, msg: fmt.Sprintf("%s: row %d, column %s: %v", j.label, i+1, col.name, err)}
 					}
 				}
@@ -894,6 +949,18 @@ func resolveLoadTarget(ctx context.Context, c *sql.Conn, cat *catalog.Catalog, d
 		return "", nil, err
 	}
 	kind := rows[0].String("relation_type")
+	// A temporary table of this session and a permanent table of the same
+	// name (made by another session) both answer the columns query (live
+	// on 11.2). The rows then hold two relation types, or an attnum twice.
+	// The load cannot tell which table the INSERT reaches, so it refuses.
+	seen := map[string]bool{}
+	for _, r := range rows {
+		attnum := r.String("attnum")
+		if t := r.String("relation_type"); t != kind || seen[attnum] {
+			return "", nil, loadErr(ErrLoadArgument, "%s: %s.%s names two relations, a %s and a %s (a temporary table of this session has the name of a permanent table); the load cannot tell which one the INSERT reaches: rename or drop one", label, schema, table, kind, t)
+		}
+		seen[attnum] = true
+	}
 	ok := false
 	for _, t := range doc.TargetRelationTypes {
 		ok = ok || t == kind
@@ -923,7 +990,7 @@ func planLoad(label string, names []string, given []LoadColumn, existing [][2]st
 	// check for a new and an existing table, before any temporary file.
 	seen := map[string]bool{}
 	for _, n := range names {
-		if err := checkLoadName("a column name", n); err != nil {
+		if err := checkStoredName("a column name", n); err != nil {
 			return nil, err
 		}
 		if seen[n] {
@@ -965,6 +1032,20 @@ func planLoad(label string, names []string, given []LoadColumn, existing [][2]st
 	return cols, nil
 }
 
+// plainPath removes the Windows verbatim prefix from a path: \\?\C:\x
+// gives C:\x, and \\?\UNC\srv\share gives \\srv\share. The server
+// cannot read a verbatim path in the SQL text of the load. Other paths
+// stay as they are (no Unix path starts with the prefix).
+func plainPath(p string) string {
+	if rest, ok := strings.CutPrefix(p, `\\?\UNC\`); ok {
+		return `\\` + rest
+	}
+	if rest, ok := strings.CutPrefix(p, `\\?\`); ok {
+		return rest
+	}
+	return p
+}
+
 // writeAndRun writes the private temporary file, runs the load statement
 // and deletes the file and its directory in every case.
 func (j *loadJob) writeAndRun(ctx context.Context, c *sql.Conn, doc *loadDoc, v catalog.Version, root, qualified string, cols []*loadCol, createSQL string) (_ *LoadResult, err error) {
@@ -990,6 +1071,9 @@ func (j *loadJob) writeAndRun(ctx context.Context, c *sql.Conn, doc *loadDoc, v 
 	if err != nil {
 		return nil, fmt.Errorf("%s: cannot resolve the temporary directory: %w", j.label, err)
 	}
+	// The path goes into the SQL text and comes back from the server, so
+	// it must be in the plain form, also on Windows.
+	realWork = plainPath(realWork)
 	data := filepath.Join(realWork, "rows.txt")
 	// O_EXCL: a new file, never a link that is there already.
 	f, err := openNoFollow(data, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -1127,10 +1211,18 @@ func (cn *conn) runLoad(ctx context.Context, r *loadRun) (_ *LoadResult, err err
 		tag := cn.lastTag
 		cn.loadFile, cn.loadDir, cn.loadServed = "", "", false
 		if xerr != nil {
-			if bad = readBadRows(r.work, r.cols, r.lineOf); len(bad) > 0 {
+			bad = readBadRows(r.work, r.cols, r.lineOf)
+			// The bad-rows error only when the logged bad rows are more
+			// than MaxErrors: then MAXERRORS failed the statement. Any other
+			// failure (a cancel, a lost disk) keeps the server error and
+			// its SQLSTATE; the bad rows go into the text only.
+			if int64(len(bad)) > r.maxErrors {
 				return nil, &BadRowsError{
 					Message: fmt.Sprintf("%s: the server refused %d of %d rows, and MaxErrors is %d, so nothing is loaded: %s (%v)", r.label, len(bad), r.sent, r.maxErrors, describeBad(bad), xerr),
 					BadRows: bad, Sent: r.sent, Err: xerr}
+			}
+			if len(bad) > 0 {
+				return nil, fmt.Errorf("%s: the INSERT failed: %w (the server also logged %d bad rows, within MaxErrors %d: %s)", r.label, xerr, len(bad), r.maxErrors, describeBad(bad))
 			}
 			return nil, xerr
 		}
