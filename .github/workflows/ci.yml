@@ -627,6 +627,7 @@ jobs:
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
       - run: ruby smartwire-ruby/test/batch_counts_716_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/decode_speed_perf_test.rb
       - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
@@ -667,6 +668,18 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      - run: ruby smartwire-ruby/test/catalog_names_944_test.rb
+      - run: ruby smartwire-ruby/test/small_api_1121_test.rb
+      # (B2) a -- comment ends at CR or LF in every statement scanner
+      - run: ruby smartwire-ruby/test/line_end_b2_test.rb
+      # (B2) parser abort read on to 'Z'; late external-table frames drained; Windows plain paths
+      - run: ruby smartwire-ruby/test/parser_abort_b2_test.rb
+      # (B2) identifier_case per session (pool leases); blanks around a name
+      - run: ruby smartwire-ruby/test/owed_b2_test.rb
+      # (B2) bulk load: load_rows and load_csv (CATALOG-AND-LOAD.md section 7)
+      - run: ruby smartwire-ruby/test/bulk_load_b2_test.rb
+      # (B2) bulk load guards: only the helper file, logs in the work directory, cleanup, privacy
+      - run: ruby smartwire-ruby/test/load_guard_b2_test.rb
       - run: ruby smartwire-ruby/test/gem_deps_test.rb
       # The gem "smartwire": build it, check it as rubygems-publish.yml
       # does, install it alone into an empty GEM_HOME and use it outside the
@@ -827,6 +840,13 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
       # (#952) char_varchar_encoding: each value, unknown value, invalid UTF-8 (22021)
       - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
+      # (CATALOG-AND-LOAD 5.1, 6) names fold like SQL, DDL fragment checks, CR line end; transaction(), onConnect, statusMessage
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_names_b1_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/api_b1_test.php
+      # (CATALOG-AND-LOAD 5.1 rule 9) the libsmartwire scanners: CR line end, injection case, quoted SET DATESTYLE
+      - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
+      # (CATALOG-AND-LOAD 7) loadRows() and loadCsv() against a fake appliance: rules, refusals, bad rows, transactions, cancel cleanup
+      - run: php -d ffi.enable=1 smartwire-php/test/bulk_load_b2_test.php
 
   other-runtimes:
     needs: changes
@@ -924,6 +944,20 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
       - run: julia --project=. test/catalog_1041_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#944) the catalog queries of the shared file
+      - run: julia --project=. test/catalog_944_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B1) the catalog name fold and the small API
+      - run: julia --project=. test/catalog_names_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/api_small_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) a line comment ends at CR in every scanner; the quoted SET DATESTYLE guard
+      - run: julia --project=. test/line_end_b2_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) the bulk load (load_rows, load_csv) against a fake server
+      - run: julia --project=. test/bulk_load_b2_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
       # Only these tests need registry packages; the driver needs none.
