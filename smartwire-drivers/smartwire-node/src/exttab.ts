@@ -54,6 +54,13 @@ export const extHooks = {
   beforeOpen: (_target: string): void => undefined,
   /** Runs before the blocking open of a load FIFO (a test swaps the FIFO here). */
   beforeFifoOpen: (_target: string): void => undefined,
+  /**
+   * The O_NOFOLLOW flag and the kernel path of a descriptor. Windows and
+   * macOS have no /proc path, and Windows has no O_NOFOLLOW; a test sets
+   * both to their non-Linux values to run that branch on Linux.
+   */
+  noFollow: (): number => O_NOFOLLOW,
+  fdPath: (fd: number): string | undefined => fdRealPath(fd),
 };
 
 /**
@@ -181,6 +188,51 @@ function openUnique<T>(name: string, open: (n: string) => T): [T, string] {
   throw last;
 }
 
+/**
+ * The guard of one load statement of the bulk load (contract section 7):
+ * the server may read only `file` and may write its log files only directly
+ * into `dir`; an unload is refused. `served` is true after the driver sent
+ * the whole file (DONE). `refused` is the first refusal of the guard.
+ */
+export interface LoadExpect {
+  file: string;
+  dir: string;
+  served: boolean;
+  refused: string | undefined;
+}
+
+/**
+ * A path as it goes into SQL text and as the guard compares it: without the
+ * Windows verbatim prefix \\?\ (realpath.native can give it). The server
+ * would read that prefix as a part of the file name.
+ */
+export function sqlPath(p: string): string {
+  if (p.startsWith("\\\\?\\UNC\\")) return "\\\\" + p.slice(8);
+  if (p.startsWith("\\\\?\\")) return p.slice(4);
+  return p;
+}
+
+/**
+ * The absolute, normalised form of a path, with no \\?\ prefix.
+ * WINDOWS CONTAINMENT (review of #1126): the prefix goes BEFORE the resolve
+ * and again after it. path.win32.resolve reads "\\?\C:" as a server and
+ * share, so a ".." in "\\?\C:\data\..\..\x" climbs over the drive and
+ * no inside-root check can see that. `mod` is for tests (path.win32).
+ */
+export function normalPath(p: string, mod: typeof path = path): string {
+  return sqlPath(mod.resolve(sqlPath(p)));
+}
+
+/** The canonical form of a path for the load guard; a path that does not exist keeps its absolute form. */
+export function guardPath(p: string): string {
+  const abs = normalPath(p);
+  try {
+    return sqlPath(realpath(abs));
+  } catch {
+    return abs;
+  }
+}
+
 /** A refusal of the containment check: the open returned no file. */
 class Refused extends Error {}
 
@@ -199,15 +251,27 @@ export class ExtStatement {
     private readonly o: ExtOptions,
     private readonly log: Logger,
     private readonly notice: (text: string) => void,
+    private readonly expect?: LoadExpect,
   ) {}
 
   refuse(message: string): void {
     this.refused ??= message;
   }
 
+  /** A refusal of the load guard: the statement fails after the 'Z', and the load sees it. */
+  private guardRefuse(message: string): void {
+    this.refuse(message);
+    if (this.expect !== undefined) this.expect.refused ??= message;
+  }
+
+  /** The driver sent the whole file of the load (DONE). */
+  markServed(): void {
+    if (this.expect !== undefined) this.expect.served = true;
+  }
+
   private root(): string | undefined {
     if (this.o.localDataDir === undefined) return undefined;
-    return realpath(this.o.localDataDir);
+    return sqlPath(realpath(normalPath(this.o.localDataDir)));
   }
 
   /**
@@ -234,8 +298,10 @@ export class ExtStatement {
    * The file often does not exist yet, so the PARENT is resolved and the
    * last component added back. A relative name is below localDataDir.
    */
-  checkedPath(candidate: string): string | undefined {
-    if (this.o.localDataDir === undefined) return candidate;
+  checkedPath(asked: string): string | undefined {
+    if (this.o.localDataDir === undefined) return asked;
+    // A server-sent path is checked only in its normalised form (no \\?\ prefix).
+    const candidate = sqlPath(asked);
     let root: string;
     try {
       root = this.root() as string;
@@ -248,10 +314,10 @@ export class ExtStatement {
       this.refuse(`external-table path refused: the server asked for ${JSON.stringify(candidate)}, whose last component is not a file name`);
       return undefined;
     }
-    const full = path.isAbsolute(candidate) ? candidate : path.join(root, candidate);
+    const full = normalPath(path.isAbsolute(candidate) ? candidate : path.join(root, candidate));
     let resolved: string;
     try {
-      resolved = path.join(realpath(path.dirname(full)), base);
+      resolved = path.join(sqlPath(realpath(path.dirname(full))), base);
     } catch (e) {
       this.refuse(`external-table path refused: the server asked for ${JSON.stringify(candidate)}, whose directory cannot be resolved: ${(e as Error).message}`);
       return undefined;
@@ -273,8 +339,9 @@ export class ExtStatement {
    */
   private openContained(target: string, flags: number, fifo = false): number {
     const root = this.root() as string;
+    const noFollow = extHooks.noFollow();
     let before: fs.BigIntStats | undefined;
-    if (O_NOFOLLOW === 0) {
+    if (noFollow === 0) {
       // Windows: no O_NOFOLLOW. Check the name first, compare after the open.
       try {
         before = fs.lstatSync(target, { bigint: true });
@@ -289,7 +356,7 @@ export class ExtStatement {
     let fd: number;
     try {
       extHooks.beforeOpen(target);
-      fd = fs.openSync(target, flags | O_NOFOLLOW, 0o666);
+      fd = fs.openSync(target, flags | noFollow, 0o666);
     } catch (e) {
       if (errno(e) === "ELOOP" || errno(e) === "EMLINK") {
         this.refuse(`external-table path refused: ${JSON.stringify(target)} is a symlink; localDataDir refuses a symlink at the last component`);
@@ -302,10 +369,10 @@ export class ExtStatement {
     let real: string | undefined;
     try {
       st = fs.fstatSync(fd, { bigint: true });
-      real = fdRealPath(fd);
+      real = extHooks.fdPath(fd);
       if (real === undefined) {
         // No kernel path: resolve the name again; it must be the same file.
-        real = realpath(target);
+        real = sqlPath(realpath(target));
         const now = fs.statSync(real, { bigint: true });
         if (now.dev !== st.dev || now.ino !== st.ino) why = "the file changed between the check and the open";
       }
@@ -396,6 +463,13 @@ export class ExtStatement {
    * statement then fails after the 'Z'.
    */
   openUnload(asked: string): Sink {
+    if (this.expect !== undefined) {
+      // Contract section 7: the load statement of the helper writes no
+      // client file. The data goes to no file (an in-memory sink).
+      this.guardRefuse(`unload refused: the server asked to write ${JSON.stringify(asked)} during a load from the ` +
+        "driver's own temporary file; that statement writes no client file");
+      return new Sink(undefined, asked);
+    }
     const target = this.checkedPath(asked);
     if (target === undefined) return new Sink(undefined, asked);
     let isFifo: boolean;
@@ -454,6 +528,18 @@ export class ExtStatement {
    * cannot be written is dropped. A warning and a notice name each case.
    */
   openLog(asked: string): Sink {
+    if (this.expect !== undefined) {
+      const base = path.basename(asked);
+      if (!base || base === "." || base === ".." || /[\\/]$/.test(asked) || guardPath(path.dirname(asked)) !== this.expect.dir) {
+        // Contract section 7 (review of PR #1110, N1): during a load of the
+        // helper, the server writes its log files only into the private
+        // work directory (the LOGDIR of the statement). Another path fails
+        // the load, so that its transaction rolls back; nothing is written.
+        this.guardRefuse(`external table: the server asked to write the log file ${JSON.stringify(asked)} outside the ` +
+          `work directory ${JSON.stringify(this.expect.dir)} of the load; the driver refuses it`);
+        return new Sink(undefined, asked);
+      }
+    }
     const tell = (note: string): void => {
       this.log.warn(`smartwire: ${note}`);
       this.notice(note);
@@ -503,6 +589,14 @@ export class ExtStatement {
    * error throws.
    */
   openLoad(asked: string, block: number): LoadFile | undefined {
+    if (this.expect !== undefined && guardPath(asked) !== this.expect.file) {
+      // Contract section 7: the load helper wrote exactly one file for this
+      // statement. The server must not read another client file through
+      // the helper, also when localDataDir is not set.
+      this.guardRefuse(`external-table path refused: the load helper sent the file ${JSON.stringify(this.expect.file)}, ` +
+        `and the server asked for ${JSON.stringify(asked)}`);
+      return undefined;
+    }
     const target = this.checkedPath(asked);
     if (target === undefined) return undefined;
     if (!(block >= 1 && block <= MAX_EXT_BLOCK)) {
@@ -518,7 +612,7 @@ export class ExtStatement {
       // A load reads a file that exists: resolve the whole path too, so a
       // link inside the root that points out is refused.
       try {
-        const real = realpath(target);
+        const real = sqlPath(realpath(target));
         if (!inside(this.root() as string, real)) {
           this.refuse(`external-table path refused: the server asked for ${JSON.stringify(target)}, a symlink that resolves to ` +
             `${JSON.stringify(real)}, outside localDataDir`);
@@ -582,12 +676,15 @@ export class ExtStatement {
 
 /** Check the external-table options of connect(), before any network I/O. */
 export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: unknown; unloadTimestamp?: unknown }): ExtOptions {
-  const dir = o.localDataDir;
+  let dir: string | undefined;
   let rootId: ExtOptions["rootId"];
-  if (dir !== undefined) {
-    if (typeof dir !== "string" || dir === "") {
+  if (o.localDataDir !== undefined) {
+    if (typeof o.localDataDir !== "string" || o.localDataDir === "") {
       throw new SmartWireError("localDataDir must be a non-empty directory path; no connection was opened");
     }
+    // The root of every containment check is the normalised path, with no
+    // Windows \\?\ prefix (WINDOWS CONTAINMENT, review of #1126).
+    dir = normalPath(o.localDataDir);
     let st: fs.Stats;
     try {
       st = fs.statSync(dir);
@@ -602,7 +699,7 @@ export function checkExtOptions(o: { localDataDir?: unknown; unloadOverwrite?: u
     if (o[k] !== undefined && typeof o[k] !== "boolean") throw new SmartWireError(`${k} must be true or false; no connection was opened`);
   }
   return {
-    localDataDir: dir as string | undefined,
+    localDataDir: dir,
     unloadOverwrite: (o.unloadOverwrite as boolean | undefined) ?? false,
     unloadTimestamp: (o.unloadTimestamp as boolean | undefined) ?? false,
     rootId,

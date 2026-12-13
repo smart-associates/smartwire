@@ -42,8 +42,9 @@ Gem::Specification.new do |s|
   s.required_ruby_version = '>= 3.0'
 
   # The code below lib/ and the JSON data that it reads at run time
-  # (session-settings.json, catalog-queries.json, error-rules.json), plus the
-  # README and the licence. No test file, no blog, no SKILL.md. Run
+  # (session-settings.json, catalog-queries.json, error-rules.json,
+  # bulk-load.json), plus the README and the licence. No test file, no blog,
+  # no SKILL.md. Run
   # "gem build smartwire.gemspec" in this folder: the paths are relative to it.
   s.files = Dir.chdir(__dir__) { Dir['lib/**/*.{rb,json}'].sort } + %w[README.md LICENSE]
   s.require_paths = ['lib']

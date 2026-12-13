@@ -478,15 +478,18 @@ def test_caller_transaction_never_commits():
 
 
 def test_caller_transaction_drops_created_table_on_failure():
-    # A client-side failure after CREATE TABLE: the transaction is healthy,
-    # so the helper drops the table it created.
+    # A client-side failure after the INSERT ran (rule 18 of 7.5): the load
+    # marks the caller's transaction failed, so no DROP can run; the
+    # caller's rollback() removes the table, and COMMIT throws.
     srv, c = _conn(autocommit=False)
     srv.read_file = False         # the server answers without the file
     exc = _raises(core.OperationalError, load.load_rows, c, "ICX_TX",
                   [(1,)], columns=["I"])
     assert "did not read the client file" in str(exc), exc
+    assert c._tx_failed and not srv.sent[-1].startswith("DROP"), srv.sent
+    _raises(core.Error, c.commit)
+    c.rollback()
     assert ("ADMIN", "ICX_TX") not in srv.tables, srv.tables.keys()
-    assert srv.sent[-1].startswith('DROP TABLE "ADMIN"."ICX_TX"'), srv.sent[-1]
     assert "commit" not in [s.lower() for s in srv.sent]
     # A server error aborts the transaction: no DROP can run, and the
     # caller's rollback() removes the table.
