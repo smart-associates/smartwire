@@ -1,6 +1,6 @@
 // Error classes of the smartwire Node.js driver.
 
-import type { Result } from "./types";
+import type { LoadBadRow, Result } from "./types";
 
 /**
  * The server's error text, or a clear client-side message.
@@ -26,6 +26,11 @@ export class SmartWireError extends Error {
    * a rolled-back batch; -1 when the outcome of the COMMIT is not known.
    */
   batchRowCount?: number;
+  /**
+   * loadRows and loadCsv: the bad rows that the server logged for a failed
+   * load, also when the error is another server error (for example 57014).
+   */
+  badRows?: LoadBadRow[];
 
   constructor(message: string, options: { sqlstate?: string; results?: Result[]; cause?: unknown } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
@@ -45,5 +50,18 @@ export class CommitOutcomeUnknownError extends SmartWireError {
   constructor(message: string, options: { results?: Result[]; cause?: unknown } = {}) {
     super(message, { ...options, sqlstate: "08007" });
     this.name = "CommitOutcomeUnknownError";
+  }
+}
+
+/**
+ * The server rolled the transaction back, or the driver did: the work is
+ * not committed. A statement of the transaction failed, or COMMIT was
+ * answered with ROLLBACK. sqlstate 40000. It is a SmartWireError, so a
+ * catch of SmartWireError still sees it.
+ */
+export class TransactionRolledBackError extends SmartWireError {
+  constructor(message: string, options: { sqlstate?: string; results?: Result[]; cause?: unknown } = {}) {
+    super(message, { ...options, sqlstate: "40000" });
+    this.name = "TransactionRolledBackError";
   }
 }
