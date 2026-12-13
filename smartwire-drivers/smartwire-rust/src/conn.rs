@@ -1004,6 +1004,60 @@ pub struct Connection {
     late_hit: bool,
 }
 
+/// The read side of the answer stream, buffered. The protocol reads a
+/// message in four small steps (type byte, marker, length, body), and each
+/// step was one system call, so a result of a million rows cost four
+/// million of them. The buffer takes one large read and serves the small
+/// steps from memory. A large read, or a read with nothing buffered that is
+/// as big as the buffer, goes straight to the stream. Writes pass through
+/// at once, so a request still leaves in the order the protocol needs.
+/// The buffer sits OUTSIDE the deadline stream, so every fill still runs
+/// the timeout and cancel logic of that stream.
+pub(crate) struct ReadBuf<S> {
+    inner: S,
+    buf: Vec<u8>,
+    pos: usize,
+    end: usize,
+    /// Bytes held in the buffer, shared with the deadline stream. The
+    /// socket looks idle to poll(2) while the buffer still holds a late
+    /// 'E', so every "is input waiting" test must add this count.
+    held: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+const READ_BUF_SIZE: usize = 64 * 1024;
+
+impl<S> ReadBuf<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        ReadBuf { inner, buf: vec![0u8; READ_BUF_SIZE], pos: 0, end: 0, held: Default::default() }
+    }
+    /// The shared count of buffered bytes.
+    pub(crate) fn held(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> { self.held.clone() }
+    fn sync_held(&self) { self.held.store(self.end - self.pos, std::sync::atomic::Ordering::Release); }
+}
+
+impl<S: Read> Read for ReadBuf<S> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() { return Ok(0); }
+        if self.pos == self.end {
+            if out.len() >= self.buf.len() { return self.inner.read(out); }
+            let n = self.inner.read(&mut self.buf)?;
+            self.pos = 0;
+            self.end = n;
+            if n == 0 { return Ok(0); }
+        }
+        let n = out.len().min(self.end - self.pos);
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        self.sync_held();
+        Ok(n)
+    }
+}
+
+impl<S: Write> Write for ReadBuf<S> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.inner.write(b) }
+    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+}
+
 /// (#29) The stream of a connection the server ended: every call fails.
 struct ClosedStream;
 impl Read for ClosedStream {
@@ -2953,10 +3007,17 @@ impl Connection {
     pub(crate) fn install_timer(&mut self, ctl: Option<Box<dyn cancel::SockCtl>>) {
         let mut ts = cancel::TimerState::new(self.cancel_target, ctl);
         ts.run = Some(self.run_state.clone());
-        ts.pending = self.tls_pending.take();
         let st = cancel::SharedTimer::new(ts);
         let inner = std::mem::replace(&mut self.s, Box::new(ClosedStream));
-        self.s = Box::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
+        let rb = ReadBuf::new(cancel::Timed { inner: Box::new(inner), st: st.clone() });
+        // The probe counts the TLS layer and the read buffer: bytes in
+        // either are input that poll(2) on the socket cannot see.
+        let held = rb.held();
+        let tls = self.tls_pending.take();
+        st.borrow_mut().pending = Some(Box::new(move || {
+            held.load(std::sync::atomic::Ordering::Acquire) + tls.as_ref().map_or(0, |p| p())
+        }));
+        self.s = Box::new(rb);
         self.timer = Some(st);
     }
 
@@ -4385,6 +4446,53 @@ fn render_params(sql: &str, params: &[Value]) -> Result<String> {
 // caller; that is expected, not a defect, so the warning is allowed there.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod tests {
+    // ---- read buffer of the answer stream ----------------------------------
+
+    /// Counts the reads that reach the wrapped stream.
+    struct CountRead { data: Vec<u8>, pos: usize, reads: usize }
+    impl Read for CountRead {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            let n = b.len().min(self.data.len() - self.pos).min(7919);
+            b[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl Write for CountRead {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { Ok(b.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    /// A row costs four small reads (type byte, marker, length, body). Each
+    /// of them was one system call. The buffer must serve them from memory,
+    /// and it must give the same bytes in the same order.
+    #[test]
+    fn read_buf_serves_small_reads_from_memory_and_keeps_the_bytes() {
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let mut rb = ReadBuf::new(CountRead { data: data.clone(), pos: 0, reads: 0 });
+        let mut got = Vec::new();
+        let sizes = [1usize, 4, 4, 37, 1, 4, 4, 1000, 70_000, 3];
+        let mut k = 0;
+        while got.len() < data.len() {
+            let n = sizes[k % sizes.len()].min(data.len() - got.len());
+            let mut b = vec![0u8; n];
+            std::io::Read::read_exact(&mut rb, &mut b).unwrap();
+            got.extend_from_slice(&b);
+            k += 1;
+        }
+        assert_eq!(got, data);
+        assert!(rb.inner.reads < 40, "{} inner reads for {} small reads", rb.inner.reads, k);
+    }
+
+    /// A write goes straight to the stream: the buffer is for reads only.
+    #[test]
+    fn read_buf_passes_writes_through() {
+        let mut rb = ReadBuf::new(CountRead { data: vec![], pos: 0, reads: 0 });
+        assert_eq!(std::io::Write::write(&mut rb, b"abc").unwrap(), 3);
+        assert_eq!(rb.inner.reads, 0);
+    }
+
     use super::*;
 
     /// (#482) Offline: one dbos record, decoded for each type of the issue.
@@ -8204,6 +8312,44 @@ mod tests {
             assert!(eof, "{level}: the refusal must close the socket");
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Bytes that arrived in the same read as an earlier message sit in the
+    /// read buffer, where poll(2) on the socket cannot see them. A late 'E'
+    /// and the idle check must still find them.
+    #[cfg(unix)]
+    fn buffered_pair() -> (std::os::unix::net::UnixStream, Connection) {
+        let (srv, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = fake_timed(cli, l.local_addr().unwrap());
+        c.in_tx = true;
+        (srv, c)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn late_error_in_the_read_buffer_is_found_1143() {
+        use std::io::Write;
+        let (mut srv, mut c) = buffered_pair();
+        let mut all = frame(b'C', b"SELECT\0");
+        all.extend(frame(b'E', b"late\0"));
+        all.extend(frame(b'Z', b""));
+        srv.write_all(&all).unwrap();   // one write: one read fills the buffer
+        c.read_byte().unwrap(); c.read_n(4).unwrap(); c.read_body().unwrap();
+        c.late_cancel = true;
+        assert!(c.take_late_error().is_some(), "the late 'E' in the buffer must be found");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_check_sees_bytes_in_the_read_buffer_1143() {
+        use std::io::Write;
+        let (mut srv, mut c) = buffered_pair();
+        let mut all = frame(b'C', b"SELECT\0");
+        all.extend(frame(b'N', b"stray\0"));
+        srv.write_all(&all).unwrap();
+        c.read_byte().unwrap(); c.read_n(4).unwrap(); c.read_body().unwrap();
+        assert!(c.idle_check().is_err(), "unread bytes mean the session is not idle");
     }
 
     // ---- (#188) cancel and drain, never a socket close mid-query ------------
