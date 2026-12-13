@@ -99,12 +99,12 @@ static int64_t le64s(const unsigned char *b) {
     return (int64_t)v;
 }
 /* Floor division and the matching modulo, as R's %/% and %%. */
-static int64_t fdiv(int64_t a, int64_t b) {
+static int64_t sw_floordiv(int64_t a, int64_t b) {
     int64_t q = a / b, r = a % b;
     if (r != 0 && ((r < 0) != (b < 0))) q--;
     return q;
 }
-static int64_t fmod64(int64_t a, int64_t b) { return a - fdiv(a, b) * b; }
+static int64_t sw_floormod(int64_t a, int64_t b) { return a - sw_floordiv(a, b) * b; }
 
 /* The decimal text of a signed 64-bit integer, with at least `width` digits
  * (zero padded), as sprintf("%0<width>d") gives it. Gives the length. */
@@ -371,7 +371,7 @@ static int date_text(int64_t jd, char *o, int *bc) {
  * through sprintf("%02d") in R, which fails (or gives "NA") outside the R
  * integer range: then -1, and the R code decides. */
 static int time_text(int64_t sec, int64_t micro, char *o) {
-    int64_t h = fdiv(sec, 3600), mm = fdiv(fmod64(sec, 3600), 60), s = fmod64(sec, 60);
+    int64_t h = sw_floordiv(sec, 3600), mm = sw_floordiv(sw_floormod(sec, 3600), 60), s = sw_floormod(sec, 60);
     if (h > 2147483647 || h < -2147483647) return -1;
     int len = put_int(o, h, 2);
     o[len++] = ':';
@@ -394,7 +394,7 @@ static int time_text(int64_t sec, int64_t micro, char *o) {
 /* .le64_sm(): microseconds as whole seconds (floor) and microseconds. */
 static void le64_sm(const unsigned char *p, int64_t *sec, int64_t *micro) {
     int64_t v = le64s(p);
-    *sec = fdiv(v, 1000000);
+    *sec = sw_floordiv(v, 1000000);
     *micro = v - *sec * 1000000;
 }
 
@@ -424,7 +424,7 @@ static int interval_text(int64_t sec, int64_t micro, int32_t months, char *o) {
             parts++;
         }
     }
-    int64_t days = fdiv(sec, 86400), rem = sec - days * 86400;
+    int64_t days = sw_floordiv(sec, 86400), rem = sec - days * 86400;
     if (days != 0) {
         if (parts) o[len++] = ' ';
         len += plural(o + len, neg ? -days : days, "day", "days", days == 1);
@@ -599,7 +599,7 @@ static int decode_value(const sw_desc *d, const unsigned char *rec, int rl, int 
     case T_TIMESTAMP: {
         NEED(8);
         le64_sm(p, &sec, &micro);
-        int64_t days = fdiv(sec, 86400);
+        int64_t days = sw_floordiv(sec, 86400);
         len = date_text(days + DATE2J_2000, o, &bc);
         o[len++] = ' ';
         int tl = time_text(sec - days * 86400, micro, o + len);
