@@ -3,6 +3,7 @@ package smartwire
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"regexp"
@@ -96,15 +97,34 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 	if db == nil || fn == nil {
 		return errors.New("smartwire: Transaction needs a database and a function")
 	}
-	if pool, ok := db.(*sql.DB); ok {
-		// Take one connection of the pool, so that the block can mark it.
+	pool, ok := db.(*sql.DB)
+	if !ok {
+		_, err = transactionOn(ctx, db, opts, fn)
+		return err
+	}
+	// Take one connection of the pool, so that the block can mark it.
+	// Review 2 of #1113 (NOTE 3): database/sql retries BeginTx of a *sql.DB
+	// on driver.ErrBadConn, but not BeginTx of a *sql.Conn. So the block
+	// retries once on a new connection itself. It does so only when BeginTx
+	// gave driver.ErrBadConn: the driver contract says that then nothing
+	// was sent, and fn has not run yet.
+	for attempt := 1; ; attempt++ {
 		c, cerr := pool.Conn(ctx)
 		if cerr != nil {
 			return cerr
 		}
-		defer c.Close()
-		db = c
+		var retry bool
+		retry, err = transactionOn(ctx, c, opts, fn)
+		_ = c.Close()
+		if !retry || attempt > 1 {
+			return err
+		}
 	}
+}
+
+// transactionOn runs the block of Transaction on db. retry is true only
+// when BeginTx failed with driver.ErrBadConn, before fn ran.
+func transactionOn(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn func(tx *sql.Tx) error) (retry bool, err error) {
 	c, _ := db.(*sql.Conn)
 	// mark sets or clears the block mark of the driver connection.
 	mark := func(on bool) error {
@@ -126,15 +146,15 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 			}
 			return nil
 		}); rerr != nil {
-			return rerr
+			return false, rerr
 		}
 		if busy {
-			return ErrTransactionOpen
+			return false, ErrTransactionOpen
 		}
 	}
 	tx, err := db.BeginTx(ctx, opts)
 	if err != nil {
-		return err
+		return errors.Is(err, driver.ErrBadConn), err
 	}
 	// Port rule 10: inside the block only its end commits or rolls back.
 	// A COMMIT in the SQL text of fn would end the transaction in the
@@ -147,7 +167,7 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 	// ROLLBACK must go out while the mark is on.
 	if merr := mark(true); merr != nil {
 		_ = tx.Rollback()
-		return merr
+		return false, merr
 	}
 	unmark := func() {
 		if merr := mark(false); merr != nil {
@@ -170,11 +190,11 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 	if ferr := fn(tx); ferr != nil {
 		done = true
 		rollback("an error in the transaction function")
-		return ferr
+		return false, ferr
 	}
 	done = true
 	unmark()
-	return tx.Commit()
+	return false, tx.Commit()
 }
 
 // refuseTxControl refuses a caller statement whose SQL text ends the
