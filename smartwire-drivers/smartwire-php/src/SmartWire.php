@@ -8419,13 +8419,40 @@ final class SmartWireLoad
                 throw self::bad('a rule has the kind ' . var_export($r['kind'] ?? null, true) . ', not a value kind');
             }
         }
+        // RULE KEYS DETAIL: the stats and template placeholders that
+        // stats() gives, and a boolean ignore_case (as _check_rule_keys of
+        // the Python reference).
+        $stats = ['min_value', 'max_value', 'precision', 'scale', 'max_chars', 'max_bytes'];
+        foreach ($on($doc['type_rules']) as $r) {
+            if (!is_array($r['limits'] ?? null)) {
+                throw self::bad('type_rules: a rule has no list of limits');
+            }
+            foreach ($r['limits'] as $lim) {
+                if (!is_array($lim) || array_diff(array_keys($lim), ['stat', 'min', 'max']) !== []
+                    || !in_array($lim['stat'] ?? null, $stats, true)) {
+                    throw self::bad('type_rules: a limit has the stat ' . var_export(is_array($lim) ? ($lim['stat'] ?? null) : $lim, true)
+                                    . ' or a key other than stat, min and max (known stats: ' . implode(', ', $stats) . ')');
+                }
+            }
+            preg_match_all('/\{([^}]*)\}/', (string) ($r['template'] ?? ''), $m);
+            foreach ($m[1] as $p) {
+                if (!in_array($p, $stats, true)) {
+                    throw self::bad("type_rules: the template {$r['template']} has the unknown placeholder {{$p}}");
+                }
+            }
+        }
+        foreach ($on($doc['value_refusals']) as $r) {
+            if (!is_bool($r['ignore_case'] ?? null)) {
+                throw self::bad('value_refusals.ignore_case must be true or false');
+            }
+        }
         foreach ($on($doc['text_rules']) as $r) {
             if ($r['kind'] === 'bytes') {
                 throw self::bad('text_rules: the kind bytes cannot come from CSV text');
             }
         }
         foreach ($on($doc['using_options']) as $r) {
-            if (preg_match_all('/\{([a-z_]+)\}/', (string) ($r['value'] ?? ''), $m)) {
+            if (preg_match_all('/\{([^}]*)\}/', (string) ($r['value'] ?? ''), $m)) {
                 foreach ($m[1] as $p) {
                     if ($p !== 'maxerrors' && $p !== 'logdir') {
                         throw self::bad("using_options: the value of {$r['option']} has the unknown placeholder {{$p}}");
@@ -8689,7 +8716,7 @@ final class SmartWireLoad
                 $zone = $value->getTimezone();
                 $name = $zone === false ? '' : $zone->getName();
                 if ($value->getOffset() !== 0 || !in_array(strtoupper($name), ['UTC', 'Z', '+00:00', 'ETC/UTC', 'GMT', 'ETC/GMT'], true)) {
-                    throw new \DomainException("a DateTimeInterface in the time zone $name: NPS TIMESTAMP has no time zone, "
+                    throw new \DomainException('a DateTimeInterface with a time zone other than UTC: NPS TIMESTAMP has no time zone, '
                         . 'so the load takes only UTC (->setTimezone(new DateTimeZone(\'UTC\'))); for a DATE or TIME '
                         . 'value use SmartWireValue::date() or ::time()');
                 }
@@ -8923,7 +8950,26 @@ final class SmartWireLoad
     // ------------------------------------------------------------ the writer
 
     /** The LATIN9 bytes of a UTF-8 text, or null when a character has no LATIN9 byte. */
-    private static function latin9(string $s): ?string
+    /** The code point of one UTF-8 character. */
+    private static function codePoint(string $c): int
+    {
+        if (strlen($c) === 1) {
+            return ord($c);
+        }
+        $cp = ord($c[0]) & (0xff >> (strlen($c) + 1));
+        for ($k = 1; $k < strlen($c); $k++) {
+            $cp = ($cp << 6) | (ord($c[$k]) & 0x3f);
+        }
+        return $cp;
+    }
+
+    /** The 1-based character position of the byte offset $at of valid UTF-8 text. */
+    private static function charPos(string $text, int $at): int
+    {
+        return preg_match_all('/[^\x80-\xbf]/', substr($text, 0, $at)) + 1;
+    }
+
+    private static function latin9(string $s): string
     {
         if (!preg_match('/[\x80-\xff]/', $s)) {
             return $s;
@@ -8942,13 +8988,14 @@ final class SmartWireLoad
         }
         $chars = preg_split('//u', $s, -1, PREG_SPLIT_NO_EMPTY);
         $out = '';
-        foreach ($chars as $c) {
+        foreach ($chars as $pos => $c) {
             if (strlen($c) === 1) {
                 $out .= $c;
             } elseif (isset($map[$c])) {
                 $out .= $map[$c];
             } else {
-                return null;
+                throw new \DomainException(sprintf('LATIN9 cannot hold the character U+%04X at character %d of the value',
+                                                   self::codePoint($c), $pos + 1));
             }
         }
         return $out;
@@ -9005,8 +9052,9 @@ final class SmartWireLoad
             throw new \DomainException('the text is not valid UTF-8');
         }
         foreach ($w['refused'] as $c) {
-            if (strpos($value, $c) !== false) {
-                throw new \DomainException(sprintf('the character U+%04X cannot load (the server refuses it)', ord($c)));
+            if (($at = strpos($value, $c)) !== false) {
+                throw new \DomainException(sprintf('the character U+%04X at character %d cannot load (the server refuses it)',
+                                                   ord($c), self::charPos($value, $at)));
             }
         }
         foreach ($col['refusals'] as [$re, $reason]) {
@@ -9019,15 +9067,15 @@ final class SmartWireLoad
             case 'utf-8':
                 return $text;
             case 'latin9':
-                $b = self::latin9($text);
-                if ($b === null) {
-                    // Never replace a character: the caller must see the value.
-                    throw new \DomainException('LATIN9 cannot hold a character of the value');
-                }
-                return $b;
+                // Never replace a character. The error names the character
+                // (U+XXXX) and its position, no other part of the value.
+                return self::latin9($text);
             case 'ascii':
-                if (preg_match('/[\x80-\xff]/', $text)) {
-                    throw new \DomainException("the column type {$col['type']} takes ASCII text; the value has another character");
+                if (preg_match('/[\x80-\xff]/', $text, $m, PREG_OFFSET_CAPTURE)) {
+                    $at = $m[0][1];
+                    preg_match('/\G./su', $text, $c, 0, $at);
+                    throw new \DomainException(sprintf('the column type %s takes ASCII text; the character U+%04X at '
+                        . 'character %d is not ASCII', $col['type'], self::codePoint($c[0]), self::charPos($text, $at)));
                 }
                 return $text;
         }
@@ -9647,31 +9695,23 @@ final class SmartWireLoad
     }
 
     /**
-     * The error class of an NPS bad-row reason: the text before the quoted
-     * field ('month greater than 12, "2024-13-45"' gives 'month greater
-     * than 12').
-     */
-    public static function errorClass(string $reason): string
-    {
-        $q = strcspn($reason, "\"'[");
-        return rtrim(substr($reason, 0, $q), ' ,:');
-    }
-
-    /**
-     * The bad rows for a WARNING or an exception message: row, line,
-     * column, type and error class, never the field content (LOG and
-     * EXCEPTION PRIVACY, review of jdbc #1117). The full reason stays in
-     * getBadRows().
+     * The bad rows for a WARNING or an exception message (SERVER REASON
+     * CLASS, second version): fixed driver text only, with the count, the
+     * row, the line, the column and its type. No part of the server reason
+     * goes here: the reason can quote the field value anywhere in its text
+     * ('Bad numeric value Smith in column 3'), also as letters only. The
+     * full reason stays in getBadRows().
      */
     public static function describeBad(array $bad): string
     {
         $shown = [];
         foreach (array_slice($bad, 0, 10) as $b) {
-            $class = self::errorClass($b['reason']);
             $shown[] = "row {$b['row']}" . ($b['line'] !== null ? " line {$b['line']}" : '')
-                       . " (column {$b['column']}, {$b['type']})" . ($class !== '' ? ": $class" : '');
+                       . " (column {$b['column']}, {$b['type']})";
         }
-        return implode('; ', $shown) . (count($bad) > 10 ? '; and ' . (count($bad) - 10) . ' more' : '');
+        return count($bad) . ' bad ' . (count($bad) === 1 ? 'row' : 'rows') . ' refused by the server: '
+               . implode('; ', $shown) . (count($bad) > 10 ? '; and ' . (count($bad) - 10) . ' more' : '')
+               . ' (the reasons are in getBadRows())';
     }
 
     /**

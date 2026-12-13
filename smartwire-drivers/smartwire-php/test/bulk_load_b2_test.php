@@ -74,6 +74,24 @@ foreach (['csv_rules key', 'csv encoding', 'csv unquoted_empty', 'record ends', 
     check($e instanceof SmartWireException && str_contains($e->getMessage(), 'bulk-load.json'), "RULE KEYS: an unknown $what is refused");
 }
 
+// RULE KEYS DETAIL: the five checks of _check_rule_keys (the Python reference).
+foreach (['limit stat' => fn(&$d) => $d['type_rules'][0]['limits'][0]['stat'] = 'min_valu',
+          'limit key' => fn(&$d) => $d['type_rules'][0]['limits'][0]['minimum'] = 1,
+          'template placeholder' => fn(&$d) => $d['type_rules'][1]['template'] = 'NUMERIC({precison},0)',
+          'using placeholder log_dir' => fn(&$d) => $d['using_options'][0]['value'] = '{log_dir}',
+          'ignore_case' => fn(&$d) => $d['value_refusals'][0]['ignore_case'] = 'yes',
+          'escape length' => fn(&$d) => $d['escape_rules']['escape'] = '\\\\'] as $what => $f) {
+    $d = $doc;
+    $f($d);
+    $e = thrown(fn() => SmartWireLoad::document(json_encode($d)));
+    check($e instanceof SmartWireException && str_contains($e->getMessage(), 'bulk-load.json'),
+          "RULE KEYS DETAIL: a bad $what is refused" . ($e ? ' (' . $e->getMessage() . ')' : ''));
+}
+$d = $doc;
+$d['type_rules'][] = array_merge($d['type_rules'][1], ['template' => 'NUMERIC({precison},0)', 'is_active' => false, 'rule_order' => 9999]);
+$d['value_refusals'][] = array_merge($d['value_refusals'][0], ['ignore_case' => 'yes', 'is_active' => false, 'rule_order' => 9999]);
+check(thrown(fn() => SmartWireLoad::document(json_encode($d))) === null, 'RULE KEYS DETAIL: inactive rows are not checked');
+
 // RULE KEYS AND is_active: the strict check reads only the active rows. An
 // inactive row may name a value that the driver does not implement yet.
 foreach (['column_encodings' => ['encoding', 'utf-16'], 'float_text_rules' => ['form', 'scientific'],
@@ -168,10 +186,13 @@ $map->clear();
 foreach ([2, 3, 5, 6, 9] as $l) $map->add($l);
 check($map->entries() === 3 && $map->lineOf(3) === 5 && $map->lineOf(4) === 6 && $map->lineOf(5) === 9, 'line map: an entry only where the run of lines breaks');
 
-// EXCEPTION and LOG PRIVACY: the error class, never the field.
-check(SmartWireLoad::errorClass('month greater than 12, "2024-13-45"') === 'month greater than 12'
-      && !str_contains(SmartWireLoad::describeBad([['row' => 3, 'line' => 4, 'column' => 'D', 'type' => 'DATE', 'reason' => 'bad date "SECRET"']]), 'SECRET'),
-      'describeBad() names the row, the line, the column, the type and the error class, never the value');
+// SERVER REASON CLASS (second version): no part of the server reason, also
+// not a letters-only prefix: the reason can hold the value anywhere.
+$d1 = SmartWireLoad::describeBad([['row' => 3, 'line' => 4, 'column' => 'D', 'type' => 'DATE', 'reason' => 'bad date "SECRET"'],
+                                  ['row' => 5, 'line' => null, 'column' => 'N', 'type' => 'NUMERIC', 'reason' => 'Bad numeric value Smith in column 3']]);
+check(!str_contains($d1, 'SECRET') && !str_contains($d1, 'Smith') && !str_contains($d1, 'numeric value') && !str_contains($d1, 'bad date')
+      && str_contains($d1, '2 bad rows refused by the server') && str_contains($d1, 'row 3 line 4 (column D, DATE)') && str_contains($d1, 'row 5 (column N, NUMERIC)'),
+      'describeBad(): fixed text, the count, the row, the line and the column, no part of the reason (' . $d1 . ')');
 
 /* ================= Part B: the fake appliance ================= */
 
@@ -254,6 +275,10 @@ function answer(string $sql)
             $GLOBALS['nrows'] = preg_match_all('/(?<!\\\\)(?:\\\\\\\\)*\n/', $u);
         };
         $logLine = "Found bad records\n\n  1: 2(9) [2, DATE] month greater than 12, \"2024-13-45\"\n";
+        if (str_starts_with($table, 'NEWSMITH')) {     // a reason with a letters-only value
+            $logLine = "Found bad records\n\n  1: 2(9) [2, NUMERIC] Bad numeric value Smith in column 3\n";
+            $table = $table === 'NEWSMITH1' ? 'BAD1' : 'BADALL';
+        }
         $table = str_starts_with($table, 'NEWOVER') ? 'OVER' : (str_starts_with($table, 'NEWBAD') ? 'BADALL' : $table);
         switch ($table) {
             case 'BAD1':      // one bad row of 3, MAXERRORS not reached
@@ -355,11 +380,20 @@ try {
     check($e instanceof SmartWireLoadException && str_contains($e->getMessage(), 'row 2, column V') && str_contains($e->getMessage(), 'LATIN9')
           && !str_contains($e->getMessage(), 'SECRET') && $insertOf($since($m)) === '' && !in_array('BEGIN', $since($m), true),
           'a character that LATIN9 cannot hold names the row and the column, not the value; nothing is sent');
+    check($e instanceof SmartWireLoadException && str_contains($e->getMessage(), 'U+0141 at character 1'),
+          'the LATIN9 error names the character as U+XXXX and its position (' . ($e ? $e->getMessage() : 'no error') . ')');
     foreach ([[1, "a\0b", 'x'], [1, "\xff", 'x']] as $row) {
         $m = $mark();
         $e = thrown(fn() => $nz->loadRows('exist', [$row]));
         check($e instanceof SmartWireLoadException && $insertOf($since($m)) === '', 'a NUL or a text that is not UTF-8 is refused before the INSERT');
     }
+    // A refused value names the code point and the character position, no other part of the value.
+    $e = thrown(fn() => $nz->loadRows('exist', [[1, "SECRET\u{E9}\0", 'x']]));
+    check($e instanceof SmartWireLoadException && str_contains($e->getMessage(), 'U+0000 at character 8') && !str_contains($e->getMessage(), 'SECRET'),
+          'a refused character names U+0000 and its position (' . ($e ? $e->getMessage() : 'no error') . ')');
+    $e = thrown(fn() => $nz->loadRows('exist', [["12\u{E9}", 'x', 'y']]));
+    check($e instanceof SmartWireLoadException && str_contains($e->getMessage(), 'U+00E9 at character 3') && !str_contains($e->getMessage(), '12'),
+          'a character that is not ASCII in an ASCII column names U+00E9 and its position (' . ($e ? $e->getMessage() : 'no error') . ')');
     $e = thrown(fn() => $nz->loadRows('bin', [[SmartWireValue::bytes("a\0b")]]));
     check($e instanceof SmartWireLoadException && str_contains($e->getMessage(), '0x00'), 'the byte 0x00 is refused (the server refuses it)');
     $e = thrown(fn() => $nz->loadRows('bin', [['text']]));
@@ -427,8 +461,20 @@ try {
     check($r->getInserted() === 2 && $r->getRejected() === 1 && count($b) === 1 && $b[0]['row'] === 2 && $b[0]['column'] === 'D'
           && $b[0]['type'] === 'DATE' && str_contains($b[0]['reason'], '2024-13-45'), 'max_errors 1: one bad row is counted and named, with the full reason in getBadRows()');
     $w = (string) file_get_contents($errLog);
-    check(str_contains($w, '1 rows rejected') && str_contains($w, 'row 2 (column D, DATE): month greater than 12') && !str_contains($w, '2024-13-45'),
-          'LOG PRIVACY: the WARNING names the row, the column, the type and the error class, not the value');
+    check(str_contains($w, '1 rows rejected') && str_contains($w, '1 bad row refused by the server: row 2 (column D, DATE)')
+          && !str_contains($w, '2024-13-45') && !str_contains($w, 'month greater'),
+          'LOG PRIVACY: the WARNING names the count, the row, the column and the type, no part of the reason');
+    // SERVER REASON CLASS: 'Bad numeric value Smith in column 3'.
+    file_put_contents($errLog, '');
+    $r = $nz->loadRows('newsmith1', [[1, 'a'], [2, 'b'], [3, 'c']], ['id', 'v'], null, 'if_missing', 1);
+    $w = (string) file_get_contents($errLog);
+    check($r->getRejected() === 1 && str_contains($r->getBadRows()[0]['reason'], 'Smith') && str_contains($w, 'refused by the server')
+          && !str_contains($w, 'Smith') && !str_contains($w, 'Bad numeric'),
+          'the WARNING holds no part of the reason "Bad numeric value Smith in column 3"; getBadRows() keeps it (' . trim($w) . ')');
+    $e = thrown(fn() => $nz->loadRows('newsmithall', [[1, 'a'], [2, 'b']], ['id', 'v']));
+    check($e instanceof SmartWireBadRowsException && $e->getSqlState() === '22000' && str_contains($e->getBadRows()[0]['reason'], 'Smith')
+          && !str_contains($e->getMessage(), 'Smith') && !str_contains($e->getMessage(), 'Bad numeric') && str_contains($e->getMessage(), 'refused by the server'),
+          'the exception holds no part of the reason, and keeps SQLSTATE 22000 (' . ($e ? $e->getMessage() : 'no error') . ')');
     $m = $mark();
     $e = thrown(fn() => $nz->loadRows('badall', [[1, '2024-01-01'], [2, '2024-13-45']]));
     check($e instanceof SmartWireBadRowsException && $e->getSqlState() === '22000' && count($e->getBadRows()) === 1 && $e->getRowsSent() === 2

@@ -82,14 +82,22 @@ SQLSTATE. No transaction open: BEGIN, CREATE, INSERT, COMMIT (ROLLBACK on
 failure). In the caller's transaction: no COMMIT; a failure after the INSERT marks
 the transaction failed (only ROLLBACK runs; `commit()` rolls back, 40000).
 Work dir 0700, file 0600, deleted always (WARNING when the delete fails).
-Messages and logs never show a field value. Every `--` scanner ends a
+Every `--` scanner ends a
 comment at CR or LF; for libsmartwire the driver adds an LF after a CR
 that ends a `--` comment (`SmartWireCatalog::lineEndsForC()`), refuses an
 unterminated literal in SQL with placeholders, and refuses `SET DATESTYLE`
 also with a quoted name or comments.
-C limits (libsmartwire 0.2.12): a parser abort ('x') closes the connection;
-with `local_data_dir` the server log goes to the top of that directory, so
-no bad rows are named; the library serves any file that the server names.
+Messages and WARNINGs: fixed text only ("refused by the server", count,
+row, line, column, type); no part of the server reason; LATIN9 refusal
+gives U+XXXX and the position only.
+C limits (libsmartwire 0.2.12, the C batch fixes them):
+- maxErrors 0 and one bad row: parser abort ('x'), the connection closes,
+  the server error is lost. On NPS 7.2 a client close mid-answer can restart
+  the appliance (about 5 min): never do this on 7.2.
+- local_data_dir set: `<base>.nzlog` and `<base>.nzbad` (the rejected rows)
+  stay at the top of local_data_dir, umask mode; the user must delete them.
+  No bad rows are named then.
+- The library serves any file that the server names.
 Tests: `test/bulk_load_b2_test.php`, `test/line_end_b2_test.php` (offline),
 `test/load_c_gaps_b2_test.php` (fails until the C library closes the gaps,
 not in CI). Live: `test/bulk_load_b2_live.php` (`SMARTWIRE_TEST_PARSER_ABORT=1`
