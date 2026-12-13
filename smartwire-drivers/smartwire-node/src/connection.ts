@@ -8,14 +8,15 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import * as tls from "node:tls";
 import { executeBatch } from "./batch";
+import { Catalog } from "./catalog";
 import { parseCharVarcharEncoding, parseJsonEncoding } from "./charenc";
 import { DbosDescriptor, parseDataRow, parseRowDescription } from "./decode";
-import { CommitOutcomeUnknownError, SmartWireError } from "./errors";
-import { checkExtOptions, ExtStatement, extHooks, MAX_EXT_NAME, type ExtOptions, type LoadFile, type Sink } from "./exttab";
+import { CommitOutcomeUnknownError, SmartWireError, TransactionRolledBackError } from "./errors";
+import { checkExtOptions, ExtStatement, extHooks, guardPath, MAX_EXT_NAME, type ExtOptions, type LoadExpect, type LoadFile, type Sink } from "./exttab";
 import { kerberosError, kerberosLoader, servicePrincipal, stripGss, wrapGss, type GssClient, type KerberosModule } from "./kerberos";
 import { resolveSettings, settingStatements } from "./session";
 import {
-  changesSession, firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements,
+  changesSession, endsTransaction, firstKeyword, renderParams, setsDatestyle, statementCount, txEndStatements,
 } from "./sql";
 import { checkTlsOptions, forwardSecret, tlsConnectOptions, tlsError, type TlsChoice } from "./tlsopts";
 import type {
@@ -208,6 +209,8 @@ export class Connection {
   private ownDatestyle = false;
   private inTx = false;
   private txFailed = false;
+  /** True inside transaction(): only the end of the block may commit or roll back. */
+  private txBlock = false;
   private txEndTags = { COMMIT: 0, ROLLBACK: 0 };
   private commitIgnored = false;
   private execSeq = 0;
@@ -219,6 +222,8 @@ export class Connection {
   private extOpts: ExtOptions = { localDataDir: undefined, unloadOverwrite: false, unloadTimestamp: false };
   /** The external-table file state of the running statement. */
   private ext: ExtStatement | undefined;
+  /** The guard of a load statement of the bulk load (expectLoad); undefined at every other time. */
+  private loadExpect: LoadExpect | undefined;
   /** #292: the guard of a failed load. */
   private loadGuard: { timers: NodeJS.Timeout[]; fired: boolean; sent: number } | undefined;
   /** True when a statement of the caller can have changed the session (see changesSession). */
@@ -824,6 +829,46 @@ export class Connection {
     return executeBatch(this, sql, sets, options);
   }
 
+  /**
+   * @internal The name as NPS stores it, by the ONE name rule of the
+   * driver (Catalog.resolveName, contract section 5.1): a plain name folds
+   * to the identifier_case of the server, a quoted name keeps its case.
+   * executeBatch and the bulk load use it, so that no code has a second fold.
+   */
+  resolveName(name: string): Promise<string> {
+    return new Catalog(this).resolveName(name);
+  }
+
+  /**
+   * @internal Before ONE load statement from the driver's own temporary
+   * file (the bulk load and the external-table path of executeBatch): the
+   * server may read only `file`, may write its log files only into the
+   * directory of `file`, and may not unload. Any other request is refused,
+   * and the statement fails after its 'Z'. endLoadExpect() ends it.
+   */
+  expectLoad(file: string): void {
+    const canonical = guardPath(file);
+    this.loadExpect = { file: canonical, dir: path.dirname(canonical), served: false, refused: undefined };
+  }
+
+  /** @internal End expectLoad(): served is true when the driver sent the whole file; refused is the first refusal. */
+  endLoadExpect(): { served: boolean; refused: string | undefined } {
+    const e = this.loadExpect;
+    this.loadExpect = undefined;
+    return { served: e?.served ?? false, refused: e?.refused };
+  }
+
+  /**
+   * @internal The driver cannot trust what a statement of the open
+   * transaction did (for example, a load that the server answered with
+   * success, but that failed a check of the driver after the INSERT). Only
+   * ROLLBACK can run after this, and commit() rolls back and throws, so the
+   * rows of that statement are never committed.
+   */
+  failTransaction(): void {
+    if (this.inTx) this.txFailed = true;
+  }
+
   /** @internal What executeBatch needs. */
   batchEnv(): { localDataDir: string | undefined; log: Logger; closeNow(): void } {
     return { localDataDir: this.extOpts.localDataDir, log: this.log, closeNow: () => this.abandon() };
@@ -846,6 +891,7 @@ export class Connection {
 
   /** Open a transaction. Throws when one is already open (sqlstate 25001). */
   async begin(): Promise<void> {
+    this.refuseInBlock("begin()");
     if (this.inTx) {
       throw new SmartWireError("a transaction is already open: commit() or rollback() it first", { sqlstate: "25001" });
     }
@@ -860,11 +906,12 @@ export class Connection {
    * is lost before the tag: CommitOutcomeUnknownError (08007).
    */
   async commit(): Promise<void> {
+    this.refuseInBlock("commit()");
     if (this.closed) throw new SmartWireError("connection closed: commit() sent nothing", { sqlstate: "08006" });
     if (!this.inTx) return;
     if (this.txFailed) {
       await this.queryAll("ROLLBACK");
-      throw new SmartWireError(TX_ROLLED_BACK, { sqlstate: "40000" });
+      throw new TransactionRolledBackError(TX_ROLLED_BACK, { sqlstate: "40000" });
     }
     const seq = this.execSeq;
     try {
@@ -872,35 +919,63 @@ export class Connection {
     } catch (e) {
       if (e instanceof SmartWireError && (e.sqlstate === "40000" || e.sqlstate === "08007")) throw e;
       if (this.execSeq === seq) throw e; // COMMIT was not sent
-      if (this.commitIgnored) throw new SmartWireError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", cause: e });
+      if (this.commitIgnored) throw new TransactionRolledBackError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", cause: e });
       if (this.txEndTags.COMMIT) {
         this.log.warn(`smartwire: COMMIT was committed, then the answer failed: ${(e as Error).message}`);
         return;
       }
       if (this.closed) throw e;
       if (this.inTx) await this.queryAll("ROLLBACK");
-      throw new SmartWireError("COMMIT failed, the transaction is rolled back: " + (e as Error).message, { sqlstate: "40000", cause: e });
+      throw new TransactionRolledBackError("COMMIT failed, the transaction is rolled back: " + (e as Error).message, { sqlstate: "40000", cause: e });
     }
-    if (this.inTx) throw new SmartWireError("COMMIT did not end the transaction", { sqlstate: "40000" });
+    if (this.inTx) throw new TransactionRolledBackError("COMMIT did not end the transaction", { sqlstate: "40000" });
   }
 
   /** Roll back the open transaction. With none open, do nothing. */
   async rollback(): Promise<void> {
+    this.refuseInBlock("rollback()");
     if (!this.inTx) return;
     await this.queryAll("ROLLBACK");
   }
 
   /**
-   * Run `fn` in a transaction: commit when it returns, roll back when it
-   * throws. A block that swallowed a failed statement does not commit:
-   * commit() rolls back and throws (sqlstate 40000).
+   * Inside transaction() only the end of the block may end the transaction.
+   * An early commit would make the rest of the block a second transaction,
+   * and an error after it could no longer undo the part that is committed.
    */
-  async transaction<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {
+  private refuseInBlock(what: string): void {
+    if (this.txBlock) {
+      throw new SmartWireError(`${what} inside transaction(): the block commits or rolls back at its end`, { sqlstate: "25001" });
+    }
+  }
+
+  /**
+   * Run `fn` in a transaction: commit when it returns, roll back when it
+   * throws. `fn` gets the connection (a pooled connection gives the lease
+   * of the caller, never the raw connection). The block must start with no
+   * open transaction: NPS has no savepoints, so a nested call, or a call
+   * while a transaction is open, throws sqlstate 25001 and sends nothing.
+   * Inside the block, begin(), commit(), rollback() and COMMIT or ROLLBACK
+   * in SQL text throw. A block that swallowed a failed statement does not
+   * commit: the end of the block throws TransactionRolledBackError (sqlstate
+   * 40000). A failed ROLLBACK after an error is a warning; the error of
+   * the block is the one that the caller gets.
+   */
+  async transaction<T>(fn: (conn: Connection) => Promise<T>, handle: Connection = this): Promise<T> {
+    if (typeof fn !== "function") throw new SmartWireError("transaction() needs an async function; nothing was sent");
+    if (this.txBlock) {
+      throw new SmartWireError("nested transaction(): NPS has no savepoints, so a block cannot hold another block", { sqlstate: "25001" });
+    }
+    if (this.inTx) {
+      throw new SmartWireError("transaction(): a transaction is already open; commit() or rollback() it before the block", { sqlstate: "25001" });
+    }
     await this.begin();
+    this.txBlock = true;
     let value: T;
     try {
-      value = await fn(this);
+      value = await fn(handle);
     } catch (e) {
+      this.txBlock = false;
       if (this.inTx && !this.closed) {
         try {
           await this.rollback();
@@ -910,6 +985,8 @@ export class Connection {
       }
       throw e;
     }
+    this.txBlock = false;
+    // commit() rolls a failed transaction back and throws: never a false success.
     await this.commit();
     return value;
   }
@@ -1328,9 +1405,12 @@ export class Connection {
       const kw = firstKeyword(sql);
       if (kw === "COMMIT") {
         await this.runText("ROLLBACK");
-        throw new SmartWireError(TX_ROLLED_BACK + "; the driver sent ROLLBACK", { sqlstate: "40000" });
+        throw new TransactionRolledBackError(TX_ROLLED_BACK + "; the driver sent ROLLBACK", { sqlstate: "40000" });
       }
       if (kw !== "ROLLBACK") throw new SmartWireError(TX_ABORTED, { sqlstate: "25P02" });
+    }
+    if (this.txBlock && endsTransaction(sql)) {
+      throw new SmartWireError("COMMIT or ROLLBACK in SQL text inside transaction(): the block commits or rolls back at its end; nothing was sent", { sqlstate: "25001" });
     }
     const [commits, rollbacks] = txEndStatements(sql);
     if (!commits) return this.runText(sql, sink);
@@ -1343,7 +1423,7 @@ export class Connection {
       const tags = this.txEndTags;
       const msg = (e as Error).message;
       if (this.commitIgnored) {
-        throw new SmartWireError(TX_ROLLED_BACK + ` (the server ignored COMMIT), then the answer failed (${msg})`,
+        throw new TransactionRolledBackError(TX_ROLLED_BACK + ` (the server ignored COMMIT), then the answer failed (${msg})`,
           { sqlstate: "40000", results: done, cause: e });
       }
       if (commits === 1 && rollbacks === 0 && tags.COMMIT === 1 && tags.ROLLBACK === 0 && statementCount(sql) === 1) {
@@ -1351,7 +1431,7 @@ export class Connection {
         return done.length ? done as unknown as RawResult[] : [{ ...newRaw(), command: "COMMIT" }];
       }
       if (tags.ROLLBACK > rollbacks) {
-        throw new SmartWireError(`COMMIT was answered with ROLLBACK, then the statement failed (${msg}): the transaction ` +
+        throw new TransactionRolledBackError(`COMMIT was answered with ROLLBACK, then the statement failed (${msg}): the transaction ` +
           "is rolled back, not committed", { sqlstate: "40000", results: done, cause: e });
       }
       // 08007 only when COMMIT left the client: a refusal before the send
@@ -1364,7 +1444,7 @@ export class Connection {
       throw e;
     }
     if (this.txEndTags.ROLLBACK > rollbacks) {
-      throw new SmartWireError("COMMIT was answered with ROLLBACK: the transaction is rolled back, not committed",
+      throw new TransactionRolledBackError("COMMIT was answered with ROLLBACK: the transaction is rolled back, not committed",
         { sqlstate: "40000", results: results as unknown as Result[] });
     }
     return results;
@@ -1695,6 +1775,8 @@ export class Connection {
       const done = Buffer.alloc(4);
       done.writeInt32BE(EXTAB_DONE, 0);
       this.write(done);
+      // The load helper checks that the server read its file.
+      ext.markServed();
     } finally {
       stop.dispose();
       const close = f.fd;
@@ -1764,7 +1846,7 @@ export class Connection {
     const ext = new ExtStatement(this.extOpts, this.log, (text) => {
       addNotices(res.notices, text);
       addNotices(this.notices, text);
-    });
+    }, this.loadExpect);
     this.ext = ext;
     let unload: Sink | undefined;
     const r = this.reader;
@@ -1835,13 +1917,19 @@ export class Connection {
               const also = ext.refused !== undefined ? `; also: ${ext.refused}` : "";
               throw new SmartWireError(`external table load failed: ${ext.loadError}${also}; the server sent no error`, { results: out });
             }
-            if (ext.refused !== undefined) throw new SmartWireError(ext.refused, { results: out });
+            if (ext.refused !== undefined) {
+              // The server can have ended the statement with success (for
+              // example, it inserted the rows of a load). The driver refused a
+              // part of the exchange, so that work must never be committed.
+              if (this.inTx) this.txFailed = true;
+              throw new SmartWireError(ext.refused, { results: out });
+            }
             if (serverAbort) {
               // #477: an abort with no 'E' must never read as a success.
               if (this.inTx) this.txFailed = true;
               throw new SmartWireError("external table: cancelled by the server (parser abort); the server sent no error", { results: out });
             }
-            if (commitIgnored) throw new SmartWireError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", results: out });
+            if (commitIgnored) throw new TransactionRolledBackError(TX_ROLLED_BACK + " (the server ignored COMMIT)", { sqlstate: "40000", results: out });
             if (abortState) throw new SmartWireError("the server ignored the statement: " + TX_ABORTED, { sqlstate: "25P02", results: out });
             if (decodeError !== undefined) throw new SmartWireError(decodeError, { sqlstate: "22021", results: out });
             return results;
@@ -2057,6 +2145,10 @@ function checkMs(name: string, v: unknown, dflt: number): number {
 export async function connect(options: ConnectOptions): Promise<Connection> {
   const o = options;
   if (typeof o !== "object" || o === null) throw new SmartWireError("connect() needs an options object");
+  // A wrong onConnect is refused before any network I/O.
+  if (o.onConnect !== undefined && typeof o.onConnect !== "function") {
+    throw new SmartWireError(`onConnect must be a function that takes the connection (got ${typeof o.onConnect}); no connection was opened`);
+  }
   for (const k of ["host", "database", "user"] as const) {
     if (typeof o[k] !== "string" || o[k] === "") throw new SmartWireError(`${k} must be a non-empty string; no connection was opened`);
   }
@@ -2144,6 +2236,24 @@ export async function connect(options: ConnectOptions): Promise<Connection> {
     // reader closed the out-of-step socket already).
     if (!c.isClosed) c.abandonNow();
     throw e;
+  }
+  if (o.onConnect !== undefined) {
+    try {
+      await o.onConnect(c);
+      if (c.inTransaction) {
+        // The first statement of the caller would join this transaction, and
+        // a pool would roll back the set-up.
+        throw new SmartWireError("onConnect left a transaction open: call commit() or rollback() in onConnect", { sqlstate: "25001" });
+      }
+    } catch (e) {
+      // A half set-up session must not reach the caller.
+      try {
+        await c.close();
+      } catch (ce) {
+        log.warn(`smartwire: onConnect failed, and the close of the connection failed too: ${(ce as Error).message}`);
+      }
+      throw e;
+    }
   }
   return c;
 }

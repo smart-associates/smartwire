@@ -8,6 +8,20 @@ require 'timeout'
 $stdout.sync = true
 $failures = 0
 Thread.new { sleep 240; warn 'FAILED: watchdog: the test did not end in 240 s'; exit!(1) }
+# (B2, GUARD TESTS NEVER HANG) A section whose guard is a timeout or a
+# cancel runs with its own deadline. When the guard is gone and the section
+# hangs, the test fails with the section name; it never hangs CI.
+def within(seconds, name)
+  dog = Thread.new do
+    sleep seconds
+    warn "FAILED: #{name}: the section did not end in #{seconds} s (a timeout or cancel guard is gone?)"
+    exit!(1)
+  end
+  yield
+ensure
+  dog&.kill
+end
+
 def check(cond, msg)
   return if cond
 

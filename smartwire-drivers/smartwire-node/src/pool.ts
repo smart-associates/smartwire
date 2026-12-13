@@ -14,6 +14,11 @@ export interface PoolOptions extends ConnectOptions {
   acquireTimeout?: number;
 }
 
+/** The counters of Pool.stats(). */
+export interface PoolStats {
+  size: number; idle: number; inUse: number; max: number; waits: number; timeouts: number; discarded: number; ended: boolean;
+}
+
 const RELEASED = "this connection was released to its pool; acquire() a connection again";
 /** What a released lease still answers: the state, never a statement. */
 const AFTER_RELEASE = new Set<string | symbol>(["isClosed", "isBusy", "inTransaction", "transactionFailed", "sessionDirty",
@@ -34,6 +39,9 @@ function makeLease(conn: Connection): { lease: Connection; revoke: () => void } 
         if (live || AFTER_RELEASE.has(prop)) return v;
         throw new SmartWireError(RELEASED);
       }
+      // transaction() gives the block the lease, never the raw connection:
+      // a statement of the block then ends with the lease.
+      if (live && prop === "transaction") return (fn: (c: Connection) => Promise<unknown>) => target.transaction(fn, lease);
       if (live) return (v as (...a: unknown[]) => unknown).bind(target);
       // stream() and markSessionDirty() are not async, so they throw at once.
       if (prop === "stream" || prop === "markSessionDirty") return (): never => { throw new SmartWireError(RELEASED); };
@@ -66,6 +74,9 @@ export class Pool {
   private readonly waiters: Waiter[] = [];
   private opening = 0;
   private ended = false;
+  private waits = 0;
+  private timeouts = 0;
+  private discarded = 0;
 
   constructor(options: PoolOptions) {
     const { max = 10, idleTimeout = 30_000, acquireTimeout = 30_000, ...conn } = options;
@@ -86,6 +97,18 @@ export class Pool {
 
   get idleCount(): number {
     return this.idle.length;
+  }
+
+  /**
+   * The state of the pool as one object: `size` (connections open or
+   * opening), `idle`, `inUse`, `max`, `waits` (acquire() calls that had to
+   * wait for a connection), `timeouts` (acquire() calls that gave up after
+   * acquireTimeout), `discarded` (connections closed when they came back)
+   * and `ended`.
+   */
+  stats(): PoolStats {
+    return { size: this.size, idle: this.idle.length, inUse: this.busy.size, max: this.max, waits: this.waits, timeouts: this.timeouts,
+      discarded: this.discarded, ended: this.ended };
   }
 
   /** Start one lease of a connection: the caller gets the lease only. */
@@ -127,12 +150,14 @@ export class Pool {
       }
       return this.checkout(c);
     }
+    this.waits++;
     return new Promise<Connection>((resolve, reject) => {
       const w: Waiter = {
         resolve, reject,
         timer: setTimeout(() => {
           const i = this.waiters.indexOf(w);
           if (i >= 0) this.waiters.splice(i, 1);
+          this.timeouts++;
           reject(new SmartWireError(`no pool connection was free within ${this.acquireTimeout} ms (max ${this.max})`));
         }, this.acquireTimeout),
       };
@@ -184,6 +209,7 @@ export class Pool {
       return;
     }
     if (!usable || this.ended) {
+      this.discarded++;
       await conn.close().catch(() => undefined);
       this.openForWaiter();
       return;

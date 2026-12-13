@@ -5,7 +5,7 @@
 # Run: julia --project=. test/dbapi_986_test.jl
 include("../src/SmartWire.jl")
 using .SmartWire
-using Dates
+using Dates, Test
 include("fake_nps_816.jl")
 
 @async (sleep(240); println(stderr, "FAILED: watchdog"); exit(1))
@@ -151,15 +151,18 @@ e = threw(() -> SW.transaction(c) do
 end)
 check(e isa ErrorException && e.msg == "boom" && f.seen[n0+1:end] == ["BEGIN", "SELECT 1", "ROLLBACK"] &&
       !c.in_tx, "transaction: an exception sends ROLLBACK and goes on ($(f.seen[n0+1:end]))")
-# transaction: the ROLLBACK fails too: both errors reach the caller
+# transaction: the ROLLBACK fails too: the error of the block goes on, the failed ROLLBACK is a warning
 REFUSE_ROLLBACK[] = true
-e = threw(() -> SW.transaction(c) do
-    error("first")
-end)
+logger = Test.TestLogger()
+e = Base.CoreLogging.with_logger(logger) do
+    threw(() -> SW.transaction(c) do
+        error("first")
+    end)
+end
 REFUSE_ROLLBACK[] = false
-check(e isa CompositeException && length(e.exceptions) == 2 &&
-      e.exceptions[1].ex isa ErrorException && e.exceptions[2].ex isa SW.SmartWireError,
-      "transaction: a failed ROLLBACK gives a CompositeException with both errors ($(typeof(e)))")
+check(e isa ErrorException && e.msg == "first" && !c.tx_block &&
+      any(r -> r.level == Base.CoreLogging.Warn && occursin("the ROLLBACK after an error in the block failed", r.message), logger.logs),
+      "transaction: a failed ROLLBACK is a warning, and the error of the block goes on ($(typeof(e)))")
 c.closed || SW.query(c, "ROLLBACK")
 c.closed && (global c = fake_conn(f))
 # transaction: a failed statement that the block caught: COMMIT must throw
@@ -183,8 +186,9 @@ n0 = length(f.seen)
 e = threw(() -> SW.transaction(c) do
     SW.query(c, "COMMIT")
 end)
-check(e isa SW.SmartWireError && occursin("ended inside the block", e.msg) &&
-      f.seen[n0+1:end] == ["BEGIN", "COMMIT"], "transaction: a COMMIT in the block throws, no second COMMIT")
+check(e isa SW.SmartWireError && occursin("COMMIT or ROLLBACK in the SQL text", e.msg) &&
+      f.seen[n0+1:end] == ["BEGIN", "ROLLBACK"] && !c.in_tx,
+      "transaction: a COMMIT in the block text is refused before it is sent; the block rolls back ($(f.seen[n0+1:end]))")
 
 # notices
 SW.clear_notices!(c)

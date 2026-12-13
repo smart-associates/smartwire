@@ -15,6 +15,8 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { CatalogError } from "./catalog";
+import { normalPath, sqlPath } from "./exttab";
 import { SmartWireError } from "./errors";
 import { firstKeyword, renderParams, txEndStatements } from "./sql";
 import type { BatchOptions, BatchResult, Column, Logger, QueryOptions } from "./types";
@@ -30,6 +32,12 @@ export interface BatchHost {
   query(sql: string, params?: readonly unknown[], options?: QueryOptions): Promise<{ columns: Column[] }>;
   /** @internal */
   batchEnv(): { localDataDir: string | undefined; log: Logger; closeNow(): void };
+  /** @internal The one name rule of the driver (Catalog.resolveName). */
+  resolveName(name: string): Promise<string>;
+  /** @internal The load guard: the server may read only this file (see Connection.expectLoad). */
+  expectLoad(file: string): void;
+  /** @internal */
+  endLoadExpect(): { served: boolean; refused: string | undefined };
 }
 
 /** Test hooks. */
@@ -251,8 +259,8 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
   const table = m[1];
   const width = m[3].split(",").length;
   // SAMEAS needs the file columns in the table order: the INSERT must name
-  // all columns in that order, or none. NPS folds an unquoted name to upper
-  // case; a quoted mixed-case column does not match an unquoted name.
+  // all columns in that order, or none. NPS folds an unquoted name to its
+  // identifier_case; a quoted mixed-case column does not match an unquoted name.
   let cols: Column[];
   try {
     cols = (await conn.query(`SELECT * FROM ${table} LIMIT 0`, undefined, { ...options, rowMode: "array" })).columns;
@@ -261,7 +269,21 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
     throw new SetFailure(e, 0);
   }
   if (cols.length !== width) return 0;
-  if (m[2] !== undefined && m[2].split(",").some((c, k) => c.trim().toUpperCase() !== cols[k].name)) return 0;
+  if (m[2] !== undefined) {
+    // The fold of the catalog (contract section 5.1), never a fold of its
+    // own: toUpperCase() was wrong on a LOWERCASE server, and a second fold
+    // can read one name in two ways.
+    const names: string[] = [];
+    try {
+      for (const c of m[2].split(",")) names.push(await conn.resolveName(c.trim()));
+    } catch (e) {
+      if (!(e instanceof CatalogError)) throw new SetFailure(e, 0);
+      // The statements need no fold: the server folds their names itself.
+      env.log.warn(`smartwire: executeBatch: the column names cannot be read (${e.message}); the sets run as statements`);
+      return 0;
+    }
+    if (names.some((n, k) => n !== cols[k].name)) return 0;
+  }
 
   // The lines of the sets that the file can carry, up to the first that it cannot.
   const lines: string[] = [];
@@ -282,7 +304,7 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
   // it is set, so the load passes the containment check of the driver.
   let work: string;
   try {
-    work = await fs.promises.mkdtemp(path.join(env.localDataDir !== undefined ? fs.realpathSync.native(env.localDataDir) : os.tmpdir(),
+    work = await fs.promises.mkdtemp(path.join(sqlPath(fs.realpathSync.native(normalPath(env.localDataDir ?? os.tmpdir()))),
       "smartwire-batch-"));
   } catch (e) {
     env.log.warn(`smartwire: executeBatch: the external-table path cannot create its temporary directory (${(e as Error).message}); ` +
@@ -319,14 +341,31 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
       return 0;
     }
     batchHooks.beforeLoad(work, data);
-    const lit = (p: string): string => p.replace(/'/g, "''");
+    // The paths go into SQL without a Windows \\?\ prefix (review of #1114, N6),
+    // as in the load: the server and the guard see the same path.
+    const lit = (p: string): string => sqlPath(p).replace(/'/g, "''");
     const load = `INSERT INTO ${table} SELECT * FROM EXTERNAL '${lit(data)}' SAMEAS ${table} ` +
       "USING (REMOTESOURCE 'odbc' DELIMITER '|' ESCAPECHAR '\\' NULLVALUE '\\N' ENCODING 'internal' " +
       `DATESTYLE 'YMD' DATEDELIM '-' CTRLCHARS TRUE CRINSTRING TRUE MAXERRORS ${n} LOGDIR '${lit(work)}')`;
-    let loaded: number;
+    let loaded = 0;
+    let failure: unknown;
+    // The guard of the bulk load (contract section 7): during this statement
+    // the server may read only this file, write its logs only into `work`,
+    // and may not unload.
+    conn.expectLoad(data);
     try {
       loaded = await conn.execute(load, undefined, options);
     } catch (e) {
+      failure = e;
+    }
+    const guard = conn.endLoadExpect();
+    if (guard.refused !== undefined) {
+      // The server asked for another file, a log file elsewhere or an
+      // unload. The batch fails: a run as statements would hide that.
+      throw new SmartWireError(`executeBatch: the external-table load was refused: ${guard.refused}`, { cause: failure });
+    }
+    if (failure !== undefined) {
+      const e = failure;
       // A statement error (for example a NUMERIC overflow in the INSERT)
       // names no set. Roll back and run every set as a statement: that
       // error then names the exact set. A cancel, a timeout or a lost
@@ -340,6 +379,8 @@ async function bulkLoad(conn: BatchHost, m: RegExpExecArray, sets: readonly (rea
       await conn.begin();
       return 0;
     }
+    // A count from a file that the driver did not send is no proof of a load.
+    if (!guard.served) throw new SmartWireError("executeBatch: the server did not read the client file of the external-table load");
     if (loaded === n) return n;
     throw badRows(work, n, loaded);
   } finally {
