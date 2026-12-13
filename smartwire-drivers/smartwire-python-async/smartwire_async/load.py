@@ -1032,7 +1032,13 @@ async def _execute(conn, doc, version, label, qualified, cols, create_sql,
                     res = await conn.query(insert_sql)
                 except _sa.SmartWireError as exc:
                     bad = _bad_rows(work, cols, line_of)
-                    if bad:
+                    # Review of PR #1118 (all drivers): the statement failed
+                    # at the MAXERRORS limit only when the server logged
+                    # more bad rows than max_errors. Any other error (a
+                    # cancel, a lost disk) keeps its own SQLSTATE; the bad
+                    # rows ride along on it.
+                    exc.bad_rows = bad
+                    if len(bad) > max_errors:
                         raise BadRowsError(
                             "%s: the server refused %d of %d rows, and "
                             "max_errors is %d, so nothing is loaded: %s"

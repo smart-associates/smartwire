@@ -154,6 +154,7 @@ class LoadNps:
         self.extra_count = 0       # added to the count of the INSERT tag
         self.log_dir_override = None  # write the .nzlog to another directory
         self.unload_first = None   # ask for an unload before the load
+        self.fail_text = None      # end the INSERT with this error after the log
         self.identifier_case = "UPPERCASE"
         self.block = 65536
         self.sent, self.created_sql, self.inserts, self.files = [], [], [], []
@@ -313,6 +314,8 @@ class LoadNps:
             body = log.encode()
             out += (b"e" + MARK + i32(len(d)) + d + b"T.ADMIN.DB1.nzlog\0"
                     + i32(1) + i32(len(body)) + body + i32(0))
+        if self.fail_text is not None:
+            return out + self._fail(self.fail_text)
         if bad and self.honour_maxerrors and maxerr and len(bad) >= maxerr:
             return out + self._fail("External Table : count of bad input rows "
                                     "reached maxerrors limit")
@@ -479,6 +482,29 @@ async def test_max_errors_counts_rejected(env):
     assert sorted(nps.data[("ADMIN", "ICX_E")]) == [(1, "a"), (3, "c")]
     print("ok   max_errors=1: one bad row is left out, counted and named "
           "(MAXERRORS 2 is sent)")
+
+
+async def test_other_server_error_keeps_its_sqlstate(env):
+    # Review of PR #1118 (all drivers): "max_errors reached" only when the
+    # logged bad rows are more than max_errors. Another server error (here
+    # a cancel, 57014, with one bad row logged and max_errors 5) keeps its
+    # own SQLSTATE; the bad rows ride along on the error.
+    nps, c = await env.conn()
+    nps.add_table("ADMIN", "ICX_E", [("I", "INTEGER")])
+    nps.fail_text = "Query was cancelled."
+    exc = await _raises(SmartWireError, load.load_rows(
+        c, "ICX_E", [(1,), ("x",), (3,)], columns=["I"], max_errors=5))
+    assert not isinstance(exc, load.BadRowsError), exc
+    assert exc.sqlstate == "57014", (exc.sqlstate, exc)
+    assert [b["row"] for b in exc.bad_rows] == [2], exc.bad_rows
+    assert nps.data[("ADMIN", "ICX_E")] == [] and not c.in_transaction
+    # The same log with the limit reached is the bad-rows error.
+    nps.fail_text = None
+    exc = await _raises(load.BadRowsError, load.load_rows(
+        c, "ICX_E", [(1,), ("x",), (3,)], columns=["I"], max_errors=0))
+    assert [b["row"] for b in exc.bad_rows] == [2], exc.bad_rows
+    print("ok   a server error other than the MAXERRORS limit keeps its "
+          "SQLSTATE (57014), with the bad rows attached")
 
 
 async def test_server_that_ignores_maxerrors_is_caught(env):
