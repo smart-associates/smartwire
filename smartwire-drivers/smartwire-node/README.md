@@ -73,6 +73,7 @@ await conn.close();
 | `connectTimeout` | `30000` | Milliseconds for the whole connect: the TCP connect, the login and the session statements. A session statement that is still running at the deadline is cancelled and drained, then the connect fails (08001). |
 | `drainTimeout` | `60000` | See "Cancel and close". |
 | `tcpKeepAlive` | `true` | TCP keepalive, first probe after 60 s. |
+| `onConnect` | | A function that gets the new connection after the login (see below). |
 | `logger` | `process.emitWarning` | An object with `warn(message)` and an optional `debug(message)`. |
 
 Every option is checked before any network I/O. A wrong value throws; it
@@ -95,7 +96,8 @@ that is not self-signed needs Node.js 22.9 or later.
 | `execute(sql, params?, options?)` | The total affected-row count of the INSERT, UPDATE and DELETE statements. |
 | `stream(sql, params?, options?)` | The rows of ONE SELECT as an async iterator (`fetchSize`, default 1000). |
 | `executeBatch(sql, parameterSets, options?)` | Run ONE statement for each parameter set, in one transaction (see "Batches"). |
-| `begin()`, `commit()`, `rollback()`, `transaction(fn)` | Transactions. |
+| `begin()`, `commit()`, `rollback()` | Transactions. |
+| `transaction(fn)` | Run `fn(conn)` in one transaction (see "Transactions"). |
 | `cancel()` | Cancel the running statement. |
 | `close()` | Close the connection. |
 | `inTransaction`, `transactionFailed`, `isClosed`, `notices` | State. |
@@ -103,6 +105,39 @@ that is not self-signed needs Node.js 22.9 or later.
 
 Query options: `rowMode`, `timeout` (milliseconds; 0 is no limit) and `signal`
 (an `AbortSignal`).
+
+`Result.command` is the command tag of the statement, for example
+`INSERT 0 5` or `CREATE TABLE`. `Result.rowCount` is the count in that tag.
+
+`onConnect` is an option of `connect()` and of `Pool`: a function that gets
+the new connection after the login and before `connect()` returns, for
+example to set the session up. If it throws, the driver closes the
+connection and the error goes to the caller. It must not leave a
+transaction open: the driver refuses that (sqlstate `25001`) and closes the
+connection. A value that is no function fails before any network I/O.
+
+```js
+const conn = await connect({ host, database, user, password,
+  onConnect: async (c) => { await c.query("SELECT CURRENT_SCHEMA"); /* set the session up here */ } });
+```
+
+### Transactions
+
+`conn.transaction(fn)` begins a transaction, calls `fn(conn)`, commits when
+`fn` returns and rolls back when `fn` throws. The error of `fn` reaches the
+caller. A failed ROLLBACK is a warning. Rules:
+
+- The block must start with no open transaction. NPS has no savepoints:
+  a nested `transaction()`, or a call while a transaction is open, throws
+  sqlstate `25001` and sends nothing.
+- Inside the block, `begin()`, `commit()`, `rollback()` and COMMIT or
+  ROLLBACK as SQL text throw (sqlstate `25001`). Only the end of the block
+  ends the transaction.
+- If a statement of the block failed and `fn` caught the error, the end of
+  the block rolls back and throws `TransactionRolledBackError` (sqlstate
+  `40000`). Nothing reads as committed.
+- On a pooled connection, `fn` gets the connection of the caller (the
+  lease), never the raw connection.
 
 One connection runs one statement at a time. A second call while one runs
 fails with "connection busy". Use a `Pool` for concurrency.
@@ -119,6 +154,11 @@ await pool.end();
 
 `max` (default 10), `idleTimeout` (default 30000 ms) and `acquireTimeout`
 (default 30000 ms). `pool.executeBatch()` runs a batch on one connection.
+
+`pool.stats()` gives one object: `size` (connections open or opening),
+`idle`, `inUse`, `max`, `waits` (`acquire()` calls that had to wait),
+`timeouts` (`acquire()` calls that gave up after `acquireTimeout`),
+`discarded` (connections closed when they came back) and `ended`.
 
 The pool never gives the session state of one user to the next user:
 
@@ -181,7 +221,8 @@ const statements = await cat.ddl("table", { schema: "ADMIN", relation: "SALES" }
 `databases`, `schemas`, `tables`, `views`, `columns`, `procedures`,
 `synonyms`, `sequences`, `distributionColumns`, `organizeColumns` and `keys`
 read the catalog of NPS 7.2 and NPS 11.2. Each row is an object with
-lower-case keys. `ddl(kind, params)` gives the statements that make a
+lower-case keys. `keys` of a table that does not exist throws
+`CatalogNotFoundError` (a `CatalogError`). `ddl(kind, params)` gives the statements that make a
 `table`, `view`, `procedure`, `synonym` or `sequence` again. `run(key,
 params)` runs one query of the file by its key.
 
@@ -228,17 +269,33 @@ const only = await cat.exportDdl("ADMIN", { objects: ["table", "view"] }); // li
 - The catalog SQL and the DDL rules are data: the file
   `catalog-queries.json` in the package. The driver holds no catalog SQL.
   `new Catalog(conn, doc)` reads another copy of the file.
-- A `...Pattern` parameter is a LIKE pattern (`\_` is a literal `_`). The
-  other names are exact, as the catalog stores them (upper case for a name
-  that was not quoted). `database` reads another database;
-  `{ allDatabases: true }` reads all databases (lists only).
+- A `...Pattern` parameter is a LIKE pattern (`\_` is a literal `_`).
+  `database` reads another database; `{ allDatabases: true }` reads all
+  databases (lists only).
+- A name is read the way an SQL statement reads it. A plain name folds to
+  the `identifier_case` of the server, which the driver reads once for each
+  connection (`UPPERCASE` on NPS 7.2 and 11.2): `cat.columns({ schema:
+  "admin", relation: "orders" })` finds `ADMIN.ORDERS`, and `exportDdl("admin")`
+  exports `ADMIN`. A name in double quotes keeps its case, with `""` for one
+  quote: `'"MixedCase"'`. A plain LIKE pattern folds in the same way. The
+  fold works on each character on its own: `icx_straße` becomes
+  `ICX_STRAßE`, as NPS stores it. A name that starts with a double quote
+  and is not complete is an error, and so is an unknown `identifier_case`.
+  A number, an object type and the `arguments` of a procedure stay as they
+  are. `run(key, params)` is the generic call: it does not fold, and takes a
+  name as NPS stores it. A tool that lists objects and then asks for the DDL
+  of each one must put the stored name in double quotes.
 - A failed read is an error. An object that does not exist is an error for
   `columns` and `ddl`; it is never an empty list. `ddl("table", ...)` refuses
   an external table and a temporary table; use `ddlExternalTable` for an
   external table.
 - `ddl` refuses an object when a column default, a type text, a view
-  definition or a procedure body could end its place in the statement (for
-  example a `;` outside a literal). That does not make the DDL safe to run:
+  definition or a procedure body could end its place in the statement: a
+  `;` outside a literal, a literal, a quoted name or a block comment with
+  no end, a `--` comment that runs to the end of the value, a NUL character,
+  and `END_PROC` inside a procedure body. Block comments nest, as they do on
+  NPS: `/* a /* b */ ; */` is one comment. A NULL value in a `{field:literal}`
+  or `{field:ident}` place of a DDL rule is an error, never empty text. That does not make the DDL safe to run:
   a default, a view query and a procedure body run with the rights of the
   user who uses the object. Read the DDL of an object that another user
   owns before you run it.
