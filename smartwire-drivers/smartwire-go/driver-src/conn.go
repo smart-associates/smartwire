@@ -544,8 +544,9 @@ type conn struct {
 	identCase   string
 
 	// txBlock is true while fn of Transaction runs on this connection:
-	// then startStatement refuses COMMIT, END, ROLLBACK and ABORT in the
-	// SQL text (port rule 10), before anything is sent.
+	// then refuseTxControl refuses COMMIT, END, ROLLBACK and ABORT in the
+	// SQL text of a caller statement (port rule 10), before anything is
+	// sent. The driver's own COMMIT and ROLLBACK are not checked.
 	txBlock bool
 
 	// #292: the local reason of a failed load, the guard of the wait for the
@@ -2102,6 +2103,9 @@ func (cn *conn) Prepare(q string) (_ driver.Stmt, err error) {
 	if setsDatestyle(q) { // #488: nothing is sent
 		return nil, errSetDatestyle
 	}
+	if err := cn.refuseTxControl(q); err != nil { // port rule 10
+		return nil, err
+	}
 	defer cn.errRecover(&err)
 	if len(q) >= 4 && strings.EqualFold(q[:4], "COPY") {
 		s, err := cn.prepareCopyIn(q)
@@ -2159,6 +2163,9 @@ func (cn *conn) query(query string, args []driver.Value) (_ *rows, err error) {
 	}
 	if setsDatestyle(query) { // #488: nothing is sent
 		return nil, errSetDatestyle
+	}
+	if err := cn.refuseTxControl(query); err != nil { // port rule 10
+		return nil, err
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleQuery" interface, which is
@@ -2225,6 +2232,9 @@ func (cn *conn) Exec(query string, args []driver.Value) (res driver.Result, err 
 	}
 	if setsDatestyle(query) { // #488: nothing is sent
 		return nil, errSetDatestyle
+	}
+	if err := cn.refuseTxControl(query); err != nil { // port rule 10
+		return nil, err
 	}
 	defer cn.errRecover(&err)
 	// Check to see if we can use the "simpleExec" interface, which is
@@ -4920,6 +4930,9 @@ func (st *stmt) Query(v []driver.Value) (r driver.Rows, err error) {
 	if st.cn.bad {
 		return nil, driver.ErrBadConn
 	}
+	if err := st.cn.refuseTxControl(st.query); err != nil { // port rule 10
+		return nil, err
+	}
 	defer st.cn.errRecover(&err)
 	r, err = st.execQuery(v)
 	if err != nil {
@@ -4932,6 +4945,9 @@ func (st *stmt) Query(v []driver.Value) (r driver.Rows, err error) {
 func (st *stmt) Exec(v []driver.Value) (res driver.Result, err error) {
 	if st.cn.bad {
 		return nil, driver.ErrBadConn
+	}
+	if err := st.cn.refuseTxControl(st.query); err != nil { // port rule 10
+		return nil, err
 	}
 	defer st.cn.errRecover(&err)
 

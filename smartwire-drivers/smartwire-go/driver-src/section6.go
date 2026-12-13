@@ -83,6 +83,12 @@ var ErrTransactionOpen = errors.New("smartwire: a transaction is already open on
 // ROLLBACK or ABORT as a statement gives ErrTransactionControl, and the
 // driver sends nothing.
 //
+// The Go API stays open: when fn calls tx.Commit or tx.Rollback, the driver
+// sends it, and Transaction then returns sql.ErrTxDone, because the block
+// did not end the transaction itself. When ctx ends while fn runs,
+// database/sql rolls the transaction back at once, and the connection
+// stays usable.
+//
 // db is a *sql.DB (a pooled connection runs the transaction) or a
 // *sql.Conn. opts may be nil. With another TxBeginner the driver cannot
 // see the connection, and the COMMIT and ROLLBACK check does not apply.
@@ -133,8 +139,12 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 	// Port rule 10: inside the block only its end commits or rolls back.
 	// A COMMIT in the SQL text of fn would end the transaction in the
 	// middle, and the rest of fn would run in autocommit. The mark makes
-	// the driver refuse such a statement before it sends anything. The
-	// driver's own COMMIT and ROLLBACK below run after the mark is off.
+	// the driver refuse such a statement of the caller before it sends
+	// anything. Review 2 of #1113 (B1): the check runs only at the entry
+	// points of caller statements (refuseTxControl), never in the send
+	// path. database/sql rolls back at once when ctx ends inside fn, and
+	// fn may call tx.Commit or tx.Rollback: the driver's own COMMIT and
+	// ROLLBACK must go out while the mark is on.
 	if merr := mark(true); merr != nil {
 		_ = tx.Rollback()
 		return merr
@@ -165,6 +175,24 @@ func Transaction(ctx context.Context, db TxBeginner, opts *sql.TxOptions, fn fun
 	done = true
 	unmark()
 	return tx.Commit()
+}
+
+// refuseTxControl refuses a caller statement whose SQL text ends the
+// transaction while fn of Transaction runs (port rule 10). Only the entry
+// points of caller statements call it (Exec, Query, Prepare, the Exec and
+// Query of a prepared statement). ExecBatch takes only one INSERT, UPDATE
+// or DELETE (checkBatchQuery), so it needs no check. The driver's own BEGIN,
+// COMMIT and ROLLBACK go through simpleExec and never meet this check, so
+// a rollback of database/sql (ctx ended) or tx.Commit is never refused.
+// The check never exempts a statement by its text.
+func (cn *conn) refuseTxControl(query string) error {
+	if !cn.txBlock {
+		return nil
+	}
+	if w := txControlIn(query); w != "" {
+		return fmt.Errorf("%w (the statement starts with %s)", ErrTransactionControl, w)
+	}
+	return nil
 }
 
 // ErrTransactionControl is the error of a statement inside Transaction
