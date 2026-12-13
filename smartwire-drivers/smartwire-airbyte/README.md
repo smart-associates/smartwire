@@ -61,7 +61,7 @@ builds it each week, scans it with Grype and runs a smoke test.
   grow with the size of the stream (#992).
 - The destination creates tables from the configured catalog, honours
   `overwrite`/`append` sync modes, and loads each batch of `batch_size`
-  records with one transient external table statement (#992). Numeric lands
+  records with the bulk load of `smartwire_async` (`load_rows`). Numeric lands
   at the destination's default scale (Airbyte's `number` is scale-less) -
   value preserved.
 - The text field of a non-text column in the load file is tight
@@ -221,11 +221,12 @@ IBM Netezza engineering. Part of our native-drivers programme.
 
 ## Destination rules
 
-- Each batch of `batch_size` records is one load:
-  `INSERT INTO <table> (<columns>) SELECT * FROM EXTERNAL '<file>' ... USING
-  (REMOTESOURCE 'odbc' ...)`. The connector writes the file in a private
-  temp directory and removes it at the end, also after a failure. The
-  driver can send only the files of that directory (`local_data_dir`).
+- Each batch of `batch_size` records is one `load_rows` call inside the
+  transaction of the run. DATE and TIMESTAMP columns load as text into a
+  stage table, then an INSERT SELECT casts them (BC dates). The connector
+  keeps a private temp directory and removes it at the end, also after a
+  failure. The driver can send only the files of that directory
+  (`local_data_dir`).
 - The connector compares the row count of the server with the number of
   records of the batch. A different count fails the run.
 - A bad value (for example `abc` for a BIGINT column) fails the load. The
