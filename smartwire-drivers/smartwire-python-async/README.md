@@ -80,6 +80,24 @@ await conn.execute("UPDATE ...")
 await conn.commit()                     # or await conn.rollback()
 ```
 
+`conn.transaction()` (0.3.30) follows these rules:
+
+- NPS has no savepoints. A nested block raises `SmartWireError`
+  (`sqlstate` `25001`). So does a block that starts while a transaction is
+  open or failed: its `COMMIT` would commit the work of the caller too.
+  Nothing is sent.
+- Inside the block, `commit()`, `rollback()` and SQL text with a `COMMIT`,
+  `END`, `ROLLBACK` or `ABORT` statement raise. Only the end of the block
+  ends the transaction. SQL text that has these words only in a literal,
+  a comment or a name runs.
+- When a statement of the block failed and the block swallowed the error,
+  the end of the block rolls back and raises `TransactionRolledBackError`
+  (`sqlstate` `40000`, a subclass of `SmartWireError`).
+- When the block raises, the driver rolls back and the error of the block
+  propagates. A `ROLLBACK` that fails then is a WARNING in the log; it does
+  not replace the error of the block.
+- On a pooled connection the block gives the pooled connection itself.
+
 Without `begin()` each statement commits on its own. SQL text `BEGIN`,
 `COMMIT` and `ROLLBACK` share the state of the API (`conn.in_transaction`).
 After an error inside a transaction, NPS ignores later statements and
@@ -299,6 +317,15 @@ async with smartwire_async.create_pool(host="nps-host", database="DEV", user="et
   statement that changes the session in a way the driver cannot see (a
   procedure called inside a `SELECT`), call `conn.mark_session_dirty()`.
   Use `session=` for settings that every connection needs.
+- `pool.stats()` (0.3.30) gives one dict: `size`, `idle`, `in_use`,
+  `min_size`, `max_size`, `waits` (calls of `acquire()` that had to wait),
+  `timeouts` (calls that raised the pool timeout), `discarded`
+  (connections that `release()` closed instead of keeping) and `closed`.
+  The counts only grow.
+- `on_connect=` goes through `create_pool()` to `connect()` and runs for
+  each new connection (see "Small API items" below). Its statements are the
+  base state of the connection: the pool does not count them as a session
+  change.
 - Do not use a connection after you released it: the pool gives the same
   object to the next caller.
 - `close()` (the end of `async with`) closes the idle connections at
@@ -531,8 +558,20 @@ print(await catalog.ddl(conn, "table", "ORDERS", schema="ADMIN"))
 
 - All functions are coroutines. Each row is a `dict`; its keys are the
   lower-case column names of the query row in the file.
-- A name is the name as NPS stores it: an unquoted name is upper case, and
-  a quoted name keeps its case. The module does not fold the case.
+- A name follows the rule of an SQL statement (0.3.30). The functions that
+  take a name (the lists, `columns`, `keys`, `external_table`, `ddl`,
+  `ddl_statements` and `export_ddl`) fold a plain name, and a plain LIKE
+  pattern, to the `identifier_case` of the server. NPS stores an unquoted
+  name in upper case, so `columns(conn, "orders", "admin")` finds
+  `ADMIN.ORDERS`. A name in double quotes keeps its case, with `""` as one
+  quote: `'"MixedCase"'` finds `MixedCase`. A single quote inside is a
+  normal character (`'"O'Brien"'`). The driver reads `identifier_case` once
+  for each connection; a call with only quoted names reads nothing. The fold
+  works on each character on its own: `icx_straße` becomes `ICX_STRAßE`, as
+  NPS stores it. A server with an `identifier_case` that the file does not
+  know raises `CatalogError`. `query()` is the generic call: it does not
+  fold. A tool that lists objects and then asks for the DDL of each one must
+  put each stored name in double quotes.
 - A pattern is a LIKE pattern, and `None` matches every name.
   `catalog.escape_like(name)` gives the pattern that matches one name.
 - A value goes through the literal rules of `query_params()`. The module
@@ -571,6 +610,7 @@ await catalog.objects(conn, "ORD%", objtype_pattern="VIEW")        # a search ov
 await catalog.external_table(conn, "EXT1", "ADMIN")                # the options of one external table
 print(await catalog.ddl(conn, "external_table", "EXT1", "ADMIN"))
 statements = await catalog.export_ddl(conn, "ADMIN", objects=["table", "view"])
+statements = await catalog.export_ddl(conn, "admin")               # a plain name folds: ADMIN
 ```
 
 - `external_table()` raises `ObjectNotFoundError` when there is no such
@@ -590,6 +630,54 @@ statements = await catalog.export_ddl(conn, "ADMIN", objects=["table", "view"])
 - `export_ddl` covers six kinds: `sequence`, `table`, `external_table`,
   `view`, `procedure` and `synonym`. It does not export functions,
   aggregates, libraries or materialized views.
+
+## Small API items (0.3.30, CATALOG-AND-LOAD.md section 6)
+
+```python
+async def setup(conn):                       # a function or an async function
+    await conn.execute("SET SCHEMA etl")
+
+conn = await smartwire_async.connect(..., on_connect=setup)
+r = await conn.callproc("etl.load_day", [date.today()])    # CALL etl.load_day(?)
+async with conn.stream("SELECT * FROM t") as rows:
+    async for row in rows:
+        print(rows.rownumber, row)           # the index of the next row
+print(pool.stats())
+```
+
+- `connect(on_connect=callable)`: the driver calls it with the new connection
+  after the login and the session settings, and before `connect()` returns.
+  A coroutine is awaited. A value that is not callable raises
+  `SmartWireError` before any network I/O. When the callable raises, the
+  driver closes the connection and the error goes to the caller. When it
+  leaves a transaction open, `connect()` closes the connection and raises:
+  call `commit()` or `rollback()` in it.
+- `conn.callproc(name, params=None)` runs `CALL name(?, ...)` with the
+  values bound by `query_params()`. The name is `NAME` or `SCHEMA.NAME`; a
+  part in double quotes may hold any character except NUL. Any other text
+  raises before anything is sent. It returns the `Result`. NPS has no OUT
+  parameters.
+- `RowStream.rownumber` is the 0-based index of the next row: the number of
+  rows that you read. It is `None` while the result set is not known (before
+  the first row or the end arrives) and for a statement that failed.
+- `Result.command_tag` is the status message of a statement, for example
+  `INSERT 0 5`. The async driver has no cursor object, so it has no
+  `statusmessage`. A stream gives its tag in `rows.result.command_tag` after
+  the last row. When a later statement of a SQL text fails, `e.results`
+  holds the results of the statements before it.
+- `pool.stats()` and `conn.transaction()`: see "Connection pool" and
+  "Statements, notices and transactions".
+
+## Statement scanners and nested comments (0.3.30)
+
+NPS nests block comments: `SELECT 1 /* a /* b */ c */` gives one row, and
+`SELECT 2 /* a /* b */` is an unterminated comment (checked on NPS 7.2 and
+11.2). Every scanner of the driver counts the depth of `/* */`: the
+placeholder scan, the COMMIT and ROLLBACK count, the pool session rule,
+the SET DATESTYLE guard and the checks of the catalog text. A `;`, a `?`
+or a COMMIT inside a nested comment is no statement end, no placeholder and
+no COMMIT. Before 0.3.30 a nested comment raised an error. smartwire_arrow
+reads the ORDER BY of an unload the same way.
 
 ## Column sizes (0.3.14, #577)
 

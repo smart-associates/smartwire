@@ -757,7 +757,8 @@ async def t_names_a_lowercase_server_and_an_unknown_case(conn, nps):
     await raises(catalog.CatalogError, catalog.columns(conn, "t", SCHEMA), "an unknown identifier_case",
                  "no active identifier_folds row")
     check(not any("_v_relation_column" in s for s in nps.sql), f"no catalog query follows: {nps.sql!r}")
-    check(nps.sql.count(ICASE_SQL) == 1, "the error is not cached as a case")
+    check(nps.sql.count(ICASE_SQL) == 1, "the identifier_case is read once")
+    check(getattr(conn, catalog._CASE_ATTR, None) is None, "an unknown case is not kept for the connection")
     # A quoted call needs no identifier_case: it still works on this server.
     put(nps, "columns", {"schema": SCHEMA, "relation": "t"}, REC["columns I1011_T"])
     check(await catalog.columns(conn, '"t"', '"%s"' % SCHEMA) == REC["columns I1011_T"], "a quoted call needs no case")

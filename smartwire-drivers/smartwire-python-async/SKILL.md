@@ -90,3 +90,20 @@ extension", has one example each.
   raise an error. No call returns an empty or partial answer for a failure.
 - A user without ADMIN sees only some rows of the session, user and query
   history lists. That is a valid answer.
+
+## Names, transactions and small API items (0.3.30, PR #1112)
+
+- Names (CATALOG-AND-LOAD.md 5.1): a named catalog function folds a plain
+  name and a plain LIKE pattern to the `identifier_case` of the server
+  (`export_ddl(conn, "admin")` exports ADMIN). A name in double quotes keeps
+  its case; `""` is one quote. `query()` does not fold. `catalog.fold_name`
+  and `catalog.identifier_case` are the one fold of the driver; the bulk
+  load uses them too.
+- `async with conn.transaction()` refuses a nested block, an open or failed
+  transaction, `commit()`, `rollback()` and COMMIT or ROLLBACK as SQL text
+  inside it. A failed statement makes the end raise
+  `TransactionRolledBackError`. A failed ROLLBACK after an error of the
+  block is a WARNING.
+- `connect(on_connect=)`, `conn.callproc()`, `Pool.stats()` and
+  `RowStream.rownumber` exist. `Result.command_tag` is the status message.
+- Every statement scanner counts the depth of nested `/* */` comments.

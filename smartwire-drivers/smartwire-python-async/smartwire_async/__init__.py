@@ -38,6 +38,7 @@ import base64
 import codecs as _codecs
 import contextlib
 import hashlib
+import inspect
 import itertools
 import math
 import json as _json
@@ -57,7 +58,7 @@ import decimal as _decimal
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from smartwire_async import _kerberos
 # #978: the session-settings resolver. _session.py is a byte copy of
@@ -135,7 +136,8 @@ def _is_cancel_answer(text: str) -> bool:
 
 
 __version__ = "0.3.30"
-__all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError"]
+__all__ = ["connect", "create_pool", "Pool", "Connection", "Result", "Column", "SmartWireError",
+           "TransactionRolledBackError"]
 
 # ---- HSV2 handshake opcodes / auth codes / the master key -------------------
 
@@ -338,6 +340,19 @@ class CommitOutcomeUnknownError(SmartWireError):
 
     def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None):
         super().__init__(message, results=results, sqlstate="08007")
+
+
+class TransactionRolledBackError(SmartWireError):
+    """The server rolled the transaction back, so it was not committed: a
+    statement in it failed, or the server answered COMMIT with ROLLBACK
+    (sqlstate 40000). commit() and the end of `async with
+    conn.transaction()` raise it. It is a SmartWireError, so code that
+    catches SmartWireError and reads `sqlstate` still works. The same name
+    as smartwire-python."""
+
+    def __init__(self, message: str = "", *, results: Optional[List["Result"]] = None,
+                 sqlstate: Optional[str] = "40000"):
+        super().__init__(message, results=results, sqlstate=sqlstate)
 
 
 def _link_lost(exc: BaseException) -> bool:
@@ -1542,6 +1557,7 @@ class RowStream:
 
     def __init__(self, conn: "Connection", sql: str, fetch_size: int, timeout: Optional[float]):
         self._core = core = _StreamCore(conn, sql, fetch_size, timeout)
+        self._rows_read = 0
         # The finalizer holds the core, never this object (review: a dropped
         # stream must drain, or the connection stays busy for ever).
         weakref.finalize(self, core._dropped)
@@ -1557,6 +1573,14 @@ class RowStream:
     @property
     def result(self) -> Optional[Result]:
         return self._core.result
+
+    @property
+    def rownumber(self) -> Optional[int]:
+        """The 0-based index of the next row that the caller will read
+        (CATALOG-AND-LOAD.md section 6): the number of rows read so far.
+        None while the result set is not known: before the first row or the
+        end arrives, and for a statement that failed or gave no result set."""
+        return self._rows_read if self._core.columns else None
 
     def _buffered(self) -> int:
         return self._core._buffered()
@@ -1581,7 +1605,9 @@ class RowStream:
         return self
 
     async def __anext__(self) -> List[Any]:
-        return await self._core.__anext__()
+        row = await self._core.__anext__()
+        self._rows_read += 1
+        return row
 
     async def aclose(self) -> None:
         """End the stream. Before its end: read the rest of the answer and
@@ -1748,6 +1774,9 @@ class Connection:
     # mark_session_dirty() was called), so release() closes the connection.
     _pooled = False
     _session_dirty = False
+    # True inside `async with conn.transaction()`: only the end of the block
+    # commits or rolls back.
+    _tx_block = False
     # _cap_timer: the timer of the wall-clock cap; _cap_send: the task of
     # the cancel that the cap sent; _cap_fired: the cap sent the cancel of
     # the current statement (a stream then raises 57014).
@@ -2249,6 +2278,13 @@ class Connection:
             # Before the send: the statement can change the session also
             # when the call is cancelled or its answer fails.
             self._session_dirty = True
+        if self._tx_block and _ends_transaction(sql):
+            # Only the end of conn.transaction() ends its transaction. A
+            # COMMIT or ROLLBACK in the text would end it in the middle, and
+            # the rest of the block would run in a transaction that the
+            # caller did not ask for. Nothing is sent.
+            raise SmartWireError("COMMIT or ROLLBACK in the SQL text inside conn.transaction():"
+                                 " the block commits or rolls back at its end", sqlstate="25001")
         await self._absorb_late_cancel()
         self._stmt_cancel_sent = self._stmt_sent = self._cap_fired = False
         self._hold_spent, self._hold_bytes = 0.0, 0
@@ -2264,7 +2300,7 @@ class Connection:
             kw = _first_keyword(sql)
             if kw == "COMMIT":
                 await self._run("ROLLBACK")
-                raise SmartWireError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
+                raise TransactionRolledBackError(_TX_ROLLED_BACK + "; the driver sent ROLLBACK", sqlstate="40000")
             if kw != "ROLLBACK":
                 raise SmartWireError(_TX_ABORTED, sqlstate="25P02")
         commits, rollbacks = _tx_end_statements(sql)
@@ -2308,7 +2344,7 @@ class Connection:
                 # Review B1: the notice "COMMIT ignored" came with the tag
                 # COMMIT, then the link failed before 'Z'. The server rolled
                 # back; the tag COMMIT must not read as committed.
-                raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT), then the"
+                raise TransactionRolledBackError(_TX_ROLLED_BACK + " (the server ignored COMMIT), then the"
                                      f" answer failed ({e})", sqlstate="40000", results=done) from e
             if (commits == 1 and rollbacks == 0 and tags["COMMIT"] == 1 and tags["ROLLBACK"] == 0
                     and _statement_count(sql) == 1):
@@ -2316,7 +2352,7 @@ class Connection:
                              " answer failed: %r", e)
                 return done or [Result(command_tag="COMMIT")]
             if tags["ROLLBACK"] > rollbacks:
-                raise SmartWireError(f"COMMIT was answered with ROLLBACK, then the statement failed"
+                raise TransactionRolledBackError(f"COMMIT was answered with ROLLBACK, then the statement failed"
                                      f" ({e}): the transaction is rolled back, not committed",
                                      sqlstate="40000", results=done) from e
             if (self._closed or _link_lost(e)) and tags["COMMIT"] + tags["ROLLBACK"] < commits + rollbacks:
@@ -2327,7 +2363,7 @@ class Connection:
                 raise CommitOutcomeUnknownError(_COMMIT_UNKNOWN.format(e), results=done) from e
             raise
         if self._tx_end_tags["ROLLBACK"] > rollbacks:
-            raise SmartWireError("COMMIT was answered with ROLLBACK: the transaction is rolled back,"
+            raise TransactionRolledBackError("COMMIT was answered with ROLLBACK: the transaction is rolled back,"
                                  " not committed", sqlstate="40000", results=results)
         return results
 
@@ -2882,7 +2918,7 @@ class Connection:
                         else:                      # no statement result at all
                             results.append(res)
                     if commit_ignored:
-                        raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                        raise TransactionRolledBackError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
                                              sqlstate="40000", results=results)
                     if abort_state:
                         raise SmartWireError("the server ignored the statement: " + _TX_ABORTED,
@@ -3148,7 +3184,11 @@ class Connection:
         "COMMIT ignored", #282) or with an error: raise sqlstate 40000. The
         connection is lost before the answer's tag arrived: raise
         CommitOutcomeUnknownError (sqlstate 08007), because the server may
-        have committed. The driver never sends ROLLBACK on a dead socket."""
+        have committed. The driver never sends ROLLBACK on a dead socket.
+
+        Inside `async with conn.transaction()` commit() raises: the block
+        commits at its end."""
+        self._refuse_in_tx_block("commit()")
         if self._closed:
             # #246: a lost link already ended the transaction state. Without
             # this check commit() returned as if it committed. A retry after
@@ -3158,7 +3198,7 @@ class Connection:
             return
         if self._tx_failed:
             await self.query_all("ROLLBACK")
-            raise SmartWireError(_TX_ROLLED_BACK, sqlstate="40000")
+            raise TransactionRolledBackError(_TX_ROLLED_BACK, sqlstate="40000")
         seq = self._exec_seq
         try:
             await self.query_all("COMMIT")
@@ -3177,7 +3217,7 @@ class Connection:
                 # closed). The tags belong to an earlier call; raise as is.
                 raise
             if self._commit_ignored:
-                raise SmartWireError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
+                raise TransactionRolledBackError(_TX_ROLLED_BACK + " (the server ignored COMMIT)",
                                      sqlstate="40000") from e
             if self._tx_end_tags["COMMIT"]:
                 # The tag COMMIT arrived, then the link failed: the server
@@ -3188,58 +3228,103 @@ class Connection:
                 raise   # review S4: never 40000 for a closed connection
             if self._in_tx:
                 await self.query_all("ROLLBACK")
-            raise SmartWireError("COMMIT failed, the transaction is rolled back: " + str(e),
+            raise TransactionRolledBackError("COMMIT failed, the transaction is rolled back: " + str(e),
                                  sqlstate="40000") from e
         if self._in_tx:
             raise SmartWireError("COMMIT did not end the transaction", sqlstate="40000")
 
     async def rollback(self) -> None:
-        """Roll back the open transaction. With none open, do nothing."""
+        """Roll back the open transaction. With none open, do nothing.
+        Inside `async with conn.transaction()` it raises: the block rolls
+        back at its end."""
+        self._refuse_in_tx_block("rollback()")
         if not self._in_tx:
             return
         await self.query_all("ROLLBACK")
+
+    def _refuse_in_tx_block(self, what: str) -> None:
+        # Inside conn.transaction() only the end of the block commits or
+        # rolls back. An early commit() would make the rest of the block a
+        # second transaction, and an error after it could no longer undo the
+        # part that was already committed.
+        if self._tx_block:
+            raise SmartWireError(f"{what} inside conn.transaction(): the block commits or rolls"
+                                 " back at its end", sqlstate="25001")
 
     @contextlib.asynccontextmanager
     async def transaction(self):
         """`async with conn.transaction():` runs the block in a transaction.
         It commits when the block ends normally, and rolls back when the
-        block raises. A block that swallowed a failed statement does not
-        commit: commit() rolls back and raises (sqlstate 40000)."""
+        block raises; the error of the block propagates. A block that
+        swallowed a failed statement does not commit: the end of the block
+        rolls back and raises TransactionRolledBackError (sqlstate 40000).
+
+        NPS has no savepoints, so a nested block raises, and so does a block
+        that starts while a transaction is open or failed (its COMMIT would
+        commit the work of the caller too). Inside the block, commit(),
+        rollback() and SQL text with a COMMIT, END, ROLLBACK or ABORT
+        statement raise: only the end of the block ends the transaction.
+        A ROLLBACK that fails after an error of the block is logged as a
+        WARNING; the error of the block is the one that the caller gets.
+        On a pooled connection the block gives the pooled connection."""
+        if self._closed:
+            raise SmartWireError("connection closed: conn.transaction() sent nothing")
+        if self._tx_block:
+            raise SmartWireError("nested conn.transaction(): NPS has no savepoints, so a block"
+                                 " cannot hold another block", sqlstate="25001")
+        if self._in_tx or self._tx_failed:
+            raise SmartWireError("conn.transaction(): a transaction is already open; call commit()"
+                                 " or rollback() before the block", sqlstate="25001")
+        self._tx_block = True
         try:
-            await self.begin()
-        except asyncio.CancelledError:
-            # #188: BEGIN may still complete while the driver drains it. If
-            # the cancel came in the same step as BEGIN's 'Z', no drain runs
-            # and the transaction is already open: roll it back here.
-            if self._recovery is not None and not self._recovery.done():
+            try:
+                await self.begin()
+            except asyncio.CancelledError:
+                # #188: BEGIN may still complete while the driver drains it. If
+                # the cancel came in the same step as BEGIN's 'Z', no drain runs
+                # and the transaction is already open: roll it back here.
+                self._tx_block = False
+                if self._recovery is not None and not self._recovery.done():
+                    self._rollback_after_drain()
+                elif self._in_tx and not self._closed:
+                    await self.rollback()
+                raise
+            try:
+                yield self
+            except asyncio.CancelledError:
+                # #188: the caller must get the cancel at once. A statement of the
+                # block may still drain; roll back after it, in the drain task.
+                self._tx_block = False
+                if self._recovery is not None and not self._recovery.done():
+                    self._rollback_after_drain()
+                elif self._in_tx and not self._closed:
+                    await self.rollback()
+                raise
+            except BaseException as exc:
+                # An error in the middle of a statement has already closed the
+                # connection (class F), and the server rolls back. Otherwise the
+                # stream is in step: roll back here. The error of the block is the
+                # one that the caller needs: a failed ROLLBACK is a WARNING.
+                self._tx_block = False
+                if self._in_tx and not self._closed:
+                    try:
+                        await self.rollback()
+                    except Exception as rb_exc:
+                        _log.warning("smartwire_async: conn.transaction(): the ROLLBACK after %s failed: %s",
+                                     type(exc).__name__, rb_exc)
+                raise
+            self._tx_block = False
+            try:
+                # commit() rolls back a failed transaction and raises
+                # TransactionRolledBackError: never a false success.
+                await self.commit()
+            except asyncio.CancelledError:
+                # #188: COMMIT may still complete while the driver drains it.
+                # If the transaction is still open after the drain, roll it back.
                 self._rollback_after_drain()
-            elif self._in_tx and not self._closed:
-                await self.rollback()
-            raise
-        try:
-            yield self
-        except asyncio.CancelledError:
-            # #188: the caller must get the cancel at once. A statement of the
-            # block may still drain; roll back after it, in the drain task.
-            if self._recovery is not None and not self._recovery.done():
-                self._rollback_after_drain()
-            elif self._in_tx and not self._closed:
-                await self.rollback()
-            raise
-        except BaseException:
-            # An error in the middle of a statement has already closed the
-            # connection (class F), and the server rolls back. Otherwise the
-            # stream is in step: roll back here.
-            if self._in_tx and not self._closed:
-                await self.rollback()   # a failure here raises, chained to the original
-            raise
-        try:
-            await self.commit()
-        except asyncio.CancelledError:
-            # #188: COMMIT may still complete while the driver drains it.
-            # If the transaction is still open after the drain, roll it back.
-            self._rollback_after_drain()
-            raise
+                raise
+        finally:
+            self._tx_block = False
 
     def _rollback_after_drain(self) -> None:
         if self._recovery is not None and not self._recovery.done():
@@ -3440,6 +3525,26 @@ class Connection:
         if self._closed:
             raise SmartWireError("mark_session_dirty(): the connection is closed")
         self._session_dirty = True
+
+    async def callproc(self, name: str, params: Optional[Sequence] = None) -> Result:
+        """Run the stored procedure `name` as `CALL name(?, ...)` with the
+        params as bound values (CATALOG-AND-LOAD.md section 6; the values go
+        through query_params()). `name` is an identifier with an optional
+        schema: NAME, SCHEMA.NAME, or a quoted part such as "My Proc". The
+        name goes into the SQL text, so it is checked: anything else
+        ("p(); DROP TABLE t") raises before anything is sent. NPS has no OUT
+        parameters. The Result holds what the procedure returns (its rows)
+        and the tag CALL."""
+        if not isinstance(name, str) or not _PROC_NAME_RE.match(name):
+            raise SmartWireError(f"callproc: {name!r} is not a procedure name (NAME or SCHEMA.NAME;"
+                                 " a quoted part may hold any character except NUL); nothing was sent")
+        if params is None:
+            params = ()
+        if isinstance(params, (str, bytes, bytearray)) or not isinstance(params, (list, tuple)):
+            raise SmartWireError("callproc: the params must be a list or a tuple, not"
+                                 f" {type(params).__name__}; nothing was sent")
+        sql = f"CALL {name}({', '.join('?' * len(params))})"
+        return await (self.query_params(sql, params) if params else self.query(sql))
 
     async def query_params(self, sql: str, params: Sequence) -> Result:
         """Injection-safe '?' binding by client-side interpolation (NPS's
@@ -4266,6 +4371,31 @@ def _tx_end_statements(sql: str) -> Tuple[int, int]:
     return (commits, rollbacks)
 
 
+# A procedure name: NAME or SCHEMA.NAME. A part is an unquoted identifier or a
+# quoted one with each " doubled. Nothing else may reach the SQL text.
+_PROC_NAME_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00]|"")+")'
+_PROC_NAME_RE = re.compile(r"\A" + _PROC_NAME_PART + r"(?:\." + _PROC_NAME_PART + r")?\Z")
+_TX_ANY_END_WORD_RE = re.compile(r"\b(commit|end|rollback|abort)\b", re.IGNORECASE)
+
+
+def _ends_transaction(sql: str) -> bool:
+    """True when a statement of the SQL text starts with COMMIT, END,
+    ROLLBACK or ABORT, or when the text cannot be split and holds one of the
+    words. Used inside conn.transaction(): the check may refuse too much,
+    never too little. The body of a procedure (BEGIN_PROC ... END_PROC) is
+    raw text with its own END; a CREATE statement with a body is not a
+    transaction end."""
+    if not _TX_ANY_END_WORD_RE.search(sql):
+        return False
+    try:
+        starts = [0] + [k + 1 for k in _code_positions(sql, ";")]
+    except SmartWireError:
+        return True
+    if _first_keyword(sql) == "CREATE" and "begin_proc" in sql.lower():
+        return False
+    return any(_first_keyword(sql[k:]) in ("COMMIT", "END", "ROLLBACK", "ABORT") for k in starts)
+
+
 _LOG_NAME_TRIES = 1000
 
 
@@ -4654,7 +4784,8 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                   drain_timeout: float = 60.0,
                   unload_overwrite: bool = False,
                   unload_timestamp: bool = False,
-                  session: Optional[dict] = None) -> Connection:
+                  session: Optional[dict] = None,
+                  on_connect: Optional[Callable] = None) -> Connection:
     """Open a connection. security_level: 0 prefer unsecured (default),
     1 only unsecured, 2 prefer TLS, 3 only TLS. Any other value raises
     SmartWireError before any network I/O (#233). A failed or cancelled
@@ -4767,7 +4898,20 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
     SMARTWIRE_SESSION_* environment variables apply too; this argument wins.
     A bad name, value or file raises SmartWireError before any network
     I/O. The driver runs each SET after login; a failed SET fails connect()
-    and closes the socket. query_timeout becomes Connection.query_timeout."""
+    and closes the socket. query_timeout becomes Connection.query_timeout.
+
+    on_connect (CATALOG-AND-LOAD.md section 6): a callable that gets the
+    new connection after the login (and after the session settings) and
+    before connect() returns, for example to set the session up. It may be
+    a plain function or an async function; the driver awaits an awaitable
+    result. A value that is not callable raises SmartWireError before any
+    network I/O. When the callable raises, the driver closes the connection
+    and the error goes to the caller. It must not leave a transaction open:
+    commit() or rollback() in it, or connect() closes the connection and
+    raises. In a pool, the statements of on_connect belong to the base
+    state of each new connection: the pool does not count them as a session
+    change."""
+    _check_on_connect(on_connect)
     # #233: a security option must fail closed, before any network I/O.
     # Unchecked, 9 hung for ever, -1 gave a CLEARTEXT session and "2" a
     # struct.error. Only the integers 0 to 3 pass. bool is an int subclass
@@ -4876,6 +5020,17 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
                      ssl_verify=ssl_verify, ssl_root_cert=ssl_root_cert,
                      require_forward_secrecy=require_forward_secrecy)
         await _apply_session_settings(c, settings)    # #978: after the bootstrap SETs
+        if on_connect is not None:
+            # Section 6: the setup of the caller. A failure takes the
+            # except branches below: the socket closes, the error goes on.
+            done = on_connect(c)
+            if inspect.isawaitable(done):
+                await done
+            if c._in_tx or c._tx_failed:
+                # The first statement of the caller would join this
+                # transaction, and a pool would roll back the setup.
+                raise SmartWireError("on_connect left a transaction open: call commit() or"
+                                     " rollback() in on_connect", sqlstate="25001")
     except ConnectionError as e:
         # #447: a TCP reset in the login phase escaped as a raw OSError.
         # The caller catches SmartWireError, so wrap it (and still close).
@@ -4889,6 +5044,13 @@ async def connect(*, host: str, database: str, user: str, password: str = None,
         _close_failed_connect(c, writer)
         raise
     return c
+
+
+def _check_on_connect(on_connect) -> None:
+    """Section 6: a wrong on_connect fails before any network I/O."""
+    if on_connect is not None and not callable(on_connect):
+        raise SmartWireError("on_connect must be a callable that takes the connection (got"
+                             f" {on_connect!r}); no connection was opened")
 
 
 def _close_failed_connect(c: Optional[Connection], writer: asyncio.StreamWriter) -> None:
@@ -5224,7 +5386,14 @@ class Pool:
         self._health_after = _pool_seconds("health_check_after", health_check_after, True)
         self._health_timeout = _pool_seconds("health_check_timeout", health_check_timeout, False) or 10.0
         self._reset_timeout = _pool_seconds("reset_timeout", reset_timeout, False) or 10.0
+        _check_on_connect(connect_kwargs.get("on_connect"))
         self._connect_kwargs = connect_kwargs
+        # Section 6: acquire() calls that waited for a connection, acquire()
+        # calls that ended with the pool timeout, and connections that
+        # release() closed instead of keeping.
+        self._waits = 0
+        self._timeouts = 0
+        self._discarded = 0
         self._idle: "deque" = deque()          # (connection, loop time of the release)
         self._in_use: set = set()
         self._size = 0                         # idle + in use + opening + resetting
@@ -5250,6 +5419,19 @@ class Pool:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def stats(self) -> dict:
+        """The state of the pool as one dict (CATALOG-AND-LOAD.md section
+        6): size (connections idle, in use and opening), idle, in_use,
+        min_size, max_size, waits (acquire() calls that had to wait for a
+        connection), timeouts (acquire() calls that raised the pool
+        timeout), discarded (connections that release() closed instead of
+        keeping) and closed. The counts only grow; read them twice to see a
+        rate."""
+        return {"size": self._size, "idle": len(self._idle), "in_use": len(self._in_use),
+                "min_size": self._min, "max_size": self._max, "waits": self._waits,
+                "timeouts": self._timeouts, "discarded": self._discarded,
+                "closed": self._closed}
 
     # -- open and close --
     async def open(self) -> "Pool":
@@ -5314,6 +5496,7 @@ class Pool:
     async def _acquire(self, timeout: Optional[float]) -> Connection:
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + timeout
+        waited = False
         while True:
             self._check_open()
             if self._idle:
@@ -5347,6 +5530,9 @@ class Pool:
                 return conn
             fut = loop.create_future()
             self._waiters.append(fut)
+            if not waited:
+                waited = True
+                self._waits += 1            # one wait for each acquire() call
             try:
                 if deadline is None:
                     await fut
@@ -5359,6 +5545,7 @@ class Pool:
                 # while a connection is idle.
                 if fut.done() and not fut.cancelled():
                     self._wake()
+                self._timeouts += 1
                 raise SmartWireError(
                     f"the pool has no connection free within {timeout:g} s (max_size {self._max},"
                     f" {len(self._in_use)} in use); release connections or raise max_size") from None
@@ -5395,6 +5582,7 @@ class Pool:
         try:
             ok = await self._reset(conn)
         except BaseException:
+            self._discarded += 1
             self._drop(conn)
             raise
         if ok and not self._closed:
@@ -5405,6 +5593,7 @@ class Pool:
             # close: after release() returns, the connection is closed.
             await asyncio.shield(self._drop(conn))
         else:
+            self._discarded += 1        # the reset found a reason to close it
             self._drop(conn)
 
     async def _reset(self, conn: Connection) -> bool:
