@@ -783,6 +783,7 @@ jobs:
       - run: perl smartwire-perl/test/name_trim_b2_test.pl
       - run: perl smartwire-perl/test/bulk_load_b2_test.pl
       - run: perl smartwire-perl/test/drain_types_b2_test.pl
+      - run: perl smartwire-perl/test/drain_after_e_b2_test.pl
       - run: make -C smartwire-c all
       # (#1033) every PHP connect reads the session files: the PHP steps
       # below run with both files switched off (an empty path)
