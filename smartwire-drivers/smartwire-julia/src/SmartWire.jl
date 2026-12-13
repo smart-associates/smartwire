@@ -1975,7 +1975,11 @@ end
 # (#944) The SQL text with each literal, quoted name and comment (nested
 # /* */ and '--' to "\r" or "\n") replaced by one blank. A part that does not
 # end is left as it is: the caller then reads more as code, never less.
-function blank_non_code(sql::AbstractString)::String
+# `datestyle_name` (QUOTED SET NAME, review of #1126, live on NPS 7.2 and
+# 11.2): NPS accepts SET "DATESTYLE" and SET "datestyle". So the DATESTYLE
+# guard asks for a quoted name whose content (any case, "" is one quote) is
+# DATESTYLE to stay as the plain word, not to become a blank.
+function blank_non_code(sql::AbstractString; datestyle_name::Bool=false)::String
     b = codeunits(sql)
     n = length(b)
     out = IOBuffer()
@@ -2005,7 +2009,9 @@ function blank_non_code(sql::AbstractString)::String
             write(out, ch)
             i += 1
         else
-            write(out, ' ')
+            word = datestyle_name && ch == UInt8('"') &&
+                lowercase(replace(String(b[i+1:stop-2]), "\"\"" => "\"")) == "datestyle"
+            write(out, word ? " DATESTYLE " : " ")
             i = stop
         end
     end
@@ -2061,12 +2067,14 @@ const _SET_DATESTYLE = r"(?:\A|;)\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE(?![
     sets_datestyle(sql) -> Bool
 
 True when a statement of `sql` is SET [SESSION|LOCAL] DATESTYLE (#488).
-Literals, quoted identifiers and comments are removed first. An unterminated
-literal or comment keeps its text, so the check can only refuse too much.
+Literals, other quoted identifiers and comments are removed first. A quoted
+name "DATESTYLE" (any case) counts as the word: NPS accepts it. An
+unterminated literal or comment keeps its text, so the check can only refuse
+too much.
 """
 function sets_datestyle(sql::AbstractString)::Bool
     occursin(r"DATESTYLE"i, sql) || return false
-    occursin(_SET_DATESTYLE, blank_non_code(sql))
+    occursin(_SET_DATESTYLE, blank_non_code(sql; datestyle_name=true))
 end
 
 function run_call(c::Connection, sql::String; own_datestyle::Bool=false, sink=nothing,
