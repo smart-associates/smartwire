@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using SmartAssociates.SmartWire;
+using SmartAssociates.SmartWire.Protocol;
 
 // Batch B2: the bulk load LoadRows / LoadCsv (CATALOG-AND-LOAD.md section 7)
 // through the public API, against the scripted NPS of LoadB2Fake.cs. The
@@ -62,6 +63,7 @@ internal static class LoadB2
         WindowsPaths();
         CancelCleanup();
         LogWriteFailure();
+        PortableLog();
         Async();
     }
 
@@ -554,6 +556,83 @@ internal static class LoadB2
         T.Check(e is null && r is { Inserted: 1, Rejected: 1 }, $"B2 log failure: the load ends with its count: {Show(e)} {r}");
         T.Check(err.ToString().Contains("skipped the server load log"), $"B2 log failure: a WARNING names the log: {err}");
         T.Check(Wire155.Scalar(c, "SELECT version()").Contains("Release"), "B2 log failure: the connection stays usable");
+    }
+
+    // Windows and macOS (the portable open, forced here on Linux): with
+    // LocalDataDir set, the server log of the load lands in the work
+    // directory, a subdirectory of LocalDataDir, so the bad rows are named.
+    // Found by the live run on Windows: the #122 rule skipped every such log.
+    // The guard: a work directory that became a link gets no log.
+    static void PortableLog()
+    {
+        WireProtocol.ForcePortableOpen = true;
+        string root = Directory.CreateTempSubdirectory("dnb2p-").FullName;
+        // The link target is inside LocalDataDir: the real-path check of the
+        // root passes, so only the check of the work directory can stop it.
+        string outside = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+        string? moved = null;
+        try
+        {
+            for (int swap = 0; swap < 3; swap++)
+            {
+                using var f = new LoadNps();
+                Watch(f);
+                f.Tables[("ADMIN", "ICX_PLOG")] = T2(("A", "INTEGER"));
+                if (swap == 1)
+                    f.BeforeLog = () =>
+                    {
+                        moved = s_workDir + ".moved";
+                        Directory.Move(s_workDir!, moved);
+                        Directory.CreateSymbolicLink(s_workDir!, outside);
+                    };
+                using var c = f.Open($";LocalDataDir={root}");
+                if (swap == 2)
+                    // The race: the work directory becomes a link after the
+                    // path checks and before the open.
+                    WireProtocol.ExtTestBeforeOpen = p =>
+                    {
+                        if (!p.EndsWith(".nzlog", StringComparison.Ordinal)) return;
+                        moved = s_workDir + ".moved";
+                        Directory.Move(s_workDir!, moved);
+                        Directory.CreateSymbolicLink(s_workDir!, outside);
+                    };
+                var err = new StringWriter();
+                var old = Console.Error;
+                Console.SetError(err);
+                SmartWireLoadResult? r = null;
+                Exception? e;
+                try { e = Catch(() => r = c.LoadRows("ICX_PLOG", Rows(new object?[] { 1 }, new object?[] { "x" }), maxErrors: 1)); }
+                finally { Console.SetError(old); }
+                if (swap == 0)
+                {
+                    T.Check(e is null && r is { Inserted: 1, Rejected: 1 } && r.BadRows.Count == 1 && r.BadRows[0].Row == 2,
+                        $"B2 portable open: the log in the work directory names the bad row: {Show(e)} {r}");
+                    T.Check(!err.ToString().Contains("skipped the server load log"), $"B2 portable open: the log is not skipped: {err}");
+                }
+                else if (swap == 2)
+                {
+                    T.Check(err.ToString().Contains("the work directory of the load became a link"),
+                        $"B2 portable open: a work directory that became a link during the open is refused: {Show(e)} {err}");
+                    T.Check(Directory.EnumerateFiles(outside).All(x => new FileInfo(x).Length == 0),
+                        "B2 portable open: no log byte is written through the link");
+                    WireProtocol.ExtTestBeforeOpen = null;
+                }
+                else
+                {
+                    T.Check(err.ToString().Contains("skipped the server load log"),
+                        $"B2 portable open: a work directory that became a link gets no log: {Show(e)} {err}");
+                    T.Check(!Directory.EnumerateFileSystemEntries(outside).Any(), "B2 portable open: nothing is written through the link into another directory of LocalDataDir");
+                }
+                T.Check(Wire155.Scalar(c, "SELECT version()").Contains("Release"), $"B2 portable open ({swap}): the connection stays usable");
+            }
+        }
+        finally
+        {
+            WireProtocol.ForcePortableOpen = false;
+            WireProtocol.ExtTestBeforeOpen = null;
+            if (moved is not null && Directory.Exists(moved)) Directory.Delete(moved, true);
+            Directory.Delete(root, true);
+        }
     }
 
     static void Async()

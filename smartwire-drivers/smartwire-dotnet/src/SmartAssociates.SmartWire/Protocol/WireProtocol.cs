@@ -3294,7 +3294,15 @@ public sealed class WireProtocol : IDisposable
             // the root would open by name and follow a directory swapped for a
             // symlink or junction. Refuse it; a file directly in the root and
             // every load (checked below) stay allowed.
-            if (write && BelowSubdir(path))
+            // Batch B2: the server log of a bulk load goes into the load's own
+            // work directory, which the driver made directly in the root with
+            // a random name. Without this exception the log of every load
+            // with LocalDataDir was skipped on Windows and macOS, so the load
+            // could not name its bad rows. A work directory that becomes a
+            // link during the open is refused after it (the same check, and
+            // the same short window, as for the final component below).
+            bool loadWork = write && InLoadWorkDir(path);
+            if (write && BelowSubdir(path) && !loadWork)
             {
                 refused = "the file is below a subdirectory of LocalDataDir, and this platform has no "
                         + "safe descriptor walk for a write there; write the file directly in LocalDataDir (GH #122)";
@@ -3310,6 +3318,7 @@ public sealed class WireProtocol : IDisposable
             FileStream? fs = write ? PortableOpenWrite(path, exclusive, out refused) : File.OpenRead(path);
             if (fs is null) return null;
             if (IsLink(path)) { fs.Dispose(); refused = "the final component became a symbolic link"; return null; }
+            if (loadWork && !PlainDir(_loadDir!)) { fs.Dispose(); refused = "the work directory of the load became a link"; return null; }
             // #466: an unload replaces the file, truncated after the checks.
             if (write && fs.CanSeek) fs.SetLength(0);
             return fs;
@@ -3383,6 +3392,26 @@ public sealed class WireProtocol : IDisposable
             handle.Dispose();
             throw;
         }
+    }
+
+    /// <summary>Batch B2: the path is directly in the work directory of the
+    /// running load, and that directory is directly in the root. The path
+    /// comes from CheckedExtTabPath with its directory links resolved, so a
+    /// work directory that is a link already fails here.</summary>
+    private bool InLoadWorkDir(string path)
+    {
+        if (_loadDir is not { } d) return false;
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
+        return dir is not null && Path.TrimEndingDirectorySeparator(dir) == Path.TrimEndingDirectorySeparator(d)
+            && Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(d)) is { } parent
+            && Path.TrimEndingDirectorySeparator(parent) == Path.TrimEndingDirectorySeparator(_extRoot);
+    }
+
+    /// <summary>A directory that exists and is no link or reparse point.</summary>
+    private static bool PlainDir(string dir)
+    {
+        var di = new DirectoryInfo(dir);
+        return di.Exists && di.LinkTarget is null && (di.Attributes & FileAttributes.ReparsePoint) == 0;
     }
 
     /// <summary>(#122) True when the directory of path is not the canonical root.</summary>

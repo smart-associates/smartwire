@@ -43,11 +43,33 @@ static List<object?[]> Read(SmartWireConnection c, string sql)
 }
 static string V(object? v) => v switch { null => "<null>", byte[] b => "0x" + Convert.ToHexString(b), _ => Convert.ToString(v, System.Globalization.CultureInfo.InvariantCulture)! };
 
-string[] tables = { "ICX_DOTNET_B2_NEW", "ICX_DOTNET_B2_EX", "ICX_DOTNET_B2_CSV", "ICX_DOTNET_B2_BAD", "ICX_DOTNET_B2_TX", "ICX_DOTNET_B2_ESC", "ICX_DOTNET_B2_STRAßE", "ICX_DOTNET_B2_OWN" };
+string[] tables = { "ICX_DOTNET_B2_LDD", "ICX_DOTNET_B2_NEW", "ICX_DOTNET_B2_EX", "ICX_DOTNET_B2_CSV", "ICX_DOTNET_B2_BAD", "ICX_DOTNET_B2_TX", "ICX_DOTNET_B2_ESC", "ICX_DOTNET_B2_STRAßE", "ICX_DOTNET_B2_OWN" };
 // A private temporary root: the load work directories go here, not into the
 // shared temporary directory that the tests of other drivers check.
 string tmp = Path.GetFullPath(Directory.CreateTempSubdirectory("dnb2-live-").FullName);
 foreach (var v in OperatingSystem.IsWindows() ? new[] { "TMP", "TEMP" } : new[] { "TMPDIR" }) Environment.SetEnvironmentVariable(v, tmp);
+// The driver writes the load INSERT (names and the file path, no row value)
+// to the debug sink: the check of the SQL path reads it from there.
+var debug = new List<string>();
+SmartWireConnection.DebugLog = l => { lock (debug) debug.Add(l); };
+string? LastInsertPath()
+{
+    lock (debug)
+        for (int i = debug.Count - 1; i >= 0; i--)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(debug[i], "FROM EXTERNAL '((?:[^']|'')*)'");
+            if (m.Success) return m.Groups[1].Value.Replace("''", "'");
+        }
+    return null;
+}
+void CheckPath(string what)
+{
+    string? p = LastInsertPath();
+    string root = tmp.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+    Check(p is not null && !p.StartsWith(@"\\?\", StringComparison.Ordinal) && Path.IsPathRooted(p) && p.StartsWith(root, StringComparison.Ordinal)
+          && p == Path.Combine(Path.GetDirectoryName(p)!, "rows.txt"),
+        $"{what}: the SQL file path is a platform path in the private temporary root, with no \\\\?\\ prefix: {p}");
+}
 try
 {
     foreach (var host in hosts.Split(','))
@@ -68,6 +90,19 @@ try
             };
             var r = c.LoadRows("icx_dotnet_b2_new", rows, new SmartWireLoadColumn[] { "i", "d", "f", "b", "ts", "dt", "tm", "t", "by" });
             Check(r.Inserted == 3 && r.Created && r.Rejected == 0, $"new table, every kind: {r}");
+            CheckPath("new table");
+            // The same with LocalDataDir: the work directory goes inside it.
+            using (var cl = new SmartWireConnection($"Host={host};Database={db};Username={user};Password={pass};LocalDataDir={tmp}"))
+            {
+                cl.Open();
+                // One bad row: the server log must land in the work directory
+                // inside LocalDataDir (Windows and macOS too) and name the row.
+                var rl = cl.LoadRows("icx_dotnet_b2_ldd", new List<object?[]> { new object?[] { 1 }, new object?[] { "x" } },
+                    new SmartWireLoadColumn[] { ("a", "INTEGER") }, maxErrors: 1);
+                Check(rl.Inserted == 1 && rl.Rejected == 1 && rl.BadRows.Count == 1 && rl.BadRows[0].Row == 2,
+                    $"LocalDataDir load: the server log names the bad row: {rl}; {string.Join("; ", rl.BadRows)}");
+                CheckPath("LocalDataDir load");
+            }
             var back = Read(c, "SELECT I, D, F, B, TS, DT, TM, T, BY FROM ICX_DOTNET_B2_NEW ORDER BY COALESCE(I, 9223372036854775807)");
             string got = string.Join(" / ", back.Select(x => string.Join(",", x.Select(V))));
             Info($"new table rows: {got}");

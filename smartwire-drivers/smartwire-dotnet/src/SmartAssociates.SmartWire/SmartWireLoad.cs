@@ -970,6 +970,9 @@ internal static class BulkLoad
                 string? tag = null;
                 bool served;
                 var wire = conn.Wire;
+                // The INSERT holds names and the file path, never a row value.
+                // The debug line lets an operator check the path the server gets.
+                SessionSettings.Debug?.Invoke($"smartwire: {label}: {insertSql}");
                 wire.LoadExpect(data);
                 try
                 {

@@ -825,7 +825,11 @@ foreach (var bad in c.BadRows) Console.WriteLine($"line {bad.Line}: {bad.Column}
   answer is read to its end, also after a cancel; a failed delete is a
   WARNING. A log file that the driver cannot write is a WARNING, not an
   error. The path in the SQL is a plain platform path (no `\\?\` prefix on
-  Windows).
+  Windows). On Windows and macOS the #122 rule (no write below a
+  subdirectory of `LocalDataDir`) has one exception: the log of the load
+  may go into the load's own directory. A directory that becomes a link
+  during that write is refused. `SmartWireConnection.DebugLog` gets the
+  INSERT text of each load (names and the file path, no row value).
 - **Count.** `Inserted` comes from the command tag of the INSERT, never from
   the number of rows sent. A tag that gives fewer rows than were sent, with
   no bad row allowed, is an error.
