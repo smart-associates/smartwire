@@ -45,6 +45,16 @@ REFUSED = [
     "select 1; SET /* c */ DATESTYLE TO 'SQL'",
     "select 1 --c\r; SET DATESTYLE TO 'SQL'",
     'SET "datestyle" TO \'SQL\'',
+    # QUOTED SET NAME (review of #1126, proven live on 7.2 and 11.2): NPS
+    # reads a quoted parameter name by its content, in any case.
+    'SET "DATESTYLE" TO \'SQL\'',
+    'SET "DateStyle" = \'SQL\'',
+    'SET SESSION "datestyle" TO \'SQL\'',
+    'SET LOCAL "DATESTYLE" TO \'SQL\'',
+    'SET /* c */ "datestyle" TO \'SQL\'',
+    'SET --c\r"DATESTYLE" TO \'SQL\'',
+    'SET SESSION /* c */ "DateStyle" TO \'SQL\'',
+    'select 1; SET "datestyle" TO \'SQL\'',
     # The text cannot be split (unterminated literal): refuse too much.
     "SET DATESTYLE TO 'SQL",
 ]
@@ -57,6 +67,9 @@ ALLOWED = [
     "SET TIME ZONE 'UTC'",
     "SET DATESTYLEX TO 1",
     'select 1 as "x;set datestyle"',
+    # "" is one quote: the name DATE"STYLE is another parameter.
+    'SET "DATE""STYLE" TO 1',
+    'select "datestyle" from t',
 ]
 
 
