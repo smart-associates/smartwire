@@ -42,6 +42,7 @@ my $T   = 'ICX_PERL_B1_T';
 my $TS  = "ICX_PERL_B1_$SS";
 my $TM  = 'ICX_PERL_B1_Mixed';
 my @DROPS = ("DROP TABLE $T", "DROP TABLE $TS", qq{DROP TABLE "$TM"});
+utf8::upgrade($_) for @DROPS;    # a character string with the sharp s must go as UTF-8
 sub cleanup { my $c = shift; eval { $c->query('ROLLBACK') } if $c->transaction_status ne 'idle'; eval { $c->query($_) } for @DROPS }
 sub leftovers { my $c = shift; return scalar @{ $CAT->can('tables')->($c, pattern => '"ICX\\_PERL\\_B1\\_%"', include_system => 0) } }
 sub quote { my $n = shift; $n =~ s/"/""/g; return qq{"$n"} }
@@ -56,7 +57,10 @@ for my $i (0 .. $#hosts) {
         check($CAT->can('identifier_case')->($c) eq 'UPPERCASE', 'identifier_case is UPPERCASE');
         cleanup($c);
         $c->query("CREATE TABLE $T (ID INTEGER NOT NULL, NAME VARCHAR(30) DEFAULT 'it''s \\ ; x', CONSTRAINT ICX_PERL_B1_T_PK PRIMARY KEY (ID)) DISTRIBUTE ON (ID)");
-        $c->query("CREATE TABLE icx_perl_b1_stra\x{df}e (id integer) DISTRIBUTE ON RANDOM");
+        # The driver sends a character string with the utf8 flag as UTF-8, and a byte string as it is.
+        my $create_ss = "CREATE TABLE icx_perl_b1_stra\x{df}e (id integer) DISTRIBUTE ON RANDOM";
+        utf8::upgrade($create_ss);
+        $c->query($create_ss);
         $c->query(qq{CREATE TABLE "$TM" (X INTEGER) DISTRIBUTE ON RANDOM});
 
         # ---- names ----

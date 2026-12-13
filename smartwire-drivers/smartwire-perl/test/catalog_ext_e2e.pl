@@ -99,8 +99,11 @@ for my $i (0 .. $#hosts) {
         check(@t == 2 && $t[0] =~ /ICX_PERL_T1/ && $t[1] =~ /ICX_PERL_T2/, 'export_ddl: tables in creation order (' . scalar(@$tabs) . ' tables in the schema)');
         my $only = $CAT->can('export_ddl')->($c, $S, objects => ['External_Table']);
         check(scalar(grep { /\ACREATE EXTERNAL TABLE/ } @$only) >= 1 && !grep({ /VIEW|\ACREATE TABLE/ } @$only), 'export_ddl: the filter folds the case and keeps one kind');
-        my $e = eval { $CAT->can('export_ddl')->($c, lc $S); 1 } ? undef : $@;
-        check(ref $e && $e->not_found, 'export_ddl: a schema name in the wrong case is not_found');
+        # CATALOG-AND-LOAD.md 5.1: a plain lower-case name folds (admin finds ADMIN); a quoted name keeps its case.
+        my $same = eval { $CAT->can('export_ddl')->($c, lc $S, objects => ['External_Table']) };
+        check($same && "@$same" eq "@$only", 'export_ddl: a plain lower-case schema name folds and exports the same statements');
+        my $e = eval { $CAT->can('export_ddl')->($c, '"' . lc($S) . '"'); 1 } ? undef : $@;
+        check(ref $e && $e->not_found, 'export_ddl: a quoted schema name in the wrong case is not_found');
         $e = eval { $CAT->can('export_ddl')->($c, $S, objects => []); 1 } ? undef : "$@";
         check(defined $e && $e =~ /objects is empty/, 'export_ddl: an empty filter is an error');
         my $full = eval { export_retry($c, $S) };
