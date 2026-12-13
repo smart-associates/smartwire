@@ -1316,6 +1316,61 @@ sub query_stream {
 use constant BUSY_MSG => "busy: a streamed result is open on this connection; "
     . "fetch it to the end or finish it first, or use a second connection\n";
 
+# Batch B2 (live test dbi_e2e.pl): the longest wait for the end of an open
+# stream whose caller has taken every row.
+our $SETTLE_WAIT = 0.25;
+
+# What follows the read position: 'end' when the buffer holds only complete
+# 'C', 'N' and 'Z' messages up to a 'Z'; 'rows' when a row or any other
+# message comes first; 'partial' when the buffer ends before a 'Z'.
+sub _rest_of_answer {
+    my $self = shift;
+    my ($buf, $p) = ($self->{rbuf} // '', $self->{rpos} // 0);
+    while (length($buf) - $p >= 9) {
+        my $t = substr($buf, $p, 1);
+        return 'rows' if index('CNZ', $t) < 0;
+        my $len = unpack('l>', substr($buf, $p + 5, 4));
+        return 'rows' if $len < 0 || $len > MAX_MESSAGE;
+        return 'partial' if length($buf) - $p < 9 + $len;
+        return 'end' if $t eq 'Z';
+        $p += 9 + $len;
+    }
+    return 'partial';
+}
+
+# Batch B2 (root cause of the live failure "busy: a streamed result is open"
+# of dbi_e2e.pl): a DBI caller takes the one row of a result with
+# fetchrow_array and runs the next statement. The server had sent the end of
+# the answer ('C' and 'Z') right after the row, but the stream stayed open
+# until a fetch read past the last row, so the next statement failed. Now a
+# new statement first looks at the bytes that are already received (and
+# waits up to $SETTLE_WAIT seconds for more): when they hold only the end of
+# the answer, the stream ends here, as a fetch past the last row would end
+# it, and the statement goes on. A row in the bytes, an error, a held
+# cancel or no end within the wait keeps the #816 rule: busy, nothing sent,
+# and no row is read out of the stream. An error of the ended stream goes to
+# its next fetch. Returns 1 when the stream ended.
+sub _settle_stream {
+    my $self = shift;
+    my $st = $self->{stream} or return 1;
+    return 0 if $self->{hold} || !$self->{s} || $st->{done};
+    my $end = Time::HiRes::time() + $SETTLE_WAIT;
+    while (1) {
+        my $rest = $self->_rest_of_answer;
+        return 0 if $rest eq 'rows';
+        last if $rest eq 'end';
+        my $left = $end - Time::HiRes::time();
+        return 0 if $left <= 0;
+        my $got = $self->_probe_read($left);
+        return 0 unless defined $got && $got > 0;
+    }
+    my $row = eval { $st->_pull(0) };
+    $st->{settle_err} = $@ if $@;
+    # Only 'C', 'N' and 'Z' were in the buffer, so no row can come here.
+    Carp::croak('internal error: a row after the end of the answer') if $row;
+    return $self->{stream} ? 0 : 1;
+}
+
 # The checks and the state reset before a SQL text goes to the server.
 sub _query_start {
     my ($self, $sql) = @_;
@@ -1328,7 +1383,7 @@ sub _query_start {
         # #1066: this call is a moment at which the driver runs, so it
         # applies the 30 s bound of a held cancel of the open stream.
         $self->_hold_deadline if $self->{hold};
-        Carp::croak(BUSY_MSG);
+        Carp::croak(BUSY_MSG) unless $self->_settle_stream;
     }
     $self->{failed_statement} = undef;
     $self->{unload_created} = [];    # #862: the files that this text creates
@@ -3667,6 +3722,8 @@ package Smart::Wire::Client::Stream;
 
 # The column list ({ name, oid } each), or undef when the statement gives no rows.
 sub columns { $_[0]{cols} }
+# The command tag of the statement after its end, for example 'SELECT 5'.
+sub tag { $_[0]{tag} }
 
 # The next row (an array reference; undef value = SQL NULL), or undef at the
 # end. A server error or a lost link raises; a lost link closes the connection.
@@ -3674,6 +3731,9 @@ use constant CLOSED_MSG => "the connection was closed before the end of the stre
 
 sub next_row {
     my $st = shift;
+    # Batch B2: the error of a stream that a later statement ended
+    # (Smart::Wire::Client::_settle_stream) goes to its next fetch, once.
+    if (defined(my $e = delete $st->{settle_err})) { die $e }
     # A disconnect ended the stream before its last row: that is never a
     # normal end of the rows.
     die CLOSED_MSG if $st->{closed_early};
@@ -3744,6 +3804,9 @@ sub _end {
     my $c = $st->{c};
     $st->{done} = 1;
     $c->{stream} = undef;
+    # Batch B2: the command tag of this statement. A later statement can end
+    # the stream (_settle_stream), so the tag of the connection is not its own.
+    $st->{tag} = $c->{status_message};
     $c->_query_end($st->{sql}, $err, $err ? () : ($results // []));
 }
 

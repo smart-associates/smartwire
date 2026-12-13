@@ -919,7 +919,8 @@ sub fetchrow_arrayref {
         }
         unless ($row) {
             $sth->{nz_stream} = undef;
-            $sth->{nz_status} = $sth->{Database}{sw_client}->status_message;
+            # Batch B2: the tag of this stream; a later statement can have ended it.
+            $sth->{nz_status} = $st->tag // $sth->{Database}{sw_client}->status_message;
             $sth->STORE(Active => 0);
             return undef;
         }
