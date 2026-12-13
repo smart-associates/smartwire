@@ -4435,27 +4435,96 @@ def _truncate_regular(f):
     return f
 
 
-_SET_DATESTYLE_RE = re.compile(
-    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*SET\s+(?:(?:SESSION|LOCAL)\s+)?DATESTYLE\b",
-    re.IGNORECASE | re.DOTALL)
+# The text of a SET DATESTYLE statement can hide in no other way than in
+# these words: SET, then DATESTYLE or SESSION/LOCAL DATESTYLE.
+_SET_SCOPE_WORDS = ("SESSION", "LOCAL")
 _DATESTYLE_REFUSED = (
     "SET DATESTYLE is refused: the driver reads DATE and TIMESTAMP text in "
     "the ISO style only, and another DateStyle makes it decode dates wrongly "
     "(#488); nothing was sent. Format a date in SQL with TO_CHAR.")
 
 
+def _statement_heads(sql: str, count: int) -> list:
+    """The first `count` tokens of each statement of the SQL text, with the
+    lexer rules of _code_positions: a ';' outside literals, quoted
+    identifiers and comments ends a statement; a comment (a '--' comment
+    ends at CR or LF, a block comment nests) is a separator and no token.
+    A word is upper case; a quoted identifier is its name, upper case (the
+    check may refuse too much, never too little); a literal is the token
+    "'"; another character is itself. An unterminated literal, quoted
+    identifier or block comment raises SmartWireError."""
+    heads, cur, i, n = [], [], 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"":
+            j = i + 1
+            while True:
+                k = sql.find(c, j)
+                if k < 0:
+                    kind = "string literal" if c == "'" else "quoted identifier"
+                    raise SmartWireError(f"unterminated {kind} at offset {i}")
+                if k + 1 < n and sql[k + 1] == c:
+                    j = k + 2
+                    continue
+                break
+            tok = "'" if c == "'" else sql[i + 1:k].replace('""', '"').upper()
+            i = k + 1
+        elif sql.startswith("--", i):
+            i = _line_comment_end(sql, i)
+            continue
+        elif sql.startswith("/*", i):
+            k = _block_comment_end(sql, i)
+            if k < 0:
+                raise SmartWireError(f"unterminated /* comment at offset {i}")
+            i = k
+            continue
+        elif c == ";":
+            heads.append(cur)
+            cur = []
+            i += 1
+            continue
+        elif c.isspace():
+            i += 1
+            continue
+        elif c.isalnum() or c == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+                j += 1
+            tok = sql[i:j].upper()
+            i = j
+        else:
+            tok = c
+            i += 1
+        if len(cur) < count:
+            cur.append(tok)
+    heads.append(cur)
+    return heads
+
+
 def _sets_datestyle(sql: str) -> bool:
-    """#488: True when a statement of the SQL text is SET DATESTYLE.
-    Statements split at a ';' outside literals, quoted identifiers and
-    comments. Text that cannot be split counts as a SET DATESTYLE when the
-    words occur anywhere: the check may refuse too much, never too little."""
-    if not _SET_DATESTYLE_RE.search(sql):
+    """#488: True when a statement of the SQL text is SET DATESTYLE (also
+    SET SESSION or SET LOCAL DATESTYLE). The check reads the statements
+    with the code scanner of the driver, so a comment between the words
+    ('SET /* c */ DATESTYLE', 'SET --c' CR 'DATESTYLE') does not hide the
+    statement: the server reads a comment as a blank. The old regular
+    expression allowed comments only before SET, and ended a '--' comment
+    at LF only. Text that cannot be split counts as a SET DATESTYLE when
+    the words SET and DATESTYLE occur anywhere: the check may refuse too
+    much, never too little."""
+    upper = sql.upper()
+    if "DATESTYLE" not in upper:
         return False
     try:
-        starts = [0] + [p + 1 for p in _code_positions(sql, ";")]
+        heads = _statement_heads(sql, 3)
     except SmartWireError:
-        return True
-    return any(_SET_DATESTYLE_RE.match(sql, i) for i in starts)
+        return re.search(r"\bSET\b", upper) is not None
+    for h in heads:
+        if h[:1] != ["SET"]:
+            continue
+        if h[1:2] == ["DATESTYLE"] or (h[1:2] and h[1] in _SET_SCOPE_WORDS
+                                       and h[2:3] == ["DATESTYLE"]):
+            return True
+    return False
 
 
 def _code_positions(sql: str, chars: str) -> list:
