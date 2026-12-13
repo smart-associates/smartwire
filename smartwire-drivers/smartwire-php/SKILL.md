@@ -66,6 +66,34 @@ COMMIT/ROLLBACK SQL inside; `connect(..., onConnect: fn)`; `statusMessage()`.
 Tests: `test/catalog_952_test.php`, `test/catalog_names_b1_test.php`,
 `test/api_b1_test.php` (offline). Live: `test/catalog_ext_live.php`, `test/b1_live.php`.
 
+## Bulk load (CATALOG-AND-LOAD.md section 7)
+One external-table INSERT for each call. The rules come from the copy of
+`bulk-load.json` (`SmartWireLoad::SHIPPED_JSON`, byte-equal, checked by
+`test/bulk_load_b2_test.php`; `--update` copies the master in).
+```php
+$r = $nz->loadRows('orders', [[1, 'a'], [2, null]], ['id', 'name']);   // new table: types from every value
+$r = $nz->loadCsv('orders', '/data/orders.csv', maxErrors: 5);          // header line names the columns
+$r->getInserted(); $r->getRejected(); $r->getBadRows();                  // bad rows: row, line, column, type, reason
+```
+Names fold with `foldName()` (plain names trimmed; a plain dotted name is
+refused). `MAXERRORS` is `$maxErrors + 1`. More logged bad rows than
+`$maxErrors` throws `SmartWireBadRowsException` (22000); else the server
+SQLSTATE. No transaction open: BEGIN, CREATE, INSERT, COMMIT (ROLLBACK on
+failure). In the caller's transaction: no COMMIT, caller calls `rollBack()`.
+Work dir 0700, file 0600, deleted always (WARNING when the delete fails).
+Messages and logs never show a field value. Every `--` scanner ends a
+comment at CR or LF; for libsmartwire the driver adds an LF after a CR
+that ends a `--` comment (`SmartWireCatalog::lineEndsForC()`), refuses an
+unterminated literal in SQL with placeholders, and refuses `SET DATESTYLE`
+also with a quoted name or comments.
+C limits (libsmartwire 0.2.12): a parser abort ('x') closes the connection;
+with `local_data_dir` the server log goes to the top of that directory, so
+no bad rows are named; the library serves any file that the server names.
+Tests: `test/bulk_load_b2_test.php`, `test/line_end_b2_test.php` (offline),
+`test/load_c_gaps_b2_test.php` (fails until the C library closes the gaps,
+not in CI). Live: `test/bulk_load_b2_live.php` (`SMARTWIRE_TEST_PARSER_ABORT=1`
+adds the parser-abort case; never on NPS 7.2).
+
 ## Test
 ```bash
 # build smartwire first (once): (cd ../smartwire-c && make)

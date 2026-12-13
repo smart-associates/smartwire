@@ -619,6 +619,46 @@ The DDL text of an object comes from the catalog, and another user can own the o
 
 Every catalog query and every DDL rule is data: the driver carries a copy of `smartwire-drivers/catalog-queries.json`, the same file for every SmartWire driver. The driver holds no catalog SQL of its own. It picks the row for the version of the server (NPS 7.2 or 11.2), binds each value as a literal with the quotes doubled, and quotes each identifier. `catalogQuery($key, $params)` runs any query of the file by its key, with the parameter names of the file. `catalogQuery($key, $params, true)` reads the view of every database for the keys that have one; the user needs the right to read that view. `setCatalog($json)` gives one connection another document, for a site that adds or changes a row; `setCatalog(null)` goes back to the shipped copy.
 
+## Bulk load: loadRows() and loadCsv() (CATALOG-AND-LOAD section 7)
+
+`loadRows()` loads rows from memory, and `loadCsv()` loads a CSV file. Each call sends ONE external-table INSERT. It is much faster than one INSERT for each row.
+
+```php
+use SmartAssociates\SmartWire\SmartWireValue;
+
+// Rows from memory. A new table gets its column types from the values.
+$r = $nz->loadRows('orders', [
+    [1, 'Anna', SmartWireValue::decimal('19.99'), SmartWireValue::date('2024-02-29')],
+    [2, 'Ben',  SmartWireValue::decimal('5.00'),  null],
+], ['id', 'name', 'amount', 'due']);
+echo $r->getInserted(), ' rows; table created: ', $r->isCreated() ? 'yes' : 'no';
+
+// A CSV file with a header line. Allow 10 bad rows, and read them after the load.
+$r = $nz->loadCsv('orders', '/data/orders.csv', maxErrors: 10);
+foreach ($r->getBadRows() as $bad) {
+    echo "line {$bad['line']}, column {$bad['column']}: {$bad['reason']}\n";
+}
+```
+
+- **Values.** A value is `null`, `bool`, `int`, `float`, `string`, a `\DateTimeInterface` in UTC (TIMESTAMP), or a `SmartWireValue`: `bytes()`, `decimal()`, `date()` or `time()`. Another value is an error before the load starts. A float goes as its shortest exact text; a NUMERIC column gets positional digits.
+- **Rows.** A row is a list (one value for each column) or an array keyed by column name. Every keyed row must have the keys of the first row.
+- **Columns.** `$columns` holds names or `[name, type]` pairs. For a new table, a pair gives the type. A bare name takes its type from the type rules of `bulk-load.json`, and the driver reads EVERY value for it. For an existing table, the types of the table decide. Two names that fold to the same name are an error.
+- **Names.** A plain name folds to the `identifier_case` of the server (`'orders'` loads ORDERS), with the same fold function as the catalog API. Blanks around a plain name are not part of it. A name in double quotes keeps its case and its blanks. The load refuses an empty name, a name with a double quote that is not a complete quoted name, and a plain name with a `.`: give `$schema`, or quote the name. `$schema` null is the current schema.
+- **Create.** `$create` is `'if_missing'` (the default) or `'never'`. With `'never'`, a missing table throws SQLSTATE `42704`. The target must be a table; a view is refused. An empty load of a new column with no given type is an error.
+- **CSV.** The file is UTF-8. An unquoted empty field is NULL, and a quoted empty field (`""`) is the empty string. CR LF, LF and CR end a record; a quoted field can hold a line break. The rules for a BOM and for empty lines come from `csv_rules` of `bulk-load.json` (the shipped file removes a BOM and skips empty lines). `$header` true reads the column names from the first record, and `$columns` replaces them. `$quote` null reads no quotes. A bad row names its line in the file.
+- **Bad rows.** `$maxErrors` is the number of bad rows that the load may leave out; 0 means one bad row fails the load. The driver sends `MAXERRORS` as `$maxErrors + 1` so that the server reports the first row too many. When the server logs more bad rows than `$maxErrors`, the load throws `SmartWireBadRowsException` (SQLSTATE `22000`). Another failure throws `SmartWireLoadException` with the SQLSTATE of the server. `getBadRows()` of the result or of the exception gives the row number (`row`), the CSV line (`line`), the column (`column`), its type (`type`) and the full server text (`reason`), which can quote the field value. The exception message and the WARNING log show the row, the line, the column and the error class. They never show a field value. A row that the server leaves out with no error is an error, never a silent drop.
+- **Transactions.** With no transaction open, the load runs CREATE TABLE and the INSERT in a transaction of its own, and rolls it back after a failure. Inside your transaction, the load never commits. After a failure, call `rollBack()`. When the load created the table in a healthy transaction, it drops the table again.
+- **Files.** The rows go through a private work directory (mode 0700, file mode 0600) in the system temporary directory, or inside `local_data_dir` when it is set. The driver deletes the directory in every case, also after a cancel or a timeout. When the delete fails, it writes a WARNING.
+- **The rules are data.** Every statement, USING option, type rule, text rule and escape rule comes from the driver's copy of `smartwire-drivers/bulk-load.json`. The driver refuses a key or a value of an active row that it does not know.
+
+Limits of libsmartwire 0.2.12. The C library does the file transfer, so these limits stay until the C library changes:
+
+- When the server stops the parse of the file (a parser abort), the library closes the connection and the server error is lost. A load with `$maxErrors` 0 and a bad row that the server cannot parse can show this.
+- With `local_data_dir` set, the library writes the server log to the top of `local_data_dir`, not to the work directory of the load. Then `getBadRows()` is empty, the load throws the server error, and the log file stays.
+- The library serves a file that the server names in each statement, not only the file of the load. Set `local_data_dir` to limit the files that the server can read.
+
+Tests: `test/bulk_load_b2_test.php` and `test/line_end_b2_test.php` (offline, fake appliance). Live: `test/bulk_load_b2_live.php`.
+
 ## Async (#985)
 
 There is no async API. A fiber (Amp, ReactPHP, Revolt) can only wait without a block when the driver gives the event loop a socket to watch. libsmartwire has no such API: each call reads the socket to its end in C, so a fiber would block the whole event loop. An async PHP API needs a non-blocking libsmartwire API first.
@@ -775,6 +815,15 @@ Every method returns `list<array<string, string|int|float|bool|null>>` unless th
 | `catalogQuery(string $key, array $params = [], bool $allDatabases = false): array` | Run a query of `catalog-queries.json` by its key. |
 | `npsVersion(): array` | The version numbers of the server, for example `[11, 2, 1, 10]`. Read once for each connection. |
 | `setCatalog(?string $json): void` | Use another catalog document on this connection; `null` is the shipped copy. |
+
+### SmartWire: bulk load (CATALOG-AND-LOAD section 7)
+
+| Method | Purpose |
+|---|---|
+| `loadRows(string $table, iterable $rows, ?array $columns = null, ?string $schema = null, string $create = 'if_missing', int $maxErrors = 0): SmartWireLoadResult` | Load rows from memory with one external-table INSERT. |
+| `loadCsv(string $table, string $path, bool $header = true, string $delimiter = ',', ?string $quote = '"', ?array $columns = null, ?string $schema = null, string $create = 'if_missing', int $maxErrors = 0): SmartWireLoadResult` | Load a UTF-8 CSV file with one external-table INSERT. |
+
+`SmartWireLoadResult` has `getTable()`, `getSent()`, `getInserted()`, `getRejected()`, `isCreated()` and `getBadRows()`. `SmartWireLoadException` (and `SmartWireBadRowsException`, SQLSTATE `22000`) has `getBadRows()` and `getRowsSent()`.
 
 ### SmartWireResult
 
