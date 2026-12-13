@@ -670,7 +670,7 @@ type loadJob struct {
 	// of rows; pass2 writes the records and returns the count.
 	pass1   func(cols []*loadCol) (int64, error)
 	pass2   func(cols []*loadCol, w *loadWriter, out *bufio.Writer) (int64, error)
-	lineOf  []int64         // the CSV line of each record (LoadCSV)
+	lineOf  *csvLineMap     // the CSV line of each record (LoadCSV)
 	version catalog.Version // the release of the server, set by run
 }
 
@@ -1246,7 +1246,7 @@ type loadRun struct {
 	createSQL, insertSQL string
 	dropSQL, data, work  string
 	sent, maxErrors      int64
-	lineOf               []int64
+	lineOf               *csvLineMap
 }
 
 var loadTagRe = regexp.MustCompile(`\AINSERT [0-9]+ ([0-9]+)\z`)
@@ -1415,7 +1415,7 @@ var loadBadRe = regexp.MustCompile(`^\s*\d+:\s+(\d+)\(\d+\)\s+\[(\d+),\s*([^\]]*
 
 // readBadRows reads the bad rows that the server logged in the .nzlog
 // files of the work directory. Row is the 1-based record of the file.
-func readBadRows(work string, cols []*loadCol, lineOf []int64) []BadRow {
+func readBadRows(work string, cols []*loadCol, lineOf *csvLineMap) []BadRow {
 	entries, err := os.ReadDir(work)
 	if err != nil {
 		return nil
@@ -1445,9 +1445,7 @@ func readBadRows(work string, cols []*loadCol, lineOf []int64) []BadRow {
 			if colno > 0 && colno <= len(cols) {
 				b.Column = cols[colno-1].name
 			}
-			if lineOf != nil && row > 0 && row <= int64(len(lineOf)) {
-				b.Line = lineOf[row-1]
-			}
+			b.Line = lineOf.lineOf(row)
 			bad = append(bad, b)
 		}
 	}
