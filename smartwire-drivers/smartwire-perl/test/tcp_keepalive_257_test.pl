@@ -109,6 +109,24 @@ my $idle_opt  = $idle_name ? (Socket->can($idle_name) ? Socket->can($idle_name)-
     check(unpack('i', getsockopt($s, SOL_SOCKET, SO_KEEPALIVE)) != 0, 'SO_KEEPALIVE is still set');
     print "ok #257 unsupported platform: warning names the options\n";
 }
+# 5b. Windows: Socket has the names, and each call dies (the macro is not
+# defined). Before batch B2 the option list moved by one value and connect
+# failed with "setsockopt tcp_keepalive_interval: Invalid argument".
+{
+    package Smart::Wire::Client::VendorSocket;
+    sub TCP_KEEPIDLE  { die "Your vendor has not defined Socket macro TCP_KEEPIDLE\n" }
+    sub TCP_KEEPINTVL { die "Your vendor has not defined Socket macro TCP_KEEPINTVL\n" }
+    sub TCP_KEEPCNT   { die "Your vendor has not defined Socket macro TCP_KEEPCNT\n" }
+    package main;
+    my @w; local $SIG{__WARN__} = sub { push @w, @_ };
+    socket(my $s, PF_INET, SOCK_STREAM, 0) or die;
+    my @missing = eval { Smart::Wire::Client::_set_tcp_keepalive($s, 60, 15, 4, 'MSWin32', 'Smart::Wire::Client::VendorSocket') };
+    my $err = $@;
+    check(!$err && "@missing" eq 'tcp_keepalive_idle tcp_keepalive_interval tcp_keepalive_count',
+          'Windows Socket (the names die): no failure, the three options are named: ' . ($err || "@missing"));
+    check(!grep({ /uninitialized/ } @w), 'Windows Socket: no setsockopt with an undefined value');
+    print "ok batch B2 Windows Socket names that die\n";
+}
 # 6. the DBI DSN and the sw_ attributes reach the socket (skipped without DBI)
 if (eval { require DBI; 1 }) {
     my $dbh = DBI->connect("dbi:SmartWire:host=127.0.0.1;port=$port;database=X;tcp_keepalive_idle=30;"

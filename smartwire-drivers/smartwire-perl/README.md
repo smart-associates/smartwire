@@ -109,6 +109,15 @@ handler and to `disconnect`.
   or with the notice `COMMIT ignored` during the drain gives `40000`.
 - `$sth->cancel` acts only on the statement of that handle. While another
   handle of the connection streams a result, it does nothing and returns 0.
+- Limit of Perl: a `die` from an alarm handler while the driver sends the
+  file of a load (`load_rows`, `load_csv`, an external table) cannot end the
+  upload cleanly. The `die` can stop a write in the middle of a data frame,
+  and the driver cannot know which bytes went out, so an error frame could
+  corrupt the stream. The driver cannot drain to `Z` there: it sends the
+  cancel, closes the connection, and writes a WARNING ("interrupted where
+  the stream position is not known"). The server rolls back the load. Open a
+  new connection after such a timeout. A timeout during the answer of the
+  load (after the upload) drains to `Z` and keeps the connection.
 - Limit of Perl: the driver has no thread and no timer of its own, because
   the alarm belongs to the caller. So the driver checks the 30 s bound each
   time it runs: at each message that it reads, at each fetch, at `finish`,
@@ -354,22 +363,53 @@ print Smart::Wire::Catalog::ddl($c, 'table', 'ORDERS', schema => 'ADMIN'), "\n";
 | `keys($c, $table, schema => ..)` | `database` | A hash with the lists `primary_key`, `unique_keys`, `foreign_keys`, `referencing_keys` |
 | `ddl($c, $kind, $name, schema => ..)` | `database`; `arguments` for a procedure | The DDL as one text |
 | `ddl_statements($c, $kind, $name, schema => ..)` | as `ddl` | The DDL as a list of statements, in run order |
+| `table_sizes($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | List of rows with `allocated_bytes`, `used_bytes` and `skew`; `undef` means "no storage", never 0 |
+| `sessions($c)` | `user_pattern`, `database_pattern` | The sessions. Without the ADMIN privilege: only your own |
+| `running_queries($c)` | none | The queries that run now; an empty list is a valid answer |
+| `query_history($c)` | `user_pattern`, `database_pattern` | The recent queries, newest first |
+| `users($c)` | `pattern` | The users; without the ADMIN privilege, only your own |
+| `groups($c)` | `pattern` | The groups that you may see |
+| `group_members($c)` | `group_pattern`, `user_pattern` | `groupname` and `username` pairs |
+| `functions($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | One row for each signature of a user-defined function |
+| `aggregates($c)` | `pattern`, `schema_pattern`, `database`, `include_system` | One row for each signature of a user-defined aggregate |
+| `objects($c)` | `pattern`, `schema_pattern`, `objtype_pattern`, `database`, `include_system` | A search across all object types |
+| `plain_views($c)` | `pattern`, `schema_pattern`, `database` | Plain views only (`objtype` `VIEW`) |
+| `external_table($c, $relation, schema => ..)` | `database` | One row with `dataobject` and each option of the `USING` clause |
+| `export_ddl($c, $schema)` | `database`, `objects` | The DDL of a whole schema as a list of statements, in run order |
 | `query($c, $key, %params)` | the parameters of the row | The rows of one query of the file |
 
 - A row is a hash. Its keys are the column names of the file, in lower case. SQL NULL is `undef`.
 - A pattern is a `LIKE` pattern. `Smart::Wire::Catalog::escape_like($name)` puts a backslash before each `_`, `%` and backslash, so that the pattern matches only that name.
-- A name (`$relation`, `schema`, `database`) is the name as NPS stores it: `ORDERS`, not `orders`.
-- `$kind` is `table`, `view`, `procedure`, `synonym` or `sequence`. The DDL of a sequence needs `database`.
+- **A name is read the way an SQL statement reads it.** A plain name folds to the `identifier_case` of the server (upper case on NPS 7.2 and NPS 11.2): `columns($c, 'orders', schema => 'admin')` finds `ORDERS` in `ADMIN`. A name in double quotes keeps its exact case: `'"MixedCase"'` finds `MixedCase`. Inside the quotes, `""` is one quote, and a single quote is a normal character (`'"O'Brien"'`). A name that starts with a double quote must end with one. This holds for `$relation`, `schema`, `database` and each `LIKE` pattern. The fold works on each character on its own and keeps a character that has no single-character form: `icx_straße` finds `ICX_STRAßE`, as NPS stores it. The rows of the section `identifier_folds` of `catalog-queries.json` hold the rule. The driver reads the `identifier_case` once for each connection, and a call with only quoted names reads nothing. An `identifier_case` that the file does not know is an error. `Smart::Wire::Catalog::fold_name($doc, $case, $name)`, `identifier_case($c)` and `fold_params($c, \%params)` are the public parts of the rule; the bulk load uses them too.
+- `query($c, $key, ...)` does not fold: it takes a name as NPS stores it. A tool that lists objects and then asks for the DDL of each one must put each name in double quotes, for example `'"' . ($name =~ s/"/""/gr) . '"'`.
+- `$kind` is `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence`. The DDL of a sequence needs `database`.
 - `include_system => 1` also lists the system objects.
 - Each value goes to the server as a literal through the parameter code of the driver. Each name goes as a quoted identifier. The driver refuses a NUL character and an empty name.
 - **Not found is an error.** `columns`, `keys`, `ddl` and `ddl_statements` raise a `Smart::Wire::Catalog::Error` with `->not_found` true and `->sqlstate` `42704` for an object that does not exist. They never give an empty answer for it. The list functions give an empty list when nothing matches.
 - **A failed read is an error.** A server error (no permission, no such database) comes through as the `Smart::Wire::Client::Error` of the driver.
-- The DDL of a table has the columns, `NOT NULL`, `DEFAULT`, the primary, unique and foreign keys, `DISTRIBUTE ON`, `ORGANIZE ON` and the comments. The driver refuses the DDL of an external table or a temporary table, with the reason from the file.
+- The DDL of a table has the columns, `NOT NULL`, `DEFAULT`, the primary, unique and foreign keys, `DISTRIBUTE ON`, `ORGANIZE ON` and the comments. `ddl($c, 'external_table', $name, schema => ..)` gives `CREATE EXTERNAL TABLE` with the options of the `USING` clause. The driver refuses a fixed-length, compressed or cloud external table, an external table with an option that it cannot render, and a temporary table. The error holds the reason from the file.
 - The text of a view is the text that NPS stores. NPS rewrites it at `CREATE VIEW`, so it can differ from the text that you wrote.
+
+### Export the DDL of a schema
+
+```perl
+my $statements = Smart::Wire::Catalog::export_ddl($c, 'ADMIN');
+my $tables_and_views = Smart::Wire::Catalog::export_ddl($c, 'ADMIN', database => 'DEV', objects => ['table', 'view']);
+print "$_\n" for @$statements;
+my $one = Smart::Wire::Catalog::external_table($c, 'EXT_ORDERS', schema => 'ADMIN')->[0]{dataobject};
+```
+
+- `export_ddl` exports six kinds, in this order: `sequence`, `table`, `external_table`, `view`, `procedure` and `synonym`. The order is a section of `catalog-queries.json`, not code. It does not export functions, aggregates, libraries or materialized views. A schema that holds them is not an error.
+- The schema must exist, with the exact name as NPS stores it. No such schema (also a name in the wrong case) raises an error with `->not_found`. A schema with none of the six kinds gives an empty list.
+- `objects` limits the kinds. The case does not matter. A plain string, an empty list, a value that is not text, and a kind that the export does not know are errors.
+- A rule can refuse an object, for example a fixed-length external table. The error names the object. The call never skips an object and never gives a partial list.
+- **Raw catalog text is checked (#944).** A column default, a view definition, a type text and a procedure body are text of the owner of the object. `ddl` and `export_ddl` refuse a fragment with a `;` outside a literal, a quoted name or a comment, a literal, quoted name or block comment that does not end, a `--` comment at the end of the text, a NUL character, or the word `END_PROC` in a procedure body. Only a view definition may end with one `;`. Block comments nest, as on NPS, and the driver counts the depth in every place that reads SQL text.
+- **A NULL is an error.** A NULL in a `{field:literal}` or `{field:ident}` place of a DDL rule raises `DDL field 'x' is NULL and cannot be a literal`. It never gives an empty text.
+- Tables and views come in creation order, so that a view that reads another view comes after it. A foreign key that `ALTER TABLE` added later can refer to a table with a higher `OBJID`: the export then fails when you run it.
 
 ### DBI
 
-The standard DBI catalog methods use the same queries:
+The standard DBI catalog methods use the same queries. They take names as NPS stores them, as DBI specifies, and do not fold: `table_info(undef, 'ADMIN', 'ORDERS')` is exact. The `sw_` driver methods below follow the name rule above.
 
 ```perl
 my $sth = $dbh->table_info(undef, 'ADMIN', 'ORD%', 'TABLE,VIEW');
@@ -393,7 +433,79 @@ my $rows = $dbh->func(schema_pattern => 'ADMIN', 'sw_tables');
 my $keys = $dbh->func('ORDERS', schema => 'ADMIN', 'sw_keys');
 ```
 
-The methods are `sw_databases`, `sw_schemas`, `sw_tables`, `sw_views`, `sw_columns`, `sw_procedures`, `sw_synonyms`, `sw_sequences`, `sw_keys`, `sw_ddl`, `sw_ddl_statements` and `sw_catalog_query`. They take the arguments of the function of the same name, with no connection argument. An error, also "not found" with the state `42704`, is a DBI error.
+The methods are `sw_databases`, `sw_schemas`, `sw_tables`, `sw_views`, `sw_columns`, `sw_procedures`, `sw_synonyms`, `sw_sequences`, `sw_keys`, `sw_ddl`, `sw_ddl_statements`, `sw_catalog_query`, `sw_table_sizes`, `sw_sessions`, `sw_running_queries`, `sw_query_history`, `sw_users`, `sw_groups`, `sw_group_members`, `sw_functions`, `sw_aggregates`, `sw_objects`, `sw_plain_views`, `sw_external_table` and `sw_export_ddl`. They take the arguments of the function of the same name, with no connection argument. An error, also "not found" with the state `42704`, is a DBI error.
+
+## Transactions, connection setup and the command tag
+
+**A transaction block.** DBI has `begin_work`, `commit` and `rollback`, and no block. The driver adds one for each interface:
+
+```perl
+$c->transaction(sub { my ($c) = @_; $c->query('insert ...'); $c->query('update ...') });
+$dbh->func(sub { my ($dbh) = @_; $dbh->do('insert ...'); $dbh->do('update ...') }, 'sw_transaction');
+```
+
+- The block commits when the code returns, and returns what the code returns.
+- When the code dies, the driver rolls back and the same error goes on to the caller. A ROLLBACK that fails then is a warning, and the error of the code still goes on.
+- A statement of the block failed and the code caught the error: the end of the block fails with "rolled back, not committed" (SQLSTATE 40000). The transaction is rolled back. For DBI the call returns undef with `$dbh->err` set, or dies with `RaiseError`.
+- The block must start with no open transaction. NPS has no savepoints, so a nested block, and a block over an open or failed transaction, are errors and the code does not run.
+- Inside the block, `COMMIT`, `ROLLBACK`, `END` and `ABORT` as SQL text fail, and for DBI also `commit`, `rollback` and a change of `AutoCommit`. Only the end of the block ends the transaction.
+
+**`on_connect`.** `Smart::Wire::Client->connect(..., on_connect => sub { my ($c) = @_; $c->query("SET ...") })` runs the code after the login and before `connect` returns. A `die` closes the connection and goes to the caller. A transaction left open is an error. A value that is not code is refused before any I/O. DBI has the standard form for this: `DBI->connect($dsn, $user, $pass, { Callbacks => { connected => sub { ... } } })`, so DBD::SmartWire has no `sw_on_connect`.
+
+**The command tag.** `$c->status_message` gives the tag of the last statement that completed in the last query (`INSERT 0 5`, `SELECT`), or undef. When the first statement fails there is no tag; when a later statement fails, the tag of the last statement that completed stays. For DBI, `$dbh->{sw_statusmessage}` is the tag of the last statement of the connection and `$sth->{sw_statusmessage}` the tag of the last `execute` of the handle. A streamed result gives its tag when the last row is read.
+
+**The row number.** `$sth->{sw_rownumber}` is the 0-based index of the next row of the current result set, or undef when the statement gave no result set.
+
+Not added, because DBI or the language already has them: `callproc` (use `$dbh->prepare('CALL name(?, ?)')` with placeholders) and `pool.stats()` (the driver has no pool; DBI has `connect_cached`).
+
+## Bulk load (batch B2)
+
+`Smart::Wire::Load` loads many rows with one statement. It writes the rows to a private temporary file and sends `INSERT INTO t SELECT * FROM EXTERNAL '<file>' ... USING (REMOTESOURCE 'odbc' ...)`. The driver serves the file from the client, so the load works on NPS 7.2 and NPS 11.2 with no file on the appliance.
+
+Load rows from Perl:
+
+```perl
+use Smart::Wire::Load;
+my $res = Smart::Wire::Load::load_rows($c, 'orders',
+    [[1, 'Widget', 9.5], [2, "Caf\x{e9}", undef]],
+    columns => ['id', 'name', 'price']);
+printf "%d sent, %d inserted, %d rejected\n", $res->sent, $res->inserted, $res->rejected;
+```
+
+Load a CSV file with a header line:
+
+```perl
+my $res = Smart::Wire::Load::load_csv($c, 'orders', '/data/orders.csv', max_errors => 10);
+for my $bad (@{ $res->bad_rows }) { printf "line %d, column %s: %s\n", @$bad{qw(line column reason)} }
+```
+
+`$c` is a `Smart::Wire::Client` connection or a DBI handle of DBD::SmartWire. With DBI you can also use `$dbh->func('orders', \@rows, columns => [...], 'sw_load_rows')` and `$dbh->func('orders', $path, 'sw_load_csv')`. These return the result, or undef with the DBI error set. The error object with its `bad_rows` is then in `$dbh->{sw_load_error}`.
+
+Options:
+
+| Option | Function | Default | Purpose |
+|---|---|---|---|
+| `columns` | both | the table columns; for a hash row, its sorted keys | The column names, in the order of the values. An item can be `[name, type]` to give the type of a new column. |
+| `schema` | both | the current schema | The schema of the table. |
+| `create` | both | `if_missing` | `if_missing` creates a missing table. `never` refuses a missing table. |
+| `max_errors` | both | `0` | The number of bad rows that the server may leave out. `0` means that one bad row fails the load and nothing is loaded. |
+| `header` | `load_csv` | `1` | The first line holds the column names. |
+| `delimiter` | `load_csv` | `,` | The field delimiter: one character. |
+| `quote` | `load_csv` | `"` | The quote character, or undef for no quotes. |
+
+Rules:
+
+- **Names.** A plain table, schema or column name folds to the `identifier_case` of the server, the same as in SQL and in `Smart::Wire::Catalog`. `'orders'` loads `ORDERS`. A name in double quotes keeps its case. The load refuses an empty quoted name, a plain name with a double quote, a quoted name with no end quote, and a plain name with a dot. Give the schema in `schema`, or quote the name. Two columns with the same name are refused before the file is written.
+- **Counts.** `inserted` comes from the command tag of the INSERT. `rejected` is `sent - inserted`. `bad_rows` lists each bad row that the server logged: a hash with `row`, `line` (CSV only), `column`, `type` and `reason`.
+- **Bad rows.** With more bad rows than `max_errors`, the load fails with `Smart::Wire::Load::BadRowsError`, and nothing is loaded. With fewer, the result counts and names them, and the driver writes a WARNING. A row is never left out in silence.
+- **Transactions.** With no open transaction, the load runs `CREATE TABLE` (for a new table) and the INSERT in one transaction of its own. In an open transaction, in `transaction()`, or with DBI `AutoCommit` off, the load never commits. A table that the load created does not stay after a failed load.
+- **New tables.** The column types come from the values (`type_rules` of `bulk-load.json`). Perl gives a kind through the value: a number with no string form is an integer or a float; a string is text; `JSON::PP::true` and `JSON::PP::false` are BOOLEAN; `Math::BigInt` is an integer and `Math::BigFloat` a decimal; `Time::Piece` and `DateTime` are a timestamp. For another kind give a hash: `{ type => 'date', value => '2024-01-02' }`. The kinds are `integer`, `float`, `decimal`, `boolean`, `date`, `time`, `timestamp`, `text` and `bytes` (`value_kinds` of `bulk-load.json`). A new table with no rows and a column of unknown type is an error.
+- **A number used as a string.** Perl 5.36 and later keep how a value was made, so a number that was also used as a string (`"$n"`) still loads as a number. An older Perl cannot tell such an integer from a string that was used as a number, so it loads as text. On an older Perl, give `{ type => 'integer', value => $n }` or `0 + $n`. A string that was used as a number always loads as text. A value given with a kind (`{ type => 'float', value => '1,5' }`) is checked as text first, and a bad text is an error that names the row and the column.
+- **Values.** The load writes NULL, the empty string, a backslash, the delimiter, CR and LF so that each reads back the same. A VARCHAR or CHAR column gets LATIN9, an NVARCHAR column UTF-8. A character that LATIN9 cannot hold fails the load before any statement. The error names the row and the column.
+- **Files.** The temporary directory has mode 0700 and the file mode 0600. They are inside `local_data_dir` when it is set. The load deletes them in every case, and a failed delete is a WARNING. During the load, the driver sends only its own file and keeps the server's `.nzlog` in memory. A request for another file, an unload, or a log file outside the work directory fails the load. In an open transaction such a refusal also fails the transaction, so only a rollback can follow.
+- **Same file.** The driver opens the file that the server asks for and compares its device and inode with the file that it wrote. On Windows the inode is the file index: Strawberry Perl 5.42 gives it (tested). A Perl that gives inode 0 cannot prove the same file, so the load fails there; the path compare alone is not enough.
+- **Privacy.** Error texts and WARNING lines name the row, the line, the column and the column type, never a field value. The server reason can quote the field, so it is only in `bad_rows`.
+- **Rules as data.** Every SQL text, USING option, type rule and CSV rule comes from `lib/Smart/Wire/bulk-load.json`, a copy of `smartwire-drivers/bulk-load.json`. A key that the driver does not know is an error.
 
 ## A failed unload (#862)
 
@@ -421,6 +533,19 @@ this. Use a `local_data_dir` that only the driver user can write.
 - **Behaviour change (#1066): no cancel after the complete answer.** `cancel`, a `die` from an alarm handler and `disconnect` hold the cancel request while bytes of the answer are already received. See "No cancel after the complete answer" above. `$sth->cancel` no longer cancels the stream of another handle.
 - **Behaviour change (#1063): JSON, JSONB and JSONPATH decode.** A value with LATIN9 bytes now reads; before, it failed with `22021`. The option `json_encoding` forces one decode.
 - **New (#1020): catalog API and DDL.** `Smart::Wire::Catalog` lists databases, schemas, tables, views, columns, keys, procedures, synonyms and sequences, and gives the DDL of an object. DBI has `table_info`, `column_info`, `primary_key_info` and `foreign_key_info`. See "Catalog and DDL" above.
+- **New: catalog extension.** `Smart::Wire::Catalog` also has `table_sizes`, `sessions`, `running_queries`, `query_history`, `users`, `groups`, `group_members`, `functions`, `aggregates`, `objects`, `plain_views` and `external_table`. `ddl` now renders an external table. `export_ddl` gives the DDL of a whole schema. DBI has the matching `sw_*` methods. See "Export the DDL of a schema" above.
+- **New: names (batch B1).** Every named catalog function (`databases` to `export_ddl`) reads a plain name and a plain `LIKE` pattern the way an SQL statement does: it folds to the `identifier_case` of the server. `export_ddl($c, 'admin')` exports `ADMIN`. A name in double quotes keeps its case. The DBI standard methods and `query()` do not fold. **Behaviour change:** a lower-case or mixed-case name that you passed as the stored name now folds. Put it in double quotes (`'"MixedCase"'`).
+- **Fix (#944): raw catalog text in DDL.** A `;`, an open literal or comment, a trailing `--` comment, a NUL, or `END_PROC` in a procedure body now raises an error instead of giving DDL that runs a second statement. A NULL in a literal or identifier place of a DDL rule is an error. Block comments nest in every SQL scanner of the driver (`?` placeholders, `SET DATESTYLE`, the first keyword, the statement heads).
+- **New: small API (batch B1).** `transaction` and `sw_transaction`, the `on_connect` option, `status_message`, `sw_statusmessage` and `sw_rownumber`. See "Transactions, connection setup and the command tag".
+- **New: bulk load (batch B2).** `Smart::Wire::Load::load_rows` and `load_csv`, and the DBI methods `sw_load_rows` and `sw_load_csv`. See "Bulk load (batch B2)" above.
+- **Fix (batch B2): a `--` comment ends at CR.** NPS ends a `--` comment at the first CR or LF. Every SQL scanner of the driver now does the same. Before, a value bound after `--x` and a CR could go into the text as SQL.
+- **Fix (batch B2): the parser abort of a load.** When the bad rows of a load reach MAXERRORS, NPS sends a parser abort. The driver now reads the answer to its end, raises the server error and keeps the connection. Before, it cancelled and closed the connection. On NPS 7.2 a close in the middle of a statement can restart the appliance.
+- **Fix (batch B2): `SET "DATESTYLE"`.** The refusal of `SET DATESTYLE` also reads a parameter name in double quotes, in any case.
+- **Fix (batch B2): "busy: a streamed result is open".** A caller that read the last row of a stream and did not fetch past it got this error on the next statement. The driver now ends a stream whose complete answer is already received.
+- **Fix (batch B2): connect on Windows.** With Strawberry Perl 5.42 every connect failed with `setsockopt tcp_keepalive_interval: Invalid argument`. The keepalive options now keep their place, and Windows keeps its keepalive default with one WARNING.
+- **Fix (batch B2): white space around a catalog name.** The name fold removes white space at the start and the end of a name, before the quote check.
+- **Faster row decode.** `SELECT *` over 1.5 million rows of 10 columns (NUMERIC, DOUBLE, DATE, TIMESTAMP, text) took 252 s before and takes 53 s now (median of 3 runs, with a per-row checksum in the test client); `SELECT id` took 21 s and takes 16 s. NUMERIC up to 18 digits no longer builds a `Math::BigInt` object, and the LATIN9 and UTF-8 text decode has fast paths for text with no special bytes. Values are unchanged.
+- **Fix: external-table DDL.** A DDL text with a nested `{name:literal}` part no longer quotes the value twice.
 - **ST_GEOMETRY with no FROM** now gives the raw bytes, as a table row does. Before, it gave the text `X'<hex>'`.
 - **Session start (#1024).** The first statement after login is `SET CLIENT_VERSION = 'Release 12.0.5.0'`. NPS 11.2 then returns JSON, JSONB and JSONPATH columns as text. Before, `SELECT *` on such a table failed on NPS 11.2.
 
@@ -456,6 +581,8 @@ Each key marked "attribute" can also be given in the DBI connect attribute hash 
 | `kerberos` | `sw_kerberos` | boolean | off | Log in with the Kerberos ticket of the caller. Needs the Perl module GSSAPI. See [Kerberos](#kerberos). |
 | `krb_host` | `sw_krb_host` | string | the `host` value | The host part of the service principal `netezza/<host>`, when `host` is an address. |
 
+`Smart::Wire::Client->connect` also takes `on_connect`, a code reference that runs after the login (see [Transactions, connection setup and the command tag](#transactions-connection-setup-and-the-command-tag)). DBI has `Callbacks => { connected => ... }` for the same purpose.
+
 `Smart::Wire::Client->connect` takes every key above as a hash key, and also `user` and `password`. `DBD::SmartWire` passes the DBI user name and password to them.
 
 ```perl
@@ -482,11 +609,15 @@ my $dbh = DBI->connect('dbi:SmartWire:host=nps-host;database=DEVELOPMENT;'
 | `$sth->fetchrow_arrayref` | array reference, or undef at the end | The base of every `fetch*` method. A streamed result reads each row from the socket. |
 | `$sth->rows` | integer | Rows affected, or the rows of the result. For a stream, the rows fetched so far. |
 | `$sth->finish` | `1` | End the statement. An open stream is read to its end and dropped. It sends no cancel. |
-| `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. |
+| `$sth->cancel` | `1`, `0` | Ask the server to stop the running statement. Call it from an alarm handler. The statement fails with `Query was cancelled.`. On Windows, Perl delivers an alarm only after a blocking read returns, so an alarm handler cannot stop a running statement there. |
 | `$sth->{NAME}` | array reference | Column names after `execute`. |
 | `$sth->{TYPE}`, `{PRECISION}`, `{SCALE}`, `{NULLABLE}` | array reference | DBI SQL type, declared size and scale (`undef` when not known), and 2 (not known) for each column. See [Column types](#column-types-984). |
 | `$sth->more_results` | `1` or `''` | Move to the next result set of a text with several statements. |
 | `$sth->{sw_notices}` / `$dbh->{sw_notices}` | array reference | The NOTICE texts of the last execute of the handle, or of the last statement of the connection. |
+| `$dbh->func($table, \@rows, %opt, 'sw_load_rows')` / `$dbh->func($table, $path, %opt, 'sw_load_csv')` | `Smart::Wire::Load::Result`, or undef on error | Bulk load. See [Bulk load](#bulk-load-batch-b2). The error object is in `$dbh->{sw_load_error}`. |
+| `$dbh->func($code, 'sw_transaction')` | what the code returns | Run the code in one transaction: commit at the end, rollback and the same error on a `die`. See [Transactions](#transactions-connection-setup-and-the-command-tag). |
+| `$dbh->{sw_statusmessage}` / `$sth->{sw_statusmessage}` | text or `undef` | The command tag (`INSERT 0 5`) of the last statement of the connection, or of the last `execute` of the handle. |
+| `$sth->{sw_rownumber}` | integer or `undef` | The 0-based index of the next row of the current result set. |
 | `$dbh->type_info($sql_type)` | list of hashes | The NPS type for a DBI SQL type (DBI `type_info_all`). |
 
 Errors: `$h->err`, `$h->errstr` and `$h->state`. The state is the SQLSTATE that the driver maps from the server text. DBI gives `S1000` when no rule matches. See the SQLSTATE paragraph of [DBI](#dbi-recommended).
@@ -513,6 +644,8 @@ Create the client with `Smart::Wire::Client->connect(%opts)`. It croaks when the
 | `query_stream($sql)` | `Smart::Wire::Client::Stream` | Stream the rows of ONE statement with flat memory. Croaks for a text of more than one statement. |
 | `do($sql)` | integer | Run DDL or DML. Returns the affected rows, `0` when the tag has none. |
 | `last_update_count` | integer | Affected rows of the last call, `-1` when none. |
+| `transaction($code)` | what the code returns | Run the code in one transaction: `BEGIN`, the code, `COMMIT`. A `die` rolls back and goes on. See the section "Transactions, connection setup and the command tag". |
+| `status_message` | text or `undef` | The command tag of the last statement that completed in the last query, for example `INSERT 0 5`. |
 | `transaction_status` | `'idle'`, `'active'` or `'failed'` | Transaction state, kept from command tags and errors. |
 | `notices` | array reference | The NOTICE texts of the last SQL text, also of an open stream. |
 | `typmod_header` | integer or `undef` | The size header of the row descriptor of this server (12 or 16), measured at connect. |
@@ -570,6 +703,7 @@ eval { $c->query('SELECT * FROM no_such_table'); 1 }
 | TLS (`security_level` 2/3, incl. NPS 7 self-signed certs) | ✅ |
 | Multilingual correctness (€, accented, CJK, quotes) | ✅ |
 | Catalog lists and DDL of tables, views, procedures, synonyms and sequences (#1020) | ✅ |
+| Catalog extension: sizes, sessions, users, groups, functions, aggregates, external-table DDL and whole-schema DDL export | ✅ |
 | Kerberos authentication (`kerberos=1`, needs the Perl module GSSAPI) | ✅ see "Kerberos" below |
 
 ## Kerberos

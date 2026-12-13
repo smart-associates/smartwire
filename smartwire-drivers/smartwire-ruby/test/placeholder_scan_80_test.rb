@@ -20,8 +20,14 @@ q = "SELECT 'it''s ?', \"a\"\"?\" FROM t WHERE a = ?"
 check.call(q, [7], q[0..-2] + ' 7')
 check.call('SELECT a - ? FROM t WHERE b = ?', [1, 'x'], "SELECT a -  1 FROM t WHERE b = 'x'")
 check.call('SELECT 1', [], 'SELECT 1')
+# NPS nests /* */ comments (live, NPS 7.2 and 11.2): the scanner counts the depth.
+# A '?' inside a nested comment is no placeholder, and the text after the outer
+# end is code again.
+check.call('SELECT /* a /* b ? */ c ? */ WHERE a = ?', [7], 'SELECT /* a /* b ? */ c ? */ WHERE a =  7')
+check.call('SELECT /* a /* b */ ? */ 1 WHERE a = ?', [7], 'SELECT /* a /* b */ ? */ 1 WHERE a =  7')
+check.call('SELECT /*/ ? */ ?', [7], 'SELECT /*/ ? */  7')
 ["SELECT 'abc WHERE a = ?", 'SELECT "abc WHERE a = ?', 'SELECT /* abc WHERE a = ?',
- 'SELECT /* /* */ ? */ WHERE a = ?'].each do |bad|
+ 'SELECT /* /* */ ? WHERE a = ?', 'SELECT /* /* */ /* */ ?'].each do |bad|
   begin
     c.render_params(bad, [1])
     fails += 1

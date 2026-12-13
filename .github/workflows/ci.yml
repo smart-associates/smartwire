@@ -70,6 +70,24 @@ jobs:
       # run downloads from Maven Central and gets HTTP 429 (#1021).
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with: {distribution: temurin, java-version: "17", cache: maven}
+      # Warm ~/.m2 with the exact plugins the jar build needs, before the test.
+      # The setup-java cache saves only after a green job, so a run that meets
+      # HTTP 429 never fills it (#1126). The build runs in a copy, so the
+      # committed jar stays untouched. After 5 failed tries the step fails, and
+      # the test then reports its own CAPACITY message as before.
+      - name: warm the Maven cache (retry with back-off)
+        run: |
+          rm -rf "$RUNNER_TEMP/jdbc-warm"
+          cp -r smartwire-drivers/smartwire-jdbc "$RUNNER_TEMP/jdbc-warm"
+          for delay in 0 20 40 80 160; do
+            sleep "$delay"
+            if (cd "$RUNNER_TEMP/jdbc-warm" && mvn -B -DskipTests package); then
+              exit 0
+            fi
+            echo "warm-up try failed after waiting ${delay}s"
+          done
+          echo "::error::Maven warm-up failed 5 times (HTTP 429 from Maven Central?)"
+          exit 1
       - run: pip install -r packaging/requirements-dev.txt
       - run: python -m pytest tests -q
         working-directory: packaging
@@ -627,6 +645,7 @@ jobs:
       - run: ruby smartwire-ruby/test/bind_time_multi_487_test.rb
       - run: ruby smartwire-ruby/test/batch_counts_716_test.rb
       - run: ruby smartwire-ruby/test/decode_types_486_test.rb
+      - run: ruby smartwire-ruby/test/decode_speed_perf_test.rb
       - run: ruby smartwire-ruby/test/rowcount_total_635_test.rb
       - run: ruby smartwire-ruby/test/load_log_519_test.rb
       - run: ruby smartwire-ruby/test/commit_outcome_252_test.rb
@@ -667,6 +686,18 @@ jobs:
       - run: ruby smartwire-ruby/test/cancel_hold_983_test.rb
       - run: ruby smartwire-ruby/test/json_decode_1063_test.rb
       - run: ruby smartwire-ruby/test/catalog_1017_test.rb
+      - run: ruby smartwire-ruby/test/catalog_names_944_test.rb
+      - run: ruby smartwire-ruby/test/small_api_1121_test.rb
+      # (B2) a -- comment ends at CR or LF in every statement scanner
+      - run: ruby smartwire-ruby/test/line_end_b2_test.rb
+      # (B2) parser abort read on to 'Z'; late external-table frames drained; Windows plain paths
+      - run: ruby smartwire-ruby/test/parser_abort_b2_test.rb
+      # (B2) identifier_case per session (pool leases); blanks around a name
+      - run: ruby smartwire-ruby/test/owed_b2_test.rb
+      # (B2) bulk load: load_rows and load_csv (CATALOG-AND-LOAD.md section 7)
+      - run: ruby smartwire-ruby/test/bulk_load_b2_test.rb
+      # (B2) bulk load guards: only the helper file, logs in the work directory, cleanup, privacy
+      - run: ruby smartwire-ruby/test/load_guard_b2_test.rb
       - run: ruby smartwire-ruby/test/gem_deps_test.rb
       # The gem "smartwire": build it, check it as rubygems-publish.yml
       # does, install it alone into an empty GEM_HOME and use it outside the
@@ -754,6 +785,23 @@ jobs:
       - run: perl smartwire-perl/test/text_row_types_666_test.pl
       # (#1020) catalog API and DDL from catalog-queries.json, equal to the reference reader
       - run: perl smartwire-perl/test/catalog_1020_test.pl
+      # (batch B1) catalog names, the catalog API and the decode speed path
+      - run: perl smartwire-perl/test/decode_perf_test.pl
+      - run: perl smartwire-perl/test/catalog_names_b1_test.pl
+      - run: perl smartwire-perl/test/api_b1_test.pl
+      # (#80, #87, #115) placeholder scan, DBD connect, external-table name cap
+      - run: perl smartwire-perl/test/placeholder_scan_80_test.pl
+      - run: perl smartwire-perl/test/dbd_connect_87_test.pl
+      - run: perl smartwire-perl/test/exttab_name_cap_115_test.pl
+      # (batch B2) scanners, parser abort, quoted SET name, stream end, name trim, bulk load
+      - run: perl smartwire-perl/test/line_end_b2_test.pl
+      - run: perl smartwire-perl/test/parser_abort_b2_test.pl
+      - run: perl smartwire-perl/test/datestyle_quoted_b2_test.pl
+      - run: perl smartwire-perl/test/stream_settle_b2_test.pl
+      - run: perl smartwire-perl/test/name_trim_b2_test.pl
+      - run: perl smartwire-perl/test/bulk_load_b2_test.pl
+      - run: perl smartwire-perl/test/drain_types_b2_test.pl
+      - run: perl smartwire-perl/test/drain_after_e_b2_test.pl
       - run: make -C smartwire-c all
       # (#1033) every PHP connect reads the session files: the PHP steps
       # below run with both files switched off (an empty path)
@@ -811,6 +859,13 @@ jobs:
       - run: php -d ffi.enable=1 smartwire-php/test/sqlstate_817_test.php
       # (#952) char_varchar_encoding: each value, unknown value, invalid UTF-8 (22021)
       - run: php -d ffi.enable=1 smartwire-php/test/char_varchar_encoding_952_test.php
+      # (CATALOG-AND-LOAD 5.1, 6) names fold like SQL, DDL fragment checks, CR line end; transaction(), onConnect, statusMessage
+      - run: php -d ffi.enable=1 smartwire-php/test/catalog_names_b1_test.php
+      - run: php -d ffi.enable=1 smartwire-php/test/api_b1_test.php
+      # (CATALOG-AND-LOAD 5.1 rule 9) the libsmartwire scanners: CR line end, injection case, quoted SET DATESTYLE
+      - run: php -d ffi.enable=1 smartwire-php/test/line_end_b2_test.php
+      # (CATALOG-AND-LOAD 7) loadRows() and loadCsv() against a fake appliance: rules, refusals, bad rows, transactions, cancel cleanup
+      - run: php -d ffi.enable=1 smartwire-php/test/bulk_load_b2_test.php
 
   other-runtimes:
     needs: changes
@@ -908,6 +963,20 @@ jobs:
         working-directory: smartwire-drivers/smartwire-julia
       # (#1041) the catalog API and the DDL reconstruction, with the catalog copy check
       - run: julia --project=. test/catalog_1041_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (#944) the catalog queries of the shared file
+      - run: julia --project=. test/catalog_944_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B1) the catalog name fold and the small API
+      - run: julia --project=. test/catalog_names_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      - run: julia --project=. test/api_small_b1_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) a line comment ends at CR in every scanner; the quoted SET DATESTYLE guard
+      - run: julia --project=. test/line_end_b2_test.jl
+        working-directory: smartwire-drivers/smartwire-julia
+      # (B2) the bulk load (load_rows, load_csv) against a fake server
+      - run: julia --project=. test/bulk_load_b2_test.jl
         working-directory: smartwire-drivers/smartwire-julia
       # (#986) DBInterface.jl and Tables.jl: package extension and include mode.
       # Only these tests need registry packages; the driver needs none.

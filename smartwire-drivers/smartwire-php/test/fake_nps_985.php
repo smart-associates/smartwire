@@ -4,7 +4,8 @@
  * fake_start($answer) forks a server on 127.0.0.1 that serves each
  * connection in its own child. $answer(string $sql) gives the bytes of the
  * answer (or a list of parts; null in the list = wait until a cancel
- * arrives, at most 5 s). The server writes each SQL text it receives
+ * arrives, at most 5 s; a Closure in the list gets the socket, for an
+ * external-table exchange). The server writes each SQL text it receives
  * to the log ("SQL <text>") and each CancelRequest ("CANCEL ok"), so a test
  * can check what was sent and in which order.
  *
@@ -134,6 +135,10 @@ function fake_serve($s, callable $answer, string $log, string $flag, bool $sendK
         file_put_contents($log, 'SQL ' . str_replace("\n", '\n', $sql) . "\n", FILE_APPEND);
         $a = $answer($sql);
         foreach (is_array($a) ? $a : [$a] as $part) {
+            if ($part instanceof \Closure) {              // (B2) a step that reads from the client too
+                $part($s);
+                continue;
+            }
             if ($part === null) {                        // wait for a cancel, at most 5 s
                 $end = microtime(true) + 5;
                 while (microtime(true) < $end && !file_exists($flag)) usleep(5000);

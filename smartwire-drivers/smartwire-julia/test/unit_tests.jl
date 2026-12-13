@@ -358,7 +358,7 @@ let pay = "' OR 1=1 --", safe = "''' OR 1=1 --'"
             "SELECT a -  1 FROM t WHERE b = 'x'"
     @assert SmartWire.render_params("SELECT 1", Any[]) == "SELECT 1"
     for bad in ("SELECT 'abc WHERE a = ?", "SELECT \"abc WHERE a = ?",
-                "SELECT /* abc WHERE a = ?", "SELECT /* /* */ ? */ WHERE a = ?")
+                "SELECT /* abc WHERE a = ?", "SELECT /* /* */ WHERE a = ?")
         threw = try
             SmartWire.render_params(bad, Any[1]); false
         catch e
@@ -366,6 +366,9 @@ let pay = "' OR 1=1 --", safe = "''' OR 1=1 --'"
         end
         @assert threw bad
     end
+    # NPS block comments nest (live on 7.2 and 11.2): the '?' inside is text.
+    @assert SmartWire.render_params("SELECT /* /* */ ? */ WHERE a = ?", Any[7]) ==
+            "SELECT /* /* */ ? */ WHERE a =  7"
     println("ok placeholder_scanner_80")
 end
 

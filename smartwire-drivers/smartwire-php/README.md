@@ -469,6 +469,20 @@ The methods call the C transaction API (`smartwire_begin()`, `smartwire_commit()
 - `inTransaction()` is true for `TX_ACTIVE` and `TX_FAILED`.
 - `transaction($fn)` commits when `$fn` returns and rolls back when it throws. A failed roll-back is logged at WARNING and never hides the exception of `$fn`.
 - A client decode error (SQLSTATE `22021`) does not fail the transaction. A server error does.
+- `transaction($fn)` needs a clean start. A nested `transaction()`, and a call with a transaction already open (also a failed one), throw `25001` and run nothing, because NPS has no savepoints. Inside `$fn`, `commit()`, `rollBack()`, `beginTransaction()` and a `COMMIT`, `END`, `ROLLBACK` or `ABORT` in the SQL text throw and send nothing: only the end of the block ends the transaction. If a statement of the block failed and `$fn` caught the error, the commit at the end sends ROLLBACK and throws `40000`.
+
+### On connect and the status message
+
+```php
+$nz = SmartWire::connect($host, $db, $user, $pw, onConnect: function (SmartWire $c) {
+    $c->query('SELECT CURRENT_SCHEMA');                // runs after the login, before connect() returns
+});
+echo $nz->statusMessage();                            // the command tag of the last statement, e.g. "INSERT 0 5"
+```
+
+- `onConnect` gets the new connection. If it throws, the driver closes the connection and the exception goes to the caller. If it leaves a transaction open, the driver closes the connection and throws `25001`: call `commit()` or `rollBack()` in it. A value that is not callable throws a `TypeError` before any network I/O.
+- `statusMessage()` is the tag of the last statement (the tag of the last one of several). It is `null` before the first statement, after a failed statement and after a stream.
+- PHP has no cursor object and no connection pool in this driver, so `callproc`, `rownumber` and pool statistics do not apply.
 
 ## Session settings per connection (#985)
 
@@ -567,21 +581,83 @@ echo $nz->ddl('view', 'ADMIN', 'V_ORDERS');
 echo $nz->ddl('procedure', 'ADMIN', 'P', null, '(INTEGER, CHARACTER VARYING(20))');
 echo $nz->ddl('synonym', 'ADMIN', 'S');
 echo $nz->ddl('sequence', 'ADMIN', 'SEQ', 'SALES');   // a sequence needs the database name
+echo $nz->ddl('external_table', 'ADMIN', 'EXT_ORDERS');   // CREATE EXTERNAL TABLE ... USING ( DATAOBJECT (...) ... )
 foreach ($nz->ddlStatements('table', ['schema' => 'ADMIN', 'relation' => 'ORDERS']) as $statement) {
     $other->execute($statement);           // run the statements one by one
 }
 ```
 
+More lists and a whole-schema export (CATALOG-AND-LOAD.md sections 3 to 5):
+
+```php
+$nz->tableSizes('ADMIN');                  // schema, tablename, objtype, owner, reldistmethod, allocated_bytes, used_bytes, skew, objid
+$nz->sessions('ADM%');                     // id, pid, username, dbname, status, command, ...
+$nz->runningQueries();                     // the queries that run now
+$nz->queryHistory('ADM%');                 // the recent queries, newest first
+$nz->users();  $nz->groups();  $nz->groupMembers('DEV%');
+$nz->functions('ADMIN');  $nz->aggregates('ADMIN');
+$nz->objects('ADMIN', 'ORD%', 'VIEW');     // a search across object types
+$nz->plainViews('ADMIN');                  // OBJTYPE 'VIEW' only
+$nz->externalTable('ADMIN', 'EXT_ORDERS'); // one row: dataobject and each option of the USING clause
+
+$statements = $nz->exportDdl('ADMIN');                         // every object of the schema, in the order of the file
+$statements = $nz->exportDdl('ADMIN', null, ['table', 'view']); // only these kinds
+```
+
 - Each row is an array keyed by lower-case column names. An integer, an object id and a BOOLEAN column give `int` and `bool`; `null` is SQL NULL.
-- A name is the name as NPS stores it: an unquoted name is upper case (`ORDERS`), a quoted name keeps its case (`Orders`). The driver does not fold the case. It quotes each name itself, so do not add quotes.
+- A name follows the SQL rule. A plain name folds to the `identifier_case` of the server (upper case on both lab appliances): `$nz->columns('admin', 'orders')` reads ADMIN.ORDERS, and `$nz->exportDdl('admin')` exports ADMIN. A name in double quotes keeps its case, and `""` inside is one quote: `'"Orders"'` is `Orders`, `'"O\'Brien"'` is `O'Brien`. A quoted name that is not complete (`'"abc'`) is an error, and so is an `identifier_case` that the file does not know. A LIKE pattern follows the same rule; the escape character stays. A number, an object type and the `$arguments` of a procedure stay as given. `catalogQuery()` does not fold: it takes a name as NPS stores it. The driver quotes each name itself, so do not add SQL quotes. `$nz->foldName($name)` gives the folded name, and `$nz->identifierCase()` the value that the server reported, read once for each connection. The fold keeps a character that has no one-character upper case (NPS stores `icx_straße` as `ICX_STRAßE`). A plain name with a character that is not ASCII needs the PHP extension mbstring: without it the call throws, and a quoted name still works.
 - A pattern is an NPS LIKE pattern. `_` matches any one character, and backslash is the escape character: `'ORD\_1'` matches only `ORD_1`. No pattern (or `null`) matches every name.
 - The last argument `$database` of each method reads the catalog of another database.
 - The table DDL has the columns, types, NOT NULL, DEFAULT, primary, unique and foreign keys, DISTRIBUTE ON and ORGANIZE ON, then one COMMENT ON statement for each comment. `ddl()` gives one text. `ddlStatements()` gives the list of statements. For a procedure, give the `arguments` text of `procedures()`.
-- A failed read throws. `columns()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. An EXTERNAL TABLE and a TEMP TABLE have no DDL rule: `ddl()` throws with SQLSTATE `0A000`.
+- A failed read throws. `columns()`, `keys()`, `ddl()` and `ddlStatements()` throw with SQLSTATE `42704` when the object does not exist. They never give an empty result for it. A TEMP TABLE has no DDL rule: `ddl()` throws with SQLSTATE `0A000`. An external table has its own kind, `external_table`. Its rule refuses (`0A000`) a fixed-length or compressed table and a table with an option that the rule does not render, because the DDL would lose it.
+- `sessions()`, `users()` and `queryHistory()` show only some rows to a user without the ADMIN privilege. That is a valid answer, not an error. `tableSizes()` gives `null`, not 0, for a table with no data on disk.
+- `exportDdl($schema, $database = null, $objects = null)` gives the statements of one schema in the order of the `ddl.export` section of the file. It exports six kinds: sequence, table, external_table, view, procedure and synonym. It does not export functions, aggregates, libraries or materialized views, and a schema that holds them is not an error. A schema that does not exist, or a name in the wrong case, throws with SQLSTATE `42704`. An empty `$objects` list, a value that is not a list of text and an unknown kind throw. A rule that refuses a listed object, or a listed object that is gone, throws an error that names the object. The export never skips an object and never gives a partial list.
 - NPS records primary, unique and foreign keys and does not enforce them.
 - The lists leave out the system objects (object id up to 200000). `catalogQuery('tables', ['min_objid' => 0])` lists them too.
 
+The DDL text of an object comes from the catalog, and another user can own the object. The renderer refuses what would break out of its statement (#944): a `;` outside a literal, a quoted name or a comment in a default or a view definition; a literal, name or block comment that does not end; a `--` comment at the end of a fragment; and the word `END_PROC` in a procedure body. NPS block comments nest (`/* a /* b */ c */` is one comment), and a `--` comment ends at CR or LF; every scanner of the driver follows both rules. A NULL value in a `{field:literal}` or `{field:ident}` placeholder of a rule is an error, never an empty text.
+
 Every catalog query and every DDL rule is data: the driver carries a copy of `smartwire-drivers/catalog-queries.json`, the same file for every SmartWire driver. The driver holds no catalog SQL of its own. It picks the row for the version of the server (NPS 7.2 or 11.2), binds each value as a literal with the quotes doubled, and quotes each identifier. `catalogQuery($key, $params)` runs any query of the file by its key, with the parameter names of the file. `catalogQuery($key, $params, true)` reads the view of every database for the keys that have one; the user needs the right to read that view. `setCatalog($json)` gives one connection another document, for a site that adds or changes a row; `setCatalog(null)` goes back to the shipped copy.
+
+## Bulk load: loadRows() and loadCsv() (CATALOG-AND-LOAD section 7)
+
+`loadRows()` loads rows from memory, and `loadCsv()` loads a CSV file. Each call sends ONE external-table INSERT. It is much faster than one INSERT for each row.
+
+```php
+use SmartAssociates\SmartWire\SmartWireValue;
+
+// Rows from memory. A new table gets its column types from the values.
+$r = $nz->loadRows('orders', [
+    [1, 'Anna', SmartWireValue::decimal('19.99'), SmartWireValue::date('2024-02-29')],
+    [2, 'Ben',  SmartWireValue::decimal('5.00'),  null],
+], ['id', 'name', 'amount', 'due']);
+echo $r->getInserted(), ' rows; table created: ', $r->isCreated() ? 'yes' : 'no';
+
+// A CSV file with a header line. Allow 10 bad rows, and read them after the load.
+$r = $nz->loadCsv('orders', '/data/orders.csv', maxErrors: 10);
+foreach ($r->getBadRows() as $bad) {
+    echo "line {$bad['line']}, column {$bad['column']}: {$bad['reason']}\n";
+}
+```
+
+- **Values.** A value is `null`, `bool`, `int`, `float`, `string`, a `\DateTimeInterface` in UTC (TIMESTAMP), or a `SmartWireValue`: `bytes()`, `decimal()`, `date()` or `time()`. Another value is an error before the load starts. A float goes as its shortest exact text; a NUMERIC column gets positional digits.
+- **Rows.** A row is a list (one value for each column) or an array keyed by column name. Every keyed row must have the keys of the first row.
+- **Columns.** `$columns` holds names or `[name, type]` pairs. For a new table, a pair gives the type. A bare name takes its type from the type rules of `bulk-load.json`, and the driver reads EVERY value for it. For an existing table, the types of the table decide. Two names that fold to the same name are an error.
+- **Names.** A plain name folds to the `identifier_case` of the server (`'orders'` loads ORDERS), with the same fold function as the catalog API. Blanks around a plain name are not part of it. A name in double quotes keeps its case and its blanks. The load refuses an empty name, a name with a double quote that is not a complete quoted name, and a plain name with a `.`: give `$schema`, or quote the name. `$schema` null is the current schema.
+- **Create.** `$create` is `'if_missing'` (the default) or `'never'`. With `'never'`, a missing table throws SQLSTATE `42704`. The target must be a table; a view is refused. An empty load of a new column with no given type is an error.
+- **CSV.** The file is UTF-8. An unquoted empty field is NULL, and a quoted empty field (`""`) is the empty string. CR LF, LF and CR end a record; a quoted field can hold a line break. The rules for a BOM and for empty lines come from `csv_rules` of `bulk-load.json` (the shipped file removes a BOM and skips empty lines). `$header` true reads the column names from the first record, and `$columns` replaces them. `$quote` null reads no quotes. A bad row names its line in the file.
+- **Bad rows.** `$maxErrors` is the number of bad rows that the load may leave out; 0 means one bad row fails the load. The driver sends `MAXERRORS` as `$maxErrors + 1` so that the server reports the first row too many. When the server logs more bad rows than `$maxErrors`, the load throws `SmartWireBadRowsException` (SQLSTATE `22000`). Another failure throws `SmartWireLoadException` with the SQLSTATE of the server. `getBadRows()` of the result or of the exception gives the row number (`row`), the CSV line (`line`), the column (`column`), its type (`type`) and the full server text (`reason`), which can quote the field value. The exception message and the WARNING log hold only fixed driver text: "refused by the server", the count of bad rows, the row, the line, the column and its type. They hold no part of the server reason, because the reason can quote the field value. The exception keeps the SQLSTATE. A value that LATIN9 cannot hold gives its character as U+XXXX and its position, and no other part of the value. A row that the server leaves out with no error is an error, never a silent drop.
+- **Transactions.** With no transaction open, the load runs CREATE TABLE and the INSERT in a transaction of its own, and rolls it back after a failure. Inside your transaction, the load never commits. When the load fails after its INSERT was sent, the server can have inserted rows, so the driver marks your transaction failed: `transactionStatus()` gives `TX_FAILED`, only ROLLBACK runs (other SQL throws `25P02` and sends nothing), and `commit()` or the end of `transaction()` rolls back and throws `40000`. Call `rollBack()`. When the load created the table in a healthy transaction, it drops the table again.
+- **Files.** The rows go through a private work directory (mode 0700, file mode 0600) in the system temporary directory, or inside `local_data_dir` when it is set. The driver deletes the directory in every case, also after a cancel or a timeout. When the delete fails, it writes a WARNING.
+- **The rules are data.** Every statement, USING option, type rule, text rule and escape rule comes from the driver's copy of `smartwire-drivers/bulk-load.json`. The driver refuses a key or a value of an active row that it does not know.
+
+Limits of libsmartwire 0.2.12. The C library does the file transfer, so these limits stay until the C library changes:
+
+- A load with `$maxErrors` 0 and one bad row closes the connection. The server stops the parse of the file (a parser abort), the library cannot read the answer to its end, and the server error is lost. WARNING: on NPS 7.2, a client that closes its connection in the middle of an answer can restart the appliance (about 5 minutes). Until the C library is fixed, do not load data with bad rows and `$maxErrors` 0 on NPS 7.2. Give `$maxErrors` 1 or more, or check the data first.
+- With `local_data_dir` set, the library writes the server log files `<base>.nzlog` and `<base>.nzbad` to the top of `local_data_dir`, not to the work directory of the load. The `.nzbad` file holds the rejected rows. The files get the mode of the umask (0666 minus the umask, often 0644), and they stay after the load. Delete them yourself until the C library is fixed. With `local_data_dir` set, `getBadRows()` is empty, and the load throws the server error.
+- The library serves a file that the server names in each statement, not only the file of the load. Set `local_data_dir` to limit the files that the server can read.
+
+Tests: `test/bulk_load_b2_test.php` and `test/line_end_b2_test.php` (offline, fake appliance). Live: `test/bulk_load_b2_live.php`.
 
 ## Async (#985)
 
@@ -614,14 +690,16 @@ public static function connect(string $host, string $database, string $user,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null): SmartWire
+    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null,
+    ?callable $onConnect = null): SmartWire
 
 public static function connectKerberos(string $host, string $database,
     string $user = '', int $port = 5480, int $securityLevel = 0,
     ?string $libPath = null, ?string $localDataDir = null,
     ?string $sslVerify = null, ?string $sslRootCert = null,
     bool $requireForwardSecrecy = false, int $drainTimeoutMs = 60000,
-    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null): SmartWire
+    ?string $charVarcharEncoding = null, array $session = [], ?string $jsonEncoding = null,
+    ?callable $onConnect = null): SmartWire
 ```
 
 Both throw `SmartWireException` when the connect fails. The message holds the reason from libsmartwire. `connectKerberos()` uses the ticket cache (`KRB5CCNAME`) and has no `$password`. `$host` must be the fully qualified name in the appliance keytab.
@@ -643,6 +721,7 @@ Both throw `SmartWireException` when the connect fails. The message holds the re
 | `$charVarcharEncoding` | `?string` | `null` (LATIN9) | Decode of CHAR and VARCHAR: `'latin9'`, `'latin1'` or `'utf8'`, with the spellings in [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-952). An unknown value throws before any network I/O. |
 | `$session` | `array` | `[]` | Session settings of this connection. See [Session settings per connection](#session-settings-per-connection-985). |
 | `$jsonEncoding` | `?string` | `null` (auto) | Decode of JSON, JSONB and JSONPATH: `'auto'`, `'utf8'` or `'latin9'`. See [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063). An unknown value throws before any network I/O. |
+| `$onConnect` | `?callable` | `null` | Called with the new connection after the login. See [On connect and the status message](#on-connect-and-the-status-message). |
 
 TCP keepalive has no PHP option. The driver leaves it at the libsmartwire default, which is on.
 
@@ -693,6 +772,9 @@ $results = $nz->queryMulti('SELECT 1; SELECT 2');   // two SmartWireResult
 | `setUnloadOverwrite(bool $on): void` | none | `true` lets an unload replace an existing client file. Default off. |
 | `setUnloadTimestamp(bool $on): void` | none | `true` writes `NAME.YYYYMMDD-HHMMSS` when the name is taken. Default off. Overwrite wins when both are on. |
 | `transactionStatus(): int` | `TX_IDLE`, `TX_ACTIVE` or `TX_FAILED` | Transaction state. A closed connection is `TX_IDLE`. |
+| `statusMessage(): ?string` | the tag, or `null` | The command tag of the last statement, for example `INSERT 0 5`. |
+| `identifierCase(): string` | `'UPPERCASE'` | The `identifier_case` of the server, read once for each connection. |
+| `foldName(string $name): string` | the folded name | Read a name like SQL: plain folds, `"quoted"` keeps its case. |
 | `notices(): array` | `list<string>` | Notices of the last query call, oldest first. The driver keeps the newest 100, at most 1 MiB. |
 | `setNoticeHandler(?callable $handler): void` | none | Call `$handler(string $notice)` once for each notice after each query call. An exception from the handler is logged and dropped. `null` removes it. |
 | `tlsInfo(): ?array` | `['protocol' => string, 'cipher' => string, 'forward_secret' => bool]`, or `null` without TLS | The TLS session of this connection. |
@@ -701,6 +783,8 @@ $results = $nz->queryMulti('SELECT 1; SELECT 2');   // two SmartWireResult
 Details: [Multi-statement results, notices and transactions](#multi-statement-results-notices-and-transactions-175).
 
 ### SmartWire: catalog and DDL (#952)
+
+Unreleased: the catalog lists `tableSizes()` to `plainViews()`, `externalTable()`, the DDL kind `external_table` and `exportDdl()` are new. The named methods now fold a plain name to the `identifier_case` of the server (`exportDdl('admin')` exports ADMIN; use `'"admin"'` for an exact lower-case name). `keys()` of a table that does not exist throws `42704`. The DDL renderer refuses unsafe catalog text (#944). `transaction()` refuses nesting and an early commit. `connect()` takes `onConnect`, and `statusMessage()` is new. No C function changed.
 
 Every method returns `list<array<string, string|int|float|bool|null>>` unless the table says otherwise, and throws `SmartWireException` when the read fails. See [Catalog and DDL](#catalog-and-ddl-952).
 
@@ -715,11 +799,31 @@ Every method returns `list<array<string, string|int|float|bool|null>>` unless th
 | `synonyms(?string $schemaPattern = null, ?string $synonymPattern = null, ?string $database = null)` | The synonyms. |
 | `sequences(?string $schemaPattern = null, ?string $sequencePattern = null, ?string $database = null)` | The sequences. |
 | `keys(string $schema, string $relation, ?string $database = null): array` | `['primary_key' => rows, 'unique_keys' => rows, 'foreign_keys' => rows, 'referencing_keys' => rows]` of one table. |
-| `ddl(string $kind, string $schema, string $name, ?string $database = null, ?string $arguments = null): string` | The DDL of a `table`, `view`, `procedure`, `synonym` or `sequence` as one text. |
+| `tableSizes(?string $schemaPattern = null, ?string $tablePattern = null, ?string $database = null, ?int $minObjId = null)` | The storage of each table. |
+| `sessions(?string $userPattern = null, ?string $databasePattern = null)` | The sessions. |
+| `runningQueries()` | The queries that run now. |
+| `queryHistory(?string $userPattern = null, ?string $databasePattern = null)` | The recent queries, newest first. |
+| `users(?string $userPattern = null)`, `groups(?string $groupPattern = null)` | The users and the groups. |
+| `groupMembers(?string $groupPattern = null, ?string $userPattern = null)` | The (groupname, username) pairs. |
+| `functions(...)`, `aggregates(...)` | The user-defined functions and aggregates: `(?string $schemaPattern, ?string $namePattern, ?string $database, ?int $minObjId)`. |
+| `objects(?string $schemaPattern = null, ?string $objectPattern = null, ?string $objtypePattern = null, ?string $database = null, ?int $minObjId = null)` | A search across object types. |
+| `plainViews(?string $schemaPattern = null, ?string $viewPattern = null, ?string $database = null)` | The plain views only. |
+| `externalTable(string $schema, string $relation, ?string $database = null)` | The options of one external table. Throws `42704` when it does not exist. |
+| `exportDdl(string $schema, ?string $database = null, ?array $objects = null): array` | The DDL of one schema as `list<string>`, in the order of the file. |
+| `ddl(string $kind, string $schema, string $name, ?string $database = null, ?string $arguments = null): string` | The DDL of a `table`, `external_table`, `view`, `procedure`, `synonym` or `sequence` as one text. |
 | `ddlStatements(string $kind, array $params): array` | The DDL as `list<string>`, one statement in each entry, with the parameter names of the file. |
 | `catalogQuery(string $key, array $params = [], bool $allDatabases = false): array` | Run a query of `catalog-queries.json` by its key. |
 | `npsVersion(): array` | The version numbers of the server, for example `[11, 2, 1, 10]`. Read once for each connection. |
 | `setCatalog(?string $json): void` | Use another catalog document on this connection; `null` is the shipped copy. |
+
+### SmartWire: bulk load (CATALOG-AND-LOAD section 7)
+
+| Method | Purpose |
+|---|---|
+| `loadRows(string $table, iterable $rows, ?array $columns = null, ?string $schema = null, string $create = 'if_missing', int $maxErrors = 0): SmartWireLoadResult` | Load rows from memory with one external-table INSERT. |
+| `loadCsv(string $table, string $path, bool $header = true, string $delimiter = ',', ?string $quote = '"', ?array $columns = null, ?string $schema = null, string $create = 'if_missing', int $maxErrors = 0): SmartWireLoadResult` | Load a UTF-8 CSV file with one external-table INSERT. |
+
+`SmartWireLoadResult` has `getTable()`, `getSent()`, `getInserted()`, `getRejected()`, `isCreated()` and `getBadRows()`. `SmartWireLoadException` (and `SmartWireBadRowsException`, SQLSTATE `22000`) has `getBadRows()` and `getRowsSent()`.
 
 ### SmartWireResult
 

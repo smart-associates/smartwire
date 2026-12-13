@@ -51,6 +51,10 @@ c.query_params('SELECT * FROM customers WHERE name = ?', ["O'Brien"])
 n = c.do('UPDATE customers SET active = false WHERE id = 42')  # row count
 ```
 
+## Decode speed
+
+Row decode is faster. The driver now reads the socket in blocks of up to 64 KiB (before, three system calls for each row), skips the wait logic for a message that is in the buffer, caches the text of each date, and decodes NUMERIC, TIMESTAMP and text with fewer copies. The values are the same. Measured on 1.5 million rows of nine column types: `SELECT *` 45.3 s to 32.2 s, `SELECT id` 11.9 s to 8.2 s (medians of 3 runs, wall time).
+
 ## Large results: stream the rows (#816)
 
 `c.query(sql)` reads the WHOLE result into memory before it returns. For a
@@ -117,11 +121,14 @@ pool.with { |conn| conn.query('SELECT 1') }
 c = SmartWire::Client.connect(..., typed: true)  # Integer, BigDecimal, Float, true/false, Date, Time
 ```
 
-- **Transactions.** `begin_transaction` raises when a transaction is open: NPS has no nested transactions and no SAVEPOINT. `commit` and `rollback` send nothing when no transaction is open. `commit` of a failed transaction sends `ROLLBACK` and raises `TransactionRolledBackError` (40000). `transaction { }` rolls back when the block raises or leaves early (`break`, `return`, `throw`): an early exit is never a commit. `autocommit = true` while a transaction is open commits it. The connect option `autocommit:` sets the start value (only `true` or `false`).
+- **Transactions.** `begin_transaction` raises when a transaction is open: NPS has no nested transactions and no SAVEPOINT. `commit` and `rollback` send nothing when no transaction is open. `commit` of a failed transaction sends `ROLLBACK` and raises `TransactionRolledBackError` (40000). `transaction { }` rolls back when the block raises or leaves early (`break`, `return`, `throw`): an early exit is never a commit. `autocommit = true` while a transaction is open commits it. The connect option `autocommit:` sets the start value (only `true` or `false`). Inside the block only its end commits or rolls back: a nested `transaction`, `commit`, `rollback`, an `autocommit =` call and `COMMIT` or `ROLLBACK` in the SQL text raise `Error` and send nothing. A block that starts while a transaction is open (also one that `autocommit = false` opened) raises and sends nothing. A statement of the block that failed and was rescued makes the end of the block raise `TransactionRolledBackError`: NPS rolled the transaction back. On a pooled connection the block gets the lease.
+- **Status message.** `c.status_message` is the command tag of the last statement of the last call that completed, for example `"INSERT 0 5"` or `"SELECT"`. It is `nil` before the first call, and `nil` when the first statement of a text failed. When a later statement fails, it keeps the tag of the last statement that completed. `Result#tag` holds the tag of each result of `query_multi`.
+- **Procedures.** `c.call_procedure('ADMIN.P', 41, 'x')` runs `CALL ADMIN.P(41, 'x')` with bound values. The name must be `NAME` or `SCHEMA.NAME`; a part in double quotes keeps its case. Any other text raises `Error` before the send.
+- **on_connect.** `SmartWire::Client.connect(..., on_connect: ->(c) { c.query('SET ...') })` runs the Proc after the login and the session settings, and before `connect` returns. When the Proc raises, the driver closes the connection and the error goes to the caller. A transaction that the Proc leaves open raises `Error` and closes the connection (with `autocommit: false`, call `commit` in the Proc). A value that is not callable raises before any network I/O. The statements of the Proc are part of the connect: they are no session change for a pool.
 - **Notices.** `on_notice` (also the connect option `on_notice:`) gets each notice as a String such as `"NOTICE:  ..."`. An error in the handler is logged as a WARNING and the statement goes on. `notices` keeps the last 100 notices (at most 1 MiB) of the last call.
 - **Batch.** `execute_batch(sql, sets)` binds each Array of values with the rules of `query_params` and returns one count per set. Under autocommit, a batch of two or more INSERT, UPDATE or DELETE sets runs in ONE transaction and commits once: a failed set rolls back every set, and the error says "set k of n failed; ... no set is committed". In an open transaction the driver opens none, and a failed set fails that transaction. The template must be one statement. The sets go in chunks of up to 1000 statements (about 1 MiB) in one SQL text.
 - **Prepare.** NPS has no server-side prepare on this channel. `prepare(sql)` gives a `SmartWire::Statement` with `query`, `query_multi`, `do`, `each_row`, `execute_batch` and `render`.
-- **Pool.** `SmartWire::Pool` is thread-safe and holds at most `size` connections. A checkout waits `checkout_timeout` seconds, then raises `SmartWire::PoolTimeoutError`. Checkin reads an open `RowStream` to its end, rolls back an open transaction, and puts back `autocommit`, `typed`, `on_notice` and `query_timeout`. A closed connection, or one whose reset fails, is closed and dropped. Every other keyword goes to `Client.connect`. `checkout` and `with` give a `SmartWire::Pool::Lease`, a new one for each checkout: it passes every call to the `Client`. After `checkin`, each call through that lease raises, and a second `checkin` of it raises and changes nothing. So a late checkin can never roll back the work of the next caller. A `Statement` from `Lease#prepare`, a `RowStream` from `Lease#each_row` and the value that `Lease#transaction` gives to its block are bound to the lease, so they raise after the checkin too. A checkin cannot undo a change of the server session. The driver keeps a list of the first keywords that cannot change the session (SELECT, WITH, INSERT, UPDATE, DELETE, TRUNCATE, the transaction words, SHOW, EXPLAIN, DROP, GRANT, REVOKE, COMMENT, GROOM, GENERATE, and CREATE or ALTER other than CREATE TEMP and ALTER SESSION). Every other statement counts as a session change: `SET`, `RESET`, `ALTER SESSION`, `CREATE TEMP TABLE`, `SELECT ... INTO TEMP`, `CALL`, `EXEC`, `EXECUTE` and an unknown keyword. Then the pool closes the connection at checkin, and the next checkout logs in again. `Client#session_changed?` shows this state. A change inside a procedure that a `SELECT` calls is not seen: call `mark_session_dirty` on the client or the lease after it.
+- **Pool.** `SmartWire::Pool` is thread-safe and holds at most `size` connections. A checkout waits `checkout_timeout` seconds, then raises `SmartWire::PoolTimeoutError`. Checkin reads an open `RowStream` to its end, rolls back an open transaction, and puts back `autocommit`, `typed`, `on_notice` and `query_timeout`. A closed connection, or one whose reset fails, is closed and dropped. `pool.stats` gives one Hash read under the pool lock: `size`, `open`, `idle`, `in_use`, `waits` (checkouts that waited for a free connection), `timeouts` (checkouts that raised `PoolTimeoutError`), `discarded` (connections closed at their checkin) and `closed`. Every other keyword goes to `Client.connect` (also `on_connect:`). `checkout` and `with` give a `SmartWire::Pool::Lease`, a new one for each checkout: it passes every call to the `Client`. After `checkin`, each call through that lease raises, and a second `checkin` of it raises and changes nothing. So a late checkin can never roll back the work of the next caller. A `Statement` from `Lease#prepare`, a `RowStream` from `Lease#each_row` and the value that `Lease#transaction` gives to its block are bound to the lease, so they raise after the checkin too. A checkin cannot undo a change of the server session. The driver keeps a list of the first keywords that cannot change the session (SELECT, WITH, INSERT, UPDATE, DELETE, TRUNCATE, the transaction words, SHOW, EXPLAIN, DROP, GRANT, REVOKE, COMMENT, GROOM, GENERATE, and CREATE or ALTER other than CREATE TEMP and ALTER SESSION). Every other statement counts as a session change: `SET`, `RESET`, `ALTER SESSION`, `CREATE TEMP TABLE`, `SELECT ... INTO TEMP`, `CALL`, `EXEC`, `EXECUTE` and an unknown keyword. Then the pool closes the connection at checkin, and the next checkout logs in again. `Client#session_changed?` shows this state. A change inside a procedure that a `SELECT` calls is not seen: call `mark_session_dirty` on the client or the lease after it.
 - **Typed values.** `typed: false` (the default) keeps every value a String. `typed: true` (connect option or `c.typed = true`) gives Integer (BYTEINT to BIGINT), BigDecimal (NUMERIC, every digit), Float (REAL, DOUBLE, also NaN and Infinity), true/false, Date and Time for DATE and TIMESTAMP. Both use the proleptic Gregorian calendar, as NPS does, and year 0 is 1 BC. A TIMESTAMP has no zone: the Time is UTC with the same wall clock. TIME, TIMETZ, INTERVAL and text stay Strings; VARBINARY is a binary String. Text that does not parse raises `SmartWire::ValueDecodeError` (22P02) after the answer is read. Bind a `Date` (BC too), a `Time` and `SmartWire::Blob.new(bytes)` (sent as `X'..'`).
 - **Fiber scheduler.** Every wait for the server uses `IO#wait_readable` or `#wait_writable`, so under a Fiber scheduler (Ruby 3.0 and later) the wait yields to the other fibers. `IO.select` does not call the scheduler on Ruby 3.0.
 - **Sequel.** The adapter is in `sequel-smartwire/` (its own README).
@@ -240,15 +247,83 @@ cat.ddl_statements(:table, 'ORDERS', schema: 'ADMIN')  # => Array, one statement
 ```
 
 - **Rows.** Each reader gives an Array of Hash. The keys are the column names of the catalog row, as Symbols. The values are what `Client#query` gives: Strings, or Ruby values with `typed: true`.
-- **Names.** A name is the name exactly as NPS stores it: an unquoted name is upper case (`'ORDERS'`), a quoted name keeps its case. The driver does not fold the case. The schema is a required argument of `columns`, `keys` and `ddl`: the catalog file has no query for the current schema.
+- **Names.** A name follows the SQL rule. A plain name folds to the `identifier_case` of the server (upper case on both lab appliances), so `cat.tables(schema: 'admin')` lists ADMIN and `cat.columns('orders', schema: 'admin')` reads ADMIN.ORDERS. A name in double quotes keeps its exact case: `'"MixedCase"'` finds MixedCase, `""` is one quote, and `'"O'Brien"'` is the name O'Brien. A name that starts with a double quote must end with one. The same rule holds for a `LIKE` pattern (a plain pattern folds, a quoted pattern keeps its case) and for `database:`. The fold works on each character: `icx_straße` becomes `ICX_STRAßE`, as NPS stores it. The driver reads the `identifier_case` once for each connection, and only for a plain name; a case that the file `identifier_folds` does not know raises `CatalogError`. `cat.query` does not fold: it takes a name as NPS stores it, so a tool that lists objects and then asks for each DDL passes the stored name in double quotes. `SmartWire::Catalog.fold_name(doc, identifier_case, text)` and `cat.fold_name(text)` are the one fold function of the driver. The schema is a required argument of `columns`, `keys` and `ddl`: the catalog file has no query for the current schema.
 - **Patterns.** The first argument of `tables`, `views`, `procedures`, `synonyms`, `sequences`, `schemas` and `databases`, and `schema:` of these readers, are `LIKE` patterns: `%` and `_` are wildcards, and `nil` means every name. `SmartWire::Catalog.like_exact('I943_T')` gives a pattern that matches the name as such.
 - **Another database.** `database: 'OTHER'` reads the catalog view of that database (`"OTHER".._v_table`). `all_databases: true` reads the cross-database view (`tables`, `views`, `schemas`, `synonyms`, `sequences`). When NPS refuses that view (`Permission denied`), the driver reads the view of each database. A database that it cannot read raises: the driver never gives a partial list.
 - **Safety.** A value goes to the server through the `?` parameters of the driver. An identifier is quoted (`"` doubled); an empty name and a NUL byte raise.
-- **Errors.** A failed read raises the server error. `SmartWire::CatalogError` (a `SmartWire::Error`) is raised for an object that does not exist (`columns`, `keys`, `ddl`), a missing or unknown parameter, an answer whose columns are not the columns of the catalog row, and a DDL rule that refuses the object (an `EXTERNAL TABLE` or a `TEMP TABLE`). A reader never gives an empty list for a failed read. An empty list is a true answer only for a list (`tables`) and for keys.
+- **Errors.** A failed read raises the server error. `SmartWire::CatalogError` (a `SmartWire::Error`) is raised for an object that does not exist (`columns`, `keys`, `ddl`, `external_table`), a missing or unknown parameter, an answer whose columns are not the columns of the catalog row, and a DDL rule that refuses the object (an `EXTERNAL TABLE` or a `TEMP TABLE`). A reader never gives an empty list for a failed read. An empty list is a true answer only for a list (`tables`) and for keys.
 - **DDL.** `ddl` gives the statements joined with a newline. A table gives `CREATE TABLE` with the columns, types, `DEFAULT`, `NOT NULL`, the primary, unique and foreign keys, `DISTRIBUTE ON` and `ORGANIZE ON`, then one `COMMENT ON` statement for each comment. NPS keeps a view as the text after its rewrite and a `DEFAULT 'x'` as `'x'::"NVARCHAR"`: the DDL holds that text. `CREATE SEQUENCE` has no `CACHE` clause on NPS. A table with a foreign key needs the referred table first.
 - **Data, not code.** `cat.query('tables', schema_pattern: 'ADMIN')` runs any key of the file with its parameters by name, and `cat.query_keys` and `cat.ddl_kinds` list what the file holds. A row picks its server by `min_nps`, `max_nps`, `is_active` and `rule_order` (`cat.server_version`). `SmartWire::Catalog.new(client, file: path)` reads another file.
+- **Storage, sessions, users and more.** These readers give an Array of Hash, like the others:
+
+  ```ruby
+  cat.table_sizes('ORD%', schema: 'ADMIN')       # allocated_bytes, used_bytes, skew; nil means "no storage"
+  cat.sessions(user_pattern: 'AD%')              # a user without ADMIN sees only some sessions
+  cat.running_queries                            # [] is a valid answer
+  cat.query_history(user_pattern: 'AD%')         # newest first; NPS keeps only the recent ones
+  cat.users('AD%')                               # without ADMIN: the own user
+  cat.groups('G%')
+  cat.group_members(group_pattern: 'G%')         # (groupname, username) pairs
+  cat.functions('F%', schema: 'ADMIN')           # user-defined; include_system: true adds the built-in ones
+  cat.aggregates(schema: 'ADMIN')
+  cat.objects('ORD%', schema: 'ADMIN', type: 'VIEW')  # a search across the object types
+  cat.plain_views(schema: 'ADMIN')               # OBJTYPE 'VIEW' only
+  cat.external_table('X', schema: 'ADMIN')       # one Hash: dataobject and each option; no such table raises
+  puts cat.ddl(:external_table, 'X', schema: 'ADMIN')  # CREATE EXTERNAL TABLE ... USING ( DATAOBJECT ... )
+  ```
+
+  The DDL of an external table needs `FORMAT TEXT` and no compression. A table with an option that the rule does not render (LAYOUT, RECORDLENGTH, a cloud connection string) or a DATAOBJECT path with a single quote raises `CatalogError` and names the reason.
+- **Export.** `cat.export_ddl('ADMIN')` gives the statements of a whole schema, in the order in which they must run. The order is the section `ddl.export` of the catalog file: sequences, tables, external tables, views, procedures, synonyms. The export does not cover functions, aggregates, libraries or materialized views, and a schema that holds them is not an error.
+
+  ```ruby
+  cat.export_ddl('ADMIN')                                    # every kind
+  cat.export_ddl('ADMIN', database: 'DEV', objects: %w[table view])  # some kinds; case does not matter
+  ```
+
+  `schema` and `database` follow the name rule: `cat.export_ddl('admin')` exports ADMIN, and `cat.export_ddl('"admin"')` finds no schema on an UPPERCASE system. A schema that does not exist raises `SmartWire::ObjectNotFoundError`. An empty `objects` list, a String, or a kind with no active row raises `CatalogError`. A rule that refuses a listed object raises an error that names the object: the call never returns a partial export. An existing schema with no object of the six kinds gives `[]`.
 - **Pool.** `lease.catalog` reads through the lease and refuses after the checkin.
 - **Sequel.** The adapter uses this API for `DB.tables`, `DB.views`, `DB.schema` and `DB.foreign_key_list` (see `sequel-smartwire/README.md`).
+
+## Bulk load (CATALOG-AND-LOAD.md section 7)
+
+`Client#load_rows` and `Client#load_csv` load many rows with one statement. The driver writes the rows to one private file (mode 0600) in a new temporary directory (mode 0700). The directory is inside `local_data_dir:` when you set it. The driver runs one `INSERT INTO ... SELECT * FROM EXTERNAL` and deletes the directory after it reads the answer to its end. During that statement the driver sends only that file, writes the server's log files only into that directory and refuses an unload. A `Pool` lease has the same two methods.
+
+The rules come from `lib/smartwire/bulk-load.json`, a byte-equal copy of `smartwire-drivers/bulk-load.json`: the SQL text, the USING options, the column types of a new table, the CSV rules, the encodings, the escape rules and the value refusals. A change of a rule is a change of that file, not of the code.
+
+- A missing table is created. `create: 'never'` refuses a missing table. The types of a new table come from the values, or from a `[name, type]` pair in `columns:`. An existing table keeps its types.
+- Names follow the SQL identifier rules. `'orders'` loads `ORDERS` on a server that folds to upper case, and `'straße'` loads `STRAßE`. A name in double quotes keeps its case: `'"Orders"'`. The load refuses a plain name with a dot, for example `sales.orders`, before it sends a statement. Give the schema in `schema:`, or put the name in double quotes when the dot is part of the name. The same rule applies to a column name, a CSV header field and a key of a Hash row. In a CSV file the header field for the column `price.usd` is `"""price.usd"""`, because CSV doubles a quote inside a quoted field.
+- `max_errors:` is the number of bad rows that the load may leave out. With `0` (the default), one bad row fails the load. The error is a `SmartWire::BadRowsError`. Its `bad_rows` lists each bad row with its row, CSV line, column, type and server reason. The load raises this error only when the server logged more bad rows than `max_errors:`. When the INSERT fails for another reason, for example a cancel, the error is the server error with its own SQLSTATE.
+- `LoadResult#inserted` comes from the command tag of the server, never from the number of rows sent. `rejected` is `sent - inserted`.
+- Without an open transaction, the load runs in its own transaction and rolls back on any failure: a table that it created does not stay. In an open transaction (`transaction { }`, `begin_transaction` or `autocommit = false`), the load never commits. You commit or roll back. After an error, rows of the load can stay in your transaction: roll it back.
+- A value that cannot load raises `SmartWire::LoadValueError` before the driver sends anything. The message names the row and the column, never the value. A WARNING line, an INFO line and an exception text never hold a row value or a server reason: the reason is only in `bad_rows` and at DEBUG level of `SmartWire.logger`.
+- Ruby values: `nil` is NULL. `true` and `false`, `Integer`, `BigDecimal`, `Float`, `Date`, `Time` and `DateTime` (a timestamp), `String` (text) and `SmartWire::Blob` (bytes) each get their own type rule. A `VARCHAR` column holds LATIN9 text. An `NVARCHAR` column holds UTF-8 text.
+- `load_csv` reads a UTF-8 file. With `header: true` (the default) the first record names the columns. An unquoted empty field is NULL. A quoted empty field (`""`) is the empty string. For a new table the driver reads every record of the file before it decides a column type.
+
+`SmartWire::LoadResult` has `table` (the quoted name), `sent`, `inserted`, `rejected`, `created` (true when the load made the table) and `bad_rows`. Set `SmartWire.logger = Logger.new($stdout)` to get one INFO line per load with the counts and a DEBUG line with the server reason of each bad row.
+
+Rows:
+
+```ruby
+res = c.load_rows('orders', [
+  [1, 'first',  BigDecimal('9.50')],
+  [2, 'second', nil]
+], columns: %w[id note amount])
+puts "#{res.inserted} inserted, #{res.rejected} rejected"
+
+# Hash rows: the keys of the first row name the columns.
+c.load_rows('orders', [{ 'id' => 3, 'note' => 'third' }], create: 'never')
+```
+
+CSV (the first record names the columns):
+
+```ruby
+begin
+  res = c.load_csv('orders', '/data/orders.csv', max_errors: 10)
+  res.bad_rows.each { |b| puts "line #{b[:line]}, column #{b[:column]}" }
+rescue SmartWire::BadRowsError => e
+  puts "#{e.bad_rows.size} bad rows, nothing loaded"
+end
+```
 
 ## API reference
 
@@ -265,7 +340,7 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
   unload_timestamp: false, connect_timeout: 30, tcp_keepalive: true,
   tcp_keepalive_idle: 60, tcp_keepalive_interval: 15, tcp_keepalive_count: 4,
   drain_seconds: 60, char_varchar_encoding: 'latin9', json_encoding: 'auto', autocommit: true,
-  on_notice: nil, typed: false, session: nil) # => SmartWire::Client
+  on_notice: nil, typed: false, session: nil, on_connect: nil) # => SmartWire::Client
 ```
 
 | Keyword | Type | Default | Meaning |
@@ -292,6 +367,7 @@ SmartWire::Client.connect(host:, database:, user:, password: nil, port: 5480,
 | `autocommit:` | true or false | `true` | `false`: the driver sends BEGIN before a statement (#983). |
 | `on_notice:` | a Proc or nil | `nil` | Gets each NOTICE text (#983). |
 | `typed:` | true or false | `false` | `true`: Ruby values in place of Strings (#983). |
+| `on_connect:` | a Proc or nil | `nil` | Runs with the new `Client` after the login. A failure closes the connection. A transaction left open raises. See [Transactions](#transactions-notices-batch-pool-and-typed-values-983). |
 | `session:` | Hash or nil | `nil` | Session settings (#983, #102). See [Session settings](#session-settings-983-contract-102). |
 | `char_varchar_encoding:` | String or Symbol | `'latin9'` | The encoding of the stored bytes of `CHAR`, `VARCHAR` and `VARFIXEDCHAR` columns. See [Encoding of CHAR and VARCHAR](#encoding-of-char-and-varchar-950). An unknown value raises `Error` before any network I/O. |
 | `json_encoding:` | String or Symbol | `'auto'` | How the driver decodes `JSON`, `JSONB` and `JSONPATH` values: `auto` (UTF-8, else LATIN9), `utf8` or `latin9`. See [Encoding of JSON, JSONB and JSONPATH](#encoding-of-json-jsonb-and-jsonpath-1063). An unknown value raises `Error` before any network I/O. |
@@ -318,12 +394,16 @@ c = SmartWire::Client.connect(host: 'nps-host', database: 'DEVELOPMENT',
 | `transaction { \|c\| }`, `begin_transaction`, `commit`, `rollback` | block value, `nil` | Transactions (#983). |
 | `autocommit`, `autocommit=` | true or false | `false`: the driver sends BEGIN before a statement. |
 | `in_transaction?`, `transaction_failed?`, `closed?` | true or false | The state of the connection. |
+| `status_message` | String or `nil` | The command tag of the last statement of the last call that completed. |
+| `call_procedure(name, *params)` | `Result` or `nil` | `CALL name(?, ...)` with bound values and a checked name. |
 | `notices`, `on_notice { \|text\| }` | Array of String | The notices of the last call; a handler for each notice. |
 | `prepare(sql)` | `SmartWire::Statement` | A checked template with `?` placeholders. |
 | `execute_batch(sql, sets)` | Array of Integer | One count per set; one transaction under autocommit. |
 | `typed`, `typed=` | true or false | `true`: Ruby values in place of Strings. |
 | `query_timeout`, `query_timeout=` | Numeric | Seconds of server wait per statement; `0` is no limit. |
 | `session_settings` | Array | The applied session settings with their sources. |
+| `load_rows(table, rows, columns: nil, schema: nil, create: 'if_missing', max_errors: 0)` | `SmartWire::LoadResult` | Load rows (Arrays or Hashes) with one external-table INSERT. See [Bulk load](#bulk-load-catalog-and-loadmd-section-7). |
+| `load_csv(table, path, header: true, delimiter: ',', quote: '"', columns: nil, schema: nil, create: 'if_missing', max_errors: 0)` | `SmartWire::LoadResult` | Load a UTF-8 CSV file with one external-table INSERT. |
 | `cancel` | `true` or `false` | Ask the server to stop the running statement. Safe from another thread. `false` when no statement runs. The statement raises the server's cancel error (`Query was cancelled.`). `true` also when the driver holds the cancel: see [No cancel after the complete answer](#no-cancel-after-the-complete-answer-983). |
 | `close` | `nil` | Close the connection. Drains an open `RowStream` first. Raises `Error` inside an `each_row` block. |
 | `render_params(sql, params)` | String | The SQL text with the parameters bound. It sends nothing. Raises `Error` when the counts differ. |
@@ -390,6 +470,10 @@ All driver errors are `SmartWire::Error` (a `StandardError`) or a subclass.
 | `SmartWire::CompletedAfterTimeoutError` | 01000 | The timeout expired, but the statement completed before the cancel took effect. It was not cancelled. |
 | `SmartWire::CharDecodeError` | `22021` | The bytes of a value are not valid UTF-8: a `CHAR` or `VARCHAR` value with `char_varchar_encoding: 'utf8'`, a JSON value with `json_encoding: 'utf8'`, an `NCHAR` or `NVARCHAR` value, or a text-row value. The connection stays usable. |
 | `SmartWire::CatalogError` | none | A catalog read cannot give a true answer: no such object, a wrong parameter, or a DDL rule that refuses the object. See [Catalog API and DDL reconstruction](#catalog-api-and-ddl-reconstruction-1017). |
+| `SmartWire::LoadArgumentError` | none | A load call cannot run: a bad argument, a refused name, two names for one column, a row of the wrong shape. Nothing is sent. |
+| `SmartWire::LoadRulesError` | none | `bulk-load.json` cannot be read, has a value that the driver does not know, or has no rule for the case. |
+| `SmartWire::LoadValueError` | none | A row value cannot load. The message names the row and the column, never the value. Nothing is sent. |
+| `SmartWire::BadRowsError` | none | The server logged more bad rows than `max_errors:`. Nothing is loaded. `bad_rows` lists the rows, `sent` is the rows sent. |
 | `SmartWire::Kerberos::Unavailable` | none | No usable GSSAPI library is installed. Inherits `StandardError`. |
 | `SmartWire::Kerberos::Error` | none | A GSSAPI call or the Kerberos exchange failed. Inherits `StandardError`. |
 
