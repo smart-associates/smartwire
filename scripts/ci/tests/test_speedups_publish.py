@@ -242,3 +242,25 @@ def test_the_tag_check_refuses_a_commit_off_main():
     doc, _ = _wf()
     text = "\n".join(s.get("run", "") for s in doc["jobs"]["check"]["steps"])
     assert "merge-base --is-ancestor" in text and "group --tag" in text
+
+
+def test_a_missing_cargo_version_is_refused(tmp_path, monkeypatch):
+    _good(tmp_path)
+    crate = tmp_path / "crate" / "smartwire-drivers/smartwire-python/speedups"
+    crate.mkdir(parents=True)
+    (crate / "Cargo.toml").write_text("[package]\nname = \"x\"\n")
+    monkeypatch.setattr(pp, "REPO", str(tmp_path / "crate"))
+    bad, _ = pp.check_native(str(tmp_path))
+    assert any("no version in" in b for b in bad), bad
+    (crate / "Cargo.toml").unlink()
+    bad, _ = pp.check_native(str(tmp_path))
+    assert any("cannot read" in b for b in bad), bad
+
+
+def test_the_sdist_wheel_runs_the_differential_test():
+    doc, _ = _wf()
+    runs = "\n".join(s.get("run", "") for s in doc["jobs"]["sdist"]["steps"])
+    assert "SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py" in runs
+    assert "from-sdist-wheel" in runs.split("native_decode_diff_test")[0].split("pip install")[-1]
+    build = "\n".join(s.get("run", "") for s in doc["jobs"]["build"]["steps"])
+    assert "rustc -V" in build

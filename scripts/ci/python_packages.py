@@ -483,7 +483,14 @@ def check_native(dist_dir, tag=None):
         versions[name] = version
         # The Rust crate must have the same version, or a user sees two.
         cargo = os.path.join(REPO, pkg["src"], "Cargo.toml")
-        m = re.search(r'^version = "([^"]+)"', open(cargo, encoding="utf-8").read(), re.M)
+        try:
+            m = re.search(r'^version = "([^"]+)"', open(cargo, encoding="utf-8").read(), re.M)
+        except OSError as e:
+            m = None
+            bad.append("%s: cannot read %s: %s" % (name, cargo, e))
+        else:
+            if m is None:
+                bad.append("%s: no version in %s" % (name, cargo))
         if m and version and m.group(1) != version:
             bad.append("%s: Cargo.toml version %s differs from the wheel version %s"
                        % (name, m.group(1), version))

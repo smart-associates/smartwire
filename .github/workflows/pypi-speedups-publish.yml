@@ -107,6 +107,10 @@ jobs:
         env:
           ZIG: ${{ matrix.zig }}
         run: |
+          # The Rust version of each build is in the log (not pinned: the
+          # runner image holds the stable toolchain).
+          rustc -V
+          cargo -V
           python -m pip install "maturin==1.16.0"
           cargo fetch --locked
           if [ "$ZIG" = true ]; then
@@ -154,6 +158,15 @@ jobs:
           tar -xzf "$RUNNER_TEMP"/sdist/smartwire_speedups-*.tar.gz -C "$RUNNER_TEMP/from-sdist"
           (cd "$RUNNER_TEMP"/from-sdist/smartwire_speedups-* && maturin build --release --locked -o "$RUNNER_TEMP/from-sdist-wheel")
           ls -l "$RUNNER_TEMP/sdist" "$RUNNER_TEMP/from-sdist-wheel"
+      # The wheel built from the sdist must pass the same differential test
+      # as the platform wheels: a sdist that misses a file would build a
+      # different or broken extension.
+      - name: Differential test on the wheel built from the sdist
+        working-directory: smartwire-drivers/smartwire-python
+        run: |
+          python -m pip install scramp looseversion
+          pip install --no-deps --no-index --find-links "$RUNNER_TEMP/from-sdist-wheel" smartwire-speedups
+          SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-speedups-sdist
