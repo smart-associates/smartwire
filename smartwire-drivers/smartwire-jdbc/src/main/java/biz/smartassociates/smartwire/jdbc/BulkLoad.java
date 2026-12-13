@@ -213,9 +213,7 @@ final class BulkLoad {
      * path has no prefix; this keeps it so.
      */
     static String sqlPath(String p) {
-        if (p.startsWith("\\\\?\\UNC\\")) return "\\\\" + p.substring(8);
-        if (p.startsWith("\\\\?\\")) return p.substring(4);
-        return p;
+        return WireConnection.stripVerbatim(p);   // one function for the SQL text and the containment checks
     }
 
     /** null, or [name, TYPE or null] from the options; the type text is checked. */

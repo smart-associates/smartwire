@@ -100,6 +100,7 @@ public class BulkLoadB2Test {
         cancelDrainsBeforeTheWorkDirGoes();
         transactionGuardSparesDriverRollback();
         logPrivacy();
+        windowsContainment();
         logOpenFailureAfterCancelIsAWarning();
         logWriteFailureAfterCancelIsAWarning();
         privateModes();
@@ -832,6 +833,33 @@ public class BulkLoadB2Test {
         check(fine.stream().anyMatch(m -> m.contains(secret)), "FINE keeps the full reason");
         check(BulkLoad.errorClass("bad int8 value, \"x1\"[2]").equals("bad int8 value") && BulkLoad.errorClass(null).equals("no reason"),
             "errorClass stops at the first comma");
+    }
+
+    static void windowsContainment() throws Exception {
+        // WINDOWS CONTAINMENT (review of #1126): a \\?\ prefix is stripped before
+        // the resolve and again after it, so a '..' in a verbatim path is
+        // normalised before the inside-root check.
+        check(WireConnection.stripVerbatim("\\\\?\\C:\\a\\..\\b").equals("C:\\a\\..\\b"), "strip \\\\?\\ from a drive path");
+        check(WireConnection.stripVerbatim("\\\\?\\UNC\\srv\\s\\f").equals("\\\\srv\\s\\f"), "strip \\\\?\\UNC\\ to \\\\srv");
+        check(WireConnection.stripVerbatim("/tmp/a").equals("/tmp/a") && WireConnection.stripVerbatim(null) == null, "a plain path stays");
+        Path tmp = Files.createTempDirectory("icx-b2-win").toRealPath();
+        try {
+            Path root = Files.createDirectory(tmp.resolve("root"));
+            WireConnection w = new WireConnection();
+            w.localDataDir = root.toString();
+            java.lang.reflect.Method m = WireConnection.class.getDeclaredMethod("checkedExtTabFile", java.io.File.class);
+            m.setAccessible(true);
+            String escape = "\\\\?\\" + root + java.io.File.separator + ".." + java.io.File.separator + "outside.txt";
+            String why = null;
+            try { m.invoke(w, new java.io.File(escape)); }
+            catch (java.lang.reflect.InvocationTargetException e) { why = String.valueOf(e.getCause().getMessage()); }
+            check(why != null && why.contains("outside the configured localDataDir"), "a verbatim path with '..' out of localDataDir is refused: " + why);
+            String inside = "\\\\?\\" + root + java.io.File.separator + "in.txt";
+            java.io.File ok = (java.io.File) m.invoke(w, new java.io.File(inside));
+            check(ok.getPath().equals(root.resolve("in.txt").toString()), "a verbatim path inside localDataDir resolves to the plain path: " + ok);
+        } finally {
+            BulkLoad.removeTree(tmp, "test");
+        }
     }
 
     static java.util.logging.Handler capture;

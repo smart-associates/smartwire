@@ -3045,7 +3045,7 @@ public final class WireConnection {
         private boolean served;
         /** file must exist; both paths are made real (no link, no ".."). */
         public FileLoad(java.nio.file.Path file) throws IOException {
-            this.file = file.toRealPath();
+            this.file = realStripped(file);
             java.nio.file.Path d = this.file.getParent();
             if (d == null) throw new IOException("the load file '" + file + "' has no directory");
             this.dir = d;
@@ -3065,9 +3065,27 @@ public final class WireConnection {
     public synchronized FileLoad fileLoad() { return fileLoad; }
 
     /** Section 7: true when the server-named path p is the registered load file. */
+    /**
+     * WINDOWS CONTAINMENT: a path without its Windows verbatim prefix
+     * (\\?\C:\x gives C:\x, \\?\UNC\srv\s gives \\srv\s). In the
+     * verbatim form Windows does not normalise '..', so every containment
+     * check strips the prefix BEFORE it resolves a path and again after it,
+     * and compares only the normalised form. The load SQL uses the same text.
+     */
+    public static String stripVerbatim(String p) {
+        if (p == null) return null;
+        if (p.startsWith("\\\\?\\UNC\\")) return "\\\\" + p.substring(8);
+        if (p.startsWith("\\\\?\\")) return p.substring(4);
+        return p;
+    }
+
+    private static java.nio.file.Path realStripped(java.nio.file.Path p) throws IOException {
+        return java.nio.file.Paths.get(stripVerbatim(p.toRealPath().toString()));
+    }
+
     private static boolean sameFile(FileLoad fl, String p) {
         try {
-            return java.nio.file.Paths.get(p).toRealPath().equals(fl.file);
+            return realStripped(java.nio.file.Paths.get(stripVerbatim(p))).equals(fl.file);
         } catch (IOException | RuntimeException e) {
             return false;   // a name that does not resolve (missing, NUL, bad characters) is not the file
         }
@@ -3077,12 +3095,12 @@ public final class WireConnection {
     private static boolean inWorkDir(FileLoad fl, String dir, String name) {
         try {
             // The platform path join (Windows separators too), never a '/' join.
-            java.nio.file.Path full = java.nio.file.Paths.get(dir).resolve(name);
+            java.nio.file.Path full = java.nio.file.Paths.get(stripVerbatim(dir)).resolve(name);
             java.nio.file.Path base = full.getFileName(), parent = full.getParent();
             if (base == null || parent == null) return false;
             String b = base.toString();
             if (b.isEmpty() || b.equals(".") || b.equals("..")) return false;
-            return parent.toRealPath().equals(fl.dir);
+            return realStripped(parent).equals(fl.dir);
         } catch (IOException | RuntimeException e) {
             return false;
         }
@@ -3092,7 +3110,10 @@ public final class WireConnection {
         if (localDataDir == null) {
             return candidate;
         }
-        java.io.File root = new java.io.File(localDataDir).getCanonicalFile();
+        java.io.File root = new java.io.File(stripVerbatim(new java.io.File(stripVerbatim(localDataDir)).getCanonicalPath()));
+        // WINDOWS CONTAINMENT: strip a \\?\ prefix before the resolve (a '..'
+        // in a verbatim path is not normalised) and again after it.
+        candidate = new java.io.File(stripVerbatim(candidate.getPath()));
         // #466: a relative name resolves against localDataDir, not the JVM
         // working directory (the same rule as the other drivers). Without
         // localDataDir it still resolves against the working directory.
@@ -3106,7 +3127,7 @@ public final class WireConnection {
             throw new IOException("external-table path refused: the server asked for '"
                 + candidate.getPath() + "', whose final component is not a file name");
         }
-        java.io.File resolved = new java.io.File(abs.getParentFile().getCanonicalFile(), base);
+        java.io.File resolved = new java.io.File(stripVerbatim(new java.io.File(abs.getParentFile().getCanonicalFile(), base).getPath()));
         // Compare against root + separator so /data-evil does not pass as a
         // child of /data.
         String rootPath = root.getPath();

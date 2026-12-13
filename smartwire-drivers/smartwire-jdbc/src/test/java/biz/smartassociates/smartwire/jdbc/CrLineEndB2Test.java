@@ -117,6 +117,16 @@ public class CrLineEndB2Test {
             "the DATESTYLE guard sees 'SET --c\\rDATESTYLE': " + SqlLexer.dateStyleSets("SET --c\rDATESTYLE TO 'DMY'"));
         check(List.of("DMY").equals(SqlLexer.dateStyleSets("SET /* c */ DATESTYLE TO 'DMY'")),
             "the DATESTYLE guard sees 'SET /* c */ DATESTYLE'");
+        // QUOTED SET NAME (review of #1126): NPS accepts the parameter name in
+        // double quotes, in any case. The guard reads the quoted name by its content.
+        for (String sql : new String[]{"SET \"DATESTYLE\" TO 'SQL'", "SET \"datestyle\" TO 'SQL'", "SET SESSION \"DateStyle\" = 'SQL'"}) {
+            check(List.of("SQL").equals(SqlLexer.dateStyleSets(sql)), "the DATESTYLE guard sees " + sql + ": " + SqlLexer.dateStyleSets(sql));
+            boolean refused;
+            try { SmartWireConnection.refuseDateStyle(sql); refused = false; }
+            catch (java.sql.SQLException e) { refused = "0A000".equals(e.getSQLState()); }
+            check(refused, "the connection refuses " + sql + " before it is sent");
+        }
+        check(List.of("").equals(SqlLexer.dateStyleSets("RESET \"datestyle\"")), "RESET \"datestyle\" is seen");
     }
 
     /** setMaxRows: a LIMIT after '--x' CR is a LIMIT, so no second LIMIT is added. */
