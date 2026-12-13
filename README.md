@@ -26,7 +26,7 @@ These packages are published. Each row was checked by an install from the regist
 | Arrow, Polars and DuckDB | [PyPI](https://pypi.org/project/smartwire-arrow/) | `smartwire-arrow` | `pip install smartwire-arrow` |
 | Singer tap and target | [PyPI](https://pypi.org/project/smartwire-singer/) | `smartwire-singer` | `pip install smartwire-singer` |
 | Go | [pkg.go.dev](https://pkg.go.dev/github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12) | `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` | `go get github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` |
-| Rust | [crates.io](https://crates.io/crates/smartwire) | `smartwire` | `cargo add smartwire` |
+| Rust | [crates.io](https://crates.io/crates/smartwire) | `smartwire` | `cargo add smartwire` (0.2.15 is pending; the newest on crates.io is 0.2.13) |
 | .NET | [NuGet](https://www.nuget.org/packages/SmartAssociates.SmartWire) | `SmartAssociates.SmartWire` | `dotnet add package SmartAssociates.SmartWire` |
 | Node.js | [npm](https://www.npmjs.com/package/smartwire) | `smartwire` | `npm install smartwire` |
 | Ruby | [RubyGems](https://rubygems.org/gems/smartwire) | `smartwire` | `gem install smartwire` |
@@ -49,7 +49,7 @@ You need DBeaver CE 26.3 or later, installed from the zip, the tar.gz or the ins
 
 ### Install
 
-1. Download [`smartwire-dbeaver-0.2.14.v20261212190655.zip`](https://github.com/smart-associates/smartwire/releases/download/dbeaver-plugin-v0.2.14/smartwire-dbeaver-0.2.14.v20261212190655.zip) from the [release page](https://github.com/smart-associates/smartwire/releases/tag/dbeaver-plugin-v0.2.14).
+1. Download [`smartwire-dbeaver-0.2.15.v20261213221058.zip`](https://github.com/smart-associates/smartwire/releases/download/dbeaver-plugin-v0.2.15/smartwire-dbeaver-0.2.15.v20261213221058.zip) from the [release page](https://github.com/smart-associates/smartwire/releases/tag/dbeaver-plugin-v0.2.15).
 2. In DBeaver, select **Help > Install New Software...**.
 3. Click **Add...**, then **Archive...**, and select the downloaded file. Click **Add**.
 4. Tick **SmartWire**. Click **Next**, then **Next** again.
