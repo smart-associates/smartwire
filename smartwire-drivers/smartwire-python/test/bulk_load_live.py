@@ -275,6 +275,15 @@ def run_load(label, host):
         # path, once for each connection.
         check(label, "identifier_case comes from the catalog read",
               catalog.identifier_case(conn) == "UPPERCASE")
+        # N6: the login keeps the value it reads, so the catalog and the
+        # load send no second query.
+        c_fresh = _conn(host)
+        try:
+            check(label, "the login seeds identifier_case for the catalog",
+                  getattr(c_fresh, catalog._CASE_ATTR, None) == "UPPERCASE",
+                  repr(getattr(c_fresh, catalog._CASE_ATTR, None)))
+        finally:
+            c_fresh.close()
         res = load.load_rows(conn, "icx_load_case", [(1, "a")],
                              columns=["id", "name"], schema="admin")
         cur.execute("SELECT tablename FROM _v_table WHERE "
