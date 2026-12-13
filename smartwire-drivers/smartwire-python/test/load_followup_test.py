@@ -619,6 +619,40 @@ def test_executemany_bulk_error_holds_no_field_value():
     print("ok   EXCEPTION PRIVACY: the executemany bulk error names no value")
 
 
+# ---------------------------------------------- LOCAL_DATA_DIR LOGS OFF LINUX
+
+def test_local_data_dir_bad_rows_without_the_secure_walk():
+    # Rule of the jdbc #1117 review: with local_data_dir set, the server's
+    # .nzlog of a load must still be written where the platform has no
+    # openat walk (Windows: no O_NOFOLLOW and no dir_fd) and no kernel path
+    # of a descriptor. The bad rows come from that log, so one bad row with
+    # max_errors 0 must give the bad-rows error that names the row; a lost
+    # log would give a server error with no row.
+    root = bl.tempfile.mkdtemp(prefix="ldd-")
+    try:
+        srv, c = _conn(root=root)
+        srv.add_table("ADMIN", "ICX_L", [("ID", "INTEGER")])
+        walks = []
+        with mock.patch.object(core.os, "supports_dir_fd", set()), \
+                mock.patch.object(core.Connection, "_fd_real_path",
+                                  staticmethod(lambda fd: None)), \
+                mock.patch.object(core.Connection, "_walk_open",
+                                  lambda *a: walks.append(a)):
+            exc = _raises(load.BadRowsError, load.load_rows, c, "ICX_L",
+                          [(1,), ("x",), (3,)])
+            assert [b["row"] for b in exc.bad_rows] == [2], exc.bad_rows
+            assert "row 2 (column ID, INTEGER)" in str(exc), exc
+            res = load.load_rows(c, "ICX_L", [(1,), ("x",), (3,)],
+                                 max_errors=1)
+            assert res.inserted == 2 and res.rejected == 1, res
+            assert [b["row"] for b in res.bad_rows] == [2], res.bad_rows
+        assert walks == [], "the test must take the branch with no walk"
+        assert os.listdir(root) == [], os.listdir(root)
+    finally:
+        bl.shutil.rmtree(root)
+    print("ok   local_data_dir with no secure walk: the bad rows are read")
+
+
 if __name__ == "__main__":
     test_datestyle_guard_reads_comments_as_blanks()
     test_cursor_refuses_commented_datestyle_before_send()
@@ -637,3 +671,4 @@ if __name__ == "__main__":
     test_bad_rows_error_message_holds_no_field_value()
     test_value_refusal_messages_hold_no_field_value()
     test_executemany_bulk_error_holds_no_field_value()
+    test_local_data_dir_bad_rows_without_the_secure_walk()
