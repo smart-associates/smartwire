@@ -80,7 +80,11 @@ jobs:
             exit 1
           fi
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with: {dotnet-version: "8.0.x"}
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.101
       - name: The tag version must equal PackageVersion
         if: github.event_name == 'push'
         run: |
@@ -91,6 +95,24 @@ jobs:
       - run: dotnet run --project tests/AuthSecurityTest
       - run: dotnet run --project tests/SessionSettingsTest
       - run: dotnet run --project tests/TlsPinTest
+      # The four steps above run on net8.0. This step runs the same tests on
+      # net10.0 and net11.0. SW_TEST_TFM picks the runtime and the library
+      # build, so a compile error in one target framework fails here.
+      - name: offline tests on net10.0 and net11.0
+        run: |
+          set -o pipefail
+          out=$(mktemp)
+          for tfm in net10.0 net11.0; do
+            major=${tfm#net}; major=${major%%.*}
+            for t in ErrorFrameTest AuthSecurityTest SessionSettingsTest TlsPinTest; do
+              echo "::group::$t on $tfm"
+              SW_TEST_TFM=$tfm dotnet run --project tests/$t | tee "$out"
+              echo "::endgroup::"
+              # The test must run on the runtime of its target framework.
+              grep -qF "runtime: .NET $major." "$out" || { echo "::error::$t did not run on .NET $major"; exit 1; }
+            done
+          done
+
       - name: Write the package and check its files and metadata
         # SmartWireNuGetBuild=true adds the repository URL (see the project file).
         run: |
@@ -118,7 +140,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: nuget-package, path: package}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with: {dotnet-version: "8.0.x"}
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.101
       - name: Publish (permanent)
         shell: bash
         env:

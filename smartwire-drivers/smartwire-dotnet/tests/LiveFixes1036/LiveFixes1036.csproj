@@ -1,7 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <!-- Runs on net8.0 by default. Set the environment variable SW_TEST_TFM to
+         net10.0 or net11.0 to run on that runtime and library build. -->
     <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework Condition="'$(SW_TEST_TFM)' != ''">$(SW_TEST_TFM)</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>LiveFixes1036</AssemblyName>

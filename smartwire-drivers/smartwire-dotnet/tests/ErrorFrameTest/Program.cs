@@ -19,6 +19,8 @@ using System.Net.Sockets;
 using System.Text;
 using SmartAssociates.SmartWire;
 using SmartAssociates.SmartWire.Protocol;
+// The CI loop reads this line to prove which runtime ran the test (SW_TEST_TFM).
+Console.WriteLine("runtime: " + System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
 
 int failures = 0;
 

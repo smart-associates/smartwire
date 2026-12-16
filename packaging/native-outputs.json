@@ -1,5 +1,5 @@
 {
-  "_note": "Build 3489 (release 0.2.15: libnz, php, jdbc and dotnet 0.2.15, branch release/0.2.15): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 3489 (release 0.2.15: libnz, php, jdbc and dotnet 0.2.15, branch release/0.2.15): linux and portable from the Linux build host; darwin from the Mac build host. The next dotnet DLL build must use .NET SDK 11.0.101 (smartwire-drivers/smartwire-dotnet/global.json) through packaging/build_dotnet.sh, and its pin replaces the portable pin",
   "darwin": {
     "smartwire-drivers/smartwire-c/build/libsmartwire.a": "aa2e97668b310fdd22d41f29ebe7978ea3cf67d07f4ffcb956efa40f7106df01",
     "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "7a1568f52d367ee69902050d1e016be0d7d9f569227e7a0dc81dfa74a136985d"
