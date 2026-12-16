@@ -8,6 +8,8 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using SmartAssociates.SmartWire;
+// The CI loop reads this line to prove which runtime ran the test (SW_TEST_TFM).
+Console.WriteLine("runtime: " + System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
 
 // The file tests write their own "machine" files, which only root owns when
 // the suite runs as root. When it runs as a normal user (CI), a file that

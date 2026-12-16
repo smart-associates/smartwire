@@ -1,5 +1,7 @@
 // #180: the TLS checks run again in a child process with no system cipher list.
 if (args.Length > 0 && args[0] == "--tls-child") return Tls180.Child();
+// The CI loop reads this line to prove which runtime ran the test (SW_TEST_TFM).
+Console.WriteLine("runtime: " + System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
 // Run one group only (for a quick local check): --only Stream816
 if (args.Length > 1 && args[0] == "--only")
 {

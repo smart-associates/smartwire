@@ -132,6 +132,8 @@ drivers:
     summary: "Smart Associates ADO.NET provider for IBM® Netezza®"
     license: MIT
     tls: {rpm: true, deb: true, pkg: true, msi: true}
+    # build_dotnet.sh needs a POSIX sh and writes the net8.0 DLL on the Linux
+    # host. The msi and pkg installers are built with --skip-build from that DLL.
     build:
       rpm: "sh packaging/build_dotnet.sh"
       deb: "sh packaging/build_dotnet.sh"

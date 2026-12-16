@@ -83,7 +83,9 @@ Prerequisite: the .NET 11 SDK named in `global.json` (11.0.101, exact), plus the
 frameworks. The host default SDK 8 fails with NETSDK1045 or a global.json error.
 On the lab Linux host use `export DOTNET_ROOT=/opt/dotnet PATH=/opt/dotnet:$PATH`.
 Run a test on another runtime with `SW_TEST_TFM=net10.0 dotnet run --project tests/<name>`
-(default net8.0). The installers ship the net8.0 build: `sh packaging/build_dotnet.sh`.
+(default net8.0). The installers ship the net8.0 build: `sh packaging/build_dotnet.sh`
+(needs a POSIX sh; the msi and pkg installers are built with `--skip-build` from the
+DLL that the Linux host built with this script).
 ```bash
 dotnet build src/SmartAssociates.SmartWire
 dotnet run --project tests/LiveE2E     # full live matrix, both gens

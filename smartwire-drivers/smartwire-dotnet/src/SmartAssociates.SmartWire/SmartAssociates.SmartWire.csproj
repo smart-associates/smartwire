@@ -6,6 +6,10 @@
     <AssemblyName>SmartAssociates.SmartWire</AssemblyName>
     <RootNamespace>SmartAssociates.SmartWire</RootNamespace>
     <Version>0.2.15</Version>
+    <!-- A Release build gives the same assembly bytes in every checkout path:
+         ContinuousIntegrationBuild turns on a path map, so the portable pin in
+         packaging/native-outputs.json can be checked on any host. -->
+    <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
     <Authors>Smart Associates Limited</Authors>
     <Description>Pure .NET ADO.NET driver for IBM Netezza (NPS) — no ODBC, no native libraries. Implements the NPS wire protocol over a TcpClient.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
