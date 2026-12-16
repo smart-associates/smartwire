@@ -596,7 +596,7 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-            11.0.x
+            11.0.101
       - run: dotnet run --project tests/ErrorFrameTest
         working-directory: smartwire-drivers/smartwire-dotnet
       - run: dotnet run --project tests/AuthSecurityTest
@@ -605,6 +605,19 @@ jobs:
         working-directory: smartwire-drivers/smartwire-dotnet
       - run: dotnet run --project tests/TlsPinTest
         working-directory: smartwire-drivers/smartwire-dotnet
+      # The four steps above run on net8.0. This step runs the same tests on
+      # net10.0 and net11.0. SW_TEST_TFM picks the runtime and the library
+      # build, so a compile error in one target framework fails here.
+      - name: offline tests on net10.0 and net11.0
+        working-directory: smartwire-drivers/smartwire-dotnet
+        run: |
+          for tfm in net10.0 net11.0; do
+            for t in ErrorFrameTest AuthSecurityTest SessionSettingsTest TlsPinTest; do
+              echo "::group::$t on $tfm"
+              SW_TEST_TFM=$tfm dotnet run --project tests/$t
+              echo "::endgroup::"
+            done
+          done
 
   node:
     needs: changes

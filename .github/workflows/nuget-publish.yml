@@ -84,7 +84,7 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-            11.0.x
+            11.0.101
       - name: The tag version must equal PackageVersion
         if: github.event_name == 'push'
         run: |
@@ -95,6 +95,18 @@ jobs:
       - run: dotnet run --project tests/AuthSecurityTest
       - run: dotnet run --project tests/SessionSettingsTest
       - run: dotnet run --project tests/TlsPinTest
+      # The four steps above run on net8.0. This step runs the same tests on
+      # net10.0 and net11.0. SW_TEST_TFM picks the runtime and the library
+      # build, so a compile error in one target framework fails here.
+      - name: offline tests on net10.0 and net11.0
+        run: |
+          for tfm in net10.0 net11.0; do
+            for t in ErrorFrameTest AuthSecurityTest SessionSettingsTest TlsPinTest; do
+              echo "::group::$t on $tfm"
+              SW_TEST_TFM=$tfm dotnet run --project tests/$t
+              echo "::endgroup::"
+            done
+          done
       - name: Write the package and check its files and metadata
         # SmartWireNuGetBuild=true adds the repository URL (see the project file).
         run: |
@@ -126,7 +138,7 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
-            11.0.x
+            11.0.101
       - name: Publish (permanent)
         shell: bash
         env:
