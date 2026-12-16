@@ -1,5 +1,11 @@
+{#
+  The Debian revision is the build number (renderers.release_build), the
+  same counter as the rpm Release and the msi ProductVersion. Without it,
+  every rebuild of one version has the same Version, and apt does not
+  upgrade a host that holds an older build of that version (GH #11 class).
+#}
 Package: {{ name }}
-Version: {{ driver.version }}
+Version: {{ driver.version }}-{{ build_number }}
 Section: libs
 Priority: optional
 Architecture: amd64
