@@ -4,7 +4,7 @@ description: Smart Associates pure .NET ADO.NET driver for IBM® Netezza® (NPS)
 ---
 # SmartWire .NET Driver (Smart Associates) — `SmartAssociates.SmartWire`
 
-Driver #3 of the native-drivers program. Pure managed .NET 8 ADO.NET
+Driver #3 of the native-drivers program. Pure managed ADO.NET (targets .NET 8, 10 and 11)
 provider with **zero package dependencies** — MD5/SHA-256 come from the BCL,
 TLS from `SslStream`. `dotnet add package` (when published) or a project
 reference; no ODBC layer, no native client libraries, runs on any UID in

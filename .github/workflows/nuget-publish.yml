@@ -80,7 +80,11 @@ jobs:
             exit 1
           fi
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with: {dotnet-version: "8.0.x"}
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
       - name: The tag version must equal PackageVersion
         if: github.event_name == 'push'
         run: |
@@ -118,7 +122,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: nuget-package, path: package}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with: {dotnet-version: "8.0.x"}
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
       - name: Publish (permanent)
         shell: bash
         env:

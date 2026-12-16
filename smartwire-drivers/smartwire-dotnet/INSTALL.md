@@ -4,11 +4,11 @@
 
 `SmartAssociates.SmartWire.dll` — a pure ADO.NET provider for IBM® Netezza®
 (NPS). Zero native dependencies: it talks the NPS wire protocol directly over
-`TcpClient`/`SslStream`. Targets .NET 8.
+`TcpClient`/`SslStream`. Targets .NET 8, .NET 10 and .NET 11. The installers carry the .NET 8 build, which also runs on .NET 10 and 11.
 
 ## 2. Prerequisites
 
-- .NET 8 runtime (or SDK) on the target machine.
+- .NET 8, 10 or 11 runtime (or SDK) on the target machine.
 - Network access to your Netezza appliance's SQL port (default 5480).
 - Linux/macOS: `sudo`/admin rights to install the package.
 - Windows: administrator rights to run the MSI.
