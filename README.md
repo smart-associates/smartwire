@@ -49,7 +49,7 @@ You need DBeaver CE 26.3 or later, installed from the zip, the tar.gz or the ins
 
 ### Install
 
-1. Download [`smartwire-dbeaver-0.2.15.v20261213221058.zip`](https://github.com/smart-associates/smartwire/releases/download/dbeaver-plugin-v0.2.15/smartwire-dbeaver-0.2.15.v20261213221058.zip) from the [release page](https://github.com/smart-associates/smartwire/releases/tag/dbeaver-plugin-v0.2.15).
+1. Download [`smartwire-dbeaver-0.2.15.v20261213221058.zip`](https://smartassociates.gateway.scarf.sh/smartwire-dbeaver/0.2.15/smartwire-dbeaver-0.2.15.v20261213221058.zip) from the [release page](https://github.com/smart-associates/smartwire/releases/tag/dbeaver-plugin-v0.2.15).
 2. In DBeaver, select **Help > Install New Software...**.
 3. Click **Add...**, then **Archive...**, and select the downloaded file. Click **Add**.
 4. Tick **SmartWire**. Click **Next**, then **Next** again.
