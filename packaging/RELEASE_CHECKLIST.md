@@ -88,8 +88,10 @@ ownership boundary as `build.py`/`publish.py`.
 - [ ] rpm: confirm the NEW `Release` (build number) is higher than whatever
       is already installed on any reference machine. `rpm -U` on an
       unchanged Name-Version-Release silently no-ops — see GH #11.
-- [ ] deb: no action needed — `dpkg -i` always overwrites regardless of
-      version (confirmed empirically, see the transcript).
+- [ ] deb: the Version is `<version>-<build number>` (the Debian revision is
+      `SMARTWIRE_BUILD_NUMBER`). `dpkg -i` always overwrites, but `apt`
+      upgrades only to a higher Version: confirm with
+      `dpkg --compare-versions <new> gt <installed>`.
 - [ ] msi: confirm `msi_version` (manifest major.minor + build number) is
       higher than the currently-installed ProductVersion. If testing an
       upgrade for real, **close DBeaver (or any Java process that has
