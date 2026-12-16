@@ -78,6 +78,12 @@ Offline tests: `tests/AuthSecurityTest/LoadB2.cs` (fake NPS in `LoadB2Fake.cs`);
 live: `tests/LiveB2`.
 
 ## Build / test
+Prerequisite: the .NET 11 SDK named in `global.json` (11.0.101, exact), plus the
+8.0 and 10.0 runtimes, so that one `dotnet` can build and run all three target
+frameworks. The host default SDK 8 fails with NETSDK1045 or a global.json error.
+On the lab Linux host use `export DOTNET_ROOT=/opt/dotnet PATH=/opt/dotnet:$PATH`.
+Run a test on another runtime with `SW_TEST_TFM=net10.0 dotnet run --project tests/<name>`
+(default net8.0). The installers ship the net8.0 build: `sh packaging/build_dotnet.sh`.
 ```bash
 dotnet build src/SmartAssociates.SmartWire
 dotnet run --project tests/LiveE2E     # full live matrix, both gens
