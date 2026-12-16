@@ -10,6 +10,18 @@
          ContinuousIntegrationBuild turns on a path map, so the portable pin in
          packaging/native-outputs.json can be checked on any host. -->
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
+    <!-- The SDK puts the git commit id into the assembly in two places:
+         InformationalVersion ("0.2.15+<sha>") and the Source Link URL in the
+         PDB, whose ID the assembly holds. Then each commit gives other
+         assembly bytes, and the portable pin is correct at one commit only
+         (measured). So the installer build has no commit id and no Source
+         Link. The NuGet build (SmartWireNuGetBuild) keeps Source Link. Git
+         queries stay on: they give the source root of the path map, and
+         without them the bytes change with the checkout path (measured).
+         packaging/check_dotnet_pin.sh (CI job "dotnet") fails when the
+         assembly differs from the pin. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink Condition="'$(SmartWireNuGetBuild)' != 'true'">false</EnableSourceLink>
     <Authors>Smart Associates Limited</Authors>
     <Description>Pure .NET ADO.NET driver for IBM Netezza (NPS) — no ODBC, no native libraries. Implements the NPS wire protocol over a TcpClient.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

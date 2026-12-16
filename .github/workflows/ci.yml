@@ -623,6 +623,12 @@ jobs:
               grep -qF "runtime: .NET $major." "$out" || { echo "::error::$t did not run on .NET $major"; exit 1; }
             done
           done
+      # The dotnet installers hold this assembly. A build at any commit must
+      # give the bytes of the portable pin in packaging/native-outputs.json,
+      # else verify_installers.py fails on every dotnet installer.
+      - name: the installer assembly matches its pin
+        working-directory: smartwire-drivers/smartwire-dotnet
+        run: sh ../../packaging/check_dotnet_pin.sh
 
   node:
     needs: changes

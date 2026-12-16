@@ -112,6 +112,8 @@ jobs:
               grep -qF "runtime: .NET $major." "$out" || { echo "::error::$t did not run on .NET $major"; exit 1; }
             done
           done
+      - name: the installer assembly matches its pin
+        run: sh ../../packaging/check_dotnet_pin.sh
 
       - name: Write the package and check its files and metadata
         # SmartWireNuGetBuild=true adds the repository URL (see the project file).
