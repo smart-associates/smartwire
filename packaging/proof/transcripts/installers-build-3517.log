@@ -1,0 +1,111 @@
+Installers, build 3517 (SMARTWIRE_BUILD_NUMBER=3517), 2026-12-16, dotnet
+rpm, deb, msi and pkg only, on branch release/dotnet-installers-0.2.16 at
+aeeb6d40.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- PR #1159 (ca90983e) builds the .NET assembly with .NET SDK 11.0.101
+  (global.json, rollForward disable) through packaging/build_dotnet.sh, with
+  ContinuousIntegrationBuild on in Release. The build 3489 dotnet installers
+  and the portable pin held the assembly of the old SDK.
+- Build 3514 (an earlier commit of this branch, never merged) rebuilt them,
+  but its assembly held the git commit id in two places: InformationalVersion
+  (0.2.15+<sha>) and the Source Link URL in the PDB, whose ID the assembly
+  holds. So a build at any other commit gave other bytes, and the gate
+  failed on a build host at the branch head. aeeb6d40 sets
+  IncludeSourceRevisionInInformationalVersion and EnableSourceLink to false
+  for the installer build (the NuGet build keeps Source Link), and adds
+  packaging/check_dotnet_pin.sh to the dotnet job of ci.yml and to the check
+  job of nuget-publish.yml.
+- Build 3517 = git rev-list --count HEAD at aeeb6d40. It is higher than
+  3514, in 0..65535, and was never used before. 3514 is not used again
+  (RELEASE_CHECKLIST.md: a build number never repeats). msi ProductVersion
+  0.2.3517. rpm Release: 3517. This build does not tag or publish a release.
+- Scope: only the 4 dotnet installers. The other 10 installers are the
+  build 3489 files (installers-build-3489.log) and did not change.
+- The assembly Version stays 0.2.15 (the tests pin it). The manifest dotnet
+  version stays 0.2.15, so the file names do not change. PackageVersion
+  (nuget.org) is 0.2.16.
+
+Driver output: sh packaging/build_dotnet.sh in a login shell, after the
+deletion of bin/ and obj/. The script used .NET SDK 11.0.101 from
+/opt/dotnet (the default SDK on PATH is older).
+  SmartAssociates.SmartWire.dll (net8.0)
+  3a572746c4e3c502fb0b5523af7a62e318eb9acce6e0a1fbc8e2233a148f8906
+InformationalVersion is 0.2.15, with no commit id.
+Reproducibility: clean builds in two scratch git worktrees in different
+folders, one at aeeb6d40 and one at an empty commit on top of it (not
+pushed), gave the same SHA-256 3a572746... as the build in the release
+worktree.
+Guard: packaging/check_dotnet_pin.sh with the new pin exits 0. With the two
+new properties removed from the csproj, it exits 1 (built SHA-256
+ec567191..., pin 3a572746...).
+A test with EnableSourceControlManagerQueries=false also removed the commit
+id, but then the bytes changed with the checkout folder (the path map needs
+the source root from git). So the git queries stay on.
+NuGet build: dotnet pack -c Release -p:SmartWireNuGetBuild=true and
+registry_packages.py nupkg: OK.
+
+Linux (rpm, deb): python3 build.py --driver dotnet --format <rpm|deb>, and
+--format msi (the .wxs). All 3 exit 0.
+  verify_artifact.py: rpm OK (1 file), deb OK (1 file).
+
+Windows (msi): the .wxs, the 3 Source= files and packaging/templates/license.rtf
+as one zip over WinRM standard input (NTLM, headless, no GUI). Zip SHA-256
+and all 5 file SHA-256 matched on arrival.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): exit 0. The downloaded .msi SHA-256 equals the Windows one
+(27046f5e...12ec, 950272 B).
+  verify_artifact.py: dotnet msi OK (1 file).
+
+macOS (pkg): the ed25519 host key of the Mac matched the known key before
+the login. From a tar of the tracked files of the working tree at aeeb6d40
+(2376 files) plus the Linux-built .NET assembly; tar SHA-256 and assembly
+SHA-256 checked on arrival; a git index built from the Linux file list
+(2376 files). Run under caffeinate:
+  python3 build.py --driver dotnet --format pkg --skip-build
+  exit 0. verify_artifact.py on the Mac: dotnet pkg OK (1 file).
+  The downloaded .pkg SHA-256 equals the Mac one (4649be40...ae16,
+  254129 B). verify_artifact.py on Linux: OK (1 file).
+update_native_pins.py --platform darwin --from-installers with the 4 pkgs
+(--check): the darwin pins equal the build 3489 pins. The darwin section
+did not change.
+
+packaging/native-outputs.json: update_native_pins.py --from-installers with
+the 12 rpm, deb and msi installers (the 3 new dotnet ones and the build 3489
+libnz, php and jdbc ones). New portable pin 3a572746... for
+SmartAssociates.SmartWire.dll. The linux pins did not change. The darwin
+pins did not change (build 3489).
+
+publish.py: 4 published (the 10 others not in the build folder, unchanged).
+sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict (with the local assembly of this build):
+14 checked, 0 failures, 0 unverified.
+
+Install proof (Linux build host, RHEL 9 family):
+  rpm -Uvh redhat_fedora-smartwire-dotnet-0.2.15.rpm: installed
+  smartwire-dotnet-0.2.15-3517.el9. The installed
+  /usr/local/lib/smartwire/SmartAssociates.SmartWire.dll has SHA-256
+  3a572746... The post-install script found no Kerberos realm and wrote
+  its IT-admin note; it did not change /etc/krb5.conf.
+  A net8.0 console program that references the installed assembly by path
+  (no copy in its output folder) loaded it (version 0.2.15.0,
+  InformationalVersion 0.2.15) and ran "SELECT 1, version()" as the lab
+  password-login user on the lab test database:
+    NPS 7.2:  SELECT 1 = 1; version() = Release 7.2.1.11-P2 [Build 7]
+    NPS 11.2: SELECT 1 = 1; version() = Release 11.2.1.10 [Build 300]
+  rpm -e smartwire-dotnet: the assembly, /usr/local/share/smartwire-dotnet
+  and /usr/share/licenses/smartwire-dotnet are gone, and so is the empty
+  /usr/local/lib/smartwire. /etc/krb5.conf was not changed.
+
+Artifacts (bytes, SHA-256):
+  redhat_fedora-smartwire-dotnet-0.2.15.rpm    219252  4e961dc5c77a059ed50e588ba99a67a3be0f4ae4985bb65131cca98478611596
+  ubuntu_debian-smartwire-dotnet-0.2.15.deb    195184  3dc779d766e3480edba5b93e17f6534dc6f2cf5e73b11773baebf7579b0bc596
+  windows-smartwire-dotnet-0.2.15.msi          950272  27046f5e107eeaba57503aa5e5a49a4d082bafa0142d1b5fed7f176cb35912ec
+  macos-smartwire-dotnet-0.2.15.pkg            254129  4649be40b295f4d806ed98484b0addf9a67787ad5ab3916810361f17e227ae16
+
+The build folders of this build on the Windows and the Mac host were
+deleted after the download. No build process was left on either host.
+
+Not done: pkgutil --expand-full of the pkg; an install and uninstall test
+of the deb, msi and pkg; Kerberos checks of the installed packages.

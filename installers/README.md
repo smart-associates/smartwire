@@ -12,11 +12,12 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-16): all 14 installers are current.** Build 3514
+> **Rebuild status (2026-12-16): all 14 installers are current.** Build 3517
 > rebuilt the 4 `smartwire-dotnet` installers (rpm, deb, msi, pkg) with the
 > .NET assembly from .NET SDK 11.0.101. The whole-package gate passed
-> (`verify_installers.py --strict`: 14 checked, 0 failures, 0 unverified)
-> (`packaging/proof/transcripts/installers-build-3514.log`).
+> (`verify_installers.py --strict`: 14 checked, 0 failures, 0 unverified),
+> and the installed rpm ran a query on NPS 7.2 and NPS 11.2
+> (`packaging/proof/transcripts/installers-build-3517.log`).
 > The other 10 installers are from build 3489 (text below).
 > Release 0.2.15: `smartwire` (libsmartwire), `smartwire-php`,
 > `smartwire-jdbc` and `smartwire-dotnet` all have version 0.2.15.
