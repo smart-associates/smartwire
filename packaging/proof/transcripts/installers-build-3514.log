@@ -1,0 +1,73 @@
+Installers, build 3514 (SMARTWIRE_BUILD_NUMBER=3514), 2026-12-16, dotnet
+rpm, deb and msi only, on branch release/dotnet-installers-0.2.16 at ca90983e.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- PR #1159 (ca90983e) builds the .NET assembly with .NET SDK 11.0.101
+  (global.json, rollForward disable) through packaging/build_dotnet.sh, with
+  ContinuousIntegrationBuild on in Release. The build 3489 dotnet installers
+  and the portable pin hold the assembly of the old SDK. So the dotnet
+  installers and the portable pin must be rebuilt.
+- Build 3514 = git rev-list --count HEAD at ca90983e. It is higher than
+  3489, in 0..65535, and was never used before. msi ProductVersion
+  0.2.3514. rpm Release: 3514. This build does not tag or publish a release.
+- Scope: only the dotnet rpm, deb and msi. The other 10 installers are the
+  build 3489 files (installers-build-3489.log) and did not change.
+- The assembly Version stays 0.2.15 (the tests pin it). The manifest dotnet
+  version stays 0.2.15, so the file names do not change. PackageVersion
+  (nuget.org) is 0.2.16.
+
+Driver output: sh packaging/build_dotnet.sh in a login shell. The script
+used .NET SDK 11.0.101 from /opt/dotnet (the default SDK on PATH is older).
+  SmartAssociates.SmartWire.dll (net8.0)  621568 B
+  a16325daefea3c5da712fcd898c3a157620567d116f844c4165a87eb19a275a4
+The assembly carries InformationalVersion 0.2.15+ca90983e (the commit id).
+A build from a second git worktree at ca90983e in a different folder gave
+the same SHA-256. A build from an export without .git gave a different
+SHA-256, because then the commit id is not in the assembly. So a rebuild
+gives these bytes only at commit ca90983e.
+
+Linux (rpm, deb): python3 build.py --driver dotnet --format <rpm|deb>, and
+--format msi (the .wxs). All 3 exit 0.
+  verify_artifact.py: rpm OK (1 file), deb OK (1 file).
+
+Windows (msi): the .wxs, the 3 Source= files and packaging/templates/license.rtf
+as one zip over WinRM standard input (NTLM, headless, no GUI). Zip SHA-256
+and all 5 file SHA-256 matched on arrival.
+wix build -arch x64 -ext WixToolset.Util.wixext -ext WixToolset.UI.wixext
+(WiX 5.0.2): exit 0. The downloaded .msi SHA-256 equals the Windows one
+(7a63ddef...2185, 950272 B).
+  verify_artifact.py: dotnet msi OK (1 file).
+
+macOS (pkg): NOT rebuilt. The Mac build host was off. The committed
+macos-smartwire-dotnet-0.2.15.pkg still holds the build 3489 assembly
+(d59950440b33...). Its rebuild is owed: on the Mac, build.py --driver dotnet
+--format pkg --skip-build with the Linux assembly a16325daefea... in place.
+
+packaging/native-outputs.json: update_native_pins.py --from-installers with
+the 12 rpm, deb and msi installers (the 3 new dotnet ones and the build 3489
+libnz, php and jdbc ones). New portable pin a16325daefea... for
+SmartAssociates.SmartWire.dll. The linux pins did not change. The darwin
+pins are from build 3489.
+
+publish.py: 3 published (the 11 others not in the build folder, unchanged).
+sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 2 failures, 0 unverified. Both
+failures are the stale dotnet pkg:
+  FAIL macos-smartwire-dotnet-0.2.15.pkg: SmartAssociates.SmartWire.dll
+       differs from the local build output.
+  FAIL SmartAssociates.SmartWire.dll differs between installers: a16325daefea
+       in the rpm, deb and msi; d59950440b33 in the pkg.
+These failures stay until the pkg is rebuilt. The gate was not changed.
+
+Artifacts (bytes, SHA-256):
+  redhat_fedora-smartwire-dotnet-0.2.15.rpm    219366  eebd44ffa5c2823298f809722917d8187a8e0a4afbf4025cd9c635292d43d093
+  ubuntu_debian-smartwire-dotnet-0.2.15.deb    195396  5abf070bbcd39bcb352128acbfee0c38becc8e509c48af161aae96d42748c938
+  windows-smartwire-dotnet-0.2.15.msi          950272  7a63ddef07b8107a101f875e4714b3463789ace0cf768795a94b02f47c202185
+  macos-smartwire-dotnet-0.2.15.pkg            253717  4adaf2abc01a3a0e3198f248e0f6e5b39f14aabf787deb289e7679ed81c741b1  (build 3489, stale)
+
+The build folder of this build on the Windows host was deleted after the
+download. No build process was left on the host.
+
+Not done: the dotnet pkg rebuild; an install and uninstall test of each
+package; live appliance and Kerberos checks of the installed packages.
