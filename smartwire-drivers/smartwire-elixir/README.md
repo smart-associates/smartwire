@@ -17,12 +17,12 @@ or OTP 28.
 
 ## Install
 
-There is no Hex package. Add this folder to the `deps` of your `mix.exs` as a
-path dependency, then run `mix deps.get`:
+Add the package from [Hex](https://hex.pm/packages/smart_wire) to the `deps`
+of your `mix.exs`, then run `mix deps.get`:
 
 ```elixir
 defp deps do
-  [{:smart_wire, path: "/path/to/smartwire-drivers/smartwire-elixir"}]
+  [{:smart_wire, "~> 0.2.15"}]
 end
 ```
 
@@ -859,7 +859,7 @@ External tables (`REMOTESOURCE 'odbc'`):
 
 The connection struct is used from one process at a time (the protocol is
 strictly request/response) - wrap it in a GenServer or pool for sharing.
-hex.pm publication coming soon; until then add this repo as a `:path` dep.
+The package is on [Hex](https://hex.pm/packages/smart_wire) as `smart_wire`.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of
