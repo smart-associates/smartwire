@@ -30,6 +30,7 @@ These packages are published. Each row was checked by an install from the regist
 | .NET | [NuGet](https://www.nuget.org/packages/SmartAssociates.SmartWire) | `SmartAssociates.SmartWire` | `dotnet add package SmartAssociates.SmartWire` |
 | Node.js | [npm](https://www.npmjs.com/package/smartwire) | `smartwire` | `npm install smartwire` |
 | Ruby | [RubyGems](https://rubygems.org/gems/smartwire) | `smartwire` | `gem install smartwire` |
+| Elixir | [Hex](https://hex.pm/packages/smart_wire) | `smart_wire` | `{:smart_wire, "~> 0.2.15"}` in `deps` |
 | R | [r-universe](https://smart-associates.r-universe.dev/smartwire) | `smartwire` | `install.packages("smartwire", repos = c("https://smart-associates.r-universe.dev", "https://cloud.r-project.org"))` |
 | PHP | [Packagist](https://packagist.org/packages/smart-associates/smartwire) | `smart-associates/smartwire` | `composer require smart-associates/smartwire` |
 
