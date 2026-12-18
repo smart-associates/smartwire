@@ -15,13 +15,13 @@ appliance directly, so it needs no 'ODBC' or 'Java' layer.
   `R CMD check --as-cran --no-manual`.
 * mac-builder (R-devel): the upload on 2026-12-18 failed with HTTP 502 four
   times. No result exists yet.
-* win-builder (R-devel and R-release): the tarball was uploaded on
-  2026-12-18 at 17:08 UTC. The result
-  mails are pending.
+* win-builder: R-release (4.6.2 ucrt) and R-devel (2026-12-17 r91109
+  ucrt), uploaded on 2026-12-18.
 
 ## R CMD check results
 
 Linux: 0 errors | 0 warnings | 2 notes.
+win-builder R-release and R-devel: 0 errors | 0 warnings | 1 note.
 macOS arm64: 0 errors | 1 warning | 1 note. The warning exists only because
 that Mac has no 'checkbashisms' tool. We ran `checkbashisms` on `configure`
 and `cleanup` on Linux, and it reports no problem.
@@ -29,8 +29,13 @@ and `cleanup` on Linux, and it reports no problem.
 * checking CRAN incoming feasibility ... NOTE
   Maintainer: 'Adam Matusewicz <smartwire-support@smart.associates>'
   New submission
+  Possibly misspelled words in DESCRIPTION:
+    NPS (9:62)
+    TLS (14:31)
 
-  This is a new submission.
+  This is a new submission. The two words are correct abbreviations:
+  NPS is Netezza Performance Server, the database that the package
+  connects to, and TLS is Transport Layer Security.
 
 * The Linux check host also gives a NOTE for the compilation flags
   ('-Werror=format-security', '-Wp,-D_FORTIFY_SOURCE=2',
