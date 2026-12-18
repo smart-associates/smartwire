@@ -13,7 +13,7 @@
 # each platform, built on a GitHub-hosted runner of that platform:
 #
 #   platform           runner            wheel
-#   linux x86_64       ubuntu-latest     manylinux2014 (maturin with zig)
+#   linux x86_64       ubuntu-24.04      manylinux2014 (maturin with zig)
 #   linux aarch64      ubuntu-24.04-arm  manylinux2014 (maturin with zig)
 #   macOS x86_64       macos-15-intel    macosx x86_64
 #   macOS arm64        macos-latest      macosx arm64
@@ -91,7 +91,8 @@ jobs:
       matrix:
         include:
           # Python 3.9 on the first row proves the abi3 floor of the wheel.
-          - {label: linux-x86_64, os: ubuntu-latest, python: "3.9", zig: true}
+          # Pinned: ubuntu-latest is 26.04, which has no Python 3.9 for setup-python.
+          - {label: linux-x86_64, os: ubuntu-24.04, python: "3.9", zig: true}
           - {label: linux-aarch64, os: ubuntu-24.04-arm, python: "3.12", zig: true}
           - {label: macos-x86_64, os: macos-15-intel, python: "3.12", zig: false}
           - {label: macos-arm64, os: macos-latest, python: "3.12", zig: false}
