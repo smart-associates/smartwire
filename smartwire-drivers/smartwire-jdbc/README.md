@@ -1099,9 +1099,10 @@ This is an independent implementation. It contains no code from any other
 driver, and its protocol behaviour was verified against IBM's published
 nzgo and nzpy drivers.
 
-> **Not yet published.** No jar has been released to Maven Central or
-> anywhere else. The pom declares the coordinates
-> `biz.smartassociates:smartwire-jdbc` and the module name
+> **Published.** The jar is on
+> [Maven Central](https://central.sonatype.com/artifact/biz.smart-associates/smartwire-jdbc)
+> as `biz.smart-associates:smartwire-jdbc` (the groupId and the artifactId
+> come from `pom.xml`). The Java module name is
 > `biz.smartassociates.smartwire.jdbc`.
 
 ---

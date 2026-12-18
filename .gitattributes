@@ -1,0 +1,10 @@
+*.rpm binary
+*.deb binary
+*.msi binary
+*.pkg binary
+*.jar binary
+*.whl binary
+*.zip binary
+*.dll binary
+*.so binary
+*.a binary
