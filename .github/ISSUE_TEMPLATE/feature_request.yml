@@ -1,0 +1,43 @@
+name: Feature request
+description: Ask for a new capability.
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Driver
+      options:
+        - python
+        - python-async
+        - go
+        - rust
+        - c
+        - dotnet
+        - ruby
+        - perl
+        - php
+        - julia
+        - elixir
+        - r
+        - jdbc
+        - pyida
+        - sqlalchemy
+        - airbyte
+        - singer
+        - arrow
+        - node
+        - installer
+        - all drivers
+    validations:
+      required: true
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need to do?
+      description: Describe your task, not only the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What do you propose?

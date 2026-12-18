@@ -1,0 +1,76 @@
+name: Bug report
+description: A driver gives a wrong result, an error or a crash.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report a security problem here. Follow SECURITY.md.
+        Do not paste passwords, keys or private host names.
+  - type: dropdown
+    id: driver
+    attributes:
+      label: Driver
+      options:
+        - python
+        - python-async
+        - go
+        - rust
+        - c
+        - dotnet
+        - ruby
+        - perl
+        - php
+        - julia
+        - elixir
+        - r
+        - jdbc
+        - pyida
+        - sqlalchemy
+        - airbyte
+        - singer
+        - arrow
+        - node
+        - installer
+        - other
+    validations:
+      required: true
+  - type: input
+    id: driver_version
+    attributes:
+      label: Driver version
+    validations:
+      required: true
+  - type: input
+    id: nps_version
+    attributes:
+      label: NPS version
+      placeholder: "7.2 or 11.x"
+    validations:
+      required: true
+  - type: input
+    id: language_version
+    attributes:
+      label: Language and runtime version
+      placeholder: "Python 3.12, Java 17, Go 1.26 ..."
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result
+      description: Include the full error text.
+    validations:
+      required: true
