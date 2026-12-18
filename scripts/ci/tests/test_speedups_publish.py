@@ -189,6 +189,10 @@ def test_every_platform_is_built_and_tested_on_its_own_runner():
     assert {r["label"] for r in rows} == {"linux-x86_64", "linux-aarch64", "macos-x86_64",
                                           "macos-arm64", "windows-x86_64"}
     assert doc["jobs"]["build"]["strategy"]["fail-fast"] is False
+    # Python 3.9 is not on the ubuntu-latest image (26.04): pin the x86_64 runner.
+    runners = {r["label"]: r["os"] for r in rows}
+    assert runners["linux-x86_64"] == "ubuntu-24.04"
+    assert all(r["os"] != "ubuntu-latest" for r in rows if r["python"] == "3.9")
     runs = "\n".join(s.get("run", "") for s in doc["jobs"]["build"]["steps"])
     # The same command as the CI job, with the extension required.
     assert "SMARTWIRE_REQUIRE_NATIVE=1 python test/native_decode_diff_test.py" in runs
