@@ -252,8 +252,8 @@ tap-smartwire --config tap.json --state state.json \
   SIGKILL, and give the run some seconds to end.
 
 Runs standalone or under Meltano. PyPI:
-[smartwire-singer](https://pypi.org/project/smartwire-singer/). Meltano Hub
-publication coming soon.
+[smartwire-singer](https://pypi.org/project/smartwire-singer/). It is not on
+Meltano Hub yet.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of

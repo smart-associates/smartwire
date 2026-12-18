@@ -257,10 +257,10 @@ for each `<dir>` above (all 17 have one).
    BOTH lab generations — one NPS 7.2 appliance (MD5 login) and one NPS 11.2
    system (SHA-256), DEVELOPMENT db. Clean up test tables. Addresses come from
    the environment, never hardcoded: see SMARTWIRE_TEST_HOSTS.
-3. **Publication gate**: team-skills GitHub is "our premises" — push freely.
-   NOTHING goes outside it (Maven Central, crates.io, PyPI, CPAN, RubyGems,
-   hex.pm, Packagist, NuGet, Airbyte registry, Docker Hub, CRAN, Julia
-   registry) until explicitly approved. Blogs say "coming soon".
+3. **Publication gate**: the maintainers approve each publication to a
+   registry (Maven Central, crates.io, PyPI, CPAN, RubyGems, hex.pm,
+   Packagist, NuGet, Airbyte registry, CRAN, Julia registry). The root
+   `README.md` lists what is published and what is pending.
 4. **Everything commented and clear** — these will be open-sourced to promote
    the company.
 5. Protocol truth lives in `smartwire-drivers-program/PROTOCOL.md`;

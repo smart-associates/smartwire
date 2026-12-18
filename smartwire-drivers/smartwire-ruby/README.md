@@ -601,7 +601,7 @@ c.do("CREATE EXTERNAL TABLE '/data/out.dat' " \
      "USING (REMOTESOURCE 'odbc' DELIMITER '|') AS SELECT * FROM t")
 ```
 
-RubyGems publication coming soon. Until then: add `lib/` to your load path.
+Install the gem from [RubyGems](https://rubygems.org/gems/smartwire): `gem install smartwire`.
 
 ---
 Built by [Smart Associates](https://smart-associates.biz) - two decades of

@@ -40,6 +40,56 @@ The PHP package needs `ext-ffi` and libsmartwire 0.2.12 or later. Composer insta
 
 The other drivers install from the [installers](installers/README.md) or from their folder in [`smartwire-drivers/`](smartwire-drivers/). This table gets a row when a driver reaches its registry.
 
+## Quick start
+
+```python
+import smartwire
+
+# Placeholder host, user and password: use your own.
+conn = smartwire.connect(host="nps.example.com", port=5480, database="SYSTEM",
+                         user="myuser", password="mypassword")
+cur = conn.cursor()
+cur.execute("SELECT 1")
+print(cur.fetchone())
+conn.close()
+```
+
+Install with `pip install smartwire`. The other drivers are in the table above and in [`smartwire-drivers/`](smartwire-drivers/).
+
+## Supported versions
+
+Appliances: NPS 7.2 and NPS 11.x. Language floors, from the manifest of each driver:
+
+| Driver | Minimum |
+|---|---|
+| Python, async, Arrow, Singer, pyida | Python 3.9 (`requires-python`) |
+| JDBC | Java 11 (`maven.compiler.release`) |
+| Go | Go 1.26 (`go.mod`) |
+| .NET | net8.0, net10.0 and net11.0 (target frameworks) |
+| Node.js | Node 18 (`engines`) |
+| Ruby | Ruby 3.0 (`required_ruby_version`) |
+| PHP | PHP 8.0 with `ext-ffi` (`composer.json`) |
+| Julia | Julia 1.10 (`compat`) |
+| Elixir | Elixir 1.14 (`mix.exs`) |
+| R | R 4.0.0 (`DESCRIPTION`) |
+| Rust | edition 2021, Rust 1.82 (`rust-version`) |
+| Perl | The repository states no minimum version. |
+
+## Not yet in a registry
+
+| Driver | State |
+|---|---|
+| Perl | CPAN publication is pending. |
+| Julia | General registry registration is pending. |
+| Rust | crates.io has 0.2.13. Version 0.2.15 is pending. |
+| Airbyte connector | The Airbyte connector registry has no entry yet. |
+| Sequel adapter | The gem `sequel-smartwire` is not published yet. |
+| C library | It ships in the [installers](installers/README.md), not in a registry. |
+
+## Project files
+
+[SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [CHANGELOG.md](CHANGELOG.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · Support: smartwire-support@smart.associates
+
 ## DBeaver plug-in
 
 Use this plug-in until DBeaver includes the SmartWire driver itself. It adds the driver entry **SmartWire (Netezza)** with the SmartWire icons. DBeaver then downloads the driver jar from Maven Central. The plug-in does not change the built-in Netezza driver or existing connections.
