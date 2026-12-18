@@ -34,3 +34,7 @@ For JDBC, delete `target/` before `mvn -o package`. For the packaging gates, run
 ## Live tests
 
 A feature is done only after a live run on NPS 7.2 and NPS 11.x. The maintainers run the live tests on their lab appliances. Say in the pull request when your change needs a live proof.
+
+---
+
+*IBM® and Netezza® are trademarks or registered trademarks of International Business Machines Corporation. Smart Associates is not affiliated with, endorsed by, or sponsored by IBM. These marks are used only to describe compatibility.*
