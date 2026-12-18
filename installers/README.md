@@ -36,6 +36,36 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 > (`packaging/proof/transcripts/installers-build-3489.log`).
 > Not done: an install and uninstall test of every package on each platform.
 
+## Download
+
+Use these links to download an installer. They redirect to the file in this folder.
+
+The links go through Scarf, which records download data (country, company, version and platform).
+You can also download the files in this folder directly.
+
+Scarf gives the file a short name. Save it under its full name, so `sha256sum -c SHA256SUMS` finds it.
+
+```sh
+curl -L -o macos-smartwire-0.2.15.pkg https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire.pkg
+```
+
+| Installer |
+|---|
+| [`macos-smartwire-0.2.15.pkg`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire.pkg) |
+| [`macos-smartwire-dotnet-0.2.15.pkg`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire-dotnet.pkg) |
+| [`macos-smartwire-jdbc-0.2.15.pkg`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire-jdbc.pkg) |
+| [`macos-smartwire-php-0.2.15.pkg`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire-php.pkg) |
+| [`redhat_fedora-smartwire-0.2.15.rpm`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/redhat_fedora/smartwire.rpm) |
+| [`redhat_fedora-smartwire-dotnet-0.2.15.rpm`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/redhat_fedora/smartwire-dotnet.rpm) |
+| [`redhat_fedora-smartwire-jdbc-0.2.15.rpm`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/redhat_fedora/smartwire-jdbc.rpm) |
+| [`redhat_fedora-smartwire-php-0.2.15.rpm`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/redhat_fedora/smartwire-php.rpm) |
+| [`ubuntu_debian-smartwire-0.2.15.deb`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/ubuntu_debian/smartwire.deb) |
+| [`ubuntu_debian-smartwire-dotnet-0.2.15.deb`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/ubuntu_debian/smartwire-dotnet.deb) |
+| [`ubuntu_debian-smartwire-jdbc-0.2.15.deb`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/ubuntu_debian/smartwire-jdbc.deb) |
+| [`ubuntu_debian-smartwire-php-0.2.15.deb`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/ubuntu_debian/smartwire-php.deb) |
+| [`windows-smartwire-dotnet-0.2.15.msi`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/windows/smartwire-dotnet.msi) |
+| [`windows-smartwire-jdbc-0.2.15.msi`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/windows/smartwire-jdbc.msi) |
+
 ## Which package do I want?
 
 | Package | What it is |
