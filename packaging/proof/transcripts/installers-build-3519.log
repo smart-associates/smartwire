@@ -1,0 +1,54 @@
+Installers, build 3519 (SMARTWIRE_BUILD_NUMBER=3519), 2026-12-16, the 4 deb
+installers only (libnz, php, jdbc, dotnet), on branch
+release/dotnet-installers-0.2.16 at 083bee50.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- Each deb had the Version <version> only (0.2.15 in build 3489 and in
+  build 3517). The rpm has the Release <build> and the msi the
+  ProductVersion <major>.<minor>.<build>, but two deb builds of one version
+  had the same Version. So apt did not upgrade a host that held an older
+  0.2.15 deb (the GH #11 class of defect).
+- 083bee50: the deb control Version is now <version>-<build number>
+  (packaging/templates/deb-control.j2). The Debian revision is
+  renderers.release_build(), the same SMARTWIRE_BUILD_NUMBER as the rpm
+  Release. With no build number the revision is 0 (0.2.15-0), as the rpm
+  Release is 0: for local work only (RELEASE_CHECKLIST.md); dpkg compares
+  0.2.15-0 equal to 0.2.15. A bad value fails the render (ManifestError).
+  test_render_deb.py: the new tests fail without the template change
+  (5 failed) and pass with it.
+- Build 3519 = git rev-list --count HEAD at 083bee50. It is higher than
+  3517, in 0..65535, and was never used before.
+- Scope: only the 4 deb installers. The rpm, msi and pkg installers did not
+  change (dotnet: build 3517; libnz, php, jdbc: build 3489).
+
+Linux (deb): python3 build.py --driver <d> --format deb, d in libnz php jdbc
+dotnet. All 4 exit 0.
+  Build outputs: libsmartwire.so 836f8192..., libsmartwire.a 559c1877...
+  (both equal to their linux pins), SmartAssociates.SmartWire.dll
+  3a572746... (equal to the portable pin). The committed JDBC jar did not
+  change (082a375e...).
+  verify_artifact.py: 4 of 4 OK.
+
+Deb version proof (dpkg-deb -f <deb> Version, dpkg --compare-versions):
+  ubuntu_debian-smartwire-0.2.15.deb         0.2.15-3519  gt 0.2.15 (old): yes
+  ubuntu_debian-smartwire-php-0.2.15.deb     0.2.15-3519  gt 0.2.15 (old): yes
+  ubuntu_debian-smartwire-jdbc-0.2.15.deb    0.2.15-3519  gt 0.2.15 (old): yes
+  ubuntu_debian-smartwire-dotnet-0.2.15.deb  0.2.15-3519  gt 0.2.15 (old): yes
+  The php deb Depends "smartwire (>= 0.2.15)": 0.2.15-3519 ge 0.2.15: yes.
+  The debs were not installed (the build host is RHEL family).
+
+packaging/native-outputs.json: no change (the build outputs equal their
+pins; update_native_pins.py --check reports the same hashes).
+publish.py: 4 published (the 10 others not in the build folder, unchanged).
+sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+
+Artifacts (bytes, SHA-256):
+  ubuntu_debian-smartwire-0.2.15.deb           164136  eb7d39527a46712d2be4b4cdf8e66c8f821036bd64524d08c4ef1f118125ef94
+  ubuntu_debian-smartwire-dotnet-0.2.15.deb    195236  5b8725c9458353576ed3796d52a1f7eba993f36060ad27781c35d6c27a81493d
+  ubuntu_debian-smartwire-jdbc-0.2.15.deb      469816  bf1b996a1b3925fa8f1153c64e1c42af2a81b5da80ed0ed006b3feda8c0d863b
+  ubuntu_debian-smartwire-php-0.2.15.deb       107276  135eaf34505cfbba6993453ef7c116bf1c103c16de9dfed87bb3109ae278b1fb
+
+Not done: an install, upgrade and uninstall test of the debs on Debian or
+Ubuntu.

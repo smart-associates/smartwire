@@ -591,7 +591,7 @@ NUSPEC = """<?xml version="1.0" encoding="utf-8"?>
     <description>A driver. Tested on NPS 7.2 and NPS 11.2.</description>
     <tags>netezza ibm-netezza nps netezza-performance-server puredata puredata-system-for-analytics sql</tags>
     <repository type="git" url="https://github.com/smart-associates/smartwire" commit="%s" />
-    <dependencies><group targetFramework="net8.0" /></dependencies>
+    <dependencies><group targetFramework="net8.0" /><group targetFramework="net10.0" /><group targetFramework="net11.0" /></dependencies>
   </metadata>
 </package>""" % ("ab" * 20)
 PSMDCP = "package/services/metadata/core-properties/%s.psmdcp" % ("0f" * 16)
@@ -601,7 +601,9 @@ def _nupkg(path, nuspec=NUSPEC, readme=None, drop=(), add=()):
     files = {"[Content_Types].xml": "x", "_rels/.rels": "x", PSMDCP: "x",
              "SmartAssociates.SmartWire.nuspec": "\ufeff" + nuspec,
              "README.md": "# driver\n\n*%s*\n" % rp.NOTICE if readme is None else readme,
-             "lib/net8.0/SmartAssociates.SmartWire.dll": "MZ"}
+             "lib/net8.0/SmartAssociates.SmartWire.dll": "MZ",
+             "lib/net10.0/SmartAssociates.SmartWire.dll": "MZ",
+             "lib/net11.0/SmartAssociates.SmartWire.dll": "MZ"}
     for name in add:
         files[name] = "x"
     with zipfile.ZipFile(path, "w") as z:
@@ -647,7 +649,7 @@ def test_another_core_properties_name_is_refused(tmp_path, name):
     ('url="https://github.com/smart-associates/smartwire"', 'url="https://github.com/other/smartwire"', "the repository is not"),
     ('<repository type="git" url="https://github.com/smart-associates/smartwire" commit="%s" />' % ("ab" * 20), "",
      "the repository is not"),
-    ('<group targetFramework="net8.0" />', '<group targetFramework="net8.0"><dependency id="X" version="1.0.0" /></group>',
+    ('<group targetFramework="net10.0" />', '<group targetFramework="net10.0"><dependency id="X" version="1.0.0" /></group>',
      "has a dependency"),
 ])
 def test_a_bad_nuspec_is_refused(tmp_path, old, new, expect):
@@ -661,6 +663,8 @@ def test_a_bad_nuspec_is_refused(tmp_path, old, new, expect):
     ({"add": ["content/session.conf"]}, "content/session.conf must not be"),
     ({"drop": ["README.md"]}, "README.md is not in the package"),
     ({"drop": ["lib/net8.0/SmartAssociates.SmartWire.dll"]}, "SmartWire.dll is not in the package"),
+    ({"drop": ["lib/net10.0/SmartAssociates.SmartWire.dll"]}, "net10.0/SmartAssociates.SmartWire.dll is not in the package"),
+    ({"drop": ["lib/net11.0/SmartAssociates.SmartWire.dll"]}, "net11.0/SmartAssociates.SmartWire.dll is not in the package"),
     ({"drop": [PSMDCP]}, "not exactly one core-properties file"),
     ({"readme": "# driver for IBM Netezza\n"}, "lacks the trademark notice"),
     ({"readme": "see [the guide](INSTALL.md)\n\n*%s*\n" % rp.NOTICE}, "has a relative link"),

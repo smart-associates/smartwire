@@ -1,0 +1,189 @@
+Smart Associates `smartwire` driver programme — third-party notices
+=====================================================================
+
+This repository is primarily original work by Smart Associates Limited,
+licensed under the MIT License (see LICENSE). The following components
+are derivative works of, or dynamically link against, third-party code
+under different licences. This file exists to satisfy attribution/notice
+obligations for those components; it does not expand or waive any of
+their upstream terms.
+
+1. smartwire-python (derived from IBM/nzpy)
+---------------------------------------
+- Upstream: https://github.com/IBM/nzpy
+- Upstream licence: Apache License 2.0
+- Upstream copyright: Copyright (c) 2020 IBM; Copyright (c) 2007-2009
+  Mathieu Fenniak
+- Fork point: IBM/nzpy master commit 76434bb (v1.17.6 + housekeeping).
+- Source maintained in this repository at
+  smartwire-drivers/smartwire-python/driver-src/ (the wheel under wheels/ is
+  built from it)
+- Apache-2.0 §4(a): the complete Apache License 2.0 text is inside the
+  distributed wheel at
+  smartwire-0.2.15.dist-info/licenses/LICENSE (11,444 bytes,
+  all nine sections plus the appendix), together with upstream's copyright
+  line.
+- Apache-2.0 §4(b) modification notices: present as a header comment on
+  every file Smart Associates changed. Changed relative to the fork point:
+  __init__.py, core.py, handshake.py, numeric.py, _version.py, setup.py;
+  kerberos.py is a wholly new file. (setup.py is not shipped in the wheel,
+  so its header only ever affected the source tree.)
+- Provenance statement and full change log: driver-src/README-SMART.md.
+- Distributed as: wheel `smartwire-0.2.15-py3-none-any.whl`
+  — distribution name `smartwire` (`smartwire-python` is an alias that
+  installs it), import name `smartwire`. Upstream's
+  package and import name are NOT used (see "Naming" below).
+
+2. smartwire-sqlalchemy (derived from IBM/nzalchemy)
+------------------------------------------------
+- Upstream: https://github.com/IBM/nzalchemy (sqlalchemy-netezza)
+- Upstream licence: Apache License 2.0
+- Upstream copyright: Copyright (c) IBM
+- Fork point: IBM/nzalchemy master commit a844fbe (Nov 2025), which
+  supersedes the 11.1.1 and 11.1.2 PyPI releases; the 11.1.1 base segment
+  in the version tracks the last upstream release number.
+- Source maintained in this repository at
+  smartwire-drivers/smartwire-sqlalchemy/driver-src/ (the wheel under
+  wheels/ is built from it; wheels/ also bundles the smartwire-python wheel
+  as a runtime dependency)
+- Apache-2.0 §4(a): the complete Apache License 2.0 text is inside the
+  distributed wheel at
+  smartwire_sqlalchemy-0.2.15.dist-info/licenses/LICENSE (11,358
+  bytes, all nine sections plus the appendix). Upstream's own wheels omit
+  it — its LICENSE sat one directory above setup.py, where setuptools never
+  found it — so this fork adds a local copy and declares license_files.
+- Apache-2.0 §4(b) modification notices: present as a header comment on
+  every file Smart Associates changed. Changed relative to the fork point:
+  __init__.py, base.py, the DBAPI dialect module (upstream nzpy.py, now
+  smartwire.py), pyodbc.py, processors.py, setup.py, and LICENSE (added).
+  requirements.py is carried UNCHANGED and therefore correctly bears no
+  notice.
+- Provenance statement and full change log: driver-src/README-SMART.md.
+- Distributed as: wheel `smartwire_sqlalchemy-0.2.15-py3-none-any.whl`
+  — distribution name `smartwire-sqlalchemy`, import name
+  `smartwire_sqlalchemy`, SQLAlchemy URL scheme `smartwire://`. Upstream's
+  package name and the `netezza` dialect namespace are NOT used (see
+  "Naming" below).
+
+3. smartwire-go (derived from IBM/nzgo)
+------------------------------------
+- Upstream: https://github.com/IBM/nzgo
+- Upstream licence: a permissive MIT/BSD-style licence (see
+  smartwire-drivers/smartwire-go/driver-src/LICENSE.md) — NOT Apache-2.0.
+  nzgo's licence file traces to lib/pq's licence
+  (Copyright (c) 2011-2013 'pq' Contributors; Portions
+  Copyright (C) 2011 Blake Mizerany) plus an IBM copyright line
+  (Copyright (c) 2019 IBM Corp.). A permissive MIT/BSD licence requires
+  retaining the copyright notice and licence text (done: LICENSE.md is
+  carried verbatim) but does NOT impose an Apache-2.0-style per-file
+  modification-notice requirement.
+- Distributed here as smartwire-drivers/smartwire-go/driver-src/ — that
+  directory IS the distributed source (modified, per the change log in
+  README-SMART.md), and it carries upstream's LICENSE.md verbatim alongside
+  it. Version 12.0.12+smart.15.
+- Distributed as: Go module
+  `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12`, registering
+  the database/sql driver name `smartwire`. Upstream's module path
+  (`github.com/IBM/nzgo/v12`) and driver name (`nzgo`) are NOT used (see
+  "Naming" below).
+- Fork point: IBM/nzgo master 8c25d58 (= tag v12.0.12).
+- Files modified relative to that fork point: conn.go, encode.go,
+  hstore/hstore.go, logger.go, numeric32.go, testInterfaces_test.go,
+  version.go, go.mod, go.sum, TESTS.md, README.md.
+  (smart.4 also renames the Go package identifier to `package smartwire`,
+  which touches every .go file's package clause.)
+  README-SMART.md is a wholly new file. Upstream's example/ directory is not
+  carried. Seven further files differ by `gofmt` output only, with no change
+  in behaviour: array.go, doc.go, notify.go, ssl.go, ssl_permissions.go,
+  ssl_windows.go, user_posix.go.
+- Modification notices: not present as file-header comments on the modified
+  .go files. This licence, unlike Apache-2.0 §4(b), imposes no per-file
+  modification-notice requirement; the change log in README-SMART.md records
+  every modification.
+- Provenance statement and full change log: driver-src/README-SMART.md.
+
+Naming (all four components)
+-----------------------------
+Apache License 2.0 §6 and the MIT/BSD-style licence covering nzgo each license
+the CODE and expressly grant no right to the licensor's trade names, trademarks
+or product names, beyond the reasonable and customary use needed to describe
+the origin of the work and to reproduce this NOTICE. BSD-3-Clause (nzpyida),
+clause 3, forbids using the names of the copyright holder and contributors to
+endorse or promote a derived product.
+
+All four components are therefore distributed under Smart Associates names.
+No distributed artifact in this repository uses an upstream project name as its
+own identity — not as a package name, an import name, a Go module path, a
+SQLAlchemy dialect scheme, or a registered driver name:
+
+  | Component            | Was                        | Ships as                            |
+  |----------------------|----------------------------|-------------------------------------|
+  | Python driver        | nzpy / import nzpy         | smartwire / import smartwire        |
+  | SQLAlchemy dialect   | nzalchemy, netezza://      | smartwire-sqlalchemy, smartwire://  |
+  | Go driver            | github.com/IBM/nzgo/v12    | github.com/smart-associates/        |
+  |                      |                            | smartwire/smartwire-drivers/        |
+  |                      |                            | smartwire-go/driver-src/v12         |
+  |                      | sql.Open("nzgo", …)        | sql.Open("smartwire", …)            |
+  | Python analytics     | nzpyida / import nzpyida   | smartwire-pyida /                   |
+  |                      |                            |   import smartwire_pyida            |
+
+Each wheel's metadata names Smart Associates Limited as the author of the
+modified distribution; IBM's authorship of the original work is recorded in
+this NOTICE, in each LICENSE, and in the per-file modification headers. The
+smartwire-sqlalchemy and smartwire-pyida wheels depend on smartwire,
+never on upstream's package.
+
+Upstream names still appear in this repository, deliberately and only where
+they are required or permitted: in attribution and provenance ("derived from
+IBM/nzpy"), in the per-file modification notices, in retained upstream licence
+texts and copyright lines, and in this NOTICE. That is the "reasonable and
+customary use in describing the origin of the Work" the licences expressly
+allow. A regression test (packaging/tests/test_trademark_attribution.py)
+enforces the distinction.
+
+Dynamically-linked system libraries (not bundled/redistributed)
+------------------------------------------------------------------
+- OpenSSL (libssl / libcrypto): smartwire-c links
+  dynamically against the SYSTEM OpenSSL when built with TLS enabled
+  (Linux rpm/deb only). No OpenSSL binary, header, or source is vendored
+  or shipped in any package payload — packages declare/require it as a
+  runtime dependency of the host, they do not redistribute it. On the
+  Windows (msi) and macOS (pkg) legs, TLS is compiled out entirely
+  (-DSMARTWIRE_NO_TLS) and there is no OpenSSL linkage at all, so no
+  OpenSSL redistribution or licence-notice question arises there either.
+
+4. smartwire-pyida (derived from IBM/nzpyida)
+---------------------------------------
+- Upstream: https://github.com/IBM/nzpyida
+- Upstream licence: BSD 3-Clause License (the text in
+  smartwire-drivers/smartwire-pyida/driver-src/LICENSE.txt)
+- Upstream copyright: Copyright (c) 2015-2023 IBM Corp. All rights reserved.
+- Fork point: IBM/nzpyida main commit 3d889d0 (2023-11-10, version 1.2).
+- Source maintained in this repository at
+  smartwire-drivers/smartwire-pyida/driver-src/
+- Not copied from upstream: nzpyida/ae/datasets/ (sample CSV data).
+- BSD clause 1: LICENSE.txt and each upstream file header are kept.
+- BSD clause 2: a distribution in another form must include LICENSE.txt.
+- BSD clause 3: the name of IBM and of the contributors is not used to
+  endorse or promote this fork.
+- Each file that Smart Associates changed has a header comment that says so
+  (in a notebook, a first markdown cell; in a .rst page, a comment).
+- Distributed as: wheel `smartwire_pyida-0.2.15-py3-none-any.whl`
+  (smartwire-drivers/smartwire-pyida/wheels/, built from driver-src/ by its
+  pyproject.toml) — distribution name `smartwire-pyida`, import name
+  `smartwire_pyida`. Upstream's package and import name are NOT used (see
+  "Naming" above). BSD clause 2: LICENSE.txt is inside the wheel at
+  smartwire_pyida-0.2.15.dist-info/licenses/LICENSE.txt.
+- One upstream name remains in code, as the name of an object on the
+  appliance, not as an identity of ours: the database `nzpyida`, where IBM's
+  Analytic Executable setup installs the functions py_udtf_any, py_udtf_host
+  and py_udtf_install that the ae/ module calls.
+- Not in the wheel: upstream's test suites and the example scripts and
+  notebooks under ae/client code examples/ (kept in the source tree).
+- Change log: smartwire-drivers/smartwire-pyida/README.md.
+
+IBM, Netezza, and PureData are trademarks or registered trademarks of
+International Business Machines Corporation in the United States, other
+countries, or both. Smart Associates Limited is not affiliated with,
+endorsed by, or sponsored by IBM. These marks are used only to describe
+compatibility.

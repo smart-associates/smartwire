@@ -80,3 +80,29 @@ def test_no_two_debs_ship_the_same_path(drivers):
         for dest in dests:
             assert dest not in owner, "%s ships %s, already shipped by %s" % (name, dest, owner[dest])
             owner[dest] = name
+
+
+@pytest.mark.parametrize("key", ["libnz", "php", "jdbc", "dotnet"])
+def test_version_carries_the_build_number(drivers, key, monkeypatch):
+    # Without the build number, two builds of one version have the same
+    # Version, and apt does not upgrade a host that holds the older one.
+    # The Debian revision is SMARTWIRE_BUILD_NUMBER, as the rpm Release is.
+    monkeypatch.setenv("SMARTWIRE_BUILD_NUMBER", "3518")
+    lines = render(drivers[key], "deb").splitlines()
+    assert lines[0].startswith("Package: ")
+    assert "Version: %s-3518" % drivers[key].version in lines
+
+
+def test_version_without_build_number_is_revision_0(drivers, monkeypatch):
+    # Unset gives build 0, the same as the rpm Release 0: for local work
+    # only (RELEASE_CHECKLIST.md). dpkg compares 0.2.15-0 equal to 0.2.15.
+    monkeypatch.delenv("SMARTWIRE_BUILD_NUMBER", raising=False)
+    lines = render(drivers["libnz"], "deb").splitlines()
+    assert "Version: %s-0" % drivers["libnz"].version in lines
+
+
+def test_bad_build_number_fails_the_deb_render(drivers, monkeypatch):
+    from manifest_loader import ManifestError
+    monkeypatch.setenv("SMARTWIRE_BUILD_NUMBER", "abc")
+    with pytest.raises(ManifestError):
+        render(drivers["libnz"], "deb")

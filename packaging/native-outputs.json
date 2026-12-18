@@ -1,5 +1,5 @@
 {
-  "_note": "Build 3489 (release 0.2.15: libnz, php, jdbc and dotnet 0.2.15, branch release/0.2.15): linux and portable from the Linux build host; darwin from the Mac build host",
+  "_note": "Build 3517 (dotnet installers rpm, deb, msi and pkg, branch release/dotnet-installers-0.2.16): the portable pin is the .NET assembly that packaging/build_dotnet.sh built with .NET SDK 11.0.101 on the Linux build host. The assembly has no commit id, so a build at any commit gives these bytes (packaging/check_dotnet_pin.sh checks it in CI). The msi was compiled on the Windows build host and the pkg on the Mac build host from that assembly. The linux pins come from the build 3489 libnz and jdbc installers (unchanged). The darwin pins are from build 3489 on the Mac build host (unchanged)",
   "darwin": {
     "smartwire-drivers/smartwire-c/build/libsmartwire.a": "aa2e97668b310fdd22d41f29ebe7978ea3cf67d07f4ffcb956efa40f7106df01",
     "smartwire-drivers/smartwire-c/build/libsmartwire.dylib": "7a1568f52d367ee69902050d1e016be0d7d9f569227e7a0dc81dfa74a136985d"
@@ -10,6 +10,6 @@
     "smartwire-drivers/smartwire-jdbc/setup/sso-helper/smartwire-sso-helper.exe": "793df53a311d7d56194bc92cc966c10aff868989d22074fee35532b39fb321b5"
   },
   "portable": {
-    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "d59950440b338400f4a51c578543861b8a3e12c1c8046518fb301a78381105ef"
+    "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll": "3a572746c4e3c502fb0b5523af7a62e318eb9acce6e0a1fbc8e2233a148f8906"
   }
 }

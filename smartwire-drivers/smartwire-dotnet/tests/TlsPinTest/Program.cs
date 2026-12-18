@@ -8,6 +8,8 @@ using System;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using SmartAssociates.SmartWire.Protocol;
+// The CI loop reads this line to prove which runtime ran the test (SW_TEST_TFM).
+Console.WriteLine("runtime: " + System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription);
 
 static X509Certificate2 SelfSigned(string cn)
 {

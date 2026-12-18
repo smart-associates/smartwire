@@ -132,11 +132,13 @@ drivers:
     summary: "Smart Associates ADO.NET provider for IBM® Netezza®"
     license: MIT
     tls: {rpm: true, deb: true, pkg: true, msi: true}
+    # build_dotnet.sh needs a POSIX sh and writes the net8.0 DLL on the Linux
+    # host. The msi and pkg installers are built with --skip-build from that DLL.
     build:
-      rpm: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
-      deb: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
-      pkg: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
-      msi: "dotnet build -c Release smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/SmartAssociates.SmartWire.csproj"
+      rpm: "sh packaging/build_dotnet.sh"
+      deb: "sh packaging/build_dotnet.sh"
+      pkg: "sh packaging/build_dotnet.sh"
+      msi: "sh packaging/build_dotnet.sh"
     payloads:
       rpm:
         - {src: "smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire/bin/Release/net8.0/SmartAssociates.SmartWire.dll", dest: "/usr/local/lib/smartwire/SmartAssociates.SmartWire.dll", mode: "0644"}
