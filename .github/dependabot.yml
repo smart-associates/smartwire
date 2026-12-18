@@ -4,12 +4,33 @@
 # Version updates below: weekly, Friday 22:00 UK time (the low-severity window),
 # minor + patch grouped into one PR per ecosystem; a major update gets one PR per dependency.
 # No custom labels: Dependabot adds its own (dependencies + the ecosystem).
+# R and Perl have no Dependabot ecosystem (not in the options reference), so
+# smartwire-r and smartwire-perl get no entry. A person checks their
+# dependencies by hand.
 # Merge gate: .github/workflows/dependabot-auto-merge.yml (only where CI exists).
 version: 2
 updates:
+  # No Gemfile here: Dependabot reads the gemspec files (not verified on a live PR).
+  - package-ecosystem: "bundler"
+    directories:
+      - "/smartwire-drivers/smartwire-ruby"
+      - "/smartwire-drivers/smartwire-ruby/sequel-smartwire"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      bundler-minor-patch:
+        update-types: ["minor", "patch"]
+      bundler-major:
+        update-types: ["major"]
+        group-by: dependency-name
   - package-ecosystem: "cargo"
     directories:
       - "/smartwire-drivers/smartwire-rust"
+      - "/smartwire-drivers/smartwire-python/speedups"
     schedule:
       interval: "weekly"
       day: "friday"
@@ -52,6 +73,24 @@ updates:
       docker-major:
         update-types: ["major"]
         group-by: dependency-name
+  # global.json pins SDK 11.0.101 with rollForward "disable". A bump PR must also
+  # pass the CI DLL pin guard, which fails closed: the PR stays red until a person
+  # updates the pinned DLL hashes. The gate does not merge it (not on the gate list).
+  - package-ecosystem: "dotnet-sdk"
+    directories:
+      - "/smartwire-drivers/smartwire-dotnet"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      dotnet-sdk-minor-patch:
+        update-types: ["minor", "patch"]
+      dotnet-sdk-major:
+        update-types: ["major"]
+        group-by: dependency-name
   - package-ecosystem: "github-actions"
     directories:
       - "/"
@@ -71,6 +110,7 @@ updates:
     directories:
       - "/smartwire-drivers/smartwire-go/driver-src"
       - "/smartwire-drivers/smartwire-go/test"
+      - "/testing/differential/runners/go"
     schedule:
       interval: "weekly"
       day: "friday"
@@ -81,6 +121,23 @@ updates:
       gomod-minor-patch:
         update-types: ["minor", "patch"]
       gomod-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  # Julia needs Dependabot for Julia v1.10 or later (options reference).
+  - package-ecosystem: "julia"
+    directories:
+      - "/smartwire-drivers/smartwire-julia"
+      - "/smartwire-drivers/smartwire-julia/test/interfaces"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      julia-minor-patch:
+        update-types: ["minor", "patch"]
+      julia-major:
         update-types: ["major"]
         group-by: dependency-name
   - package-ecosystem: "maven"
@@ -98,6 +155,36 @@ updates:
       maven-major:
         update-types: ["major"]
         group-by: dependency-name
+  - package-ecosystem: "mix"
+    directories:
+      - "/smartwire-drivers/smartwire-elixir"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      mix-minor-patch:
+        update-types: ["minor", "patch"]
+      mix-major:
+        update-types: ["major"]
+        group-by: dependency-name
+  - package-ecosystem: "npm"
+    directories:
+      - "/smartwire-drivers/smartwire-node"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+      time: "22:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types: ["minor", "patch"]
+      npm-major:
+        update-types: ["major"]
+        group-by: dependency-name
   - package-ecosystem: "nuget"
     directories:
       - "/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire"
@@ -108,6 +195,25 @@ updates:
       - "/smartwire-drivers/smartwire-dotnet/tests/TlsE2E"
       - "/smartwire-drivers/smartwire-dotnet/tests/TlsPinTest"
       - "/smartwire-drivers/smartwire-dotnet/tests/TlsVerifyE2E"
+      - "/smartwire-drivers/smartwire-dotnet/tests/AuthSecurityTest"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveB1"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveB2"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveCatalogPort"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes1015"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes1016"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes1036"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes292"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes43x"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes466"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes656"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes789"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes816"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes862"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes949"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes982"
+      - "/smartwire-drivers/smartwire-dotnet/tests/LiveFixes995"
+      - "/smartwire-drivers/smartwire-dotnet/tests/SessionSettingsTest"
+      - "/smartwire-drivers/smartwire-dotnet/tests/TransactionsE2E"
     schedule:
       interval: "weekly"
       day: "friday"
