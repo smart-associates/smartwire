@@ -22,6 +22,7 @@ These packages are published. Each row was checked by an install from the regist
 | Python (DB-API) | [PyPI](https://pypi.org/project/smartwire/) | `smartwire` | `pip install smartwire` |
 | SQLAlchemy dialect | [PyPI](https://pypi.org/project/smartwire-sqlalchemy/) | `smartwire-sqlalchemy` | `pip install smartwire-sqlalchemy` |
 | In-database analytics (pyida) | [PyPI](https://pypi.org/project/smartwire-pyida/) | `smartwire-pyida` | `pip install smartwire-pyida` |
+| Python native row decoder (optional) | [PyPI](https://pypi.org/project/smartwire-speedups/) | `smartwire-speedups` | `pip install smartwire-speedups` |
 | Python asyncio | [PyPI](https://pypi.org/project/smartwire-async/) | `smartwire-async` | `pip install smartwire-async` |
 | Arrow, Polars and DuckDB | [PyPI](https://pypi.org/project/smartwire-arrow/) | `smartwire-arrow` | `pip install smartwire-arrow` |
 | Singer tap and target | [PyPI](https://pypi.org/project/smartwire-singer/) | `smartwire-singer` | `pip install smartwire-singer` |
