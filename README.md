@@ -26,7 +26,7 @@ These packages are published. Each row was checked by an install from the regist
 | Arrow, Polars and DuckDB | [PyPI](https://pypi.org/project/smartwire-arrow/) | `smartwire-arrow` | `pip install smartwire-arrow` |
 | Singer tap and target | [PyPI](https://pypi.org/project/smartwire-singer/) | `smartwire-singer` | `pip install smartwire-singer` |
 | Go | [pkg.go.dev](https://pkg.go.dev/github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12) | `github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` | `go get github.com/smart-associates/smartwire/smartwire-drivers/smartwire-go/driver-src/v12` |
-| Rust | [crates.io](https://crates.io/crates/smartwire) | `smartwire` | `cargo add smartwire` (0.2.15 is pending; the newest on crates.io is 0.2.13) |
+| Rust | [crates.io](https://crates.io/crates/smartwire) | `smartwire` | `cargo add smartwire` |
 | .NET | [NuGet](https://www.nuget.org/packages/SmartAssociates.SmartWire) | `SmartAssociates.SmartWire` | `dotnet add package SmartAssociates.SmartWire` |
 | Node.js | [npm](https://www.npmjs.com/package/smartwire) | `smartwire` | `npm install smartwire` |
 | Ruby | [RubyGems](https://rubygems.org/gems/smartwire) | `smartwire` | `gem install smartwire` |
@@ -81,7 +81,6 @@ Appliances: NPS 7.2 and NPS 11.x. Language floors, from the manifest of each dri
 |---|---|
 | Perl | CPAN publication is pending. |
 | Julia | General registry registration is pending. |
-| Rust | crates.io has 0.2.13. Version 0.2.15 is pending. |
 | Airbyte connector | The Airbyte connector registry has no entry yet. |
 | Sequel adapter | The gem `sequel-smartwire` is not published yet. |
 | C library | It ships in the [installers](installers/README.md), not in a registry. |
