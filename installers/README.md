@@ -40,6 +40,15 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 
 Use these links to download an installer. They redirect to the file in this folder.
 
+The links go through Scarf, which records download data (country, company, version and platform).
+You can also download the files in this folder directly.
+
+Scarf gives the file a short name. Save it under its full name, so `sha256sum -c SHA256SUMS` finds it.
+
+```sh
+curl -L -o macos-smartwire-0.2.15.pkg https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire.pkg
+```
+
 | Installer |
 |---|
 | [`macos-smartwire-0.2.15.pkg`](https://smartassociates.gateway.scarf.sh/smartwire/0.2.15/macos/smartwire.pkg) |
