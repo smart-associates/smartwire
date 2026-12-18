@@ -1,6 +1,6 @@
 ## Submission
 
-This is the first submission of smartwire to CRAN (version 0.2.13).
+This is the first submission of smartwire to CRAN (version 0.2.15).
 
 smartwire is a native driver and a 'DBI' backend for 'IBM Netezza'
 Performance Server (NPS) appliances. It talks the wire protocol of the
@@ -10,20 +10,21 @@ appliance directly, so it needs no 'ODBC' or 'Java' layer.
 
 * Linux: Red Hat Enterprise Linux 9 (x86_64), R 4.6.2, gcc 11.5.
   `R CMD check --as-cran` with the PDF manual.
-* Windows: Windows 11 x64 (build 26300), R 4.6.2 (ucrt), Rtools45 (gcc 14.3,
-  OpenSSL 3.6.0 static). `R CMD check --as-cran --no-manual`.
 * macOS: macOS 27.2 (arm64), R 4.6.2, Apple clang 21, SDK MacOSX27.2,
   OpenSSL 3 static from the CRAN macOS recipes in /opt/R/arm64.
   `R CMD check --as-cran --no-manual`.
+* mac-builder (R-devel): the upload on 2026-12-18 failed with HTTP 502 four
+  times. No result exists yet.
+* win-builder (R-devel and R-release): the tarball was uploaded on
+  2026-12-18 at 17:08 UTC. The result
+  mails are pending.
 
 ## R CMD check results
 
-All three checks ran on the same tarball, built from commit 49ba0b7b of
-https://github.com/smart-associates/smartwire. The later commits change
-only this file and the developer tests in test/; neither is in the tarball.
-
-Windows and macOS: 0 errors | 0 warnings | 1 note.
-Linux: 0 errors | 0 warnings | 2 notes (the second note is explained below).
+Linux: 0 errors | 0 warnings | 2 notes.
+macOS arm64: 0 errors | 1 warning | 1 note. The warning exists only because
+that Mac has no 'checkbashisms' tool. We ran `checkbashisms` on `configure`
+and `cleanup` on Linux, and it reports no problem.
 
 * checking CRAN incoming feasibility ... NOTE
   Maintainer: 'Adam Matusewicz <smartwire-support@smart.associates>'
@@ -31,15 +32,14 @@ Linux: 0 errors | 0 warnings | 2 notes (the second note is explained below).
 
   This is a new submission.
 
-The Linux check host also gives a NOTE for the compilation flags
-('-Werror=format-security', '-Wp,-D_FORTIFY_SOURCE=2',
-'-Wp,-D_GLIBCXX_ASSERTIONS', '-march=x86-64-v2'). These flags come from the
-R build of the operating system on that host, not from the package. The
-package sets no compilation flag of its own.
+* The Linux check host also gives a NOTE for the compilation flags
+  ('-Werror=format-security', '-Wp,-D_FORTIFY_SOURCE=2',
+  '-Wp,-D_GLIBCXX_ASSERTIONS', '-march=x86-64-v2'). These flags come from the
+  R build of the operating system on that host, not from the package. The
+  package sets no compilation flag of its own.
 
-The Windows and macOS checks report the installed size (6.6 MB and 6.2 MB)
-as INFO. The shared library holds the static 'OpenSSL' library, as the CRAN
-policy asks for Windows and macOS.
+The shared library holds the static 'OpenSSL' library, as the CRAN policy
+asks for Windows and macOS. For this reason the installed size is large.
 
 ## Notes for the CRAN team
 
