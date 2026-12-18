@@ -127,6 +127,7 @@ updates:
   - package-ecosystem: "julia"
     directories:
       - "/smartwire-drivers/smartwire-julia"
+      - "/smartwire-drivers/smartwire-julia/test/interfaces"
     schedule:
       interval: "weekly"
       day: "friday"
@@ -234,10 +235,6 @@ updates:
       - "/smartwire-drivers/smartwire-python/driver-src"
       - "/smartwire-drivers/smartwire-singer"
       - "/smartwire-drivers/smartwire-sqlalchemy/driver-src"
-      - "/smartwire-drivers/smartwire-python/speedups"
-      - "/smartwire-drivers/smartwire-python/alias-src"
-      - "/testing/differential"
-      - "/smartwire-drivers/smartwire-pyida/driver-src/docs"
     schedule:
       interval: "weekly"
       day: "friday"

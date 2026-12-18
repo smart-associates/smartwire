@@ -15,10 +15,11 @@
 #   the Python driver manifests (setup.py, setup.cfg, pyproject.toml): CI
 #     installs no dependency from them, and the shipped wheels do not change;
 #   smartwire-php (composer): CI does not use it;
-#   npm, bundler, mix, julia, dotnet-sdk, the Python speedups crate, alias-src,
-#     testing/differential and the pyida docs: CI does not install their
-#     dependencies from the manifests, or the bump needs a person (a dotnet-sdk
-#     bump also fails the DLL pin guard);
+#   smartwire-node (npm): CI runs npm ci, lint, typecheck and npm test on
+#     Node 18 and 24, but the gate does not list it yet;
+#   ruby (bundler), elixir (mix) and the Julia main env: CI does not install
+#     them from the manifests;
+#   dotnet-sdk: a bump also fails the DLL pin guard, so a person merges it;
 #   the .NET E2E test projects: they need lab hardware and do not run in CI;
 #   .github/workflows/*: GITHUB_TOKEN cannot merge a workflow change.
 #
