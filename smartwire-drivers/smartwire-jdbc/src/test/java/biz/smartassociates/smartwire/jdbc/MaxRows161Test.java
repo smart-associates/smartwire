@@ -60,9 +60,17 @@ public class MaxRows161Test {
         StringBuilder in = new StringBuilder("SELECT a FROM t WHERE b IN ('x'");
         for (int i = 0; i < 100_000; i++) in.append(", 'v").append(i).append('\'');
         in.append(")");
-        long t0 = System.nanoTime();
-        String out = MaxRows.apply(in.toString(), 200);
-        double sec = (System.nanoTime() - t0) / 1e9;
+        // One warm-up run (JIT), then the best of 3 runs: CI runners share a
+        // host, and one run alone can exceed the limit under load. The old
+        // scan was quadratic (2 s and more), so the limit still catches it.
+        String sql = in.toString();
+        String out = MaxRows.apply(sql, 200);
+        double sec = Double.MAX_VALUE;
+        for (int run = 0; run < 3; run++) {
+            long t0 = System.nanoTime();
+            out = MaxRows.apply(sql, 200);
+            sec = Math.min(sec, (System.nanoTime() - t0) / 1e9);
+        }
         expect("long IN list: rewritten", out.endsWith(")\nLIMIT 200") ? "ok" : out.substring(out.length() - 20), "ok");
         expect("long IN list: linear time (" + sec + " s; the old scan took 2 s here)", sec < 0.5 ? "ok" : "slow", "ok");
         System.out.println("MaxRows161Test: " + checks + " checks passed");
