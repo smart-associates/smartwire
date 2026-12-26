@@ -1918,6 +1918,13 @@ class IdaDataBase(object):
         If this connection is in autocommit mode, then all changes after
         the last commit are committed, otherwise they are discarded.
 
+        After the commit or rollback, close() drops the temporary views
+        that the IdaDataFrames of this connection still hold (a failure
+        between the creation and the drop of a view leaves one). Each drop
+        is committed alone; in manual-commit mode close() never commits the
+        caller's work. A failed drop is a WARNING, and the connection still
+        closes.
+
         """
         # Smart Associates (#159): the connection closes even when the
         # commit or rollback fails (a failed transaction makes commit()
@@ -1932,6 +1939,13 @@ class IdaDataBase(object):
                 self.rollback()
         except Exception as e:
             error = e
+        # An unexpected error of the view cleanup must not skip the driver
+        # close, nor replace the first error.
+        try:
+            self._drop_leftover_views(error is None)
+        except Exception as e:
+            _log.warning("smartwire_pyida: close(): the drop of the temporary "
+                         "views failed: %s: %s", type(e).__name__, e)
         self._reset_attributes("cache_show_tables")
         try:
             self._con.close()
@@ -1944,6 +1958,91 @@ class IdaDataBase(object):
         if error is not None:
             raise error
         print("Connection closed.")
+
+    def _drop_leftover_views(self, transaction_ended):
+        """
+        Smart Associates: drop the temporary views that the IdaDataFrames
+        of self still hold (an error between _create_view() and
+        _delete_view() leaves one). close() calls this after its commit or
+        rollback. Upstream close() left these views in the database, and
+        the later __del__ of the frame failed on the closed connection.
+
+        NPS DDL is transactional. In manual-commit mode, the rollback of
+        close() removes a view made in the open transaction, and keeps a
+        view that an earlier commit made. So the catalog tells which views
+        still exist, and each DROP VIEW is committed alone, after the
+        caller's transaction has ended. close() never commits the caller's
+        work. When the commit or rollback failed (transaction_ended is
+        False), no statement is sent: a commit could take the caller's work
+        with it. Each failure is a WARNING; close() goes on.
+        """
+        views = []
+        for idadf in list(getattr(self, "_idadfs", [])):
+            # Read the state that exists; the lazy attribute would make one.
+            state = vars(idadf).get("internal_state")
+            stack = vars(state).get("viewstack") if state is not None else None
+            if not stack:
+                continue
+            # idadf_state puts "(SELECT ...) AS TEMP" text on the stack while
+            # it runs; only a view name can be dropped.
+            views.extend(v for v in stack if not v.startswith("(") and v not in views)
+            # The frame's __del__ must not try again on the closed connection.
+            del stack[:]
+        if not views:
+            return
+        if not transaction_ended:
+            _log.warning("smartwire_pyida: close(): the commit or rollback "
+                         "failed, so these temporary views are not dropped: %s",
+                         ", ".join(views))
+            return
+        manual = self._manual_commit()
+        names = ", ".join(smartwire_pyida.utils.quote_string(v) for v in views)
+        if self._is_netezza_system():
+            # _V_VIEW lists the views of all schemas of the database; an
+            # unqualified CREATE VIEW puts the view in the current schema.
+            # NPS 7.2 and 11.2 both have the SCHEMA column and CURRENT_SCHEMA.
+            query = ("SELECT VIEWNAME FROM _V_VIEW WHERE VIEWNAME IN (%s)"
+                     " AND SCHEMA = CURRENT_SCHEMA" % names)
+        else:
+            query = ("SELECT VIEWNAME FROM SYSCAT.VIEWS WHERE VIEWNAME IN (%s)"
+                     " AND VIEWSCHEMA = CURRENT SCHEMA" % names)
+        try:
+            cursor = self._con.cursor()
+            try:
+                cursor.execute(query)
+                existing = set(str(row[0]).strip() for row in cursor.fetchall())
+            finally:
+                cursor.close()
+            if manual:
+                self._con.rollback()    # end the transaction of the read
+        except Exception as e:
+            _log.warning("smartwire_pyida: close() cannot read which temporary "
+                         "views exist (%s: %s); these views are not dropped: %s",
+                         type(e).__name__, e, ", ".join(views))
+            return
+        for view in views:
+            if view not in existing:
+                continue    # the rollback removed it, or it is gone already
+            try:
+                cursor = self._con.cursor()
+                try:
+                    cursor.execute("DROP VIEW " + smartwire_pyida.utils.quote_identifier(view))
+                finally:
+                    cursor.close()
+                if manual:
+                    self._con.commit()
+                else:
+                    self._autocommit()
+            except Exception as e:
+                _log.warning("smartwire_pyida: close() cannot drop the temporary "
+                             "view %s: %s: %s", view, type(e).__name__, e)
+                if manual:
+                    try:
+                        self._con.rollback()
+                    except Exception as e2:
+                        _log.warning("smartwire_pyida: close(): the rollback "
+                                     "after the failed drop also failed: %s: %s",
+                                     type(e2).__name__, e2)
 
     def reconnect(self):
         """
