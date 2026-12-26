@@ -22,6 +22,7 @@ import struct
 import sys
 import threading
 import time
+import weakref
 from time import monotonic as _monotonic
 from calendar import timegm
 from collections import defaultdict, deque
@@ -432,7 +433,21 @@ class _WatchedRaw(io.RawIOBase):
         # file on the socket, as makefile("rwb") does.
         self._inner = sock.makefile(mode="rwb", buffering=0)
         self._sockobj = sock
-        self.owner = None
+        self._owner = None
+
+    # #1181: owner is a weak reference. CPython's io.BufferedRWPair does not
+    # show its reader and writer to the garbage collector. A strong
+    # reference from here back to the connection made a cycle that the
+    # collector could never free: an abandoned connection kept its session
+    # open until the process ended. A dead reference reads as no owner.
+    @property
+    def owner(self):
+        ref = self._owner
+        return None if ref is None else ref()
+
+    @owner.setter
+    def owner(self, conn):
+        self._owner = None if conn is None else weakref.ref(conn)
 
     def readable(self):
         return True
@@ -471,6 +486,19 @@ def _socket_file(sock):
     f = _ExactFile(io.BufferedRWPair(raw, raw, io.DEFAULT_BUFFER_SIZE))
     f._watch = raw
     return f
+
+
+# #1181: the socket files of the open, watched connections. The garbage
+# collector runs the finalizers of the objects of one cycle in no fixed
+# order. Without this set the BufferedRWPair of an abandoned connection is
+# in that cycle, and its finalizer can close the socket file before
+# Connection.__del__ runs. close() then cannot send Terminate, and with an
+# open result it cannot drain the answer: the socket closes in the middle
+# of the answer (NPS 7.2 restarts then). This set keeps the file out of
+# the cycle. It holds no reference to the connection (the owner of the
+# file is a weak reference). Connection._release_socket_file removes the
+# file when the connection closes or takes a new file.
+_OPEN_SOCKET_FILES = set()
 
 
 class DatabaseError(Error):
@@ -2454,7 +2482,14 @@ _NO_LOCK = contextlib.nullcontext()
 # Cursor.fetch_size changes it for one cursor; 0 reads the whole result in
 # execute() (the behaviour before #408).
 FETCH_SIZE = 1000
-_EXEC_LOCK_INIT = threading.Lock()
+# #1181: an RLock, not a Lock. _cancel_cv() and _exec_lock() held this lock
+# while they made a new lock object. The garbage collector can run at that
+# allocation and call Connection.__del__ of ANOTHER, abandoned connection on
+# the same thread. Its close() needs this lock again. A plain Lock made the
+# thread wait for itself forever. The objects are now made before the lock;
+# the RLock stays as a second guard. The two connections are different
+# objects, so a re-entry changes nothing twice.
+_EXEC_LOCK_INIT = threading.RLock()
 
 
 _ABORTED_TEXT = ("the transaction is aborted because a statement in it "
@@ -4142,6 +4177,9 @@ class Connection():
             self._backend_key_data = getattr(hs, "backend_key_data", None)
             # #1025: from now on the connection watches its socket reads.
             self._watch_socket_file()
+            # #1181: the login is complete. A later failure in __init__
+            # closes the session with close() (see __init__).
+            self.__dict__["_login_done"] = True
             # #842: a 64-bit varlena session (CP_VERSION 5 and 6) adds a
             # header of 16, not 12, to the typmod of a column.
             self._varlena64 = getattr(hs, "_hsVersion", None) in (
@@ -4175,6 +4213,18 @@ class Connection():
         try:
             self._init(*args, **kwargs)
         except BaseException:
+            # #1181: a failure after the login (an error of a setup query,
+            # for example) left the session open until the garbage
+            # collector ran Connection.__del__. Close it now: close() sends
+            # Terminate and keeps the drain rules, so it never closes in
+            # the middle of an answer.
+            if (self.__dict__.get("_login_done")
+                    and self.__dict__.get("_sock") is not None):
+                try:
+                    self.close()
+                except Exception as exc:
+                    self.log.warning("the failed connect could not close "
+                                     "its session: %r", exc)
             # #563: a failed connect must not leave its log file open.
             log = self.__dict__.get("log")
             if isinstance(log, _ConnectionLog):
@@ -4214,6 +4264,7 @@ class Connection():
                 part.close()
             except Exception:
                 pass
+        self._release_socket_file()     # #1181
         self._sock = None
 
         def _closed(*args):
@@ -4242,10 +4293,17 @@ class Connection():
         lock = self._cancel_lock
         cv = self.__dict__.get("_cancel_cv_pair")
         if cv is None or cv[0] is not lock:
+            # #1181: make the new objects BEFORE the lock. The garbage
+            # collector can run at an allocation and close an abandoned
+            # connection on this thread; with an open result that close
+            # drains for up to drain_timeout. Inside the lock it stalled
+            # the first statement of every other connection. The block
+            # below only reads and stores.
+            new = (lock, threading.Condition(lock))
             with _EXEC_LOCK_INIT:
                 cv = self.__dict__.get("_cancel_cv_pair")
                 if cv is None or cv[0] is not lock:
-                    cv = (lock, threading.Condition(lock))
+                    cv = new
                     self.__dict__["_cancel_cv_pair"] = cv
         return cv[1]
 
@@ -4435,11 +4493,26 @@ class Connection():
         is not watched: a cancel then goes out at once, as before."""
         raw = getattr(self._sock, "_watch", None) if isinstance(
             self._sock, _ExactFile) else None
+        self._release_socket_file(keep=self._sock)
         if isinstance(raw, _WatchedRaw):
             raw.owner = self
             self._sock_watched = True
+            self.__dict__["_open_socket_file"] = self._sock
+            _OPEN_SOCKET_FILES.add(self._sock)
         else:
             self._sock_watched = False
+
+    def _release_socket_file(self, keep=None):
+        """#1181: remove the socket file of this connection from
+        _OPEN_SOCKET_FILES and clear its owner, unless it is keep."""
+        f = self.__dict__.get("_open_socket_file")
+        if f is None or f is keep:
+            return
+        del self.__dict__["_open_socket_file"]
+        _OPEN_SOCKET_FILES.discard(f)
+        raw = getattr(f, "_watch", None)
+        if isinstance(raw, _WatchedRaw):
+            raw.owner = None
 
     def _late_cancel_wait(self):
         """#1025, caller holds the cancel lock: None when the cancel must go
@@ -5044,6 +5117,9 @@ class Connection():
             pass
         finally:
             self._usock.close()
+            # #1181: the closed socket file no longer reports to this
+            # connection, and the set of open files lets it go.
+            self._release_socket_file()
             self._sock = None
             # #563: close the log file of this connection.
             log = self.__dict__.get("log")
@@ -5489,9 +5565,10 @@ class Connection():
     def _exec_lock(self):
         lock = self.__dict__.get("_exec_rlock")
         if lock is None:
+            # #1181: make the RLock BEFORE the lock (see _cancel_cv).
+            new = threading.RLock()
             with _EXEC_LOCK_INIT:
-                lock = self.__dict__.setdefault("_exec_rlock",
-                                                threading.RLock())
+                lock = self.__dict__.setdefault("_exec_rlock", new)
         return lock
 
     def _execute_tracked(self, cursor, query, vals, stream_rows=0):
@@ -5578,6 +5655,12 @@ class Connection():
         self._pending_interrupt = None
         if self._sock is None:
             return None
+        if self._sock_watched:
+            # #1181: the garbage collector clears the weak owner of the
+            # socket file before it finalizes an abandoned stream (this
+            # generator). Set it again, so that the drain keeps the #1025
+            # cancel rules.
+            self._watch_socket_file()
         drained = False
         held = False
         why = "the stream position is unknown"

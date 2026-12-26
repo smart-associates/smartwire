@@ -5,6 +5,7 @@ tests. The connect tests drive the REAL smartwire.connect() against a local
 fake server. No appliance is necessary.
 Run: python3 test/session_settings_102_test.py
 """
+import gc
 import json
 import os
 import socket
@@ -479,6 +480,7 @@ class FakeServer:
         self.queries = []
         self.cancels = []
         self.client_closed = threading.Event()
+        self.terminated = threading.Event()     # #1181: 'X' came
         self.cancelled = threading.Event()
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
@@ -534,6 +536,7 @@ class FakeServer:
             while True:
                 code = self._exact(peer, 1)
                 if code == b"X":
+                    self.terminated.set()
                     break
                 self._exact(peer, 4)
                 sql = b""
@@ -609,12 +612,23 @@ def test_no_setting_no_extra_round_trip():
 def test_failed_set_fails_connect_and_closes_socket():
     srv = FakeServer(errors={"PRIORITY": "ERROR:  request exceeds maximum "
                                          "priority limit"})
-    with _env():
-        exc = _expect(smartwire.ProgrammingError,
-                      lambda: _connect(srv, session={"priority": "HIGH",
-                                                     "serializable": "on"}),
-                      "session setting 'priority' failed: request exceeds "
-                      "maximum priority limit (from connect(session=...))")
+    # #1181: the failed connect closes with _close_quietly(), which must
+    # take its socket file out of core._OPEN_SOCKET_FILES. No collection
+    # here: Connection.__del__ would release the file too.
+    gc.disable()
+    try:
+        files = len(core._OPEN_SOCKET_FILES)
+        with _env():
+            exc = _expect(smartwire.ProgrammingError,
+                          lambda: _connect(srv, session={"priority": "HIGH",
+                                                         "serializable": "on"}),
+                          "session setting 'priority' failed: request "
+                          "exceeds maximum priority limit (from "
+                          "connect(session=...))")
+        assert len(core._OPEN_SOCKET_FILES) == files, (
+            "the failed connect left its socket file in _OPEN_SOCKET_FILES")
+    finally:
+        gc.enable()
     assert srv.client_closed.wait(5), "the socket was not closed"
     assert not any("SERIALIZABLE" in q for q in srv.queries), \
         "a statement after the failed one ran"

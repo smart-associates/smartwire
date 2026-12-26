@@ -268,8 +268,9 @@ def test_connection_keeps_the_socket_of_the_tls_upgrade():
         else:
             raise AssertionError("the handshake did not run")
     assert conn._usock is tls_sock, conn._usock
-    assert conn._sock is tls_file, conn._sock
-    conn.close()
+    # #1181: a failure after the login closes the session in __init__.
+    # That close must close the TLS socket and file, not the plain ones.
+    assert conn._sock is None, conn._sock
     tls_file.close.assert_called_once_with()
     tls_sock.close.assert_called_once_with()
     print("ok   the connection keeps and closes the TLS socket and file")
