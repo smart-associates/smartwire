@@ -120,6 +120,32 @@ def test_collector_closes_other_connection_inside_exec_lock():
     lock.release()
 
 
+def test_factories_run_outside_the_init_lock():
+    """Review N1: _cancel_cv() and _exec_lock() make their Condition and
+    RLock BEFORE they take _EXEC_LOCK_INIT. A collection at that
+    allocation can drain an abandoned stream for up to drain_timeout; it
+    must not hold the lock that every new connection needs."""
+    first = _connection("first")
+    held = []
+
+    def condition(lock):
+        held.append(("Condition", core._EXEC_LOCK_INIT._is_owned()))
+        return _REAL_CONDITION(lock)
+
+    def rlock(*args, **kw):
+        held.append(("RLock", core._EXEC_LOCK_INIT._is_owned()))
+        return _REAL_RLOCK(*args, **kw)
+
+    def body():
+        with mock.patch.object(core.threading, "Condition", condition), \
+                mock.patch.object(core.threading, "RLock", rlock):
+            first._cancel_cv()
+            first._exec_lock()
+
+    _run_with_limit(body)
+    assert held == [("Condition", False), ("RLock", False)], held
+
+
 def test_init_lock_is_reentrant():
     """The same thread can take _EXEC_LOCK_INIT twice (an RLock)."""
     def body():

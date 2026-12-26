@@ -192,6 +192,33 @@ def test_stream_finalizer_with_dead_owner_sends_the_cancel():
     print("ok   a stream finalized with a dead owner still sends the cancel")
 
 
+def test_reopen_reader_releases_the_old_file():
+    """After a socket timeout at a message boundary, _reopen_reader() puts
+    a new socket file on the same socket. The old file must leave
+    _OPEN_SOCKET_FILES, else each such timeout keeps one file for ever."""
+    srv = TerminateServer()
+    try:
+        c = _conn(srv, autocommit=True)
+        old = c._sock
+        assert old in core._OPEN_SOCKET_FILES
+        c._reopen_reader()
+        new = c._sock
+        assert new is not old
+        assert old not in core._OPEN_SOCKET_FILES, (
+            "the old socket file stayed in _OPEN_SOCKET_FILES")
+        assert old._watch.owner is None, "the old file kept its owner"
+        assert new in core._OPEN_SOCKET_FILES and new._watch.owner is c
+        cur = c.cursor()
+        cur.execute("SELECT ROWS 2")      # the new file reads the stream
+        assert _rows(cur) == [0, 1]
+        c.close()
+        assert new not in core._OPEN_SOCKET_FILES
+        assert new._watch.owner is None
+    finally:
+        srv.close()
+    print("ok   _reopen_reader() releases the old socket file")
+
+
 def test_close_clears_the_owner():
     srv = TerminateServer()
     try:

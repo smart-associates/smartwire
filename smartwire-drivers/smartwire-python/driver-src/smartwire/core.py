@@ -2482,12 +2482,13 @@ _NO_LOCK = contextlib.nullcontext()
 # Cursor.fetch_size changes it for one cursor; 0 reads the whole result in
 # execute() (the behaviour before #408).
 FETCH_SIZE = 1000
-# #1181: an RLock, not a Lock. _cancel_cv() and _exec_lock() hold this lock
-# while they make a new lock object. The garbage collector can run at that
+# #1181: an RLock, not a Lock. _cancel_cv() and _exec_lock() held this lock
+# while they made a new lock object. The garbage collector can run at that
 # allocation and call Connection.__del__ of ANOTHER, abandoned connection on
 # the same thread. Its close() needs this lock again. A plain Lock made the
-# thread wait for itself forever. The two connections are different objects,
-# so the re-entry changes nothing twice.
+# thread wait for itself forever. The objects are now made before the lock;
+# the RLock stays as a second guard. The two connections are different
+# objects, so a re-entry changes nothing twice.
 _EXEC_LOCK_INIT = threading.RLock()
 
 
@@ -4277,10 +4278,17 @@ class Connection():
         lock = self._cancel_lock
         cv = self.__dict__.get("_cancel_cv_pair")
         if cv is None or cv[0] is not lock:
+            # #1181: make the new objects BEFORE the lock. The garbage
+            # collector can run at an allocation and close an abandoned
+            # connection on this thread; with an open result that close
+            # drains for up to drain_timeout. Inside the lock it stalled
+            # the first statement of every other connection. The block
+            # below only reads and stores.
+            new = (lock, threading.Condition(lock))
             with _EXEC_LOCK_INIT:
                 cv = self.__dict__.get("_cancel_cv_pair")
                 if cv is None or cv[0] is not lock:
-                    cv = (lock, threading.Condition(lock))
+                    cv = new
                     self.__dict__["_cancel_cv_pair"] = cv
         return cv[1]
 
@@ -4474,8 +4482,8 @@ class Connection():
         if isinstance(raw, _WatchedRaw):
             raw.owner = self
             self._sock_watched = True
-            _OPEN_SOCKET_FILES.add(self._sock)
             self.__dict__["_open_socket_file"] = self._sock
+            _OPEN_SOCKET_FILES.add(self._sock)
         else:
             self._sock_watched = False
 
@@ -5542,9 +5550,10 @@ class Connection():
     def _exec_lock(self):
         lock = self.__dict__.get("_exec_rlock")
         if lock is None:
+            # #1181: make the RLock BEFORE the lock (see _cancel_cv).
+            new = threading.RLock()
             with _EXEC_LOCK_INIT:
-                lock = self.__dict__.setdefault("_exec_rlock",
-                                                threading.RLock())
+                lock = self.__dict__.setdefault("_exec_rlock", new)
         return lock
 
     def _execute_tracked(self, cursor, query, vals, stream_rows=0):
