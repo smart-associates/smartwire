@@ -2454,7 +2454,13 @@ _NO_LOCK = contextlib.nullcontext()
 # Cursor.fetch_size changes it for one cursor; 0 reads the whole result in
 # execute() (the behaviour before #408).
 FETCH_SIZE = 1000
-_EXEC_LOCK_INIT = threading.Lock()
+# #1181: an RLock, not a Lock. _cancel_cv() and _exec_lock() hold this lock
+# while they make a new lock object. The garbage collector can run at that
+# allocation and call Connection.__del__ of ANOTHER, abandoned connection on
+# the same thread. Its close() needs this lock again. A plain Lock made the
+# thread wait for itself forever. The two connections are different objects,
+# so the re-entry changes nothing twice.
+_EXEC_LOCK_INIT = threading.RLock()
 
 
 _ABORTED_TEXT = ("the transaction is aborted because a statement in it "
