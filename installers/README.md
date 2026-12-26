@@ -12,9 +12,12 @@ Filenames are `<platform>-<package>-<version>.<ext>`:
 | `windows-` | Windows 11 x64 | double-click, or `msiexec /i …msi` |
 | `macos-` | macOS 11+, Apple Silicon and Intel | double-click, or `sudo installer -pkg …pkg -target /` |
 
-> **Rebuild status (2026-12-16): all 14 installers are current.** Build 3519
-> rebuilt the 4 `.deb` installers. Their Version now has the build number
-> (`0.2.15-3519`), so `apt` upgrades a host that holds an older build
+> **Rebuild status (2026-12-26): all 14 installers are current.** Build 3589
+> rebuilt the 4 `.rpm` and the 4 `.deb` installers for the LICENSE and NOTICE
+> of the Python 0.2.16 release (they name the shipped wheels). The rpm
+> Release and the deb revision are 3589
+> (`packaging/proof/transcripts/installers-build-3589.log`).
+> Build 3519 had added the build number to the deb Version
 > (`packaging/proof/transcripts/installers-build-3519.log`).
 > Build 3517 rebuilt the `smartwire-dotnet` rpm, msi and pkg with the
 > .NET assembly from .NET SDK 11.0.101, and the installed rpm ran a query
