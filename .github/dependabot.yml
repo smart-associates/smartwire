@@ -185,6 +185,12 @@ updates:
       npm-major:
         update-types: ["major"]
         group-by: dependency-name
+    ignore:
+      # typescript-eslint 8.x accepts TypeScript < 7 only (npm ERESOLVE,
+      # PR #1170 and #1176). Remove this rule when typescript-eslint
+      # supports TypeScript 7.
+      - dependency-name: "typescript"
+        versions: [">= 7"]
   - package-ecosystem: "nuget"
     directories:
       - "/smartwire-drivers/smartwire-dotnet/src/SmartAssociates.SmartWire"
