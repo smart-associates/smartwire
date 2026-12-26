@@ -1,4 +1,4 @@
-# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.15`)
+# smartwire-sqlalchemy — Smart Associates build of IBM/nzalchemy (`0.2.16`)
 
 Fork of [IBM/nzalchemy](https://github.com/IBM/nzalchemy) (the SQLAlchemy
 dialect for IBM Netezza) with the fixes IBM never shipped. Pairs with our
@@ -74,8 +74,8 @@ nzpy driver) via both entry points and `registry.register`, so
 ```bash
 pip install smartwire-sqlalchemy        # from PyPI, from 0.2.12; installs smartwire too
 # or the wheel files: the driver first
-pip install smartwire-0.2.15-py3-none-any.whl
-pip install smartwire_sqlalchemy-0.2.15-py3-none-any.whl
+pip install smartwire-0.2.16-py3-none-any.whl
+pip install smartwire_sqlalchemy-0.2.16-py3-none-any.whl
 ```
 
 ```python
@@ -191,6 +191,11 @@ which already supersedes the 11.1.1 and 11.1.2 PyPI releases.
   indexes. They stay in `CREATE TABLE`. A `UNIQUE` `Index(...)` is skipped
   with a louder WARNING, because it no longer keeps uniqueness. NPS does not
   enforce `UNIQUE` in any case.
+
+## 0.2.16 (December 2026) - follows the SmartWire driver release
+
+- No change of the dialect after 0.2.15. The version follows smartwire 0.2.16,
+  which fixes abandoned connections (#1181).
 
 ## 0.2.15 (December 2026) - the unified SmartWire release
 

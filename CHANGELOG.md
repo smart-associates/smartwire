@@ -6,7 +6,16 @@ This file lists the unified releases of the SmartWire drivers. Each driver also 
 
 - Most drivers use the unified line 0.2.x.
 - The Python async group (`smartwire-async`, `smartwire-arrow`, `smartwire-singer`) uses the 0.3.x line. Version 0.3.30 matches 0.2.15.
+- Version 0.2.16 of the Python packages `smartwire`, `smartwire-python`, `smartwire-sqlalchemy` and `smartwire-pyida` is a Python-only release.
 - NuGet 0.2.16 is a .NET-only package release. The assembly version stays 0.2.15.
+
+## py-v0.2.16 (2026-12-26)
+
+Python-only release: `smartwire`, `smartwire-python`, `smartwire-sqlalchemy` and `smartwire-pyida`. No other driver changed.
+
+- The garbage collector no longer causes a deadlock on an abandoned connection. It frees the connection and ends its session (#1181).
+- A connect that fails after the login closes its session (#1181).
+- `smartwire-pyida` drops the temporary views that stayed after a failed column read and after `close()`. `close()` never commits uncommitted work.
 
 ## dotnet-v0.2.16 (2026-12-16)
 

@@ -1,4 +1,4 @@
-# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.15`)
+# smartwire (smartwire-python) - Smart Associates build for IBM® Netezza® (`0.2.16`)
 
 The Python DB-API 2.0 driver for IBM Netezza Performance Server (NPS) and
 IBM PureData System for Analytics. Install it with `pip install smartwire`
@@ -292,7 +292,7 @@ wire-level design (ported from, and verified consistent with, the
 
 ```bash
 pip install smartwire                                        # from PyPI, from 0.2.12
-pip install wheels/smartwire-0.2.15-py3-none-any.whl         # the wheel in this folder
+pip install wheels/smartwire-0.2.16-py3-none-any.whl         # the wheel in this folder
 ```
 
 ### Optional native row decoder: `smartwire-speedups`
@@ -360,7 +360,7 @@ Before 0.2.12, the SmartWire repository shipped the wheels
 `smartwire_pyida-1.2+smart.N`. The old `smartwire-python` and the new
 `smartwire` hold the same `smartwire` module files.
 
-**Warning:** if you install `smartwire-python` 0.2.15 while the old
+**Warning:** if you install `smartwire-python` 0.2.16 while the old
 `smartwire-python` is installed, pip removes the `smartwire` module and
 reports success. The same occurs if you install `smartwire` and then remove
 the old `smartwire-python`. After that, `import smartwire` fails with
@@ -374,11 +374,11 @@ Do these steps once, in this order:
    pip uninstall -y smartwire-python smartwire-sqlalchemy smartwire-pyida
    ```
 
-2. Install the package with the version pinned. pip sorts 0.2.15 below the
+2. Install the package with the version pinned. pip sorts 0.2.16 below the
    old version numbers, so `pip install --upgrade` keeps an old wheel:
 
    ```
-   pip install "smartwire==0.2.15"
+   pip install "smartwire==0.2.16"
    ```
 
 3. Make sure that the import works:
@@ -1146,7 +1146,7 @@ Compared with IBM nzpy at fork point `76434bb`. Rows are verified against `git s
 This is a derivative work of IBM/nzpy, used and redistributed under the
 **Apache License 2.0**. The upstream `LICENSE` is retained in the
 distribution and travels with the wheel at
-`smartwire-0.2.15.dist-info/licenses/LICENSE`. Upstream copyright and
+`smartwire-0.2.16.dist-info/licenses/LICENSE`. Upstream copyright and
 attribution notices are unmodified. Six files differ from IBM master
 (`__init__.py`, `_version.py`, `core.py`, `handshake.py`, `numeric.py`,
 `setup.py`). Four files are new: `kerberos.py`, `session.py`,

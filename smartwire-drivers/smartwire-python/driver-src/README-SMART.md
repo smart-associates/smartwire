@@ -1,4 +1,4 @@
-# smartwire — Smart Associates build of IBM/nzpy (`0.2.15`)
+# smartwire — Smart Associates build of IBM/nzpy (`0.2.16`)
 
 Fork of [IBM/nzpy](https://github.com/IBM/nzpy), based on IBM master commit 76434bb (10 Jul 2026 — v1.17.6 plus IBM housekeeping; zero commits behind at fork time),
 with one functional patch: **external tables work on NPS 7.x**.
@@ -49,7 +49,7 @@ smartwire.core.REMOTESOURCE_AUTOADAPT = False
 
 ```bash
 pip install smartwire                                    # from PyPI, from 0.2.12
-pip install /path/to/smartwire-0.2.15-py3-none-any.whl  # the wheel file
+pip install /path/to/smartwire-0.2.16-py3-none-any.whl  # the wheel file
 ```
 
 ## Verified E2E (July 2026)
@@ -62,6 +62,14 @@ against:
 - Striper — NPS 7.2.1.11-P4 ✓ (unload)
 - the NPS 11.2 lab appliance — NPS 11.2.1.10 ✓ (both `'python'` untouched and legacy `'odbc'`
   SQL auto-corrected)
+
+## 0.2.16 (December 2026) - abandoned connections (#1181)
+
+- The garbage collector no longer causes a deadlock when it finds an
+  abandoned connection.
+- The collector frees an abandoned connection and ends its session on the
+  server. Close each connection with `close()` in your code.
+- A connect that fails after the login closes its session.
 
 ## 0.2.15 (December 2026) - the unified SmartWire release
 
