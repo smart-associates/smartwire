@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -363,6 +364,28 @@ func TestExportSchemaCheckWantsTheExactName(t *testing.T) {
 // Python uses. The test asks python3 for every character whose upper or
 // lower form is not one character, and for the fold of every character
 // that has a case. A difference is a defect of the table or of the fold.
+// goAssigned reports whether the Unicode tables of this Go (unicode.Version)
+// assign the code point. unicode.C also holds unassigned code points, so
+// the test names its assigned parts Cc, Cf, Co and Cs one by one.
+func goAssigned(r rune) bool {
+	return unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P,
+		unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cs)
+}
+
+// allGoAssigned reports whether Go assigns every code point of the forms.
+// A newer Unicode can give an old letter a new case partner (U+019B and
+// U+A7DC in Unicode 16): the Go tables cannot know that mapping either.
+func allGoAssigned(forms []string) bool {
+	for _, f := range forms {
+		for _, r := range f {
+			if !goAssigned(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func TestFoldTableMatchesPython(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -399,9 +422,14 @@ json.dump(out, sys.stdout)
 	// The Unicode version of this python3 can differ from the one of the Go
 	// tables. A character that python3 does not know as multi-character
 	// but the table holds is a difference to report; so is the reverse.
+	// A code point that Go does not assign (a python3 with a newer Unicode
+	// than unicode.Version) is not compared: the Go tables cannot know it.
 	have := func(set map[rune]bool, l []int) (missing, extra []rune) {
 		want := map[rune]bool{}
 		for _, c := range l {
+			if !goAssigned(rune(c)) {
+				continue
+			}
 			want[rune(c)] = true
 			if !set[rune(c)] {
 				missing = append(missing, rune(c))
@@ -426,7 +454,7 @@ json.dump(out, sys.stdout)
 		var c int
 		fmt.Sscanf(key, "%d", &c)
 		r := rune(c)
-		if !utf8.ValidRune(r) {
+		if !utf8.ValidRune(r) || !goAssigned(r) || !allGoAssigned(forms) {
 			continue
 		}
 		up, err1 := f.FoldName("UPPERCASE", string(r))
