@@ -321,10 +321,14 @@ class IdaDataFrame(object):
     @lazy
     def get_columns(self):
         if hasattr(self, "internal_state"):
+            # Smart Associates: the view is dropped also when the read
+            # raises. Upstream dropped it only after a successful read, so
+            # an error (or Ctrl-C) left the view in the database.
             self.internal_state._create_view()
-            cols = self._get_columns()
-            self.internal_state._delete_view()
-            return cols
+            try:
+                return self._get_columns()
+            finally:
+                self.internal_state._delete_view()
         else:
             return self._get_columns()
 
