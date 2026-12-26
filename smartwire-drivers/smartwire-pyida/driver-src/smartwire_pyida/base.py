@@ -1918,6 +1918,13 @@ class IdaDataBase(object):
         If this connection is in autocommit mode, then all changes after
         the last commit are committed, otherwise they are discarded.
 
+        After the commit or rollback, close() drops the temporary views
+        that the IdaDataFrames of this connection still hold (a failure
+        between the creation and the drop of a view leaves one). Each drop
+        is committed alone; in manual-commit mode close() never commits the
+        caller's work. A failed drop is a WARNING, and the connection still
+        closes.
+
         """
         # Smart Associates (#159): the connection closes even when the
         # commit or rollback fails (a failed transaction makes commit()
@@ -1932,7 +1939,13 @@ class IdaDataBase(object):
                 self.rollback()
         except Exception as e:
             error = e
-        self._drop_leftover_views(error is None)
+        # An unexpected error of the view cleanup must not skip the driver
+        # close, nor replace the first error.
+        try:
+            self._drop_leftover_views(error is None)
+        except Exception as e:
+            _log.warning("smartwire_pyida: close(): the drop of the temporary "
+                         "views failed: %s: %s", type(e).__name__, e)
         self._reset_attributes("cache_show_tables")
         try:
             self._con.close()
@@ -1985,7 +1998,11 @@ class IdaDataBase(object):
         manual = self._manual_commit()
         names = ", ".join(smartwire_pyida.utils.quote_string(v) for v in views)
         if self._is_netezza_system():
-            query = "SELECT VIEWNAME FROM _V_VIEW WHERE VIEWNAME IN (%s)" % names
+            # _V_VIEW lists the views of all schemas of the database; an
+            # unqualified CREATE VIEW puts the view in the current schema.
+            # NPS 7.2 and 11.2 both have the SCHEMA column and CURRENT_SCHEMA.
+            query = ("SELECT VIEWNAME FROM _V_VIEW WHERE VIEWNAME IN (%s)"
+                     " AND SCHEMA = CURRENT_SCHEMA" % names)
         else:
             query = ("SELECT VIEWNAME FROM SYSCAT.VIEWS WHERE VIEWNAME IN (%s)"
                      " AND VIEWSCHEMA = CURRENT SCHEMA" % names)

@@ -24,6 +24,7 @@ Also similar to its R counterpart, data.frame, except providing automatic data
 alignment and a host of useful data manipulation methods having to do with the
 labeling information
 """
+import logging
 import sys
 import os
 from copy import deepcopy
@@ -51,6 +52,8 @@ from smartwire_pyida.utils import timed, chunklist, quote_identifier, quote_name
 from smartwire_pyida.internals import InternalState
 from smartwire_pyida.exceptions import IdaDataFrameError
 from smartwire_pyida.internals import idadf_state
+
+_log = logging.getLogger(__name__)
 
 
 class IdaDataFrame(object):
@@ -324,11 +327,26 @@ class IdaDataFrame(object):
             # Smart Associates: the view is dropped also when the read
             # raises. Upstream dropped it only after a successful read, so
             # an error (or Ctrl-C) left the view in the database.
-            self.internal_state._create_view()
+            view = self.internal_state._create_view()
             try:
-                return self._get_columns()
-            finally:
-                self.internal_state._delete_view()
+                cols = self._get_columns()
+            except BaseException:
+                # The drop can fail too (an aborted transaction refuses it,
+                # a dead socket, Ctrl-C). The caller must see the error of
+                # the read, so a failed drop is only a WARNING, and the view
+                # goes back on the stack for close().
+                try:
+                    self.internal_state._delete_view()
+                except Exception as e:
+                    _log.warning("smartwire_pyida: get_columns cannot drop the "
+                                 "temporary view %s after a failed read: %s: %s",
+                                 view, type(e).__name__, e)
+                    stack = self.internal_state.viewstack
+                    if view and view not in stack:
+                        stack.append(view)
+                raise
+            self.internal_state._delete_view()
+            return cols
         else:
             return self._get_columns()
 

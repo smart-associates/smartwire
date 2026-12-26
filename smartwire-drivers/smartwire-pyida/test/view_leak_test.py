@@ -37,8 +37,19 @@ class _Cursor(object):
     def execute(self, query):
         con = self.con
         con.events.append(query)
+        # As NPS: in a failed transaction every statement is refused until
+        # rollback (smartwire-python raises TransactionAbortedError, 25P02).
+        if con.aborted:
+            raise smartwire.TransactionAbortedError(
+                "25P02: current transaction is aborted: " + query)
         if any(query.startswith(f) for f in con.fail):
+            if not con.autocommit:
+                con.aborted = True
             raise smartwire.ProgrammingError("ERROR: fake failure of " + query)
+        if query.startswith("DROP VIEW "):
+            name = query.split('"')[1]
+            if name in con.views:
+                con.views.remove(name)          # the view is gone now
         if query.strip().upper().startswith("SELECT"):
             self.description = [("C1",)]
             if "_V_VIEW" in query or "SYSCAT.VIEWS" in query:
@@ -67,15 +78,20 @@ class _Con(object):
         self.fail = []
         self.views = []         # the views that exist in the database
         self.closed = False
+        self.aborted = False
 
     def cursor(self):
         return _Cursor(self)
 
     def commit(self):
-        self.events.append("<commit>")
+        # NPS answers COMMIT of a failed transaction with a rollback.
+        self.events.append("<commit of an aborted transaction>" if self.aborted
+                           else "<commit>")
+        self.aborted = False
 
     def rollback(self):
         self.events.append("<rollback>")
+        self.aborted = False
 
     def close(self):
         self.closed = True
@@ -140,6 +156,49 @@ def test_get_columns_drops_its_view_when_the_read_fails():
     assert df.internal_state.viewstack == []
 
 
+def test_get_columns_error_in_manual_mode_reaches_the_caller():
+    # The failed read aborts the transaction. The drop in the cleanup then
+    # fails too, but the caller must see the error of the read.
+    db = _open(autocommit=False)
+    con = db._con
+    df = _frame(db)
+    con.fail.append("SELECT BROKEN")
+
+    def failing_read():
+        db._prepare_and_execute("SELECT BROKEN", autocommit=False)
+    df._get_columns = failing_read
+    with pytest.raises(smartwire.ProgrammingError, match="SELECT BROKEN"):
+        df.get_columns
+    # The view stays recorded, so close() can decide about it.
+    view = [e for e in con.events if e.startswith("CREATE VIEW")][0].split('"')[1]
+    assert df.internal_state.viewstack == [view]
+    # The rollback of close() removes the view (it is not in the catalog
+    # after the rollback), so close() sends no drop.
+    db.close()
+    assert con.closed and not [e for e in con.events[-3:] if e.startswith("DROP")]
+
+
+def test_get_columns_interrupt_reaches_the_caller():
+    db = _open()
+    con = db._con
+    df = _frame(db)
+
+    def interrupted():
+        con.fail.append("select 1")         # the socket is dead from here
+        con.fail.append("DROP VIEW")
+        raise KeyboardInterrupt()
+    df._get_columns = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        df.get_columns
+    assert len(df.internal_state.viewstack) == 1    # kept for close()
+    # close() on the dead connection: the commit fails, so no drop is sent,
+    # the stack is cleared (no later __del__ on a dead connection), and the
+    # driver connection is closed.
+    with pytest.raises(base.IdaDataBaseError):
+        db.close()
+    assert df.internal_state.viewstack == [] and con.closed
+
+
 def test_get_columns_still_drops_its_view_on_success():
     db = _open()
     con = db._con
@@ -168,6 +227,8 @@ def test_close_in_autocommit_mode_drops_the_leftover_views():
     assert sorted(_drops(con)) == ['DROP VIEW "TEMP_VIEW_T_VIEWLEAK_1"',
                                    'DROP VIEW "TEMP_VIEW_T_VIEWLEAK_2"']
     assert con.events[-1] == "<close>"
+    reads = [e for e in con.events if "_V_VIEW" in e]
+    assert len(reads) == 1 and "SCHEMA = CURRENT_SCHEMA" in reads[0], reads
     # Each drop is committed, and nothing is sent after the close.
     last_drop = max(i for i, e in enumerate(con.events) if e.startswith("DROP VIEW"))
     assert "<commit>" in con.events[last_drop:]
@@ -228,7 +289,9 @@ def test_failed_drop_is_a_warning_and_close_still_closes(autocommit, caplog):
     with caplog.at_level(logging.WARNING, logger="smartwire_pyida.base"):
         db.close()
     assert "TEMP_VIEW_T_VIEWLEAK_5" in caplog.text
-    assert 'DROP VIEW "TEMP_VIEW_T_VIEWLEAK_6"' in con.events
+    # The first drop failed (in manual mode it aborts the transaction); the
+    # second view must still be dropped.
+    assert con.views == ["TEMP_VIEW_T_VIEWLEAK_5"], con.events
     assert con.closed
 
 
@@ -265,4 +328,33 @@ def test_failed_rollback_sends_no_drop_and_no_commit(caplog):
             db.close()
     assert _drops(con) == [] and "<commit>" not in con.events
     assert "TEMP_VIEW_T_VIEWLEAK_8" in caplog.text
+    assert con.closed
+
+
+def test_unexpected_error_in_the_view_cleanup_does_not_stop_close(monkeypatch, caplog):
+    db = _open(autocommit=True)
+    con = db._con
+
+    def broken(self, transaction_ended):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(base.IdaDataBase, "_drop_leftover_views", broken)
+    with caplog.at_level(logging.WARNING, logger="smartwire_pyida.base"):
+        db.close()
+    assert con.closed
+    assert "unexpected" in caplog.text
+
+
+def test_unexpected_error_in_the_view_cleanup_keeps_the_first_error(monkeypatch):
+    db = _open(autocommit=False)
+    con = db._con
+
+    def broken(self, transaction_ended):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(base.IdaDataBase, "_drop_leftover_views", broken)
+
+    def rollback_fails():
+        raise smartwire.OperationalError("rollback failed")
+    con.rollback = rollback_fails
+    with pytest.raises(smartwire.OperationalError, match="rollback failed"):
+        db.close()
     assert con.closed

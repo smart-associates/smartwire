@@ -142,6 +142,27 @@ def run(host):
         check("manual: no view after close()", _views(chk), [])
         check("manual: close() did not commit the uncommitted row",
               int(_scalar(chk, "SELECT COUNT(*) FROM %s" % TABLE)), 2)
+
+        # Manual-commit mode, a server error in the read: it aborts the
+        # transaction, so the drop of the cleanup fails too. The caller
+        # must see the error of the read, and close() leaves no view.
+        mdb = _connect(host, False)
+        df = _projection(mdb)
+        missing = TABLE + "_NOPE"
+
+        def bad_read():
+            mdb.ida_query("SELECT * FROM %s" % missing)
+        df._get_columns = bad_read
+        try:
+            df.get_columns
+            got = ""
+        except Exception as e:
+            got = str(e)
+        check("manual: the caller sees the server error of the read",
+              (missing in got.upper(), "ABORTED" in got.upper()), (True, False))
+        mdb.close()
+        check("manual: no view after close() after the server error",
+              _views(chk), [])
     finally:
         try:
             for view in _views(chk):
