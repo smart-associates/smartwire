@@ -480,6 +480,7 @@ class FakeServer:
         self.queries = []
         self.cancels = []
         self.client_closed = threading.Event()
+        self.terminated = threading.Event()     # #1181: 'X' came
         self.cancelled = threading.Event()
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
@@ -535,6 +536,7 @@ class FakeServer:
             while True:
                 code = self._exact(peer, 1)
                 if code == b"X":
+                    self.terminated.set()
                     break
                 self._exact(peer, 4)
                 sql = b""

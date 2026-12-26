@@ -4177,6 +4177,9 @@ class Connection():
             self._backend_key_data = getattr(hs, "backend_key_data", None)
             # #1025: from now on the connection watches its socket reads.
             self._watch_socket_file()
+            # #1181: the login is complete. A later failure in __init__
+            # closes the session with close() (see __init__).
+            self.__dict__["_login_done"] = True
             # #842: a 64-bit varlena session (CP_VERSION 5 and 6) adds a
             # header of 16, not 12, to the typmod of a column.
             self._varlena64 = getattr(hs, "_hsVersion", None) in (
@@ -4210,6 +4213,18 @@ class Connection():
         try:
             self._init(*args, **kwargs)
         except BaseException:
+            # #1181: a failure after the login (an error of a setup query,
+            # for example) left the session open until the garbage
+            # collector ran Connection.__del__. Close it now: close() sends
+            # Terminate and keeps the drain rules, so it never closes in
+            # the middle of an answer.
+            if (self.__dict__.get("_login_done")
+                    and self.__dict__.get("_sock") is not None):
+                try:
+                    self.close()
+                except Exception as exc:
+                    self.log.warning("the failed connect could not close "
+                                     "its session: %r", exc)
             # #563: a failed connect must not leave its log file open.
             log = self.__dict__.get("log")
             if isinstance(log, _ConnectionLog):

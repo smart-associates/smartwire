@@ -219,6 +219,35 @@ def test_reopen_reader_releases_the_old_file():
     print("ok   _reopen_reader() releases the old socket file")
 
 
+def test_failed_setup_query_closes_the_session():
+    """Review N3: an error of a setup query after the login raised from
+    Connection.__init__ and left the session open until the garbage
+    collector ran. __init__ now closes it: Terminate, socket closed, and
+    the socket file leaves _OPEN_SOCKET_FILES. No collection here, so
+    only __init__ can do it."""
+    import session_settings_102_test as sst
+    gc.disable()
+    try:
+        for key in ("nz_encoding", "DateStyle", "version()"):
+            srv = sst.FakeServer(errors={key: "ERROR:  setup failed"})
+            files = len(core._OPEN_SOCKET_FILES)
+            with sst._env():
+                try:
+                    sst._connect(srv)
+                except core.Error:
+                    pass
+                else:
+                    raise AssertionError("connect() did not fail (%s)" % key)
+            assert srv.terminated.wait(5), (
+                "no Terminate after the failed setup query %s" % key)
+            assert srv.client_closed.wait(5), "the socket stayed open"
+            assert len(core._OPEN_SOCKET_FILES) == files, (
+                "the socket file stayed in _OPEN_SOCKET_FILES (%s)" % key)
+    finally:
+        gc.enable()
+    print("ok   a failed setup query closes the session in __init__")
+
+
 def test_close_clears_the_owner():
     srv = TerminateServer()
     try:
