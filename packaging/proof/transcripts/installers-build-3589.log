@@ -1,0 +1,45 @@
+Installers, build 3589 (SMARTWIRE_BUILD_NUMBER=3589), 2026-12-26, the 4 rpm
+and the 4 deb installers (libnz, php, jdbc, dotnet), on branch
+chore/python-core-0.2.16.
+Hosts are not named here (see test_no_internal_identifiers_in_repo.py).
+
+Why:
+- The Python core packages move to 0.2.16. The root LICENSE and NOTICE name
+  the shipped wheels, and each rpm and deb holds a copy of them. CI
+  ("committed installers match") failed with 16 LICENSE/NOTICE differences.
+- The msi and pkg installers hold no copy that changed: verify_installers.py
+  finds no difference for them, so they stay as they are (dotnet: build 3517;
+  libnz, php, jdbc: build 3489).
+- Build 3589 = git rev-list --count HEAD on the branch before this commit.
+  It is higher than 3519, in 0..65535, and was never used before.
+
+Linux: python3 build.py --driver <d> --format <f>, d in libnz php jdbc
+dotnet, f in rpm deb. All 8 exit 0.
+  Build outputs equal their pins: libsmartwire.so, libsmartwire.a (linux),
+  SmartAssociates.SmartWire.dll (portable). smartwire-sso-helper.exe is an
+  msi payload and was not built here. packaging/native-outputs.json does
+  not change.
+
+Versions:
+  rpm: 0.2.15-3589.el9 for all 4.
+  deb: 0.2.15-3589 for all 4; dpkg --compare-versions 0.2.15-3589 gt
+  0.2.15-3519: yes for all 4.
+  rpm -Uvh --test of the 4 rpms on the build host: passes.
+
+publish.py: 8 published (the 6 msi and pkg not in the build folder,
+unchanged).
+sha256sum -c SHA256SUMS: 14 OK.
+verify_installers.py --strict: 14 checked, 0 failures, 0 unverified.
+
+Artifacts (SHA-256):
+  redhat_fedora-smartwire-0.2.15.rpm           e318aa8a8eee01e355701c5f9c3f40b3bc470a2d69c82e2fcc2a7c7d4cbe9cdb
+  redhat_fedora-smartwire-dotnet-0.2.15.rpm    ee7ad4509b70990dfe50eb644942832c997e43287f6c70dacffd85dd06ef69f6
+  redhat_fedora-smartwire-jdbc-0.2.15.rpm      36ce2fd1d7c4bf6ff94dad151ba7ee01991895b34b2c6762ad8bb75d49c916df
+  redhat_fedora-smartwire-php-0.2.15.rpm       a29a11784399867b6d877418b8bba84a2a904a48f49bac6ccbb05ed6a9f1c75e
+  ubuntu_debian-smartwire-0.2.15.deb           b329fd20610e55c2a8b03441616daf44ee662edc73104c7a2d9dd47ba77a5ea1
+  ubuntu_debian-smartwire-dotnet-0.2.15.deb    e324fbb6d19697c3421e4f503bb6d6ead2c184e44c33dccfc38815f8791a5b12
+  ubuntu_debian-smartwire-jdbc-0.2.15.deb      81132cbfd008e66d5f90c57109eb37c5fc0147ff3b1c88db8346de0dad0c2ecf
+  ubuntu_debian-smartwire-php-0.2.15.deb       69012e57abb57cf5d9d8710893e49b0702197645362e67b873358332ed6801f6
+
+Not done: an install, upgrade and uninstall test of the debs on Debian or
+Ubuntu.
